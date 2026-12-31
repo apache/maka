@@ -202,7 +202,9 @@ export function LinkContextMenu(props: {
   const host = useOptionalHost();
   const open = signal(false);
   const itemsMounted = signal(false);
-  const isDisabled = () => !isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump;
+  const hasTarget = () => (props.targetKey ? props.targetKey() != null : true);
+  const isDisabled = () =>
+    !hasTarget() || (!isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump);
   const targetIdentity = () =>
     props.targetKey ? props.targetKey() : (props.openUrl?.() ?? props.url());
   let openedIdentity: string | null | undefined = undefined;

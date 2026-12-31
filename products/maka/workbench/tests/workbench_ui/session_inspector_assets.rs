@@ -20,10 +20,10 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
+    Size,
 };
 
 #[nsh_core::element::class]
@@ -40,7 +40,7 @@ impl SessionInspectorAssetsFixtureHost {
     }
 }
 
-fn start_fixture() -> nsh_testing::Headless {
+fn start_fixture_with_os(os: Os) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(SessionInspectorAssetsFixtureHost));
@@ -64,7 +64,7 @@ fn start_fixture() -> nsh_testing::Headless {
     nsh_testing::Headless::start(nsh_engine::EngineConfig {
         viewport: Size::new(px(900.0), px(640.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os,
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
@@ -72,6 +72,10 @@ fn start_fixture() -> nsh_testing::Headless {
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
+}
+
+fn start_fixture() -> nsh_testing::Headless {
+    start_fixture_with_os(Os::MacOs)
 }
 
 fn action_visible(app: &nsh_testing::Headless, key: &str) -> bool {
@@ -359,11 +363,7 @@ fn lazy_context_menu_opens_and_filters_reach_virtualized_tail() {
     let mut app = start_fixture();
     app.wait_for("text:Asset 000").unwrap();
 
-    assert!(
-        !app.screen()
-            .matches("role:menuitem[Open link]")
-            .unwrap()
-    );
+    assert!(!app.screen().matches("role:menuitem[Open link]").unwrap());
 
     app.right_click("role:link[Asset 000, Web page, Assistant]")
         .unwrap();
@@ -382,4 +382,73 @@ fn lazy_context_menu_opens_and_filters_reach_virtualized_tail() {
 
     app.press("label:Clear search").unwrap();
     app.wait_for("text:Asset 000").unwrap();
+}
+
+#[test]
+fn tooltips_appear_on_first_hover_and_keyboard_focus() {
+    let mut mac_app = start_fixture_with_os(Os::MacOs);
+    mac_app.wait_for("text:Asset 000").unwrap();
+    mac_app
+        .hover("role:link[Asset 000, Web page, Assistant]")
+        .unwrap();
+    mac_app.wait(Duration::from_millis(700)).unwrap();
+    assert!(
+        mac_app.screen().shows("https://example.org/asset-000"),
+        "expected URL tooltip on first hover, got {:?}",
+        mac_app.screen().texts()
+    );
+    mac_app.hover("role:button[Copy link · Asset 000]").unwrap();
+    mac_app.wait(Duration::from_millis(700)).unwrap();
+    assert!(
+        mac_app.screen().shows("Copy link"),
+        "expected Copy link tooltip on first hover, got {:?}",
+        mac_app.screen().texts()
+    );
+
+    let mut linux_app = start_fixture_with_os(Os::Linux);
+    linux_app.wait_for("text:Asset 000").unwrap();
+    focus_filter(&mut linux_app);
+    let mut reached_asset = false;
+    for _ in 0..15 {
+        linux_app.press_key("tab").unwrap();
+        if action_visible(&linux_app, "asset-000") {
+            reached_asset = true;
+            break;
+        }
+    }
+    assert!(reached_asset, "Tab never reached Asset 000");
+    linux_app.wait(Duration::from_millis(200)).unwrap();
+    assert!(
+        linux_app.screen().shows("https://example.org/asset-000"),
+        "expected URL tooltip on first keyboard focus, got {:?}",
+        linux_app.screen().texts()
+    );
+    for _ in 0..3 {
+        linux_app.press_key("tab").unwrap();
+    }
+    linux_app.press_key("shift+tab").unwrap();
+    linux_app.wait(Duration::from_millis(200)).unwrap();
+    assert!(
+        linux_app.screen().shows("Jump to message"),
+        "expected Jump to message tooltip on Shift+Tab focus, got {:?}",
+        linux_app.screen().texts()
+    );
+}
+
+#[test]
+fn context_menu_closes_when_list_shrinks_cell_into_spare_pool() {
+    let mut app = start_fixture();
+    app.wait_for("text:Asset 005").unwrap();
+
+    app.press("label:Arm shrink to 2").unwrap();
+    app.right_click("role:link[Asset 005, Web page, Assistant]")
+        .unwrap();
+    app.wait_for("role:menuitem[Open link]").unwrap();
+
+    app.wait_for_gone("text:Asset 005", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for_gone("role:menuitem[Open link]", Duration::from_secs(2))
+        .unwrap();
+    assert!(!app.screen().shows("opened:asset-005"));
+    assert!(!app.screen().shows("opened:https://example.org/asset-005"));
 }

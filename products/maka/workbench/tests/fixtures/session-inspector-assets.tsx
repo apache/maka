@@ -135,6 +135,16 @@ function Fixture() {
           >
             <Text>Arm replace head</Text>
           </Button>
+          <Button
+            accessibilityLabel="Arm shrink to 2"
+            onPress={() => {
+              setTimeout(() => {
+                links.set(links().slice(0, 2));
+              }, 300);
+            }}
+          >
+            <Text>Arm shrink to 2</Text>
+          </Button>
           <Button accessibilityLabel="Replace head now" onPress={replaceHead}>
             <Text>Replace head now</Text>
           </Button>

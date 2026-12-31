@@ -123,17 +123,17 @@ type HoveredAssetCell = {
   readonly id: number;
   readonly index: () => number;
   readonly enteredIndex: number;
+  readonly isBound: () => boolean;
 };
 
 type FocusedAssetCell = {
   readonly id: number;
-  readonly index: () => number;
+  readonly isBound: () => boolean;
 };
 
 function AssetRowActionButton(buttonProps: {
   label: string;
   tooltip: string;
-  showTooltip: () => boolean;
   icon: IconName;
   onPress: () => void;
 }) {
@@ -142,7 +142,7 @@ function AssetRowActionButton(buttonProps: {
     <Button
       pressScale="icon"
       accessibilityLabel={buttonProps.label}
-      tooltip={buttonProps.showTooltip() ? textTooltip(() => buttonProps.tooltip) : undefined}
+      tooltip={textTooltip(() => buttonProps.tooltip)}
       onPress={buttonProps.onPress}
       style={{
         ...controlStyle(),
@@ -391,18 +391,14 @@ export function SessionInspector(props: {
   effect(() => {
     const hovered = hoveredAssetCell();
     if (!hovered) return;
-    const len = filteredLinks().length;
-    const currentIndex = hovered.index();
-    if (currentIndex !== hovered.enteredIndex || currentIndex < 0 || currentIndex >= len) {
+    if (!hovered.isBound() || hovered.index() !== hovered.enteredIndex) {
       hoveredAssetCell.set(null);
     }
   });
   effect(() => {
     const focused = focusedAssetCell();
     if (!focused) return;
-    const len = filteredLinks().length;
-    const currentIndex = focused.index();
-    if (currentIndex < 0 || currentIndex >= len) {
+    if (!focused.isBound()) {
       focusedAssetCell.set(null);
     }
   });
@@ -686,40 +682,50 @@ export function SessionInspector(props: {
                 const name = () => link().label || link().target;
                 const accessibleName = () => accessibleNames().get(link().key) || name();
                 const actorSummary = () => link().actors.map(actorLabel).join(' · ');
+                const isCellBound = () => {
+                  const currentIndex = index();
+                  return currentIndex >= 0 && currentIndex < filteredLinks().length;
+                };
+                const boundLink = (): SessionLink | null => (isCellBound() ? link() : null);
                 const canCopyLink = () => !link().historyAttachment;
                 const isHovered = () => hoveredAssetCell()?.id === cellId;
                 const isFocused = () => focusedAssetCell()?.id === cellId;
-                const showTooltips = () => isHovered() || isFocused();
                 const rowHighlighted = () => !isTouchIdiom() && (isHovered() || isFocused());
                 const actionsVisible = () => isHovered() || isFocused() || isTouchIdiom();
                 const rowSurfaceColor = () =>
                   rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
                 const openCurrentAsset = () => {
-                  const current = link();
+                  const current = untracked(boundLink);
+                  if (!current) return;
                   const openedKey = current.key;
                   openAsset(current, () => {
                     if (!ref) return false;
-                    const currentIndex = untracked(index);
-                    if (currentIndex < 0 || currentIndex >= untracked(filteredLinks).length) {
-                      return false;
-                    }
-                    if (untracked(link).key !== openedKey) return false;
+                    if (untracked(boundLink)?.key !== openedKey) return false;
                     ref.focus();
                     return true;
                   });
                 };
                 const markHovered = () => {
+                  if (!untracked(isCellBound)) return;
                   const currentIndex = untracked(index);
                   const current = untracked(hoveredAssetCell);
                   if (current?.id === cellId && current.enteredIndex === currentIndex) return;
-                  hoveredAssetCell.set({ id: cellId, index, enteredIndex: currentIndex });
+                  hoveredAssetCell.set({
+                    id: cellId,
+                    index,
+                    enteredIndex: currentIndex,
+                    isBound: isCellBound,
+                  });
                 };
                 const copy = () => {
-                  if (!canCopyLink()) return;
-                  void copyLinkToClipboard(link().copyTarget);
+                  const current = untracked(boundLink);
+                  if (!current || current.historyAttachment) return;
+                  void copyLinkToClipboard(current.copyTarget);
                 };
                 const jump = () => {
-                  props.jumpToAsset?.(link());
+                  const current = untracked(boundLink);
+                  if (!current) return;
+                  props.jumpToAsset?.(current);
                 };
                 return (
                   <View
@@ -729,8 +735,9 @@ export function SessionInspector(props: {
                       if (untracked(hoveredAssetCell)?.id === cellId) hoveredAssetCell.set(null);
                     }}
                     onFocusIn={() => {
+                      if (!untracked(isCellBound)) return;
                       if (untracked(focusedAssetCell)?.id !== cellId) {
-                        focusedAssetCell.set({ id: cellId, index });
+                        focusedAssetCell.set({ id: cellId, isBound: isCellBound });
                       }
                     }}
                     onFocusOut={() => {
@@ -747,10 +754,25 @@ export function SessionInspector(props: {
                   >
                     <LinkContextMenu
                       style={{ flex: 1, minWidth: 0 }}
-                      url={() => (canCopyLink() ? link().copyTarget : undefined)}
-                      openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
-                      targetKey={() => link().key}
-                      sessionId={canCopyLink() ? link().targetSessionId : undefined}
+                      url={() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.copyTarget
+                          : undefined;
+                      }}
+                      openUrl={() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.openTarget
+                          : undefined;
+                      }}
+                      targetKey={() => boundLink()?.key ?? null}
+                      sessionId={(() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.targetSessionId
+                          : undefined;
+                      })()}
                       onOpen={openCurrentAsset}
                       onJump={props.jumpToAsset ? jump : undefined}
                       trigger={
@@ -765,9 +787,7 @@ export function SessionInspector(props: {
                             tr(kind()) +
                             (actorSummary() ? ', ' + actorSummary() : '')
                           }
-                          tooltip={
-                            showTooltips() ? textTooltip(() => link().copyTarget) : undefined
-                          }
+                          tooltip={textTooltip(() => link().copyTarget)}
                           onPress={openCurrentAsset}
                           style={{
                             width: '100%',
@@ -872,7 +892,6 @@ export function SessionInspector(props: {
                         <AssetRowActionButton
                           label={tr('Copy link') + ' · ' + accessibleName()}
                           tooltip={tr('Copy link')}
-                          showTooltip={showTooltips}
                           icon="copy"
                           onPress={copy}
                         />
@@ -881,7 +900,6 @@ export function SessionInspector(props: {
                         <AssetRowActionButton
                           label={tr('Jump to message') + ' · ' + accessibleName()}
                           tooltip={tr('Jump to message')}
-                          showTooltip={showTooltips}
                           icon="arrow"
                           onPress={jump}
                         />
