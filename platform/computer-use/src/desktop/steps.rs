@@ -249,6 +249,15 @@ impl Desktop {
         self.input.as_ref().is_some_and(DesktopInput::stopped)
     }
 }
+fn visible_window_summaries() -> Vec<maka_workspace_api::computer::ComputerWindowSummary> {
+    compact::summarize_windows(
+        windows::visible_windows()
+            .into_iter()
+            .filter(|w| w.layer == 0 && w.bounds.width > 0. && w.bounds.height > 0.)
+            .map(|w| (u64::from(w.window_id), w.app_name, w.title)),
+    )
+}
+
 fn inventory(apps: bool) -> Value {
     if apps {
         let apps = platform_macos::apps::list_running_apps();
@@ -329,18 +338,14 @@ impl Desktop {
         // SAFETY: focused_element_of_pid returns an owned AXUIElementRef released by FocusedGuard.
         let focused_el = FocusedGuard(unsafe { ax::focused_element_of_pid(tree_pid) });
         let snapshot = AxSnapshot::from_nodes(&tree.nodes);
-        let mut elements = Vec::new();
-        let mut readonly_text = 0usize;
-        for node in tree.nodes {
-            let Some([x, y, w, h]) = node.frame else {
-                continue;
-            };
+        let raw = tree.nodes.into_iter().filter_map(|node| {
+            let [x, y, w, h] = node.frame?;
             if node.enabled == Some(false) || w <= 0. || h <= 0. {
-                continue;
+                return None;
             }
             let point = [x + w / 2. - g.bounds.x, y + h / 2. - g.bounds.y];
             if g.screen_point(point).is_err() {
-                continue;
+                return None;
             }
             let bounds = [
                 (x - g.bounds.x).round() as i32,
@@ -359,13 +364,8 @@ impl Desktop {
                 .or(node.value_state)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
-            if let Some(index) = node.element_index {
-                self.next += 1;
-                self.refs.insert(
-                    self.next,
-                    snapshot.retain(index).expect("AX snapshot index"),
-                );
-                let checked = match node.role.as_str() {
+            let checked = if node.element_index.is_some() {
+                match node.role.as_str() {
                     "AXCheckBox" | "AXRadioButton" | "AXSwitch" => raw_val
                         .as_deref()
                         .and_then(|v| match v {
@@ -375,54 +375,49 @@ impl Desktop {
                         })
                         .or(node.selected),
                     _ => None,
-                };
-                let value = if checked.is_some() {
-                    None
-                } else {
-                    raw_val.filter(|v| v != &name)
-                };
-                let mut entry = serde_json::Map::new();
-                entry.insert("id".into(), json!(format!("@{}", self.next)));
-                entry.insert("role".into(), json!(node.role));
-                entry.insert("name".into(), json!(name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = value {
-                    entry.insert("value".into(), json!(v));
                 }
-                if let Some(c) = checked {
-                    entry.insert("checked".into(), json!(c));
-                }
-                if let Some(focused) = focused_el.0
-                    && node.element_ptr != 0
-                    // SAFETY: focused is retained by FocusedGuard and node.element_ptr is retained by snapshot.
-                    && unsafe {
-                        core_foundation::base::CFEqual(
-                            focused as core_foundation::base::CFTypeRef,
-                            node.element_ptr as core_foundation::base::CFTypeRef,
-                        )
-                    } != 0
-                {
-                    entry.insert("focused".into(), json!(true));
-                }
-                entry.insert("bounds".into(), json!(bounds));
-                elements.push(Value::Object(entry));
-            } else if readonly_text < 40
-                && matches!(node.role.as_str(), "AXStaticText" | "AXHeading")
-                && (raw_val.is_some() || !name.is_empty())
-            {
-                readonly_text += 1;
-                let mut entry = serde_json::Map::new();
-                entry.insert("role".into(), json!(node.role));
-                entry.insert("name".into(), json!(name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = raw_val.filter(|v| v != &name) {
-                    entry.insert("value".into(), json!(v));
-                }
-                entry.insert("bounds".into(), json!(bounds));
-                elements.push(Value::Object(entry));
-            }
-        }
-        elements
+            } else {
+                None
+            };
+            let value = if checked.is_some() { None } else { raw_val };
+            let focused = node.element_index.is_some()
+                && focused_el.0.is_some_and(|focused| {
+                    node.element_ptr != 0
+                        // SAFETY: focused is retained by FocusedGuard and node.element_ptr is retained by snapshot.
+                        && unsafe {
+                            core_foundation::base::CFEqual(
+                                focused as core_foundation::base::CFTypeRef,
+                                node.element_ptr as core_foundation::base::CFTypeRef,
+                            )
+                        } != 0
+                });
+            // Only AXShowMenu is passive context-menu chrome; any other standard
+            // action (including AXScroll* and AXPress) or custom action makes even
+            // an unnamed container genuinely interactive and must be preserved.
+            let has_interactive_action = compact::macos_has_interactive_action(
+                &node.actions,
+                !node.custom_actions.is_empty(),
+            );
+            Some(compact::RawElement {
+                handle: node.element_index,
+                role: node.role,
+                name,
+                point,
+                value,
+                checked,
+                focused,
+                has_interactive_action,
+                bounds,
+            })
+        });
+        compact::compact_elements(raw, |index| {
+            self.next += 1;
+            self.refs.insert(
+                self.next,
+                snapshot.retain(index).expect("AX snapshot index"),
+            );
+            format!("@{}", self.next)
+        })
     }
 }
 struct Hit<'a> {
@@ -776,9 +771,11 @@ impl Desktop {
                         Ok(w) => w,
                         Err(e) => {
                             results.push(json!({"pid":pid,"app":info.name}));
-                            return Ok(
-                                json!({"executed":results.len(),"stop":{"reason":"window_unavailable","nextStep":results.len()},"results":results,"elements":[],"error":e.to_string()}),
-                            );
+                            return Ok(compact::window_unavailable_reply(
+                                results,
+                                e.to_string(),
+                                visible_window_summaries(),
+                            ));
                         }
                     };
                     let target_key = window_id.map(|w| format!("w{w}"));
@@ -811,9 +808,11 @@ impl Desktop {
         let mut id = match Identity::resolve(request.target, self.source.as_ref().map(|s| &s.id)) {
             Ok(id) => id,
             Err(e) => {
-                return Ok(
-                    json!({"executed":results.len(),"stop":{"reason":"window_unavailable","nextStep":results.len()},"results":results,"elements":[],"error":e.to_string()}),
-                );
+                return Ok(compact::window_unavailable_reply(
+                    results,
+                    e.to_string(),
+                    visible_window_summaries(),
+                ));
             }
         };
         let mut key = id.key();

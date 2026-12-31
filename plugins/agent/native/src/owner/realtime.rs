@@ -313,11 +313,26 @@ fn protocol_emits_user_transcript(provider: &str) -> bool {
     }
 }
 
+const DELEGATE_TO_MAIN_MODEL_DESCRIPTION: &str = "Queue background work for the main model when the task needs capabilities you do not have directly, such as reading or editing files, writing code, running commands, multi-step research, or background orchestration. Do not delegate direct Desktop actions when Desktop is available unless the user explicitly asks to run them in the background.";
+
+const REALTIME_DESKTOP_DESCRIPTION: &str = "Observe and control a host window or screen. Omit target only to keep operating the currently bound window (or the frontmost window if none is bound yet). To target or switch to a window, pass an app name or a \"w<id>\" obtained from a prior reply, a windows step, or a window_unavailable windows list; never invent a window id. Address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks, and set observe=none when the live screen suffices.";
+
+pub(super) fn delegate_to_main_model_action() -> maka_model::ToolDefinition {
+    action::<DelegateToMainModel>("DelegateToMainModel", DELEGATE_TO_MAIN_MODEL_DESCRIPTION)
+}
+
+fn adapt_realtime_tool(
+    def: &maka_agent_facts::tools::ToolDefinition,
+) -> maka_model::ToolDefinition {
+    let mut tool = def.clone();
+    if tool.name == "Desktop" {
+        tool.description = REALTIME_DESKTOP_DESCRIPTION.into();
+    }
+    tool
+}
+
 fn voice_actions(allow_voice_choices: bool) -> Vec<maka_model::ToolDefinition> {
-    let mut tools = vec![action::<DelegateToMainModel>(
-        "DelegateToMainModel",
-        "Queue work in this conversation.",
-    )];
+    let mut tools = vec![delegate_to_main_model_action()];
     if allow_voice_choices {
         tools.push(action::<VoiceChoice>(
             "RespondBakaChoice",
@@ -336,15 +351,50 @@ fn realtime_voice_choices_follow_user_transcript_capability() {
     };
     assert!(!offered(false));
     assert!(offered(true));
+    let delegate = voice_actions(false)
+        .into_iter()
+        .find(|t| t.name == "DelegateToMainModel")
+        .expect("DelegateToMainModel offered");
+    assert!(delegate.description.contains("reading or editing files"));
     assert!(
-        voice_actions(false)
-            .iter()
-            .any(|t| t.name == "DelegateToMainModel")
+        delegate
+            .description
+            .contains("Do not delegate direct Desktop actions")
     );
+    assert!(!delegate.description.contains('\u{2014}'));
+    assert!(!delegate.description.contains('\u{2013}'));
     assert!(!protocol_emits_user_transcript("minicpm"));
     assert!(protocol_emits_user_transcript("gemini_live"));
     assert!(protocol_emits_user_transcript("openai_live"));
     assert!(protocol_emits_user_transcript("openai_realtime"));
+}
+
+#[test]
+fn realtime_desktop_tool_description_removes_exec_reference_and_guides_targets() {
+    let generic = maka_model::ToolDefinition {
+        provider: None,
+        name: "Desktop".into(),
+        description: "Observe and control a host window. Frames appear automatically in exec unless observe is none.".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+        output_schema: None,
+        freeform: None,
+    };
+    let adapted = adapt_realtime_tool(&generic);
+    assert!(!adapted.description.contains("in exec"));
+    assert!(
+        adapted
+            .description
+            .contains("Omit target only to keep operating the currently bound window")
+    );
+    assert!(
+        adapted
+            .description
+            .contains("To target or switch to a window, pass an app name")
+    );
+    assert!(adapted.description.contains("never invent a window id"));
+    assert!(!adapted.description.contains('\u{2014}'));
+    assert!(!adapted.description.contains('\u{2013}'));
+    assert_eq!(adapted.input_schema, generic.input_schema);
 }
 
 fn action<T: schemars::JsonSchema>(name: &str, description: &str) -> maka_model::ToolDefinition {
@@ -422,8 +472,12 @@ impl Call {
         &self.execution
     }
 
-    pub fn tools(&self) -> impl Iterator<Item = &maka_agent_facts::tools::ToolDefinition> {
-        self.tools.definitions().chain(&self.actions)
+    pub fn tools(&self) -> Vec<maka_agent_facts::tools::ToolDefinition> {
+        self.tools
+            .definitions()
+            .map(adapt_realtime_tool)
+            .chain(self.actions.iter().cloned())
+            .collect()
     }
 
     async fn append(&mut self, change: Change) -> Result<(), String> {

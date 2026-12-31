@@ -346,6 +346,15 @@ where
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerWindowSummary {
+    pub id: String,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComputerReply {
@@ -355,6 +364,8 @@ pub struct ComputerReply {
     pub stop: Option<ComputerStop>,
     pub unknown_step: Option<usize>,
     pub elements: Vec<ComputerElement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<ComputerWindowSummary>>,
     pub frame: Option<ComputerFrame>,
     pub results: Vec<Value>,
     pub error: Option<String>,
@@ -380,6 +391,7 @@ pub enum ComputerElement {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         role: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         name: String,
         #[serde(deserialize_with = "deserialize_numbers")]
         point: [f64; 2],
@@ -445,6 +457,18 @@ mod tests {
          "results":[null],"error":null,
          "elements":[{"id":"@2","role":"button","name":"Save","point":[127.5,18.75]}],
          "frame":{"width":375,"height":240,"image":{"mimeType":"image/jpeg","ref":{"kind":"session_file","sessionId":"s","relativePath":"frame.jpg"}}}});
+        let reply: ComputerReply = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), raw);
+    }
+
+    #[test]
+    fn reply_omits_empty_element_name_and_preserves_window_summaries() {
+        let raw = json!({"target":null,"observation":null,"executed":0,"unknownStep":null,
+         "stop":{"reason":"window_unavailable","nextStep":0},
+         "results":[],"error":"Window closed",
+         "elements":[{"id":"@1","role":"AXButton","point":[12.0,14.0],"bounds":[0,4,24,20]}],
+         "windows":[{"id":"w7","app":"Notes","title":"Scratch"}],
+         "frame":null});
         let reply: ComputerReply = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(reply).unwrap(), raw);
     }

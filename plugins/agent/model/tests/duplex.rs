@@ -58,6 +58,7 @@ fn result(id: &str) -> Context {
         id: id.into(),
         text: "计算结果为十五。".into(),
         is_error: false,
+        background: None,
     }
 }
 
