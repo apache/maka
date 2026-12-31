@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { workspaceLeaf } from '../../state/filePath.ts';
+
 export interface ChatSubtitleInput {
   forking: boolean;
   pendingMainTitle?: string;
@@ -42,9 +44,7 @@ export function resolveChatSubtitleLine(input: ChatSubtitleInput): string {
     return input.labels.sideQuestionWithTitle(input.mainChatTitle);
   if (input.side) return input.labels.sideQuestion;
   if (input.isBaka) return input.multiHost ? input.hostName : '';
-  const path = input.workspacePath;
-  const separator = path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path) ? /[\\/]/ : '/';
-  const workspace = path?.split(separator).filter(Boolean).pop() || input.labels.defaultWorkspace;
+  const workspace = workspaceLeaf(input.workspacePath) || input.labels.defaultWorkspace;
   return [input.manualLabel, input.multiHost ? input.hostName : '', workspace]
     .filter(Boolean)
     .join(' · ');

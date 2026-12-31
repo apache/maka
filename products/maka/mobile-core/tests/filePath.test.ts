@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clipboardFilePath, formatFilePath } from '../app/state/filePath.ts';
+import { clipboardFilePath, formatFilePath, workspaceLeaf } from '../app/state/filePath.ts';
 
 test('copying a displayed file path preserves literal backslashes and undecodable bytes', () => {
   for (const path of ['logs/a\\b.txt', 'logs/a\\\\b.txt', 'logs/\\377.txt']) {
@@ -30,4 +30,13 @@ test('copying a displayed file path preserves literal backslashes and undecodabl
   assert.equal(clipboardFilePath(escaped), escaped);
   assert.equal(clipboardFilePath(formatFilePath(Buffer.from('資料/雪 ☃.txt'))), '資料/雪 ☃.txt');
   assert.equal(clipboardFilePath(String.raw`literal\\name\377`), String.raw`literal\\name\377`);
+});
+
+test('workspace names respect host separators and preserve literal POSIX backslashes', () => {
+  assert.equal(workspaceLeaf('D:\\Demo\\ServerTools\\'), 'ServerTools');
+  assert.equal(workspaceLeaf('\\\\nas\\projects\\Spring\\'), 'Spring');
+  assert.equal(workspaceLeaf('D:/Demo\\ServerTools/'), 'ServerTools');
+  assert.equal(workspaceLeaf('/home/demo/release\\weekly'), 'release\\weekly');
+  assert.equal(workspaceLeaf('/'), undefined);
+  assert.equal(workspaceLeaf(undefined), undefined);
 });
