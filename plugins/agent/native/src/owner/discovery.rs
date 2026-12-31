@@ -18,6 +18,7 @@
  */
 
 //! Discovery owns a scheduler fire; the durable Agent queue owns its execution.
+use super::decisions::{EffortPass, NotificationEffortRequest};
 use super::notifications::BackgroundApproval;
 use super::send::CaptureError;
 use super::*;
@@ -687,6 +688,7 @@ impl Owner {
         enabled: bool,
         timezone: &str,
         previous: Option<&Run>,
+        effort_pass: EffortPass<'_>,
     ) -> Result<Option<Run>, String> {
         if let Some(record) = self
             .scheduler
@@ -808,7 +810,7 @@ impl Owner {
         }
         if matches!(job.phase, Phase::Delivering) {
             return self
-                .deliver_discovery_report(fire, revision, &job, timezone)
+                .deliver_discovery_report(fire, revision, &job, timezone, effort_pass)
                 .await;
         }
         let queue = self.durable.queue();
@@ -945,8 +947,14 @@ impl Owner {
                 job.checkpoint = None;
                 writes.insert(0, mutation(ACTIVE.into(), revision, &job)?);
                 let staged = self.scheduler.storage.batch(writes).await.map_err(reason)?;
-                self.deliver_discovery_report(fire, Some(staged[0].revision), &job, timezone)
-                    .await
+                self.deliver_discovery_report(
+                    fire,
+                    Some(staged[0].revision),
+                    &job,
+                    timezone,
+                    effort_pass,
+                )
+                .await
             }
             _ => self
                 .settle_discovery(
@@ -1139,6 +1147,7 @@ impl Owner {
         revision: Option<u64>,
         job: &Job,
         timezone: &str,
+        mut effort_pass: EffortPass<'_>,
     ) -> Result<Option<Run>, String> {
         let (record, text) = self.scheduler.report_for_delivery(job).await?;
         let route = notifications::ReturnRoute::new(
@@ -1149,27 +1158,43 @@ impl Owner {
         let at = now();
         let current_time =
             context::local_timestamp(at, timezone).or_else(|| context::timestamp(at));
+        let render = |language| {
+            report_message(
+                language,
+                &fire.title,
+                &job.worker,
+                &record,
+                &text,
+                current_time.as_deref(),
+            )
+        };
+        let identity = report_identity(&job.fire_id);
+        let origin = MessageOrigin::DiscoveryReport {
+            session_id: job.worker.clone(),
+        };
+        let model = &job.approval.accepted_model;
+        if let EffortPass::Collect { language, requests } = effort_pass.reborrow()
+            && Self::model_supports_dynamic_effort(model)
+        {
+            requests.push(NotificationEffortRequest {
+                recipient: job.baka.clone(),
+                identity,
+                model: model.clone(),
+                origin,
+                message: render(language).into(),
+            });
+            return Ok(None);
+        }
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
                 &route,
-                &report_identity(&job.fire_id),
-                |language| {
-                    report_message(
-                        language,
-                        &fire.title,
-                        &job.worker,
-                        &record,
-                        &text,
-                        current_time.as_deref(),
-                    )
-                },
-                MessageOrigin::DiscoveryReport {
-                    session_id: job.worker.clone(),
-                },
+                &identity,
+                render,
+                origin,
                 maka_agent_state::queue::Placement::Followup,
                 Some(&job.approval.target),
-                None,
+                effort_pass.applied(&job.baka, &identity),
                 UnixMillis(at as i64),
             )
             .await
