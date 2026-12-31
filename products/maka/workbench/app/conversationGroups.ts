@@ -21,7 +21,7 @@ import type {
   AgentProject,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { descendsFrom, visibleAncestor } from './sessionNesting.ts';
+import { descendsFrom, hiddenInConversations, visibleAncestor } from './sessionNesting.ts';
 
 type Groupable = {
   id: string;
@@ -167,6 +167,7 @@ export function selectBubbledChildren<
   visible: readonly { id: string; parentSessionId: string | null }[],
   bakaSession: string | null,
   sticky: T | null,
+  nativeWorkers?: ReadonlySet<string>,
 ): T[] {
   const merged = new Map<string, T>();
   for (const session of waiting) {
@@ -176,7 +177,7 @@ export function selectBubbledChildren<
     merged.set(sticky.id, sticky.activity === 'waiting' ? { ...sticky, activity: 'idle' } : sticky);
   }
   const list = [...merged.values()];
-  if (bakaSession === null) return list;
+  if (bakaSession === null) return list.filter((row) => !hiddenInConversations(row, nativeWorkers));
   const parents = new Map<string, string | null>([
     ...visible.map((session) => [session.id, session.parentSessionId] as const),
     ...list.map((session) => [session.id, session.parentSessionId] as const),
@@ -184,6 +185,7 @@ export function selectBubbledChildren<
   return list.filter(
     (session) =>
       session.id !== bakaSession &&
+      !hiddenInConversations(session, nativeWorkers) &&
       !descendsFrom(session.id, bakaSession, parents, session.ancestorIds),
   );
 }
@@ -602,7 +604,7 @@ export function mergeBakaChildren<
   T extends { id: string; pinned: boolean; updatedAt?: number; archived?: boolean },
 >(sessions: readonly T[], children: readonly T[], nativeWorkers: ReadonlySet<string>) {
   return mergeGroupedSessions(
-    sessions.filter((row) => !nativeWorkers.has(row.id)),
-    children.filter((row) => !row.archived && !nativeWorkers.has(row.id)),
+    sessions.filter((row) => !hiddenInConversations(row, nativeWorkers)),
+    children.filter((row) => !row.archived && !hiddenInConversations(row, nativeWorkers)),
   );
 }

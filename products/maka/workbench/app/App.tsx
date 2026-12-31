@@ -3530,12 +3530,16 @@ function App(
             });
             if (!alive) break;
             if (revision === undefined) revision = page.revision;
-            const eligible = collectUnread(page.sessions, {
-              isBaka: false,
-              sessionId: bakaId,
-              through: 0,
-              readThrough: 0,
-            }).sessions;
+            const eligible = collectUnread(
+              page.sessions,
+              {
+                isBaka: false,
+                sessionId: bakaId,
+                through: 0,
+                readThrough: 0,
+              },
+              desktopWorkbench ? workForRoot(targetRootId)?.native : undefined,
+            ).sessions;
             for (const session of eligible) {
               if (!session.tailMessageId || seenSessionIds.has(session.id)) continue;
               seenSessionIds.add(session.id);

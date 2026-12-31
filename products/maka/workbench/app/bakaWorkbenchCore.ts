@@ -557,13 +557,17 @@ export function toggleWorkBucket(
   return next;
 }
 
+export function isNativeWorker(item: WorkItem, member: Member) {
+  return !member.archived && !member.adopted && item.mode !== 'direct';
+}
+
 export function indexWorkMembers(snapshot: Snapshot) {
   const managed = new Map<string, WorkItem>();
   const native = new Map<string, Set<string>>();
   for (const item of snapshot.items)
     for (const member of item.members) {
       managed.set(sessionKey(member), item);
-      if (member.archived || member.adopted || item.mode === 'direct') continue;
+      if (!isNativeWorker(item, member)) continue;
       let ids = native.get(member.rootId);
       if (!ids) {
         ids = new Set();
