@@ -243,7 +243,7 @@ pub(crate) async fn call(
             let (call, setup) = driver::open(
                 &owner,
                 &request,
-                config.backend.id().to_owned(),
+                config.backend,
                 model,
                 config.screen,
                 allow_voice_choices,
@@ -359,7 +359,7 @@ async fn realtime_stop_actions_cancels_host_desktop_while_media_is_still_open() 
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        "minicpm".into(),
+        maka_model::duplex::RealtimeProtocol::Minicpm,
         "live".into(),
         true,
         false,

@@ -271,7 +271,7 @@ async fn protocol_native_user_transcript_skips_sidecar_and_allows_voice_choices(
     let (mut call, setup) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::GeminiLive.id().into(),
+        RealtimeProtocol::GeminiLive,
         "gemini-live".into(),
         false,
         resolved.allows_voice_choices(),
@@ -349,7 +349,7 @@ async fn minicpm_without_configured_asr_does_not_offer_respond_baka_choice() {
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         resolved.allows_voice_choices(),
@@ -387,7 +387,7 @@ async fn minicpm_with_asr_waits_for_inflight_transcript_and_binds_current_uttera
     let (mut call, setup) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         true,
@@ -528,7 +528,7 @@ async fn new_user_turn_clears_old_evidence_and_never_reuses_previous_utterance_i
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         true,
@@ -682,7 +682,7 @@ async fn sidecar_asr_error_timeout_and_empty_keep_call_alive_with_actionable_ax(
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         true,
@@ -904,7 +904,7 @@ async fn minicpm_with_implicit_cloud_resolved_but_no_explicit_policy_target_disa
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         resolved.allows_voice_choices(),
@@ -944,7 +944,7 @@ async fn waiting_for_turn_1_rejects_old_choice_when_turn_2_preempts_and_finishes
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         true,
@@ -1075,7 +1075,7 @@ async fn missing_start_dropped_turn_and_closed_channel_fail_safely_without_reusi
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        RealtimeProtocol::Minicpm.id().into(),
+        RealtimeProtocol::Minicpm,
         "MiniCPM-o-5.5".into(),
         false,
         true,

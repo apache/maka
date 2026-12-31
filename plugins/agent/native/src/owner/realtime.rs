@@ -199,7 +199,7 @@ impl Host {
         parent: &Scope,
         provider: String,
         model: String,
-        screen: bool,
+        screen_sharing: bool,
         allow_voice_choices: bool,
     ) -> Result<Call, String> {
         let owner = self.0.upgrade().ok_or("agent_closed")?;
@@ -218,9 +218,7 @@ impl Host {
                 None,
                 turn_id.clone(),
                 send::PinCapture::Realtime {
-                    desktop: screen
-                        && matches!(provider.as_str(), "minicpm" | "gemini_live")
-                        && owner.tool_catalog.has_desktop(),
+                    desktop: screen_sharing && owner.tool_catalog.has_desktop(),
                 },
                 parent,
             )

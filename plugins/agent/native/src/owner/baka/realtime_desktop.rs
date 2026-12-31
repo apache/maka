@@ -149,7 +149,7 @@ pub(in crate::owner) async fn fixture() -> (Boundary, String, mpsc::UnboundedRec
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "minicpm".into(),
+        duplex::RealtimeProtocol::Minicpm,
         "live".into(),
         true,
         false,
@@ -158,6 +158,8 @@ pub(in crate::owner) async fn fixture() -> (Boundary, String, mpsc::UnboundedRec
     .await
     .unwrap();
     assert!(!setup.tools.iter().any(|tool| tool.name == "Desktop"));
+    assert!(setup.system.contains("Screen sharing is on."));
+    assert!(!setup.system.contains("Use Desktop only"));
     call.close().await.unwrap();
     request.finish().await.unwrap();
     let revision = fx.owner.session(&session).await.unwrap().revision;
@@ -244,7 +246,7 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
         driver::open(
             &fx.owner,
             &request,
-            "minicpm".into(),
+            duplex::RealtimeProtocol::Minicpm,
             "live".into(),
             true,
             false,
@@ -281,6 +283,23 @@ async fn realtime_desktop_follows_baka_access_when_switching_to_an_external_cli(
     assert_eq!(restored["session"]["hostCapabilities"]["desktop"], false);
     let (call, setup) = open().await.unwrap();
     assert!(!setup.tools.iter().any(|tool| tool.name == "Desktop"));
+    assert!(setup.system.contains("Screen sharing is on."));
+    assert!(!setup.system.contains("Use Desktop only"));
+    call.close().await.unwrap();
+    let (call, setup) = driver::open(
+        &fx.owner,
+        &request,
+        duplex::RealtimeProtocol::GeminiLive,
+        "live".into(),
+        true,
+        true,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!setup.tools.iter().any(|tool| tool.name == "Desktop"));
+    assert!(setup.system.contains("Screen sharing is on."));
+    assert!(!setup.system.contains("Use Desktop only"));
     call.close().await.unwrap();
     request.finish().await.unwrap();
     let reselected = select_cli().await;
@@ -296,15 +315,15 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
     let (fx, _, mut calls) = fixture().await;
     let request = fx.request();
     for (backend, screen) in [
-        ("minicpm", false),
-        ("gemini_live", false),
-        ("openai_live", true),
-        ("openai_realtime", true),
+        (duplex::RealtimeProtocol::Minicpm, false),
+        (duplex::RealtimeProtocol::GeminiLive, false),
+        (duplex::RealtimeProtocol::OpenaiLive, true),
+        (duplex::RealtimeProtocol::OpenaiRealtime, true),
     ] {
         let (mut call, setup) = driver::open(
             &fx.owner,
             &request,
-            backend.into(),
+            backend,
             "live".into(),
             screen,
             false,
@@ -313,6 +332,8 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
         .await
         .unwrap();
         assert!(!setup.tools.iter().any(|t| t.name == "Desktop"));
+        assert!(!setup.system.contains("Screen sharing is on."));
+        assert!(!setup.system.contains("Use Desktop only"));
         assert!(setup.tools.iter().any(|t| t.name == super::MOVE_ON_DESKTOP));
         let (status, result) = call
             .tool(
@@ -331,7 +352,7 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "minicpm".into(),
+        duplex::RealtimeProtocol::Minicpm,
         "live".into(),
         true,
         false,
@@ -339,6 +360,8 @@ async fn realtime_desktop_requires_screen_and_settles_one_host_call_per_provider
     )
     .await
     .unwrap();
+    assert!(setup.system.contains("Screen sharing is on."));
+    assert!(setup.system.contains("Use Desktop only"));
     let run = call.execution().run_id;
     let mut mini = MiniCpmOmniFc::default();
     let init = mini.open(setup).unwrap();
@@ -413,7 +436,7 @@ async fn realtime_desktop_interrupt_reaches_running_host_and_gemini() {
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "gemini_live".into(),
+        duplex::RealtimeProtocol::GeminiLive,
         "live".into(),
         true,
         true,
@@ -488,7 +511,7 @@ async fn realtime_desktop_retains_target_between_batches_and_honors_host_denial(
     let (mut call, _) = driver::open(
         &fx.owner,
         &request,
-        "gemini_live".into(),
+        duplex::RealtimeProtocol::GeminiLive,
         "live".into(),
         true,
         true,
@@ -538,7 +561,7 @@ async fn realtime_escape_cancels_the_whole_queued_unit_but_not_new_desktop_calls
     let (call, setup) = driver::open(
         &fx.owner,
         &request,
-        "minicpm".into(),
+        duplex::RealtimeProtocol::Minicpm,
         "live".into(),
         true,
         false,
