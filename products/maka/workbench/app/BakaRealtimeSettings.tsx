@@ -49,7 +49,7 @@ import {
   SettingsSegmented,
   SettingsSwitch,
 } from './SettingsPage';
-import { C, fontSizes, motion, radius } from './ui';
+import { capsuleRadius, useResolvedTheme } from '@maka-agent/ui';
 
 const prefs = live.preferences;
 
@@ -137,6 +137,7 @@ function RealtimeShortcut(props: {
 }
 
 function ConnectionTest() {
+  const theme = () => useResolvedTheme();
   const local = () => prefs().backend === 'mini';
   const draft = signal(prefs().url);
   const commit = () => {
@@ -218,8 +219,8 @@ function ConnectionTest() {
           <If when={latency() != null}>
             <Text
               style={{
-                color: C.text,
-                fontSize: fontSizes.secondary,
+                color: theme().surfaces.group.foregrounds.text,
+                fontSize: theme().typography.fontSizes.secondary,
                 fontVariant: ['tabular-nums'],
               }}
             >
@@ -240,24 +241,27 @@ function ConnectionTest() {
         }
         below={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 }}>
-            <Icon name="mic" size={16} color={C.text} />
+            <Icon name="mic" size={16} color={theme().surfaces.group.foregrounds.text} />
             <View
               style={{
                 flex: 1,
                 height: 8,
-                borderRadius: radius(4),
-                backgroundColor: C.line,
+                borderRadius: theme().terminal ? 0 : capsuleRadius(8),
+                backgroundColor: theme().colors.line,
                 overflow: 'hidden',
               }}
             >
               <View
                 style={{
                   flex: 1,
-                  backgroundColor: C.accentText,
-                  borderRadius: radius(4),
+                  backgroundColor: theme().surfaces.group.foregrounds.accentText,
+                  borderRadius: theme().terminal ? 0 : capsuleRadius(8),
                   transformOrigin: 'left',
                   transform: [{ scaleX: level() }],
-                  transition: reduceMotion() ? undefined : `transform 100ms ${motion.easeOut}`,
+                  transition:
+                    reduceMotion() || theme().reducedMotion
+                      ? undefined
+                      : `transform 100ms ${theme().motion.easeOut}`,
                 }}
               />
             </View>
@@ -265,8 +269,8 @@ function ConnectionTest() {
               style={{
                 width: 48,
                 textAlign: 'right',
-                color: C.text,
-                fontSize: fontSizes.secondary,
+                color: theme().surfaces.group.foregrounds.text,
+                fontSize: theme().typography.fontSizes.secondary,
                 fontVariant: ['tabular-nums'],
               }}
             >
@@ -287,6 +291,7 @@ export function BakaRealtimeSettings(props: {
   input: SettingsPageInput | undefined;
 }) {
   const { quick } = props;
+  const theme = () => useResolvedTheme();
   const recording = signal<string | null>(null);
   const caps = capabilities();
   const name = (id: Backend) =>
@@ -346,12 +351,21 @@ export function BakaRealtimeSettings(props: {
                 }}
                 trailing={
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                    <Text style={{ fontSize: fontSizes.secondary, color: C.text }}>
+                    <Text
+                      style={{
+                        fontSize: theme().typography.fontSizes.secondary,
+                        color: theme().surfaces.group.foregrounds.text,
+                      }}
+                    >
                       {features(id())}
                     </Text>
                     <View style={{ width: 16 }}>
                       <If when={prefs().backend === id()}>
-                        <Icon name="check" color={C.accentText} size={16} />
+                        <Icon
+                          name="check"
+                          color={theme().surfaces.group.foregrounds.accentText}
+                          size={16}
+                        />
                       </If>
                     </View>
                   </View>
@@ -375,7 +389,12 @@ export function BakaRealtimeSettings(props: {
             <SettingsRow
               label={tr('Quick typing')}
               trailing={
-                <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                <Text
+                  style={{
+                    color: theme().surfaces.group.foregrounds.secondary,
+                    fontSize: theme().typography.fontSizes.secondary,
+                  }}
+                >
                   {keymap.label(typingShortcut)}
                 </Text>
               }

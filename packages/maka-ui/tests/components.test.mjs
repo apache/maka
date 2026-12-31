@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import {
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
+  SURFACE_LEVELS,
   compositeOver,
   contrast,
   outerConcentricRadius,
@@ -43,6 +44,7 @@ import {
   resolveOpaqueLayer,
   resolvePillRecipe,
   resolveSegmentedRecipe,
+  resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
   resolveSwitchRecipe,
   resolveTextFieldRecipe,
@@ -578,4 +580,71 @@ test('pure component recipes stay zero-NSH, em-dash free, and pilots enforce bou
   );
   assert.ok(/fullWidth/.test(layoutSrc));
   assert.ok(/own\.fullWidth \? \{ flexGrow: 1, width: '100%' \}/.test(buttonSrc));
+});
+
+test('resolveSurfaceStatusForeground meets WCAG AA (>=4.5:1) and HC AAA (>=7.0:1) across all 9 Looks x Light/Dark x all surfaces x success/warning/danger', () => {
+  const tones = ['success', 'warning', 'danger'];
+  for (const [lookId, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: {
+            systemColorScheme: scheme,
+            colorSchemePreference: scheme,
+            os: 'macos',
+            idiom: 'desktop',
+          },
+          accessibility: { highContrast },
+        });
+        const minContrast = theme.highContrast ? 7.0 : 4.5;
+        for (const surface of SURFACE_LEVELS) {
+          const bg = theme.surfaces[surface].background;
+          for (const tone of tones) {
+            const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+            const ratio = contrast(fg, bg);
+            assert.ok(
+              ratio >= minContrast,
+              `${lookId}/${scheme}/hc=${theme.highContrast} surface=${surface} tone=${tone}: contrast ${ratio.toFixed(2)} < ${minContrast}`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Also verify Paper Light with opposite-polarity dark sidebars (#333333 and #101010).
+  for (const rail of ['#333333', '#101010']) {
+    for (const highContrast of [false, true]) {
+      const mixedLook = {
+        ...presetLooks.paper,
+        cssVars: {
+          ...presetLooks.paper.cssVars,
+          light: { ...presetLooks.paper.cssVars.light, card: rail },
+        },
+      };
+      const theme = resolveTheme({
+        look: mixedLook,
+        environment: {
+          systemColorScheme: 'light',
+          colorSchemePreference: 'light',
+          os: 'macos',
+          idiom: 'desktop',
+        },
+        accessibility: { highContrast },
+      });
+      const minContrast = theme.highContrast ? 7.0 : 4.5;
+      for (const tone of tones) {
+        for (const surface of ['canvas', 'group']) {
+          const bg = theme.surfaces[surface].background;
+          const fg = resolveSurfaceStatusForeground(theme, surface, tone);
+          const ratio = contrast(fg, bg);
+          assert.ok(
+            ratio >= minContrast,
+            `paper-mixed(${rail})/hc=${theme.highContrast} surface=${surface} tone=${tone}: contrast ${ratio.toFixed(2)} < ${minContrast}`,
+          );
+        }
+      }
+    }
+  }
 });
