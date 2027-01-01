@@ -31,6 +31,8 @@ import {
   untracked,
   View,
 } from 'nsh';
+import { AlertDialog } from 'nsh/base';
+import { AppSettings } from 'nsh/mobile';
 import { Speech, type SpeechSession } from 'nsh-extra';
 import { iosDictation } from 'maka/ios';
 import { languagePreference, tr } from '../../locale';
@@ -167,6 +169,24 @@ export function createDictation(
     append(finalText);
   }
 
+  async function requestSettings(description: string) {
+    const { action } = await AlertDialog.show({
+      title: tr('Dictation'),
+      description,
+      actions: [
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        { id: 'settings', label: tr('Open Settings') },
+      ],
+    });
+    if (action !== 'settings') return;
+    try {
+      if ((await AppSettings.open()).opened) return;
+    } catch (cause) {
+      console.warn('Could not open settings', cause);
+    }
+    report(tr('Could not read or update settings.'));
+  }
+
   async function start() {
     const ownerKey = owner();
     if (recording() || ownerKey === undefined || lifecycle() !== 'active') return;
@@ -179,7 +199,11 @@ export function createDictation(
     } catch {
       if (recording() === pending) {
         recording.set(null);
-        report(tr('DeepSeek dictation is unavailable. Check the connection in General.'));
+        report(
+          tr('DeepSeek dictation is unavailable. Check the connection in {section}.', {
+            section: tr('Models & Connections'),
+          }),
+        );
       }
       return;
     }
@@ -220,8 +244,9 @@ export function createDictation(
         recording.set(null);
         if (owner() !== ownerKey) return;
         const error = cause instanceof Error ? cause.message : String(cause);
-        if (error === 'not-allowed')
-          report(tr('Allow microphone access in iOS Settings to dictate.'));
+        if (error === 'not-allowed' && session)
+          void requestSettings(tr('Allow microphone access in iOS Settings to dictate.'));
+        else if (error === 'not-allowed') report(tr('Access denied.'));
         else if (error === 'no-speech') report(tr('No speech detected.'));
         else if (error === 'limit') report(tr('Recording exceeded two minutes and was discarded.'));
         else if (error === 'transcribe')
@@ -269,7 +294,9 @@ export function createDictation(
       }
       if (error) {
         recording.set(null);
-        report(tr(dictationErrorKey(error, platform.os)));
+        const message = tr(dictationErrorKey(error, platform.os));
+        if (platform.os === 'ios' && error === 'not-allowed') void requestSettings(message);
+        else report(message);
       } else {
         void completeTranscript(ownerKey, text, false);
       }
