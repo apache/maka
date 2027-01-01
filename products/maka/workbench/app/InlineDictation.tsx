@@ -26,20 +26,31 @@ import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
   Button,
-  C,
-  composerIconSlot,
-  layered,
+  FONT_SIZES,
   PILL,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-  fontSizes,
-} from './ui';
+  resolveComposerIconSlotStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
-import { dictateIntoDraft, speechEndpoint } from './composerDictation';
+import {
+  applyPolishedSpan,
+  createPolishEpochTracker,
+  dictateIntoDraft,
+  shouldPolishDictationOnFinish,
+  speechEndpoint,
+} from './composerDictation';
+import {
+  createStreamingDictationTracker,
+  emptyLiveDictationPreview,
+  elapsedDictationSeconds,
+  slicePreviewTailForViewport,
+  type LiveDictationPreview,
+} from './streamingDictationCore';
 
 type Attachment = {
   quickLauncher?: boolean;
@@ -53,6 +64,7 @@ type Attachment = {
 };
 type Phase = 'idle' | 'starting' | 'recording' | 'paused' | 'upload' | 'retry' | 'insert';
 const sessions = new Map<string, ReturnType<typeof controller>>();
+const polishEpochs = createPolishEpochTracker();
 const authorizing = signal(false);
 
 const NATIVE_DICTATION_ERROR_KEYS = {
@@ -93,8 +105,12 @@ export function localizeDictationError(reason: unknown): unknown {
   return reason;
 }
 
-type Recording = Pick<ReturnType<typeof host.messageDictation>, 'level' | 'cancel' | 'finish'> & {
+export type Recording = Pick<
+  ReturnType<typeof host.messageDictation>,
+  'level' | 'cancel' | 'finish'
+> & {
   start(): Promise<boolean>;
+  nextEvent?: () => Promise<unknown | null>;
 };
 export function attachDictation(
   id: string,
@@ -105,6 +121,7 @@ export function attachDictation(
       start: async () =>
         native.start(await dictationPreferences.recordingConnection(), attachment.quickLauncher),
       level: () => native.level(),
+      nextEvent: () => native.nextEvent(),
       cancel: () => native.cancel(),
       finish: () => native.finish(),
     };
@@ -137,14 +154,21 @@ function controller(id: string, open: () => Recording) {
   let expected = '';
   let range = { start: 0, end: 0 };
   const pendingText = signal('');
+  const livePreview = signal<LiveDictationPreview>(emptyLiveDictationPreview());
+  const streamTracker = createStreamingDictationTracker();
+  let streamGeneration = 0;
   const stopTimer = () => {
     clearInterval(timer);
     timer = undefined;
   };
   const cancel = () => {
+    polishEpochs.bump(id);
+    streamGeneration += 1;
     stopTimer();
     recorder?.cancel();
     recorder = null;
+    streamTracker.rollback();
+    livePreview.set(streamTracker.reset());
     pendingText.set('');
     error.set('');
     permission.set(null);
@@ -155,6 +179,10 @@ function controller(id: string, open: () => Recording) {
     phase,
     listening: () => phase() !== 'idle' && phase() !== 'retry',
     levels,
+    livePreview,
+    hasLivePreview: () =>
+      (phase() === 'recording' || phase() === 'paused' || phase() === 'upload') &&
+      livePreview().hasText,
     pendingText,
     seconds,
     error,
@@ -206,7 +234,10 @@ function controller(id: string, open: () => Recording) {
     },
     detach() {
       view = null;
-      if (!['upload', 'retry', 'insert'].includes(phase())) cancel();
+      if (!['upload', 'retry', 'insert'].includes(phase())) {
+        cancel();
+        polishEpochs.clear(id);
+      }
     },
     async start() {
       if (
@@ -224,6 +255,7 @@ function controller(id: string, open: () => Recording) {
         view.error(localizeDictationError(reason));
         return;
       }
+      polishEpochs.bump(id);
       recorder = native;
       sessions.set(id, api);
       sendOnFinish = false;
@@ -238,9 +270,30 @@ function controller(id: string, open: () => Recording) {
           return;
         }
         const began = Date.now();
+        const generation = ++streamGeneration;
+        livePreview.set(streamTracker.reset());
         seconds.set(0);
         levels.set(Array<number>(28).fill(0));
         phase.set('recording');
+        if (native.nextEvent) {
+          void (async () => {
+            while (recorder === native && streamGeneration === generation) {
+              let raw: unknown;
+              try {
+                raw = await native.nextEvent!();
+              } catch {
+                break;
+              }
+              if (recorder !== native || streamGeneration !== generation) break;
+              if (raw === null || raw === undefined) break;
+              const updated = streamTracker.applyRaw(raw);
+              if (updated) {
+                livePreview.set(updated);
+                if (updated.finalized || updated.cancelled) break;
+              }
+            }
+          })();
+        }
         const endpoint = view?.quickLauncher ? speechEndpoint(began) : null;
         let sampling = false;
         timer = setInterval(async () => {
@@ -259,7 +312,7 @@ function controller(id: string, open: () => Recording) {
             sampling = false;
           }
           if (recorder !== native || phase() !== 'recording') return;
-          seconds.set(Math.min(120, Math.floor((Date.now() - began) / 1000)));
+          seconds.set(elapsedDictationSeconds(began, Date.now()));
           const action = endpoint?.(Date.now(), level);
           if (action === 'finish') void api.finish(false);
           else if (action === 'cancel') cancel();
@@ -297,31 +350,61 @@ function controller(id: string, open: () => Recording) {
       const original = view;
       const quotes = original?.quotes?.();
       try {
-        const text = await native.finish();
+        const rawText = await native.finish();
         if (recorder !== native) return;
-        if (!text.trim()) {
+        if (!rawText.trim()) {
           cancel();
           view?.error(tr('No speech detected'));
           return;
         }
-        pendingText.set(text);
+        pendingText.set(rawText);
         const editor = original?.editor();
+        const stillLive = () =>
+          original !== null && original === view && original.active() && recorder === native;
         if (editor && original && original === view && original.active()) {
+          const insertRange = { ...range };
+          const expectedBefore = expected;
           const result = await dictateIntoDraft(
             editor,
-            expected,
-            range,
-            async () => text,
-            () => original === view && original.active() && recorder === native,
+            expectedBefore,
+            insertRange,
+            async () => rawText,
+            stillLive,
           );
           if (recorder !== native) return;
           if (!result && original === view && original.active()) {
-            const message = expected.slice(0, range.start) + text + expected.slice(range.end);
+            const message =
+              expectedBefore.slice(0, insertRange.start) +
+              rawText +
+              expectedBefore.slice(insertRange.end);
             cancel();
-            if (send && original.quotes?.() === quotes) original.send(message, expected);
+            if (send) {
+              if (original.quotes?.() === quotes) original.send(message, expectedBefore);
+              return;
+            }
+            if (!shouldPolishDictationOnFinish(send, editor.undoableReplace === true)) {
+              return;
+            }
+            const epoch = polishEpochs.bump(id);
+            // Apply post-processing asynchronously as a second undoable edit so rawText
+            // lands immediately (zero loss) and Cmd+Z reverts cleanly to rawText.
+            void dictationPreferences.polishTranscript(rawText).then((polished) => {
+              if (!polishEpochs.isCurrent(id, epoch)) return;
+              if (!polished.polished || polished.text === rawText) return;
+              void applyPolishedSpan(
+                editor,
+                expectedBefore,
+                insertRange,
+                rawText,
+                polished.text,
+                () => polishEpochs.isCurrent(id, epoch) && original === view && original.active(),
+              ).catch(() => {});
+            });
             return;
           }
         }
+        // Manual confirmation keeps the raw transcript verbatim in pendingText
+        // so the only copy of rawText is never overwritten in place.
         phase.set('insert');
       } catch (reason) {
         if (recorder === native) {
@@ -351,11 +434,14 @@ function controller(id: string, open: () => Recording) {
       if (!view?.active() || phase() !== 'insert') return;
       const editor = view.editor();
       if (!editor) return;
+      // Invalidate any in-flight background polish so manual confirmation cannot be overwritten.
+      polishEpochs.bump(id);
+      const textToInsert = pendingText();
       const result = await dictateIntoDraft(
         editor,
         view.draft(),
         view.selection(),
-        async () => pendingText(),
+        async () => textToInsert,
         () => !!view?.active(),
       );
       if (!result) cancel();
@@ -381,7 +467,84 @@ export function dictationRetryStatus(
   };
 }
 
+export function DictationLivePreview(props: {
+  state: Pick<ReturnType<typeof attachDictation>, 'phase' | 'livePreview'>;
+  compact?: boolean;
+}) {
+  const theme = () => useResolvedTheme();
+  const preview = () => props.state.livePreview();
+  const finalizing = () => props.state.phase() === 'upload';
+  const fontSize = props.compact ? FONT_SIZES.small : FONT_SIZES.secondary;
+  const maxLines = props.compact ? 2 : 3;
+  const horizontalPadding = 2;
+  const textWidth = signal(props.compact ? 440 : 540);
+  const visible = () =>
+    slicePreviewTailForViewport(preview().stableText, preview().unstableTail, {
+      widthPx: textWidth(),
+      fontSizePx: fontSize,
+      maxLines,
+    });
+  return (
+    <View
+      testID="dictation-live-preview"
+      accessibilityLabel={tr('Live transcript')}
+      onLayout={({ bounds }) => {
+        const available = bounds.size.width - horizontalPadding * 2 - (finalizing() ? 22 : 0);
+        if (available > 120) textWidth.set(available);
+      }}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        paddingHorizontal: horizontalPadding,
+        paddingVertical: props.compact ? 2 : 4,
+      }}
+    >
+      <If when={finalizing()}>
+        <View
+          style={{
+            width: 14,
+            height: 20,
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          <LoadingIndicator size={11} label={tr('Transcribing…')} />
+        </View>
+      </If>
+      <Text
+        testID="dictation-live-text"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          fontSize,
+          lineHeight: props.compact ? 18 : 20,
+          color: theme().colors.text,
+        }}
+      >
+        <If when={visible().stableText.length > 0}>
+          <Text testID="dictation-preview-stable" style={{ color: theme().colors.text }}>
+            {visible().stableText}
+          </Text>
+        </If>
+        <If when={visible().unstableTail.length > 0}>
+          <Text testID="dictation-preview-unstable" style={{ color: theme().colors.muted }}>
+            {visible().unstableTail}
+          </Text>
+        </If>
+      </Text>
+    </View>
+  );
+}
+
 export function DictationBar(props: { state: ReturnType<typeof attachDictation> }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const iconSlot = () => resolveComposerIconSlotStyle(theme(), { touch: isTouch() });
+  const sheetText = () => resolveInteractiveSurfaceTextColors(theme(), 'sheet');
+  const pressedText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'sheet', { backdrop: theme().colors.pressed });
   const s = props.state;
   const label = () => {
     switch (s.phase()) {
@@ -401,18 +564,32 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
     Math.floor(s.seconds() / 60) + ':' + String(s.seconds() % 60).padStart(2, '0');
   const action = (name: 'close' | 'check' | 'refresh' | 'send', title: string, run: () => void) => (
     <Button
+      emphasis={name === 'send' ? 'primary' : name === 'close' ? 'quiet' : 'default'}
+      surface="sheet"
+      fill={name === 'close' || name === 'send' ? undefined : theme().colors.pressed}
+      pressScale="icon"
       accessibilityLabel={title}
-      tooltip={textTooltip(() => title)}
+      tooltip={title}
       onPress={run}
       style={{
-        ...composerIconSlot,
-        borderRadius: radius(PILL),
-        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
+        ...iconSlot(),
+        minHeight: iconSlot().height,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), PILL),
       }}
-      surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
-      fill={C.pressed}
     >
-      <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
+      <Icon
+        name={name}
+        color={
+          name === 'send'
+            ? theme().colors.onAction
+            : name === 'close'
+              ? sheetText().secondary
+              : pressedText().secondary
+        }
+        size={15}
+      />
     </Button>
   );
   return (
@@ -420,26 +597,36 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       style={{
         flex: 1,
         minWidth: 0,
-        height: composerIconSlot.height,
+        height: iconSlot().height,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
       }}
     >
-      <View style={composerIconSlot}>
+      <View style={iconSlot()}>
         <If when={s.phase() === 'recording'}>
           <View
             testID="recording-dot"
-            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
+            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme().colors.danger }}
           />
         </If>
         <If when={s.phase() === 'upload' || s.phase() === 'starting'}>
           <LoadingIndicator size={14} label={label()} />
         </If>
       </View>
-      <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>{label()}</Text>
+      <Text style={{ fontSize: FONT_SIZES.secondary, color: theme().colors.secondary }}>
+        {label()}
+      </Text>
       <If when={s.phase() === 'recording' || s.phase() === 'paused'}>
-        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{seconds()}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.small,
+            color: theme().colors.muted,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
+          {seconds()}
+        </Text>
         <View
           style={{
             flexDirection: 'row',
@@ -456,7 +643,7 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
                 width: 2,
                 borderRadius: 1,
                 height: 2 + 20 * s.levels()[i],
-                backgroundColor: C.secondary,
+                backgroundColor: theme().colors.secondary,
               }}
             />
           ))}
@@ -467,8 +654,8 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
           style={{
             flex: 1,
             minWidth: 0,
-            color: C.muted,
-            fontSize: fontSizes.small,
+            color: theme().colors.muted,
+            fontSize: FONT_SIZES.small,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}

@@ -213,6 +213,7 @@ fn validate_request_with_encoding(
         Trigger::Continuation { .. }
         | Trigger::ContextCompact
         | Trigger::CheckpointHandoff { .. }
+        | Trigger::Realtime
         | Trigger::HistorySource => false,
     };
     if !matches_source {
@@ -283,6 +284,34 @@ pub(crate) fn stopped_by_user(c: &Connection, run: RunId) -> Result<bool, StoreE
          WHERE r.run=?1 AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='user')",
     )?
     .query_row([run.to_string()], |row| row.get(0))?)
+}
+fn stopped_by_steering_interrupt(c: &Connection, run: RunId) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2)",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
+}
+pub(crate) fn preserves_completions_after_stop(
+    c: &Connection,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r
+         JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE r.run=?1 AND (
+             json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='user'
+             OR json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?2
+         ))",
+    )?
+    .query_row(params![run.to_string(), STEERING_INTERRUPT], |row| {
+        row.get(0)
+    })?)
 }
 fn has_held(c: &Connection, session: &str) -> Result<bool, StoreError> {
     Ok(c.prepare_cached(
@@ -544,7 +573,7 @@ fn followup(
     if let Followup::Resume(handoff) = fence {
         let current = c.query_row(
             "SELECT run=?2 AND (run=?3 OR (NOT stopped AND terminal IS NULL))
-             FROM agent_runs WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+             FROM agent_runs WHERE session=?1 AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
             params![session, handoff.frontier.to_string(), original.to_string()],
             |r| r.get::<_, bool>(0),
         )?;
@@ -1025,12 +1054,26 @@ fn project_with_encoding(
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND request=?",params![session,request.0])?;
                 }
                 QueueEdit::ClaimCompletion { request, reader } => {
-                    pending(c, session, request)?;
-                    c.execute(
+                    if check
+                        && !matches!(
+                            report_entry(c, session, &request.0, false, true)?,
+                            Some(
+                                ReportEntry::Pending
+                                    | ReportEntry::RetiredReader
+                                    | ReportEntry::FailedReader
+                            )
+                        )
+                    {
+                        return Err(invalid("completion is no longer claimable"));
+                    }
+                    let changed = c.execute(
                         "UPDATE agent_queue_items SET state='cancelled',accepted_run=?
-                         WHERE session=? AND request=?",
+                         WHERE session=? AND request=? AND (state='pending' OR accepted_run IS NOT NULL)",
                         params![reader.to_string(), session, request.0],
                     )?;
+                    if changed == 0 {
+                        return Err(invalid("missing claimable completion"));
+                    }
                 }
                 QueueEdit::RetractAll => {
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND state='pending'",[session])?;
@@ -1343,6 +1386,293 @@ pub(super) fn entry(
     id(&request.0)?;
     Ok(row_entry(c, session, request)?.map(|row| row.0))
 }
+
+enum ReportEntry {
+    Pending,
+    SteeringOrphan,
+    FailedReader,
+    RetiredReader,
+    Occupied,
+}
+
+impl ReportEntry {
+    fn recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::SteeringOrphan | Self::FailedReader | Self::RetiredReader
+        )
+    }
+}
+
+const REPORT_ENTRY_SQL: &str = "SELECT q.state='pending' AND q.lane<>'held',
+    q.accepted_run,
+    CASE WHEN q.accepted_run IS NOT NULL THEN EXISTS(
+        SELECT 1 FROM agent_runs r
+        JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE r.run=q.accepted_run AND r.session=q.session AND r.terminal=json_quote('cancelled')
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.requester.kind')='internal'
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?4
+          AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+          AND NOT EXISTS(SELECT 1 FROM agent_queue_items h
+              WHERE h.session=q.session AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL)
+    ) WHEN q.state='cancelled' AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
+      THEN EXISTS(
+        SELECT 1 FROM agent_runs r
+        JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
+          AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
+    ) ELSE 0 END
+    FROM agent_queue_items q WHERE q.session=?1 AND q.request=?2";
+
+const FAILED_RECIPIENT_GRAPH_SQL: &str = "WITH RECURSIVE recipients(run) AS (
+    SELECT ?2
+    UNION
+    SELECT s.run FROM recipients r
+    CROSS JOIN agent_continuation_successors s ON s.source_run=r.run
+    UNION
+    SELECT h.accepted_run FROM recipients r
+    CROSS JOIN agent_queue_items h
+      ON h.session=?1 AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL
+)
+SELECT
+    SUM(CASE
+        WHEN NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+         AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items h
+             WHERE h.session=?1 AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL
+         ) THEN 1
+        ELSE 0
+    END) > 0
+    AND SUM(CASE
+        WHEN NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+         AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items h
+             WHERE h.session=?1 AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL
+         ) THEN 1
+        ELSE 0
+    END) = SUM(CASE
+        WHEN NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
+         AND NOT EXISTS(
+             SELECT 1 FROM agent_queue_items h
+             WHERE h.session=?1 AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL
+         )
+         AND a.stop_request IS NULL
+         AND (
+             (?3 AND a.terminal IN (json_quote('failed'), json_quote('cancelled')))
+             OR (
+                 a.terminal = json_quote('failed')
+                 AND EXISTS(
+                     SELECT 1 FROM agent_runs later
+                     WHERE later.session=a.session
+                       AND later.realtime=0
+                       AND later.admission_sequence>a.admission_sequence
+                       AND (?4 OR later.terminal=json_quote('completed'))
+                 )
+             )
+         ) THEN 1
+        ELSE 0
+    END)
+    AND SUM(CASE
+        WHEN a.terminal = json_quote('completed')
+         AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run) THEN 1
+        WHEN EXISTS(
+            SELECT 1 FROM agent_queue_items h
+            WHERE h.session=?1 AND h.interrupted_run=r.run
+              AND h.accepted_run IS NULL AND h.state='pending'
+        ) THEN 1
+        ELSE 0
+    END) = 0
+    AND (?3 OR ?4 OR NOT EXISTS(
+        SELECT 1 FROM (
+            SELECT terminal FROM agent_runs
+            WHERE session=?1 AND realtime=0
+            ORDER BY admission_sequence DESC LIMIT 1
+        ) WHERE terminal=json_quote('failed')
+    ))
+FROM recipients r
+CROSS JOIN agent_runs a ON a.run=r.run
+WHERE a.session=?1";
+
+fn is_failed_recipient_graph(
+    c: &Connection,
+    session: &str,
+    accepted_run: &str,
+    older_review: bool,
+    for_claim: bool,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(FAILED_RECIPIENT_GRAPH_SQL)?.query_row(
+        params![session, accepted_run, older_review, for_claim],
+        |row| row.get(0),
+    )?)
+}
+
+fn report_entry(
+    c: &Connection,
+    session: &str,
+    request: &str,
+    older_review: bool,
+    for_claim: bool,
+) -> Result<Option<ReportEntry>, StoreError> {
+    let row: Option<(bool, Option<String>, bool)> = c
+        .prepare_cached(REPORT_ENTRY_SQL)?
+        .query_row(
+            params![session, request, STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((pending, accepted_run, orphaned)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(match (pending, accepted_run, orphaned) {
+        (true, _, _) => ReportEntry::Pending,
+        (_, Some(_), true) => ReportEntry::RetiredReader,
+        (_, None, true) => ReportEntry::SteeringOrphan,
+        (_, Some(run), false)
+            if is_failed_recipient_graph(c, session, &run, older_review, for_claim)? =>
+        {
+            ReportEntry::FailedReader
+        }
+        _ => ReportEntry::Occupied,
+    }))
+}
+
+enum WorkerReport {
+    New(RequestId),
+    Recover {
+        retry: RequestId,
+        claim: Option<RequestId>,
+    },
+    Claim(RequestId),
+    Occupied,
+}
+
+fn worker_report(
+    c: &Connection,
+    session: &str,
+    completion: RequestId,
+    wake: RequestId,
+    older_review: bool,
+    for_claim: bool,
+) -> Result<WorkerReport, StoreError> {
+    use ReportEntry::{FailedReader, Occupied, Pending, RetiredReader, SteeringOrphan};
+    let finished = report_entry(c, session, &completion.0, older_review, for_claim)?;
+    if matches!(finished, Some(Occupied)) {
+        return Ok(WorkerReport::Occupied);
+    }
+    let wake_entry = report_entry(c, session, &wake.0, older_review, for_claim)?;
+    Ok(match (finished, wake_entry) {
+        (None, None) => WorkerReport::New(wake),
+        (Some(SteeringOrphan), None) => WorkerReport::Recover {
+            retry: wake,
+            claim: None,
+        },
+        (Some(RetiredReader | FailedReader), None) => WorkerReport::Recover {
+            retry: wake,
+            claim: Some(completion),
+        },
+        (None, Some(RetiredReader | FailedReader)) => WorkerReport::Recover {
+            retry: completion,
+            claim: Some(wake),
+        },
+        (Some(Pending), None | Some(RetiredReader | FailedReader)) => {
+            WorkerReport::Claim(completion)
+        }
+        (
+            Some(RetiredReader | FailedReader | SteeringOrphan),
+            Some(Pending | RetiredReader | FailedReader),
+        ) => WorkerReport::Claim(wake),
+        (None, Some(Pending)) => WorkerReport::Claim(wake),
+        _ => WorkerReport::Occupied,
+    })
+}
+
+fn worker_report_for_run(
+    c: &Connection,
+    session: &str,
+    worker: &str,
+    run: RunId,
+    older_review: bool,
+) -> Result<WorkerReport, StoreError> {
+    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+    worker_report(
+        c,
+        session,
+        RequestId(finished_run_identity(worker, run)),
+        RequestId(worker_wake_identity(worker, run)),
+        older_review,
+        false,
+    )
+}
+
+pub(super) fn worker_report_delivery(
+    c: &Connection,
+    session: &str,
+    worker: &str,
+    run: RunId,
+    older_review: bool,
+) -> Result<Option<RequestId>, StoreError> {
+    let report = worker_report_for_run(c, session, worker, run, older_review)?;
+    Ok(match report {
+        WorkerReport::New(id) | WorkerReport::Recover { retry: id, .. } => Some(id),
+        _ => None,
+    })
+}
+
+pub(super) fn claimable_completion(
+    c: &Connection,
+    session: &str,
+    request: RequestId,
+    wake: Option<RequestId>,
+) -> Result<Option<RequestId>, StoreError> {
+    let Some(wake) = wake else {
+        return Ok(matches!(
+            report_entry(c, session, &request.0, false, true)?,
+            Some(ReportEntry::Pending)
+        )
+        .then_some(request));
+    };
+    Ok(
+        match worker_report(c, session, request, wake, false, true)? {
+            WorkerReport::Recover { claim, .. } => claim,
+            WorkerReport::Claim(id) => Some(id),
+            _ => None,
+        },
+    )
+}
+
+pub(super) fn has_effective_entry(
+    c: &Connection,
+    session: &str,
+    request: &RequestId,
+    older_review: bool,
+) -> Result<bool, StoreError> {
+    id(session)?;
+    id(&request.0)?;
+    Ok(report_entry(c, session, &request.0, older_review, false)?
+        .is_some_and(|entry| !entry.recoverable()))
+}
+
+pub(super) fn orphaned_worker_reports(
+    c: &Connection,
+    session: &str,
+    workers: &[(String, RunId)],
+    older_reviews: &BTreeSet<RunId>,
+) -> Result<BTreeSet<RunId>, StoreError> {
+    id(session)?;
+    let mut orphaned = BTreeSet::new();
+    for (worker, run) in workers {
+        if matches!(
+            worker_report_for_run(c, session, worker, *run, older_reviews.contains(run))?,
+            WorkerReport::Recover { .. }
+        ) {
+            orphaned.insert(*run);
+        }
+    }
+    Ok(orphaned)
+}
+
 pub(super) fn entry_enqueued_at(
     c: &Connection,
     session: &str,
@@ -1358,7 +1688,7 @@ pub(super) fn entry_enqueued_at(
     .optional()?
     .map(UnixMillis))
 }
-pub(super) fn resolve(
+pub(crate) fn resolve(
     c: &Connection,
     session: &str,
     message: &str,
@@ -1469,6 +1799,21 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
 }
 
 pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+    c.execute(
+        "UPDATE agent_queue_events AS e
+         SET memory_admission = 'disabled'
+         FROM contents b
+         WHERE e.session = ?1
+           AND b.id = e.body_content_id
+           AND (
+             e.memory_admission = 'excluded'
+             OR (
+               e.memory_admission IS NULL
+               AND maka_content_text(b.payload, b.encoding)->>'$.edit.request.spec.memoryAdmission' = 'excluded'
+             )
+           )",
+        [session],
+    )?;
     replay_queue_events(
         c,
         session,
@@ -1586,10 +1931,8 @@ pub(crate) fn consume(
         original.memory_admission,
         MemoryAdmission::Enabled | MemoryAdmission::Disabled
     ) && (spec.memory_admission == MemoryAdmission::Enabled
-        || (matches!(
-            spec.memory_admission,
-            MemoryAdmission::Disabled | MemoryAdmission::Excluded
-        ) && spec.memory_projection.is_none()));
+        || (spec.memory_admission == MemoryAdmission::Disabled
+            && spec.memory_projection.is_none()));
     if !entry.placement.is_followup()
         || !(same_memory || fresh_memory)
         || !entry.request.matches_run_input(spec.clone())
@@ -1600,7 +1943,7 @@ pub(crate) fn consume(
     }
     if let Placement::Completion { caller } = entry.placement {
         let (_, _, stopped, terminal) = run_head(c, caller)?;
-        if stopped || !terminal {
+        if !terminal || (stopped && !stopped_by_steering_interrupt(c, caller)?) {
             return Err(invalid(
                 "completion followup requires a finished, unstopped caller",
             ));
@@ -1807,4 +2150,68 @@ pub(crate) fn delivered_user_preview(
         }
     }
     Ok((progress.turns > 0).then_some(progress))
+}
+
+#[cfg(test)]
+#[test]
+fn report_entry_uses_only_indexed_lookups() {
+    let db = Connection::open_in_memory().unwrap();
+    maka_event_log::content::register_sql_functions(&db).unwrap();
+    let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(crate::MIGRATIONS)
+        .copied()
+        .collect();
+    maka_event_log::migration::run(&db, &migrations).unwrap();
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {REPORT_ENTRY_SQL}"))
+        .unwrap()
+        .query_map(
+            params!["baka", "request", STEERING_INTERRUPT, EXECUTOR_REPLACED],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    println!("{plan}");
+    assert!(plan.contains("agent_queue_items_interrupted_run"), "{plan}");
+    for bad in ["SCAN ", "TEMP B-TREE", "AUTOMATIC"] {
+        assert!(!plan.contains(bad), "{plan}");
+    }
+}
+
+#[test]
+fn failed_recipient_graph_uses_only_indexed_lookups() {
+    let db = Connection::open_in_memory().unwrap();
+    maka_event_log::content::register_sql_functions(&db).unwrap();
+    let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(crate::MIGRATIONS)
+        .copied()
+        .collect();
+    maka_event_log::migration::run(&db, &migrations).unwrap();
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {FAILED_RECIPIENT_GRAPH_SQL}"))
+        .unwrap()
+        .query_map(params!["baka", "run_1", false, false], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    println!("{plan}");
+    for expected in [
+        "agent_queue_items_interrupted_run",
+        "agent_queue_pending",
+        "agent_runs_session",
+        "sqlite_autoindex_agent_runs_1",
+        "sqlite_autoindex_agent_continuation_successors_1",
+    ] {
+        assert!(plan.contains(expected), "missing {expected} in:\n{plan}");
+    }
+    for bad in ["SCAN agent_", "TEMP B-TREE", "AUTOMATIC"] {
+        assert!(!plan.contains(bad), "unexpected {bad} in:\n{plan}");
+    }
 }

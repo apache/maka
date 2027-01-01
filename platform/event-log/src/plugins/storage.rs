@@ -38,6 +38,23 @@ impl EventLog {
         validate_key(key).map_err(|error| invalid(&error.to_string()))?;
         read(connection, namespace, key)
     }
+
+    pub fn plugin_data_has_live_revision(
+        connection: &Connection,
+        namespace: &Namespace,
+        key: &str,
+        revision: u64,
+    ) -> Result<bool, StoreError> {
+        validate_key(key).map_err(|error| invalid(&error.to_string()))?;
+        Ok(connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM plugin_data
+             WHERE package_id=? AND scope_id=? AND key=? AND revision=? AND value_json IS NOT NULL)",
+        )?.query_row(
+            rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), key, revision],
+            |row| row.get(0),
+        )?)
+    }
+
     pub async fn plugin_data_scan(
         &self,
         namespace: &Namespace,

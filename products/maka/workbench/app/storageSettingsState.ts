@@ -350,10 +350,12 @@ export function createStorageSettings(
   };
 
   const loadSessions = async (silent = false, append = false) => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = null;
     const seq = ++sessionsSeq;
     const prev = append ? sessionsPage() : null;
     const offset = prev ? prev.items.length : 0;
-    if (!silent || !sessionsPage()) sessionsLoading.set(true);
+    sessionsLoading.set(true);
     if (!silent) sessionsError.set('');
     try {
       const result = await host.query('settings', 'storageSessions', {
@@ -491,17 +493,29 @@ export function createStorageSettings(
     if (!cleanupMutating || !overview()) void loadOverview(true);
   };
 
+  const invalidateSessionPage = () => {
+    ++sessionsSeq;
+    sessionsPage.set(null);
+    sessionsLoading.set(true);
+    sessionsError.set('');
+  };
+
   const setSessionFilter = (next: StorageSessionFilter) => {
     if (sessionFilter() === next) return;
     batch(() => {
       sessionFilter.set(next);
       selectedSessions.set(new Set());
+      invalidateSessionPage();
     });
     void loadSessions(false, false);
   };
 
   const setSessionQuery = (next: string) => {
-    sessionQuery.set(next);
+    if (sessionQuery() === next) return;
+    batch(() => {
+      sessionQuery.set(next);
+      invalidateSessionPage();
+    });
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       if (alive && category() === 'conversations') {

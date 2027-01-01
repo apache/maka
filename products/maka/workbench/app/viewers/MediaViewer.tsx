@@ -18,11 +18,15 @@
  */
 
 import { cleanup, effect, signal, Text, View, WebView } from 'nsh';
-import type { AgentAttachmentImageRead } from '../../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceFileTarget } from '../workspaceFileState';
 import { useHost, type MediaViewerRequest } from '../host';
 import { Icon } from '../Icon';
-import { C, captionTextStyle, radius } from '../ui';
+import {
+  FONT_SIZES,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const MEDIA_EXTENSIONS = new Set([
   'wav',
@@ -50,45 +54,6 @@ export function isMediaFileName(name: string): boolean {
   const dot = name.lastIndexOf('.');
   if (dot < 0 || dot === name.length - 1) return false;
   return MEDIA_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
-}
-
-export type MediaPreview = {
-  kind: 'attachment';
-  sessionId: string;
-  source: AgentAttachmentImageRead['source'];
-  name: string;
-  mimeType: string;
-  bytes: number;
-};
-
-type MediaOpener = (media: MediaPreview) => boolean;
-// Plugin UI bundles (composer, conversations, workspace-files) each bundle their own copy of
-// this module inside the shared workbench JS realm; key the registry on a global symbol so
-// attachment clicks in composer/history reach the Stage opener registered by workspace-files.
-const MEDIA_OPENERS_KEY = Symbol.for('maka.workbench.mediaOpeners');
-function mediaOpeners(): Set<MediaOpener> {
-  const hostGlobal = globalThis as Record<PropertyKey, unknown>;
-  let set = hostGlobal[MEDIA_OPENERS_KEY] as Set<MediaOpener> | undefined;
-  if (!set) {
-    set = new Set<MediaOpener>();
-    hostGlobal[MEDIA_OPENERS_KEY] = set;
-  }
-  return set;
-}
-
-export function registerMediaOpener(opener: MediaOpener): () => void {
-  const openers = mediaOpeners();
-  openers.add(opener);
-  return () => {
-    openers.delete(opener);
-  };
-}
-
-export function openMediaInStage(media: MediaPreview): boolean {
-  for (const opener of mediaOpeners()) {
-    if (opener(media)) return true;
-  }
-  return false;
 }
 
 const formatBytes = (bytes: number): string =>
@@ -165,10 +130,15 @@ export function MediaViewer(props: {
     revokeActive();
   });
 
+  const theme = () => useResolvedTheme();
   const isVideo = () => props.mimeType.startsWith('video/');
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
 
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}>
       <If when={state().kind === 'ready'}>
         <WebView
           src={(state() as { kind: 'ready'; url: string }).url}
@@ -196,18 +166,30 @@ export function MediaViewer(props: {
               alignItems: 'center',
               gap: 8,
               padding: 16,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+              backgroundColor: theme().surfaces.group.background,
               maxWidth: 420,
             }}
           >
-            <Icon name={isVideo() ? 'video' : 'audio'} color={C.secondary} />
-            <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>{props.name}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Icon
+              name={isVideo() ? 'video' : 'audio'}
+              color={theme().surfaces.group.foregrounds.secondary}
+            />
+            <Text
+              style={[{ color: theme().surfaces.group.foregrounds.text }, { numberOfLines: 1 }]}
+            >
+              {props.name}
+            </Text>
+            <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.muted }}>
               {props.mimeType} · {formatBytes(props.bytes)}
             </Text>
             <If when={state().kind === 'error'}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                }}
+              >
                 {(state() as { kind: 'error'; message: string }).message}
               </Text>
             </If>

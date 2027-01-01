@@ -454,6 +454,43 @@ impl Projects {
             .expect("MCP cleanup state")
             .push(CleanupFailure::Transport(error));
     }
+    pub(crate) fn home_path(&self) -> Option<std::path::PathBuf> {
+        self.home.as_ref().map(|(_, path)| path.clone())
+    }
+    fn same_directory_path(a: &Path, b: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    }
+    pub(crate) fn is_home_workspace(workspace_path: &Path, home_path: Option<&Path>) -> bool {
+        let Some(home_path) = home_path else {
+            return false;
+        };
+        match maka_event_log::root::same_directory(workspace_path, home_path) {
+            Ok(same) => same,
+            Err(_) => Self::same_directory_path(workspace_path, home_path),
+        }
+    }
+    fn load_project_file_blocking(
+        workspace: &Workspace,
+        home_path: Option<&Path>,
+    ) -> Result<(String, files::FileConfiguration), String> {
+        let (path, directory, observed) = maka_workspace_support::capture_selected(workspace)?;
+        let file = if Self::is_home_workspace(Path::new(&path), home_path) {
+            files::FileConfiguration::default()
+        } else {
+            files::layered(&directory, Path::new(&path))?
+        };
+        maka_fs_tools::directory::open(&path, &observed).map_err(|error| error.to_string())?;
+        let identity = Self::workspace_key(workspace);
+        Ok((identity, file))
+    }
     pub async fn proposal(&self, workspace: &Workspace) -> Result<Proposal, String> {
         self.propose(Some(workspace.clone())).await
     }
@@ -471,13 +508,10 @@ impl Projects {
                     .map(|(directory, path)| (directory.as_ref(), path.as_path())),
             )?;
             let (identity, file) = if let Some(workspace) = workspace {
-                let (path, directory, observed) =
-                    maka_workspace_support::capture_selected(&workspace)?;
-                let file = files::layered(&directory, Path::new(&path))?;
-                maka_fs_tools::directory::open(&path, &observed)
-                    .map_err(|error| error.to_string())?;
-                let identity = Self::workspace_key(&workspace);
-                (identity, file)
+                Self::load_project_file_blocking(
+                    &workspace,
+                    home.as_ref().map(|(_, path)| path.as_path()),
+                )?
             } else {
                 (String::new(), files::FileConfiguration::default())
             };
@@ -505,11 +539,9 @@ impl Projects {
     }
     pub(crate) fn project_revision_blocking(
         workspace: &Workspace,
+        home: Option<&Path>,
     ) -> Result<Option<String>, String> {
-        let (path, directory, observed) = maka_workspace_support::capture_selected(workspace)?;
-        let file = files::layered(&directory, Path::new(&path))?;
-        maka_fs_tools::directory::open(&path, &observed).map_err(|error| error.to_string())?;
-        let identity = Self::workspace_key(workspace);
+        let (identity, file) = Self::load_project_file_blocking(workspace, home)?;
         Ok(file.path.as_ref().map(|_| {
             maka_agent_facts::artifact::content_digest(
                 &serde_json::to_vec(&(&identity, &file)).expect("project MCP configuration"),
@@ -1436,14 +1468,11 @@ impl Projects {
             );
             let project = workspace_for_read.map(|ws| {
                 let identity = Self::workspace_key(&ws);
-                let loaded = (|| {
-                    let (path, directory, observed) =
-                        maka_workspace_support::capture_selected(&ws)?;
-                    let file = files::layered(&directory, Path::new(&path))?;
-                    maka_fs_tools::directory::open(&path, &observed)
-                        .map_err(|error| error.to_string())?;
-                    Ok::<_, String>(file)
-                })();
+                let loaded = Self::load_project_file_blocking(
+                    &ws,
+                    home.as_ref().map(|(_, path)| path.as_path()),
+                )
+                .map(|(_, file)| file);
                 (identity, loaded)
             });
             (global, project)
@@ -1628,5 +1657,74 @@ impl Projects {
         }
         let closed = self.close_layers(&layers, &[]).await;
         error.map_or(closed, Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_workspace_skips_project_revision_and_symlink_alias() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        for dir in [&home, &project] {
+            let maka_dir = dir.join(".maka");
+            std::fs::create_dir_all(&maka_dir).expect("create .maka");
+            std::fs::write(
+                maka_dir.join("mcp.json"),
+                serde_json::json!({
+                    "mcpServers": {
+                        "demo": { "type": "stdio", "command": "/usr/bin/true" }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("write mcp.json");
+        }
+
+        let home_canonical = std::fs::canonicalize(&home).expect("canonical home");
+        let project_canonical = std::fs::canonicalize(&project).expect("canonical project");
+        let home_host_path = maka_fs_tools::workspace::project::host_path(&home_canonical)
+            .expect("host path for home")
+            .to_string();
+        let project_host_path = maka_fs_tools::workspace::project::host_path(&project_canonical)
+            .expect("host path for project")
+            .to_string();
+
+        let home_ws = Workspace {
+            path: home_host_path,
+            project_id: None,
+            worktree: None,
+        };
+        assert_eq!(
+            Projects::project_revision_blocking(&home_ws, Some(&home)).expect("home rev"),
+            None,
+            "workspace equal to home must not duplicate ~/.maka/mcp.json as project MCP"
+        );
+
+        let project_ws = Workspace {
+            path: project_host_path,
+            project_id: None,
+            worktree: None,
+        };
+        assert!(
+            Projects::project_revision_blocking(&project_ws, Some(&home))
+                .expect("project rev")
+                .is_some(),
+            "separate project workspace must keep its project MCP revision"
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("home-alias");
+            std::os::unix::fs::symlink(&home_canonical, &alias).expect("symlink home");
+            assert_eq!(
+                Projects::project_revision_blocking(&home_ws, Some(&alias)).expect("alias rev"),
+                None,
+                "symlink alias home path must also skip duplicate project MCP"
+            );
+        }
     }
 }

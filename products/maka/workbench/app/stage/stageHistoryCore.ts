@@ -28,13 +28,17 @@ import type { WorkspaceFileTarget } from '../workspaceFileState';
 export type StageNavStep =
   | { readonly kind: 'section'; readonly section: 'launchpad' | 'files' | 'changes' }
   | { readonly kind: 'file'; readonly target: WorkspaceFileTarget; readonly rawSource?: boolean }
-  | { readonly kind: 'diff'; readonly target: CurrentDiffTarget }
+  | { readonly kind: 'diff'; readonly target: CurrentDiffTarget; readonly identity: string }
   | { readonly kind: 'pr'; readonly target: WorkspacePullRequestTarget }
   | { readonly kind: 'stage'; readonly route: StageRoute };
 
 export type SelectableStageTab =
   | { readonly kind: 'file'; readonly model: { readonly target: WorkspaceFileTarget } }
-  | { readonly kind: 'diff'; readonly model: { readonly target: CurrentDiffTarget } }
+  | {
+      readonly kind: 'diff';
+      readonly model: { readonly target: CurrentDiffTarget };
+      readonly identity: string;
+    }
   | {
       readonly kind: 'pr';
       readonly sessionId: string;
@@ -83,10 +87,7 @@ export function areNavStepsEqual(
     );
   }
   if (last.kind === 'diff' && step.kind === 'diff') {
-    return (
-      last.target.area === step.target.area &&
-      last.target.path.bytesBase64 === step.target.path.bytesBase64
-    );
+    return last.identity === step.identity;
   }
   if (last.kind === 'stage' && step.kind === 'stage') {
     return (
@@ -126,7 +127,7 @@ export function navStepForSelectedTab(
     return { kind: 'file', target: chosen.model.target, rawSource: true };
   }
   if (chosen.kind === 'diff') {
-    return { kind: 'diff', target: chosen.model.target };
+    return { kind: 'diff', target: chosen.model.target, identity: chosen.identity };
   }
   if (chosen.kind === 'pr') {
     return {

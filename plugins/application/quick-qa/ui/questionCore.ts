@@ -250,8 +250,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
   let activeRun: ActiveRunState | undefined;
 
   const prefix = async () => QUICK_HISTORY_PREFIX + (await openBaka()) + '.';
-  const save = (runScope: string, value: QuickThread) =>
-    storage.setItem(runScope + value.id, JSON.stringify(value));
+  const historyOwners = new Map<string, number>();
   const list = async (): Promise<QuickThread[]> => {
     const root = await prefix();
     const keys = (await storage.keys()).filter((key) => key.startsWith(root));
@@ -315,7 +314,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     const runState: ActiveRunState = { id: ++runId, stopped: false };
     activeRun = runState;
     const isCurrent = () => runState.id === runId && activeRun === runState;
-    let runScope = '';
+    let historyKey = '';
     error.set('');
     running.set(true);
     const askedAt = now();
@@ -331,8 +330,9 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     try {
       const sessionId = await openBaka();
       if (!isCurrent() || runState.stopped) return;
-      runScope = QUICK_HISTORY_PREFIX + sessionId + '.';
-      await save(runScope, value);
+      historyKey = QUICK_HISTORY_PREFIX + sessionId + '.' + value.id;
+      historyOwners.set(historyKey, runState.id);
+      await storage.setItem(historyKey, JSON.stringify(value));
       if (!isCurrent() || runState.stopped) return;
       if (!beginSample) throw Error(translate('Quick question failed.'));
       const messages: { role: 'user' | 'assistant'; content: string }[] = [];
@@ -417,8 +417,11 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
       if (isCurrent() && !runState.stopped) error.set(String(cause));
     } finally {
       try {
-        if (runScope && (isCurrent() || value.turns.some((turn) => turn.answer.length > 0))) {
-          await save(runScope, value);
+        if (historyOwners.get(historyKey) === runState.id) {
+          historyOwners.delete(historyKey);
+          if (isCurrent() || value.turns.some((turn) => turn.answer.length > 0)) {
+            await storage.setItem(historyKey, JSON.stringify(value));
+          }
         }
       } catch (cause) {
         if (isCurrent()) error.set(String(cause));
@@ -450,7 +453,9 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     reset,
     list,
     async remove(id: string) {
-      await storage.removeItem((await prefix()) + id);
+      const key = (await prefix()) + id;
+      historyOwners.delete(key);
+      await storage.removeItem(key);
     },
   };
 }

@@ -41,28 +41,32 @@ import { mix, readable } from '../look';
 import { formatCompactCount, formatCount } from '../numberFormat';
 import {
   Button,
-  C,
-  chartColors,
-  codeTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  interactiveTransition,
-  isDark,
-  lineWidth,
-  menuLabelStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  SegmentedControl,
+  Tooltip,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  resolveChartSeriesColors,
+  resolveFocusRingStyle,
+  resolveInteractiveTransition,
+  resolveMenuLabelStyle,
+  resolveMenuRowStyle,
+  resolveThemeNominalRadius,
   useDelayedLoading,
-  ViewSegment,
-  ViewSegmentGroup,
-} from '../ui';
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const codeStyleOf = (t: ResolvedTheme) => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.small,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 import {
   buildContextOutline,
   buildRawSections,
@@ -96,10 +100,10 @@ import {
 import type { RequestContextStore } from './requestContextStore';
 
 const ellipsis: TextStyle = { numberOfLines: 1, textOverflow: 'ellipsis' };
-const tabularCode: TextStyle = { ...codeTextStyle };
+const tabularCode: TextStyle = { ...codeStyleOf(theme()) };
 
 function surfaceTint(base: string, color: string, amount: number): string {
-  return platform.idiom === 'terminal' ? C.surface : mix(base, color, amount);
+  return platform.idiom === 'terminal' ? theme().colors.surface : mix(base, color, amount);
 }
 
 function badgeFg(color: string, bg: string): string {
@@ -107,16 +111,16 @@ function badgeFg(color: string, bg: string): string {
 }
 
 function compositionSegmentColor(key: CompositionSegmentKey): string {
-  const [, , violet, , , slate] = chartColors();
+  const [, , violet, , , slate] = resolveChartSeriesColors(theme(), 'panel');
   switch (key) {
     case 'system':
-      return violet ?? C.accent;
+      return violet ?? theme().colors.accent;
     case 'tools':
-      return C.warning;
+      return theme().colors.warning;
     case 'history':
-      return slate ?? C.secondary;
+      return slate ?? theme().colors.secondary;
     case 'added':
-      return C.accent;
+      return theme().colors.accent;
   }
 }
 
@@ -170,16 +174,16 @@ function roleLabel(role: RequestContextMessage['role']): string {
 }
 
 function roleAccent(role: RequestContextMessage['role']): string {
-  const [, , violet] = chartColors();
+  const [, , violet] = resolveChartSeriesColors(theme(), 'panel');
   switch (role) {
     case 'system':
-      return C.secondary;
+      return theme().colors.secondary;
     case 'user':
-      return C.accent;
+      return theme().colors.accent;
     case 'assistant':
-      return violet ?? C.accent;
+      return violet ?? theme().colors.accent;
     case 'tool':
-      return C.warning;
+      return theme().colors.warning;
   }
 }
 
@@ -218,10 +222,10 @@ function ClampedTextBlock(props: {
     <View style={{ gap: 4 }}>
       <Text
         style={{
-          ...(props.mono ? codeTextStyle : {}),
-          fontSize: props.mono ? fontSizes.caption : fontSizes.small,
+          ...(props.mono ? codeStyleOf(theme()) : {}),
+          fontSize: props.mono ? FONT_SIZES.caption : FONT_SIZES.small,
           lineHeight: props.mono ? 16 : 18,
-          color: props.muted ? C.secondary : C.text,
+          color: props.muted ? theme().colors.secondary : theme().colors.text,
           userSelect: 'text',
         }}
       >
@@ -234,14 +238,18 @@ function ClampedTextBlock(props: {
             alignItems: 'center',
             gap: 8,
             paddingTop: 2,
-            borderTopWidth: expanded() ? 0 : lineWidth(),
+            borderTopWidth: expanded() ? 0 : theme().geometry.lineWidth,
             borderTopColor: expanded()
               ? 'transparent'
-              : surfaceTint(props.fadeBase ?? C.panel, C.lineSoft, 0.7),
+              : surfaceTint(
+                  props.fadeBase ?? theme().surfaces.panel.background,
+                  theme().colors.lineSoft,
+                  0.7,
+                ),
           }}
         >
           <Button
-            surface="bare"
+            emphasis="bare"
             pressScale="none"
             accessibilityLabel={
               expanded()
@@ -252,17 +260,23 @@ function ClampedTextBlock(props: {
             style={{
               paddingVertical: 2,
               paddingHorizontal: 4,
-              borderRadius: radius(4),
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusVisibleStyle={quietFocusStyle()}
+            hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+            focusVisibleStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name={expanded() ? 'up' : 'down'} size={11} color={C.accentText} />
-            <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.accentText }}>
+            <Icon name={expanded() ? 'up' : 'down'} size={11} color={theme().colors.accentText} />
+            <Text
+              style={{
+                fontSize: FONT_SIZES.caption,
+                lineHeight: 15,
+                color: theme().colors.accentText,
+              }}
+            >
               {expanded()
                 ? tr('Collapse')
                 : tr('Show all ({count} lines)', { count: formatCount(clamped().totalLines) })}
@@ -317,27 +331,31 @@ function MediaTile(props: {
 
   return (
     <View
-      tooltip={textTooltip(metaLine)}
+      tooltip={renderTip(metaLine)}
       style={{
         width: 48,
         height: 48,
-        borderRadius: radius(6),
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        backgroundColor: C.surface,
+        borderRadius: resolveThemeNominalRadius(theme(), 6),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        backgroundColor: theme().colors.surface,
         alignItems: 'center',
         justifyContent: 'center',
         padding: 4,
         gap: 2,
       }}
     >
-      <Icon name={mediaIconName(props.media.mediaType)} size={16} color={C.secondary} />
+      <Icon
+        name={mediaIconName(props.media.mediaType)}
+        size={16}
+        color={theme().colors.secondary}
+      />
       <Text
         style={{
           ...tabularCode,
           fontSize: 9,
           lineHeight: 11,
-          color: C.muted,
+          color: theme().colors.muted,
           ...ellipsis,
         }}
       >
@@ -375,16 +393,18 @@ function OpaqueMetaLine(props: {
         paddingVertical: 3,
       }}
     >
-      <Icon name="lock" size={12} color={C.muted} />
-      <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.secondary }}>
+      <Icon name="lock" size={12} color={theme().colors.muted} />
+      <Text
+        style={{ fontSize: FONT_SIZES.caption, lineHeight: 15, color: theme().colors.secondary }}
+      >
         {props.label}
       </Text>
       <Text
         style={{
           ...tabularCode,
-          fontSize: fontSizes.micro,
+          fontSize: FONT_SIZES.micro,
           lineHeight: 14,
-          color: C.muted,
+          color: theme().colors.muted,
           flex: 1,
           minWidth: 0,
           ...ellipsis,
@@ -421,7 +441,12 @@ function MessagePartView(props: {
           />
           <If when={Boolean(part.truncated)}>
             <Text
-              style={{ ...tabularCode, fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}
+              style={{
+                ...tabularCode,
+                fontSize: FONT_SIZES.micro,
+                lineHeight: 14,
+                color: theme().colors.muted,
+              }}
             >
               {tr('Truncated · {size} total', { size: formatByteSize(part.totalBytes) })}
             </Text>
@@ -437,13 +462,15 @@ function MessagePartView(props: {
           style={{
             paddingLeft: 8,
             borderLeftWidth: 2,
-            borderLeftColor: C.lineSoft,
+            borderLeftColor: theme().colors.lineSoft,
             gap: 4,
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-            <Icon name="thinking" size={12} color={C.muted} />
-            <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.muted }}>
+            <Icon name="thinking" size={12} color={theme().colors.muted} />
+            <Text
+              style={{ fontSize: FONT_SIZES.caption, lineHeight: 15, color: theme().colors.muted }}
+            >
               {tr('Thinking')}
             </Text>
           </View>
@@ -505,21 +532,21 @@ function MessagePartView(props: {
             <Text
               style={{
                 ...tabularCode,
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: theme().colors.text,
               }}
             >
               {part.toolName}
             </Text>
             <Button
-              surface="bare"
+              emphasis="bare"
               pressScale="none"
               disabled={targetIndex() === undefined}
               tooltip={
                 targetIndex() !== undefined
-                  ? textTooltip(() => tr('Jump to matching tool result'))
+                  ? renderTip(() => tr('Jump to matching tool result'))
                   : undefined
               }
               accessibilityLabel={tr('Tool call {id}', { id: shortId() })}
@@ -530,31 +557,47 @@ function MessagePartView(props: {
               style={{
                 paddingHorizontal: 5,
                 paddingVertical: 1,
-                borderRadius: radius(4),
-                backgroundColor: surfaceTint(C.panel, C.warning, isDark() ? 0.16 : 0.12),
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+                backgroundColor: surfaceTint(
+                  theme().surfaces.panel.background,
+                  theme().colors.warning,
+                  theme().dark ? 0.16 : 0.12,
+                ),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 3,
               }}
-              hoverStyle={targetIndex() !== undefined ? quietHoverStyle() : undefined}
-              activeStyle={targetIndex() !== undefined ? quietActiveStyle() : undefined}
-              focusVisibleStyle={quietFocusStyle()}
+              hoverStyle={
+                targetIndex() !== undefined
+                  ? { backgroundColor: theme().surfaces.panel.states.hover }
+                  : undefined
+              }
+              activeStyle={
+                targetIndex() !== undefined
+                  ? { backgroundColor: theme().surfaces.panel.states.press }
+                  : undefined
+              }
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
               <Text
                 style={{
                   ...tabularCode,
-                  fontSize: fontSizes.micro,
+                  fontSize: FONT_SIZES.micro,
                   lineHeight: 14,
                   color: badgeFg(
-                    C.warning,
-                    surfaceTint(C.panel, C.warning, isDark() ? 0.16 : 0.12),
+                    theme().colors.warning,
+                    surfaceTint(
+                      theme().surfaces.panel.background,
+                      theme().colors.warning,
+                      theme().dark ? 0.16 : 0.12,
+                    ),
                   ),
                 }}
               >
                 {shortId()}
               </Text>
               <If when={targetIndex() !== undefined}>
-                <Icon name="down" size={9} color={C.muted} />
+                <Icon name="down" size={9} color={theme().colors.muted} />
               </If>
             </Button>
           </View>
@@ -562,10 +605,10 @@ function MessagePartView(props: {
             <View
               style={{
                 padding: 8,
-                borderRadius: radius(6),
-                backgroundColor: C.surface,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderRadius: resolveThemeNominalRadius(theme(), 6),
+                backgroundColor: theme().colors.surface,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
               }}
             >
               <ClampedTextBlock
@@ -573,7 +616,7 @@ function MessagePartView(props: {
                 threshold={MESSAGE_COLLAPSE_THRESHOLD_LINES}
                 previewLines={MESSAGE_PREVIEW_LINES}
                 mono
-                fadeBase={C.surface}
+                fadeBase={theme().colors.surface}
                 expanded={() => props.isTextExpanded(expandKey)}
                 onToggle={() => props.toggleTextExpanded(expandKey)}
               />
@@ -599,21 +642,21 @@ function MessagePartView(props: {
             <Text
               style={{
                 ...tabularCode,
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                fontWeight: fontWeights.semibold,
-                color: part.isError ? C.danger : C.text,
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: part.isError ? theme().colors.danger : theme().colors.text,
               }}
             >
               {part.toolName}
             </Text>
             <Button
-              surface="bare"
+              emphasis="bare"
               pressScale="none"
               disabled={targetIndex() === undefined}
               tooltip={
                 targetIndex() !== undefined
-                  ? textTooltip(() => tr('Jump to matching tool call'))
+                  ? renderTip(() => tr('Jump to matching tool call'))
                   : undefined
               }
               accessibilityLabel={tr('Tool result {id}', { id: shortId() })}
@@ -624,36 +667,46 @@ function MessagePartView(props: {
               style={{
                 paddingHorizontal: 5,
                 paddingVertical: 1,
-                borderRadius: radius(4),
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 backgroundColor: surfaceTint(
-                  C.panel,
-                  part.isError ? C.danger : C.accent,
-                  isDark() ? 0.16 : 0.1,
+                  theme().surfaces.panel.background,
+                  part.isError ? theme().colors.danger : theme().colors.accent,
+                  theme().dark ? 0.16 : 0.1,
                 ),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 3,
               }}
-              hoverStyle={targetIndex() !== undefined ? quietHoverStyle() : undefined}
-              activeStyle={targetIndex() !== undefined ? quietActiveStyle() : undefined}
-              focusVisibleStyle={quietFocusStyle()}
+              hoverStyle={
+                targetIndex() !== undefined
+                  ? { backgroundColor: theme().surfaces.panel.states.hover }
+                  : undefined
+              }
+              activeStyle={
+                targetIndex() !== undefined
+                  ? { backgroundColor: theme().surfaces.panel.states.press }
+                  : undefined
+              }
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
               <Text
                 style={{
                   ...tabularCode,
-                  fontSize: fontSizes.micro,
+                  fontSize: FONT_SIZES.micro,
                   lineHeight: 14,
-                  color: part.isError ? C.danger : C.accentText,
+                  color: part.isError ? theme().colors.danger : theme().colors.accentText,
                 }}
               >
                 {shortId()}
               </Text>
               <If when={targetIndex() !== undefined}>
-                <Icon name="up" size={9} color={C.muted} />
+                <Icon name="up" size={9} color={theme().colors.muted} />
               </If>
             </Button>
             <If when={Boolean(part.isError)}>
-              <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.danger }}>
+              <Text
+                style={{ fontSize: FONT_SIZES.micro, lineHeight: 14, color: theme().colors.danger }}
+              >
                 {tr('Error')}
               </Text>
             </If>
@@ -678,10 +731,10 @@ function MessagePartView(props: {
                 <View
                   style={{
                     padding: 8,
-                    borderRadius: radius(6),
-                    backgroundColor: C.surface,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
+                    backgroundColor: theme().colors.surface,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                   }}
                 >
                   <ClampedTextBlock
@@ -689,7 +742,7 @@ function MessagePartView(props: {
                     threshold={MESSAGE_COLLAPSE_THRESHOLD_LINES}
                     previewLines={MESSAGE_PREVIEW_LINES}
                     mono={Boolean(entry().isJson)}
-                    fadeBase={C.surface}
+                    fadeBase={theme().colors.surface}
                     expanded={() => props.isTextExpanded(expandKey())}
                     onToggle={() => props.toggleTextExpanded(expandKey())}
                   />
@@ -720,12 +773,12 @@ function SystemPromptSection(props: {
   return (
     <View
       style={{
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <Button
-        surface="bare"
+        emphasis="bare"
         pressScale="none"
         accessibilityLabel={tr('System prompt')}
         onPress={props.toggle}
@@ -738,17 +791,17 @@ function SystemPromptSection(props: {
           width: '100%',
           borderRadius: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name={props.open() ? 'down' : 'right'} size={12} color={C.muted} />
+        <Icon name={props.open() ? 'down' : 'right'} size={12} color={theme().colors.muted} />
         <Text
           style={{
-            fontSize: fontSizes.small,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            fontWeight: fontWeights.semibold,
-            color: C.text,
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: theme().colors.text,
           }}
         >
           {tr('System prompt')}
@@ -756,9 +809,9 @@ function SystemPromptSection(props: {
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            color: C.muted,
+            color: theme().colors.muted,
             flex: 1,
             minWidth: 0,
             ...ellipsis,
@@ -788,18 +841,18 @@ function SystemPromptSection(props: {
                 <View
                   style={{
                     paddingVertical: 8,
-                    borderTopWidth: idx() === 0 ? 0 : lineWidth(),
-                    borderTopColor: C.lineSoft,
+                    borderTopWidth: idx() === 0 ? 0 : theme().geometry.lineWidth,
+                    borderTopColor: theme().colors.lineSoft,
                     gap: 4,
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <Text
                       style={{
-                        fontSize: fontSizes.caption,
+                        fontSize: FONT_SIZES.caption,
                         lineHeight: 15,
-                        fontWeight: fontWeights.semibold,
-                        color: C.secondary,
+                        fontWeight: FONT_WEIGHTS.semibold,
+                        color: theme().colors.secondary,
                         flex: 1,
                         minWidth: 0,
                         ...ellipsis,
@@ -810,9 +863,9 @@ function SystemPromptSection(props: {
                     <Text
                       style={{
                         ...tabularCode,
-                        fontSize: fontSizes.micro,
+                        fontSize: FONT_SIZES.micro,
                         lineHeight: 14,
-                        color: C.muted,
+                        color: theme().colors.muted,
                       }}
                     >
                       {'~' + formatCompactCount(block().estimatedTokens)}
@@ -840,12 +893,12 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
   return (
     <View
       style={{
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <Button
-        surface="bare"
+        emphasis="bare"
         pressScale="none"
         accessibilityLabel={props.item.tool.name}
         onPress={() => open.set(!open())}
@@ -858,29 +911,29 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
           width: '100%',
           borderRadius: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name={open() ? 'down' : 'right'} size={11} color={C.muted} />
+        <Icon name={open() ? 'down' : 'right'} size={11} color={theme().colors.muted} />
         <View
           style={{
             width: 6,
             height: 6,
             borderRadius: 3,
-            backgroundColor: props.item.called ? C.accent : 'transparent',
-            borderWidth: props.item.called ? 0 : lineWidth(),
-            borderColor: C.lineSoft,
+            backgroundColor: props.item.called ? theme().colors.accent : 'transparent',
+            borderWidth: props.item.called ? 0 : theme().geometry.lineWidth,
+            borderColor: theme().colors.lineSoft,
             flexShrink: 0,
           }}
         />
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            fontWeight: props.item.called ? fontWeights.semibold : fontWeights.regular,
-            color: C.text,
+            fontWeight: props.item.called ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
+            color: theme().colors.text,
             flexShrink: 0,
           }}
         >
@@ -888,9 +941,9 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
         </Text>
         <Text
           style={{
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            color: C.muted,
+            color: theme().colors.muted,
             flex: 1,
             minWidth: 0,
             ...ellipsis,
@@ -901,9 +954,9 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.micro,
+            fontSize: FONT_SIZES.micro,
             lineHeight: 14,
-            color: C.muted,
+            color: theme().colors.muted,
             flexShrink: 0,
           }}
         >
@@ -915,9 +968,9 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
           <If when={props.item.tool.description.length > 0}>
             <Text
               style={{
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: C.secondary,
+                color: theme().colors.secondary,
                 userSelect: 'text',
               }}
             >
@@ -929,10 +982,10 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
           >
             <Text
               style={{
-                fontSize: fontSizes.micro,
+                fontSize: FONT_SIZES.micro,
                 lineHeight: 14,
-                fontWeight: fontWeights.semibold,
-                color: C.muted,
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: theme().colors.muted,
               }}
             >
               {showSchema()
@@ -940,18 +993,28 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
                 : tr('Parameters ({count})', { count: formatCount(props.item.params.length) })}
             </Text>
             <Button
-              surface="bare"
+              emphasis="bare"
               pressScale="none"
               accessibilityLabel={
                 showSchema() ? tr('Show parameter table') : tr('Show raw JSON Schema')
               }
               onPress={() => showSchema.set(!showSchema())}
-              style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius(4) }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusVisibleStyle={quietFocusStyle()}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+              }}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Text style={{ fontSize: fontSizes.micro, lineHeight: 14, color: C.accentText }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.micro,
+                  lineHeight: 14,
+                  color: theme().colors.accentText,
+                }}
+              >
                 {showSchema() ? tr('Table') : tr('JSON Schema')}
               </Text>
             </Button>
@@ -962,7 +1025,13 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
               <If
                 when={props.item.params.length > 0}
                 else={
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.muted }}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.caption,
+                      lineHeight: 15,
+                      color: theme().colors.muted,
+                    }}
+                  >
                     {tr('No parameters')}
                   </Text>
                 }
@@ -976,17 +1045,17 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
                           alignItems: 'flex-start',
                           gap: 8,
                           paddingVertical: 4,
-                          borderTopWidth: idx() === 0 ? 0 : lineWidth(),
-                          borderTopColor: C.lineSoft,
+                          borderTopWidth: idx() === 0 ? 0 : theme().geometry.lineWidth,
+                          borderTopColor: theme().colors.lineSoft,
                         }}
                       >
                         <View style={{ width: 120, flexShrink: 0, gap: 1 }}>
                           <Text
                             style={{
                               ...tabularCode,
-                              fontSize: fontSizes.caption,
+                              fontSize: FONT_SIZES.caption,
                               lineHeight: 15,
-                              color: C.text,
+                              color: theme().colors.text,
                               userSelect: 'text',
                             }}
                           >
@@ -995,9 +1064,9 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
                           <Text
                             style={{
                               ...tabularCode,
-                              fontSize: fontSizes.micro,
+                              fontSize: FONT_SIZES.micro,
                               lineHeight: 13,
-                              color: C.muted,
+                              color: theme().colors.muted,
                             }}
                           >
                             {param().type}
@@ -1005,9 +1074,9 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
                         </View>
                         <Text
                           style={{
-                            fontSize: fontSizes.caption,
+                            fontSize: FONT_SIZES.caption,
                             lineHeight: 15,
-                            color: C.secondary,
+                            color: theme().colors.secondary,
                             flex: 1,
                             minWidth: 0,
                             userSelect: 'text',
@@ -1026,10 +1095,10 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
             <View
               style={{
                 padding: 8,
-                borderRadius: radius(6),
-                backgroundColor: C.surface,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderRadius: resolveThemeNominalRadius(theme(), 6),
+                backgroundColor: theme().colors.surface,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
               }}
             >
               <ClampedTextBlock
@@ -1037,7 +1106,7 @@ function ToolIndexRow(props: { item: GroupedContextTool }) {
                 threshold={14}
                 previewLines={10}
                 mono
-                fadeBase={C.surface}
+                fadeBase={theme().colors.surface}
               />
             </View>
           </If>
@@ -1064,12 +1133,12 @@ function ToolsSection(props: {
   return (
     <View
       style={{
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <Button
-        surface="bare"
+        emphasis="bare"
         pressScale="none"
         accessibilityLabel={tr('Tool definitions')}
         onPress={() => {
@@ -1086,17 +1155,17 @@ function ToolsSection(props: {
           width: '100%',
           borderRadius: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name={props.open() ? 'down' : 'right'} size={12} color={C.muted} />
+        <Icon name={props.open() ? 'down' : 'right'} size={12} color={theme().colors.muted} />
         <Text
           style={{
-            fontSize: fontSizes.small,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            fontWeight: fontWeights.semibold,
-            color: C.text,
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: theme().colors.text,
           }}
         >
           {tr('Tool definitions')}
@@ -1104,9 +1173,9 @@ function ToolsSection(props: {
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            color: C.muted,
+            color: theme().colors.muted,
             flex: 1,
             minWidth: 0,
             ...ellipsis,
@@ -1124,8 +1193,18 @@ function ToolsSection(props: {
         <View>
           <If when={props.store.loadingTools() && !props.store.tools()}>
             <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <LoadingIndicator size={13} color={C.muted} label={tr('Loading tool definitions…')} />
-              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+              <LoadingIndicator
+                size={13}
+                color={theme().colors.muted}
+                label={tr('Loading tool definitions…')}
+              />
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 16,
+                  color: theme().colors.muted,
+                }}
+              >
                 {tr('Loading tool definitions…')}
               </Text>
             </View>
@@ -1141,18 +1220,22 @@ function ToolsSection(props: {
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
-                    backgroundColor: surfaceTint(C.panel, C.surface, 0.5),
-                    borderBottomWidth: lineWidth(),
-                    borderBottomColor: C.lineSoft,
+                    backgroundColor: surfaceTint(
+                      theme().surfaces.panel.background,
+                      theme().colors.surface,
+                      0.5,
+                    ),
+                    borderBottomWidth: theme().geometry.lineWidth,
+                    borderBottomColor: theme().colors.lineSoft,
                   }}
                 >
                   <Text
                     style={{
                       ...tabularCode,
-                      fontSize: fontSizes.micro,
+                      fontSize: FONT_SIZES.micro,
                       lineHeight: 14,
-                      fontWeight: fontWeights.semibold,
-                      color: C.secondary,
+                      fontWeight: FONT_WEIGHTS.semibold,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {group().namespace
@@ -1162,9 +1245,9 @@ function ToolsSection(props: {
                   <Text
                     style={{
                       ...tabularCode,
-                      fontSize: fontSizes.micro,
+                      fontSize: FONT_SIZES.micro,
                       lineHeight: 14,
-                      color: C.muted,
+                      color: theme().colors.muted,
                     }}
                   >
                     {formatCount(group().tools.length)}
@@ -1179,12 +1262,22 @@ function ToolsSection(props: {
           <If when={Boolean(props.store.toolsNextCursor())}>
             <View style={{ padding: 8, alignItems: 'flex-start' }}>
               <Button
-                surface="quiet"
+                emphasis="quiet"
                 disabled={props.store.loadingTools()}
                 onPress={() => void props.store.loadMoreTools()}
-                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius(6) }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
+                }}
               >
-                <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.accentText }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.caption,
+                    lineHeight: 16,
+                    color: theme().colors.accentText,
+                  }}
+                >
                   {props.store.loadingTools() ? tr('Loading…') : tr('Load more tools')}
                 </Text>
               </Button>
@@ -1220,12 +1313,12 @@ function LazyJsonNode(props: {
           : String(props.value);
     const valColor =
       typeof props.value === 'string'
-        ? C.success
+        ? theme().colors.success
         : typeof props.value === 'number'
-          ? C.accentText
+          ? theme().colors.accentText
           : typeof props.value === 'boolean'
-            ? C.warning
-            : C.muted;
+            ? theme().colors.warning
+            : theme().colors.muted;
     return (
       <View
         style={{
@@ -1239,9 +1332,9 @@ function LazyJsonNode(props: {
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            color: C.secondary,
+            color: theme().colors.secondary,
           }}
         >
           {props.label + ':'}
@@ -1249,7 +1342,7 @@ function LazyJsonNode(props: {
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
             color: valColor,
             flex: 1,
@@ -1266,7 +1359,7 @@ function LazyJsonNode(props: {
   const entries = computed<[string, unknown][]>(() => {
     if (!open()) return [];
     if (isArray) {
-      return (props.value as unknown[]).map((v, i) => [String(i), v]);
+      return (props.value as unknown[]).map((v, i): [string, unknown] => [String(i), v]);
     }
     return Object.entries(props.value as Record<string, unknown>);
   });
@@ -1280,7 +1373,7 @@ function LazyJsonNode(props: {
   return (
     <View>
       <Button
-        surface="bare"
+        emphasis="bare"
         pressScale="none"
         accessibilityLabel={props.label}
         onPress={() => open.set(!open())}
@@ -1294,23 +1387,30 @@ function LazyJsonNode(props: {
           width: '100%',
           borderRadius: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name={open() ? 'down' : 'right'} size={11} color={C.muted} />
+        <Icon name={open() ? 'down' : 'right'} size={11} color={theme().colors.muted} />
         <Text
           style={{
             ...tabularCode,
-            fontSize: fontSizes.caption,
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            fontWeight: props.depth === 0 ? fontWeights.semibold : fontWeights.regular,
-            color: C.text,
+            fontWeight: props.depth === 0 ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
+            color: theme().colors.text,
           }}
         >
           {props.label}
         </Text>
-        <Text style={{ ...tabularCode, fontSize: fontSizes.micro, lineHeight: 14, color: C.muted }}>
+        <Text
+          style={{
+            ...tabularCode,
+            fontSize: FONT_SIZES.micro,
+            lineHeight: 14,
+            color: theme().colors.muted,
+          }}
+        >
           {summary}
         </Text>
       </Button>
@@ -1323,18 +1423,24 @@ function LazyJsonNode(props: {
           </Each>
           <If when={entries().length > limit()}>
             <Button
-              surface="bare"
+              emphasis="bare"
               pressScale="none"
               onPress={() => limit.set(limit() + RAW_CHILDREN_LIMIT)}
               style={{
                 paddingLeft: (props.depth + 1) * 14,
                 paddingVertical: 4,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusVisibleStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.accentText }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 15,
+                  color: theme().colors.accentText,
+                }}
+              >
                 {tr('Show more ({remaining} remaining)', {
                   remaining: formatCount(entries().length - limit()),
                 })}
@@ -1556,13 +1662,15 @@ export function RequestContextView(props: {
   const showOutline = () =>
     props.expanded() && platform.idiom !== 'terminal' && viewMode() === 'structured';
 
-  const desktop = platform.idiom !== 'terminal';
+  const desktop = () => !theme().terminal;
 
   return (
     <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
       <If when={!props.hasLocator()}>
         <View style={{ padding: 16, gap: 6 }}>
-          <Text style={{ fontSize: fontSizes.small, lineHeight: 18, color: C.secondary }}>
+          <Text
+            style={{ fontSize: FONT_SIZES.small, lineHeight: 18, color: theme().colors.secondary }}
+          >
             {tr('Model request context is not available for this external or imported entry.')}
           </Text>
         </View>
@@ -1570,23 +1678,27 @@ export function RequestContextView(props: {
 
       <If when={props.hasLocator() && Boolean(props.store.error()) && !props.store.overview()}>
         <View style={{ padding: 16, gap: 10, alignItems: 'flex-start' }}>
-          <Text style={{ fontSize: fontSizes.small, lineHeight: 18, color: C.danger }}>
+          <Text
+            style={{ fontSize: FONT_SIZES.small, lineHeight: 18, color: theme().colors.danger }}
+          >
             {props.store.error()!}
           </Text>
           <Button
-            surface="quiet"
+            emphasis="quiet"
             onPress={props.store.retry}
             style={{
               paddingHorizontal: 10,
               paddingVertical: 5,
-              borderRadius: radius(6),
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
           >
-            <Icon name="refresh" size={13} color={C.text} />
-            <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.text }}>
+            <Icon name="refresh" size={13} color={theme().colors.text} />
+            <Text
+              style={{ fontSize: FONT_SIZES.small, lineHeight: 16, color: theme().colors.text }}
+            >
               {tr('Retry')}
             </Text>
           </Button>
@@ -1602,8 +1714,12 @@ export function RequestContextView(props: {
             gap: 8,
           }}
         >
-          <LoadingIndicator size={14} color={C.muted} label={tr('Loading model context…')} />
-          <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.muted }}>
+          <LoadingIndicator
+            size={14}
+            color={theme().colors.muted}
+            label={tr('Loading model context…')}
+          />
+          <Text style={{ fontSize: FONT_SIZES.small, lineHeight: 16, color: theme().colors.muted }}>
             {tr('Loading model context…')}
           </Text>
         </View>
@@ -1617,9 +1733,9 @@ export function RequestContextView(props: {
             paddingTop: 8,
             paddingBottom: 8,
             gap: 7,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
-            backgroundColor: C.panel,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.lineSoft,
+            backgroundColor: theme().surfaces.panel.background,
             flexShrink: 0,
           }}
         >
@@ -1631,30 +1747,30 @@ export function RequestContextView(props: {
               gap: 8,
             }}
           >
-            <ViewSegmentGroup accessibilityLabel={tr('Context view mode')}>
-              <ViewSegment
-                label={tr('Structured')}
-                selected={viewMode() === 'structured'}
-                onPress={() => viewMode.set('structured')}
-              />
-              <ViewSegment
-                label={tr('Raw')}
-                selected={viewMode() === 'raw'}
-                onPress={() => viewMode.set('raw')}
-              />
-            </ViewSegmentGroup>
+            <SegmentedControl
+              size="sm"
+              accessibilityLabel={tr('Context view mode')}
+              options={[
+                { value: 'structured' as const, label: tr('Structured') },
+                { value: 'raw' as const, label: tr('Raw') },
+              ]}
+              value={viewMode()}
+              onChange={(next) => viewMode.set(next)}
+            />
 
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
               <Button
-                surface="quiet"
+                emphasis="quiet"
                 pressScale="icon"
                 accessibilityLabel={tr('Copy context JSON')}
-                tooltip={textTooltip(() => tr('Copy context JSON'))}
+                tooltip={renderTip(() => tr('Copy context JSON'))}
                 onPress={() => void copyPayload('json')}
                 style={{
+                  minHeight: 24,
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 5,
@@ -1663,50 +1779,63 @@ export function RequestContextView(props: {
                 <Icon
                   name={copiedFlash() ? 'check' : 'copy'}
                   size={12}
-                  color={copiedFlash() ? C.success : C.secondary}
+                  color={copiedFlash() ? theme().colors.success : theme().colors.secondary}
                 />
-                <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.text }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.caption,
+                    lineHeight: 15,
+                    color: theme().colors.text,
+                  }}
+                >
                   {copiedFlash() ? tr('Copied') : tr('Copy')}
                 </Text>
               </Button>
               <Menu
                 offset={4}
                 margin={8}
-                {...dropdownMotionProps()}
-                popupStyle={floatingStyle()}
+                popupStartingStyle={dropdownMotionConfig(theme()).popupStartingStyle}
+                popupEndingStyle={dropdownMotionConfig(theme()).popupEndingStyle}
+                popupStyle={[
+                  floatingSurfaceStyle(theme()),
+                  dropdownMotionConfig(theme()).popupTransitionStyle,
+                ]}
                 trigger={
                   <Button
-                    surface="quiet"
+                    emphasis="quiet"
                     pressScale="icon"
                     accessibilityLabel={tr('More copy formats')}
-                    tooltip={textTooltip(() => tr('Copy options'))}
+                    tooltip={renderTip(() => tr('Copy options'))}
                     style={{
+                      minHeight: 24,
                       height: 24,
                       width: 22,
-                      borderRadius: radius(6),
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon name="down" size={11} color={C.muted} />
+                    <Icon name="down" size={11} color={theme().colors.muted} />
                   </Button>
                 }
               >
                 <MenuItem
                   accessibilityLabel={tr('Copy as JSON')}
                   onSelect={() => void copyPayload('json')}
-                  style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
+                  style={resolveMenuRowStyle(theme())}
+                  hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
-                  <Text style={menuLabelStyle()}>{tr('Copy as JSON')}</Text>
+                  <Text style={resolveMenuLabelStyle(theme())}>{tr('Copy as JSON')}</Text>
                 </MenuItem>
                 <MenuItem
                   accessibilityLabel={tr('Copy as plain text')}
                   onSelect={() => void copyPayload('text')}
-                  style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
+                  style={resolveMenuRowStyle(theme())}
+                  hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
-                  <Text style={menuLabelStyle()}>{tr('Copy as plain text')}</Text>
+                  <Text style={resolveMenuLabelStyle(theme())}>{tr('Copy as plain text')}</Text>
                 </MenuItem>
               </Menu>
             </View>
@@ -1716,7 +1845,7 @@ export function RequestContextView(props: {
           <If when={Boolean(composition() && composition()!.segments.length > 0)}>
             <View style={{ gap: 4 }}>
               <View
-                tooltip={textTooltip(() => {
+                tooltip={renderTip(() => {
                   const comp = composition();
                   if (!comp) return '';
                   const parts = comp.segments.map(
@@ -1732,7 +1861,7 @@ export function RequestContextView(props: {
                   height: 6,
                   borderRadius: 3,
                   overflow: 'hidden',
-                  backgroundColor: C.raised,
+                  backgroundColor: theme().colors.raised,
                   flexDirection: 'row',
                   gap: 1,
                 }}
@@ -1756,7 +1885,7 @@ export function RequestContextView(props: {
                       bottom: 0,
                       left: percentWidth(composition()!.cacheReadRatio!),
                       width: 2,
-                      backgroundColor: C.text,
+                      backgroundColor: theme().colors.text,
                     }}
                   />
                 </If>
@@ -1778,9 +1907,9 @@ export function RequestContextView(props: {
                       <Text
                         style={{
                           ...tabularCode,
-                          fontSize: fontSizes.micro,
+                          fontSize: FONT_SIZES.micro,
                           lineHeight: 14,
-                          color: C.muted,
+                          color: theme().colors.muted,
                         }}
                       >
                         {compositionSegmentLabel(seg().key) +
@@ -1794,9 +1923,9 @@ export function RequestContextView(props: {
                   <Text
                     style={{
                       ...tabularCode,
-                      fontSize: fontSizes.micro,
+                      fontSize: FONT_SIZES.micro,
                       lineHeight: 14,
-                      color: C.success,
+                      color: theme().colors.success,
                     }}
                   >
                     {tr('Cache {tokens}', {
@@ -1813,9 +1942,9 @@ export function RequestContextView(props: {
             <Text
               style={{
                 ...tabularCode,
-                fontSize: fontSizes.micro,
+                fontSize: FONT_SIZES.micro,
                 lineHeight: 15,
-                color: C.muted,
+                color: theme().colors.muted,
                 userSelect: 'text',
                 ...ellipsis,
               }}
@@ -1835,16 +1964,20 @@ export function RequestContextView(props: {
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 8,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
-              backgroundColor: surfaceTint(C.panel, C.danger, isDark() ? 0.14 : 0.08),
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
+              backgroundColor: surfaceTint(
+                theme().surfaces.panel.background,
+                theme().colors.danger,
+                theme().dark ? 0.14 : 0.08,
+              ),
             }}
           >
             <Text
               style={{
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: C.danger,
+                color: theme().colors.danger,
                 flex: 1,
                 minWidth: 0,
                 ...ellipsis,
@@ -1853,15 +1986,25 @@ export function RequestContextView(props: {
               {props.store.error()!}
             </Text>
             <Button
-              surface="bare"
+              emphasis="bare"
               pressScale="none"
               onPress={props.store.retry}
-              style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius(4) }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusVisibleStyle={quietFocusStyle()}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+              }}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Text style={{ fontSize: fontSizes.caption, lineHeight: 15, color: C.accentText }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 15,
+                  color: theme().colors.accentText,
+                }}
+              >
                 {tr('Retry')}
               </Text>
             </Button>
@@ -1877,9 +2020,13 @@ export function RequestContextView(props: {
                   width: 220,
                   flexShrink: 0,
                   minHeight: 0,
-                  borderRightWidth: lineWidth(),
-                  borderRightColor: C.lineSoft,
-                  backgroundColor: surfaceTint(C.panel, C.background, 0.35),
+                  borderRightWidth: theme().geometry.lineWidth,
+                  borderRightColor: theme().colors.lineSoft,
+                  backgroundColor: surfaceTint(
+                    theme().surfaces.panel.background,
+                    theme().colors.background,
+                    0.35,
+                  ),
                 }}
               >
                 <View style={{ paddingVertical: 6 }}>
@@ -1889,7 +2036,7 @@ export function RequestContextView(props: {
                       const current = item();
                       return (
                         <Button
-                          surface="bare"
+                          emphasis="bare"
                           pressScale="none"
                           accessibilityLabel={
                             current.kind === 'section'
@@ -1900,29 +2047,35 @@ export function RequestContextView(props: {
                           }
                           onPress={() => jumpToOutline(current)}
                           style={{
+                            minHeight: 26,
                             height: 26,
                             paddingHorizontal: 10,
+                            paddingVertical: 0,
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 6,
                             width: '100%',
                             borderRadius: 0,
                             backgroundColor: active()
-                              ? surfaceTint(C.panel, C.accent, isDark() ? 0.16 : 0.1)
+                              ? surfaceTint(
+                                  theme().surfaces.panel.background,
+                                  theme().colors.accent,
+                                  theme().dark ? 0.16 : 0.1,
+                                )
                               : 'transparent',
-                            ...interactiveTransition(),
+                            ...resolveInteractiveTransition(theme()),
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusVisibleStyle={quietFocusStyle()}
+                          hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                          activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                          focusVisibleStyle={resolveFocusRingStyle(theme())}
                         >
                           <If when={current.kind === 'section'}>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 15,
-                                fontWeight: fontWeights.semibold,
-                                color: active() ? C.accentText : C.text,
+                                fontWeight: FONT_WEIGHTS.semibold,
+                                color: active() ? theme().colors.accentText : theme().colors.text,
                                 flex: 1,
                                 minWidth: 0,
                                 ...ellipsis,
@@ -1937,9 +2090,9 @@ export function RequestContextView(props: {
                             <Text
                               style={{
                                 ...tabularCode,
-                                fontSize: fontSizes.micro,
+                                fontSize: FONT_SIZES.micro,
                                 lineHeight: 14,
-                                color: C.muted,
+                                color: theme().colors.muted,
                               }}
                             >
                               {current.kind === 'section' ? current.meta : ''}
@@ -1948,9 +2101,9 @@ export function RequestContextView(props: {
                           <If when={current.kind === 'prefix'}>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 15,
-                                color: C.muted,
+                                color: theme().colors.muted,
                                 flex: 1,
                                 minWidth: 0,
                                 ...ellipsis,
@@ -1968,15 +2121,19 @@ export function RequestContextView(props: {
                                 height: 5,
                                 borderRadius: 3,
                                 backgroundColor:
-                                  current.kind === 'message' ? roleAccent(current.role) : C.muted,
+                                  current.kind === 'message'
+                                    ? roleAccent(current.role)
+                                    : theme().colors.muted,
                                 flexShrink: 0,
                               }}
                             />
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 15,
-                                color: active() ? C.accentText : C.secondary,
+                                color: active()
+                                  ? theme().colors.accentText
+                                  : theme().colors.secondary,
                                 flex: 1,
                                 minWidth: 0,
                                 ...ellipsis,
@@ -2030,9 +2187,17 @@ export function RequestContextView(props: {
                 };
                 const rowBg = () =>
                   highlighted()
-                    ? surfaceTint(C.panel, C.accent, isDark() ? 0.2 : 0.14)
+                    ? surfaceTint(
+                        theme().surfaces.panel.background,
+                        theme().colors.accent,
+                        theme().dark ? 0.2 : 0.14,
+                      )
                     : isAdded()
-                      ? surfaceTint(C.panel, C.accent, isDark() ? 0.08 : 0.045)
+                      ? surfaceTint(
+                          theme().surfaces.panel.background,
+                          theme().colors.accent,
+                          theme().dark ? 0.08 : 0.045,
+                        )
                       : 'transparent';
                 const messageParts = computed(() => {
                   const current = row();
@@ -2065,12 +2230,12 @@ export function RequestContextView(props: {
                     <If when={row().kind === 'prefix-fold'}>
                       <View
                         style={{
-                          borderBottomWidth: lineWidth(),
-                          borderBottomColor: C.lineSoft,
+                          borderBottomWidth: theme().geometry.lineWidth,
+                          borderBottomColor: theme().colors.lineSoft,
                         }}
                       >
                         <Button
-                          surface="bare"
+                          emphasis="bare"
                           pressScale="none"
                           accessibilityLabel={tr('Expand earlier history messages')}
                           onPress={() => prefixExpanded.set(true)}
@@ -2082,18 +2247,22 @@ export function RequestContextView(props: {
                             gap: 8,
                             width: '100%',
                             borderRadius: 0,
-                            backgroundColor: surfaceTint(C.panel, C.surface, 0.4),
+                            backgroundColor: surfaceTint(
+                              theme().surfaces.panel.background,
+                              theme().colors.surface,
+                              0.4,
+                            ),
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusVisibleStyle={quietFocusStyle()}
+                          hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                          activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                          focusVisibleStyle={resolveFocusRingStyle(theme())}
                         >
-                          <Icon name="right" size={12} color={C.muted} />
+                          <Icon name="right" size={12} color={theme().colors.muted} />
                           <Text
                             style={{
-                              fontSize: fontSizes.caption,
+                              fontSize: FONT_SIZES.caption,
                               lineHeight: 16,
-                              color: C.secondary,
+                              color: theme().colors.secondary,
                             }}
                           >
                             {tr('History prefix · {count} earlier messages', {
@@ -2115,20 +2284,20 @@ export function RequestContextView(props: {
                         }}
                       >
                         <Button
-                          surface="quiet"
+                          emphasis="quiet"
                           disabled={props.store.loadingMoreMessages()}
                           onPress={() => void props.store.loadMoreMessages()}
                           style={{
                             paddingHorizontal: 10,
                             paddingVertical: 5,
-                            borderRadius: radius(6),
+                            borderRadius: resolveThemeNominalRadius(theme(), 6),
                           }}
                         >
                           <Text
                             style={{
-                              fontSize: fontSizes.caption,
+                              fontSize: FONT_SIZES.caption,
                               lineHeight: 16,
-                              color: C.accentText,
+                              color: theme().colors.accentText,
                             }}
                           >
                             {props.store.loadingMoreMessages()
@@ -2147,10 +2316,10 @@ export function RequestContextView(props: {
                         style={{
                           position: 'relative',
                           paddingHorizontal: 12,
-                          paddingVertical: desktop ? 9 : 6,
+                          paddingVertical: desktop() ? 9 : 6,
                           gap: 6,
-                          borderBottomWidth: lineWidth(),
-                          borderBottomColor: C.lineSoft,
+                          borderBottomWidth: theme().geometry.lineWidth,
+                          borderBottomColor: theme().colors.lineSoft,
                           backgroundColor: rowBg(),
                         }}
                       >
@@ -2162,7 +2331,7 @@ export function RequestContextView(props: {
                               top: 0,
                               bottom: 0,
                               width: highlighted() ? 3 : 2,
-                              backgroundColor: C.accent,
+                              backgroundColor: theme().colors.accent,
                             }}
                           />
                         </If>
@@ -2178,10 +2347,10 @@ export function RequestContextView(props: {
                           />
                           <Text
                             style={{
-                              fontSize: fontSizes.caption,
+                              fontSize: FONT_SIZES.caption,
                               lineHeight: 15,
-                              fontWeight: fontWeights.semibold,
-                              color: C.text,
+                              fontWeight: FONT_WEIGHTS.semibold,
+                              color: theme().colors.text,
                             }}
                           >
                             {roleLabel(msg()?.role ?? 'user')}
@@ -2189,9 +2358,9 @@ export function RequestContextView(props: {
                           <Text
                             style={{
                               ...tabularCode,
-                              fontSize: fontSizes.micro,
+                              fontSize: FONT_SIZES.micro,
                               lineHeight: 14,
-                              color: C.muted,
+                              color: theme().colors.muted,
                             }}
                           >
                             {'#' + String(msg()?.index ?? 0)}
@@ -2199,9 +2368,9 @@ export function RequestContextView(props: {
                           <If when={Boolean(msg()?.isPinnedMemory)}>
                             <Text
                               style={{
-                                fontSize: fontSizes.micro,
+                                fontSize: FONT_SIZES.micro,
                                 lineHeight: 14,
-                                color: C.accentText,
+                                color: theme().colors.accentText,
                               }}
                             >
                               {tr('Pinned memory')}
@@ -2210,9 +2379,9 @@ export function RequestContextView(props: {
                           <If when={Boolean(msg()?.isNativeCheckpoint)}>
                             <Text
                               style={{
-                                fontSize: fontSizes.micro,
+                                fontSize: FONT_SIZES.micro,
                                 lineHeight: 14,
-                                color: C.secondary,
+                                color: theme().colors.secondary,
                               }}
                             >
                               {tr('Compaction checkpoint')}
@@ -2221,9 +2390,9 @@ export function RequestContextView(props: {
                           <If when={isAdded()}>
                             <Text
                               style={{
-                                fontSize: fontSizes.micro,
+                                fontSize: FONT_SIZES.micro,
                                 lineHeight: 14,
-                                color: C.accentText,
+                                color: theme().colors.accentText,
                               }}
                             >
                               {tr('Added')}
@@ -2265,8 +2434,8 @@ export function RequestContextView(props: {
                 {(sectionKey) => (
                   <View
                     style={{
-                      borderBottomWidth: lineWidth(),
-                      borderBottomColor: C.lineSoft,
+                      borderBottomWidth: theme().geometry.lineWidth,
+                      borderBottomColor: theme().colors.lineSoft,
                       paddingVertical: 4,
                     }}
                   >

@@ -37,22 +37,16 @@ import { tr } from './locale';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { getToastStore, type ToastStore } from './toastStore';
 import {
-  actionFocusStyle,
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  sheetStyle,
-} from './ui';
+  resolveSurfaceStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   canDockWhatsNewInSidebar,
   computeWhatsNewTopRightLayout,
@@ -84,7 +78,15 @@ function WhatsNewReminderCard(props: {
   onMeasureHeight?: (height: number) => void;
 }) {
   const controller = props.controller;
+  const theme = () => useResolvedTheme();
   const isSidebar = props.variant === 'sidebar';
+  const surfaceFg = () =>
+    isSidebar ? theme().surfaces.sheet.foregrounds : theme().surfaces.floating.foregrounds;
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
 
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
@@ -107,7 +109,7 @@ function WhatsNewReminderCard(props: {
     });
     return [
       {
-        ...floatingStyle(),
+        ...floatingSurfaceStyle(theme()),
         position: 'absolute' as const,
         top: layout.top,
         right: layout.right,
@@ -121,6 +123,23 @@ function WhatsNewReminderCard(props: {
     ];
   };
 
+  const sidebarCardStyle = () => {
+    const s = resolveSurfaceStyle(theme(), { level: 'sheet', bordered: true, radius: 12 });
+    return {
+      backgroundColor: s.backgroundColor,
+      borderRadius: s.borderRadius,
+      ...(s.borderWidth > 0 && s.borderColor
+        ? { borderWidth: s.borderWidth, borderColor: s.borderColor }
+        : {}),
+      width: '100%' as const,
+      minWidth: 0,
+      flexShrink: 0,
+      paddingHorizontal: 10,
+      paddingVertical: 10,
+      gap: 8,
+    };
+  };
+
   return (
     <View
       role="status"
@@ -130,40 +149,32 @@ function WhatsNewReminderCard(props: {
           ? ({ bounds }) => props.onMeasureHeight?.(bounds.size.height)
           : undefined
       }
-      style={
-        isSidebar
-          ? {
-              ...sheetStyle(12),
-              width: '100%',
-              minWidth: 0,
-              flexShrink: 0,
-              paddingHorizontal: 10,
-              paddingVertical: 10,
-              gap: 8,
-            }
-          : floatingCardStyle()
-      }
+      style={isSidebar ? sidebarCardStyle() : floatingCardStyle()}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: isSidebar ? 6 : 8 }}>
         <View
           style={{
             width: isSidebar ? 20 : 24,
             height: isSidebar ? 20 : 24,
-            borderRadius: radius(isSidebar ? 10 : 12),
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, isSidebar ? 10 : 12),
             flexShrink: 0,
             alignItems: 'center',
             justifyContent: 'center',
-            backgroundColor: C.cardRaised,
+            backgroundColor: theme().surfaces.inline.background,
           }}
         >
-          <Icon name="download" size={isSidebar ? 11 : 13} color={C.accentText} />
+          <Icon
+            name="download"
+            size={isSidebar ? 11 : 13}
+            color={theme().surfaces.inline.foregrounds.accentText}
+          />
         </View>
         <Text
           style={[
             {
-              ...(isSidebar ? { fontSize: fontSizes.secondary, lineHeight: 18 } : bodyTextStyle),
-              fontWeight: fontWeights.semibold,
-              color: C.text,
+              ...(isSidebar ? { fontSize: FONT_SIZES.secondary, lineHeight: 18 } : bodyStyle()),
+              fontWeight: FONT_WEIGHTS.semibold,
+              color: surfaceFg().text,
               flex: 1,
               minWidth: 0,
             },
@@ -172,7 +183,13 @@ function WhatsNewReminderCard(props: {
         >
           {tr('Updated to {version}', { version: version() })}
         </Text>
-        <IconButton compact icon="close" label={tr('Dismiss')} onPress={controller.dismiss} />
+        <IconButton
+          size="sm"
+          emphasis="quiet"
+          icon="close"
+          label={tr('Dismiss')}
+          onPress={controller.dismiss}
+        />
       </View>
 
       <If
@@ -180,7 +197,7 @@ function WhatsNewReminderCard(props: {
         else={
           <Text
             style={[
-              { ...captionTextStyle, color: C.secondary },
+              { ...captionStyle(), color: surfaceFg().secondary },
               { numberOfLines: 2, textOverflow: 'ellipsis' },
             ]}
           >
@@ -192,10 +209,12 @@ function WhatsNewReminderCard(props: {
           <Each of={highlights()} key={(item) => item.id}>
             {(item) => (
               <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 5 }}>
-                <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>·</Text>
+                <Text style={{ ...captionStyle(), color: surfaceFg().muted, flexShrink: 0 }}>
+                  ·
+                </Text>
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                    { ...captionStyle(), color: surfaceFg().secondary, flex: 1, minWidth: 0 },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
@@ -218,23 +237,22 @@ function WhatsNewReminderCard(props: {
       >
         <If when={!isSidebar}>
           <Button
+            emphasis="quiet"
+            size="sm"
             accessibilityLabel={tr('Got it')}
             onPress={controller.dismiss}
             style={{
+              minHeight: 26,
               height: 26,
               paddingHorizontal: 10,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               maxWidth: '100%',
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
           >
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary },
+                { ...captionStyle(), color: surfaceFg().secondary },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -243,24 +261,26 @@ function WhatsNewReminderCard(props: {
           </Button>
         </If>
         <Button
+          emphasis="primary"
+          size="sm"
           accessibilityLabel={tr("What's New")}
           onPress={controller.openFromBanner}
           style={{
+            minHeight: 26,
             height: 26,
             paddingHorizontal: 10,
-            borderRadius: radius(PILL),
+            paddingVertical: 0,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
             maxWidth: '100%',
-            alignItems: 'center',
-            justifyContent: 'center',
-            backgroundColor: C.action,
           }}
-          hoverStyle={{ backgroundColor: C.actionHover }}
-          focusStyle={actionFocusStyle()}
-          activeStyle={{ opacity: 0.85 }}
         >
           <Text
             style={[
-              { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction },
+              {
+                ...captionStyle(),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().colors.onAction,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -387,7 +407,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
               when={Boolean(notes())}
               else={
                 <If when={!controller.loadingNotes()}>
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.body,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 24,
+                      color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+                    }}
+                  >
                     {tr(
                       'Updated to {version}. Open the full release notes on GitHub to view every change.',
                       { version: version() },
@@ -409,24 +435,37 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
                 }}
                 onLinkPress={({ url }) => openExternal(url)}
                 styles={{
-                  root: { ...bodyTextStyle, color: C.text },
-                  paragraph: bodyTextStyle,
+                  root: {
+                    fontSize: FONT_SIZES.body,
+                    lineHeight: useResolvedTheme().terminal ? 16 : 24,
+                    color: useResolvedTheme().surfaces.modal.foregrounds.text,
+                  },
+                  paragraph: {
+                    fontSize: FONT_SIZES.body,
+                    lineHeight: useResolvedTheme().terminal ? 16 : 24,
+                  },
                   heading: {
-                    ...bodyTextStyle,
-                    fontWeight: fontWeights.semibold,
-                    color: C.text,
+                    fontSize: FONT_SIZES.body,
+                    lineHeight: useResolvedTheme().terminal ? 16 : 24,
+                    fontWeight: FONT_WEIGHTS.semibold,
+                    color: useResolvedTheme().surfaces.modal.foregrounds.text,
                   },
-                  heading1: { fontSize: fontSizes.title },
-                  heading2: { fontSize: fontSizes.subtitle },
-                  heading3: { fontSize: fontSizes.body },
-                  blockquote: { borderLeftColor: C.line, color: C.secondary },
-                  link: { color: C.accentText },
+                  heading1: { fontSize: FONT_SIZES.title },
+                  heading2: { fontSize: FONT_SIZES.subtitle },
+                  heading3: { fontSize: FONT_SIZES.body },
+                  blockquote: {
+                    borderLeftColor: useResolvedTheme().colors.line,
+                    color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+                  },
+                  link: { color: useResolvedTheme().surfaces.modal.foregrounds.accentText },
                   code: {
-                    color: C.text,
-                    backgroundColor: C.card,
-                    borderRadius: radius(4),
+                    color: useResolvedTheme().surfaces.group.foregrounds.text,
+                    backgroundColor: useResolvedTheme().surfaces.group.background,
+                    borderRadius: useResolvedTheme().terminal
+                      ? 0
+                      : lookRadius(useResolvedTheme().look, 4),
                   },
-                  rule: { backgroundColor: C.line },
+                  rule: { backgroundColor: useResolvedTheme().colors.line },
                 }}
               />
             </If>
@@ -436,46 +475,62 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
         <DialogFooter>
           <If when={Boolean(safeReleaseUrl())}>
             <Button
+              emphasis="quiet"
+              size="sm"
               accessibilityLabel={tr('Full release notes')}
               onPress={() => {
                 const url = safeReleaseUrl();
                 if (url) openExternal(url);
               }}
               style={{
+                minHeight: 30,
                 height: 30,
                 paddingHorizontal: 12,
-                borderRadius: radius(PILL),
-                flexDirection: 'row',
-                alignItems: 'center',
+                paddingVertical: 0,
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, PILL),
                 gap: 4,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+                }}
+              >
                 {tr('Full release notes')}
               </Text>
-              <Icon name="arrow" size={12} color={C.muted} />
+              <Icon
+                name="arrow"
+                size={12}
+                color={useResolvedTheme().surfaces.modal.foregrounds.muted}
+              />
             </Button>
           </If>
           <Button
+            emphasis="primary"
+            size="sm"
             accessibilityLabel={tr('Done')}
             onPress={controller.closePanel}
             style={{
+              minHeight: 30,
               height: 30,
               paddingHorizontal: 14,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
-              backgroundColor: C.action,
+              paddingVertical: 0,
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, PILL),
             }}
-            hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={actionFocusStyle()}
-            activeStyle={{ opacity: 0.85 }}
           >
             <Text
-              style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+              style={{
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: useResolvedTheme().colors.onAction,
+              }}
             >
               {tr('Done')}
             </Text>

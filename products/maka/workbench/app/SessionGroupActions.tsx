@@ -37,17 +37,18 @@ import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  fontWeights,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-} from './ui';
+  FONT_WEIGHTS,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function SessionGroupMenuItems(props: {
   name: string;
@@ -59,6 +60,18 @@ export function SessionGroupMenuItems(props: {
   onRename(): void;
   onDelete(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const hoverStyle = () => ({ backgroundColor: theme().surfaces.floating.states.hover });
+  const floatingTone = (role: 'danger' | 'secondary' | 'text') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const raw = role === 'danger' ? t.colors.danger : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [bg, resolveOpaqueLayer(t.surfaces.floating.states.hover, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const Item = (item: {
     label: string;
     text: string;
@@ -71,15 +84,21 @@ export function SessionGroupMenuItems(props: {
       accessibilityLabel={item.label}
       disabled={item.disabled}
       onSelect={item.onSelect}
-      style={{ ...menuRowStyle(), minWidth: 200 }}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={menuRowHoverStyle()}
-      disabledStyle={controlDisabledStyle}
+      style={{ ...resolveMenuRowStyle(theme()), minWidth: 200 }}
+      hoverStyle={hoverStyle()}
+      focusStyle={hoverStyle()}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Icon name={item.icon} color={item.danger ? C.danger : C.secondary} />
+      <Icon
+        name={item.icon}
+        color={item.danger ? floatingTone('danger') : floatingTone('secondary')}
+      />
       <Text
         accessibilityElementsHidden
-        style={{ ...captionTextStyle, color: item.danger ? C.danger : C.text }}
+        style={{
+          ...resolveSecondaryTextStyle(theme()),
+          color: item.danger ? floatingTone('danger') : floatingTone('text'),
+        }}
       >
         {item.text}
       </Text>
@@ -103,7 +122,7 @@ export function SessionGroupMenuItems(props: {
         disabled={props.renameDisabled}
         onSelect={props.onRename}
       />
-      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       <Item
         label={tr('Delete group {name}', { name: props.name })}
         text={tr('Delete group')}
@@ -123,6 +142,7 @@ export function SessionGroupCreateDialog(props: {
   close(): void;
   created?(group: SessionGroup): Promise<void> | void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const name = signal('');
   const saving = signal(false);
@@ -177,10 +197,23 @@ export function SessionGroupCreateDialog(props: {
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
         style={modalInputStyle(saving())}
-        focusStyle={{ borderColor: C.accent }}
+        focusStyle={{ borderColor: theme().colors.accent }}
       />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            {
+              color: resolveReadableToneForeground(
+                theme().colors.danger,
+                theme().surfaces.sheet.background,
+                theme(),
+              ),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton label={tr('Cancel')} tone="quiet" disabled={saving()} onPress={cancel} />
@@ -203,6 +236,7 @@ export function SessionGroupRenameDialog(props: {
   close(): void;
   renamed?(group: SessionGroup): Promise<void> | void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const name = signal(props.group.name);
   const saving = signal(false);
@@ -266,10 +300,23 @@ export function SessionGroupRenameDialog(props: {
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
         style={modalInputStyle(saving())}
-        focusStyle={{ borderColor: C.accent }}
+        focusStyle={{ borderColor: theme().colors.accent }}
       />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            {
+              color: resolveReadableToneForeground(
+                theme().colors.danger,
+                theme().surfaces.sheet.background,
+                theme(),
+              ),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton label={tr('Cancel')} tone="quiet" disabled={saving()} onPress={cancel} />
@@ -291,6 +338,7 @@ export function SessionGroupDeleteDialog(props: {
   close(): void;
   deleted?(): Promise<void> | void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const deleting = signal(false);
   const error = signal<UiText>('');
@@ -330,7 +378,20 @@ export function SessionGroupDeleteDialog(props: {
         detail={tr('Conversations in this group will move to Ungrouped.')}
       />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            {
+              color: resolveReadableToneForeground(
+                theme().colors.danger,
+                theme().surfaces.sheet.background,
+                theme(),
+              ),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton label={tr('Cancel')} tone="quiet" disabled={deleting()} onPress={cancel} />
@@ -356,6 +417,7 @@ export function SessionMoveToGroupDialog(props: {
   blocked?(): boolean;
   close(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useHost();
   const saving = signal(false);
   const newName = signal('');
@@ -427,31 +489,47 @@ export function SessionMoveToGroupDialog(props: {
         <Each of={props.groups()} key={(group) => group.id}>
           {(group) => {
             const current = () => props.currentGroupId === group().id;
+            const iconTone = () => {
+              const t = theme();
+              const bg = t.surfaces.sheet.background;
+              const raw = current() ? t.colors.accentText : t.colors.secondary;
+              return resolveReadableToneAcross(
+                raw,
+                [
+                  bg,
+                  resolveOpaqueLayer(t.states.hover, bg),
+                  resolveOpaqueLayer(t.states.press, bg),
+                  resolveOpaqueLayer(t.states.selected, bg),
+                ],
+                { dark: t.dark, highContrast: t.highContrast },
+              );
+            };
             return (
               <Button
+                emphasis="subtle"
                 accessibilityLabel={group().name}
                 disabled={saving() || Boolean(props.blocked?.())}
                 onPress={() => void assign(group().id)}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 8,
                   minHeight: 34,
                   paddingHorizontal: 10,
-                  borderRadius: radius(8),
-                  backgroundColor: current() ? stateLayer('selected') : 'transparent',
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  backgroundColor: current() ? theme().states.selected : 'transparent',
                 }}
-                surface="subtle"
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusStyle={resolveFocusRingStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
-                <Icon name="folder" size={15} color={current() ? C.accentText : C.secondary} />
+                <Icon name="folder" size={15} color={iconTone()} />
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: current() ? fontWeights.medium : undefined,
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: theme().colors.text,
+                      fontWeight: current() ? FONT_WEIGHTS.medium : undefined,
                       flex: 1,
                     },
                     { numberOfLines: 1 },
@@ -460,7 +538,7 @@ export function SessionMoveToGroupDialog(props: {
                   {group().name}
                 </Text>
                 <If when={current()}>
-                  <Icon name="check" size={15} color={C.accentText} />
+                  <Icon name="check" size={15} color={iconTone()} />
                 </If>
               </Button>
             );
@@ -468,23 +546,49 @@ export function SessionMoveToGroupDialog(props: {
         </Each>
         <If when={props.currentGroupId !== null}>
           <Button
+            emphasis="subtle"
             accessibilityLabel={tr('Remove from group')}
             disabled={saving() || Boolean(props.blocked?.())}
             onPress={() => void assign(null)}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
+              justifyContent: 'flex-start',
               gap: 8,
               minHeight: 34,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
             }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Icon name="close" size={15} color={C.muted} />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Icon
+              name="close"
+              size={15}
+              color={resolveReadableToneAcross(
+                theme().colors.muted,
+                [
+                  theme().surfaces.sheet.background,
+                  resolveOpaqueLayer(theme().states.hover, theme().surfaces.sheet.background),
+                  resolveOpaqueLayer(theme().states.press, theme().surfaces.sheet.background),
+                ],
+                { dark: theme().dark, highContrast: theme().highContrast },
+              )}
+            />
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: resolveReadableToneAcross(
+                  theme().colors.secondary,
+                  [
+                    theme().surfaces.sheet.background,
+                    resolveOpaqueLayer(theme().states.hover, theme().surfaces.sheet.background),
+                    resolveOpaqueLayer(theme().states.press, theme().surfaces.sheet.background),
+                  ],
+                  { dark: theme().dark, highContrast: theme().highContrast },
+                ),
+              }}
+            >
               {tr('Remove from group')}
             </Text>
           </Button>
@@ -508,7 +612,7 @@ export function SessionMoveToGroupDialog(props: {
             flex: 1,
             ...modalInputStyle(saving()),
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: theme().colors.accent }}
         />
         <SettingsButton
           label={tr('Create')}
@@ -517,7 +621,18 @@ export function SessionMoveToGroupDialog(props: {
         />
       </View>
       <If when={renderText(error()) || (props.groupsError?.() ?? '')}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              color: resolveReadableToneForeground(
+                theme().colors.danger,
+                theme().surfaces.sheet.background,
+                theme(),
+              ),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {renderText(error()) || (props.groupsError?.() ?? '')}
         </Text>
       </If>

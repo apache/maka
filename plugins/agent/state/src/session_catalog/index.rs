@@ -52,7 +52,7 @@ pub(crate) fn index_batch(
     admission_sequence: u64,
     items: &[(&RecordedFact, u64)],
 ) -> Result<(), StoreError> {
-    if items.is_empty() {
+    if items.is_empty() || matches!(spec.backend, BackendSpec::Realtime { .. }) {
         return Ok(());
     }
     if spec.schema_version != SCHEMA_VERSION {
@@ -124,6 +124,9 @@ pub(crate) fn index_fact(
     fact: &RecordedFact,
     sequence: u64,
 ) -> Result<(), StoreError> {
+    if matches!(spec.backend, BackendSpec::Realtime { .. }) {
+        return Ok(());
+    }
     if fact.schema_version != SCHEMA_VERSION
         || spec.schema_version != SCHEMA_VERSION
         || fact.at.0 < 0
@@ -351,6 +354,9 @@ pub(crate) fn run_status(view: &RunView, late_sequence: u64) -> RunStatus {
 }
 
 pub(crate) fn index_run(c: &Connection, view: &RunView) -> Result<(), StoreError> {
+    if matches!(view.spec.backend, BackendSpec::Realtime { .. }) {
+        return Ok(());
+    }
     let (blocked, unknown, cleanup) = run_flags(view);
     let changed = c
         .prepare_cached("UPDATE agent_catalog_runs SET live=?,terminal=?,stopped=?,blocked=?,unknown_effects=?,cleanup_pending=? WHERE run=?")?
@@ -585,6 +591,7 @@ pub(super) fn mark_read(
         }
     };
     append_read_through(c, &owner, session, command, Some(resolved_message_id))?;
+    refresh_room_unread_count(c, &owner, session)?;
     let updated = catalog
         .record_in_tx(c, session)?
         .ok_or(StoreError::SessionNotFound)?;
@@ -592,28 +599,76 @@ pub(super) fn mark_read(
 }
 
 pub fn mark_archived_worker_read_in_tx(c: &Connection, session: &str) -> Result<(), StoreError> {
-    let tail: Option<(String, Option<String>)> = c.prepare_cached(
-        "SELECT a.owner, (SELECT message FROM agent_catalog_messages m
-                          WHERE m.owner=a.owner AND m.session=a.session ORDER BY sequence DESC LIMIT 1)
-         FROM agent_catalog_sessions a
-         LEFT JOIN agent_catalog_controls k ON k.owner=a.owner AND k.session=a.session
-         WHERE a.owner=(SELECT owner FROM agent_runs WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1)
-           AND a.session=?1 AND (a.terminal_sequence>COALESCE(k.read_through,0) OR EXISTS (
-               SELECT 1 FROM agent_catalog_runs r WHERE r.owner=a.owner AND r.session=a.session
-                 AND r.late_sequence>COALESCE(k.read_through,0)
-           ))"
-    )?.query_row([session], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    let Some((owner, message)) = tail else {
-        return Ok(());
+    let owner: Option<String> = c
+        .prepare_cached(
+            "SELECT owner FROM agent_runs r WHERE session=?1
+         AND EXISTS(SELECT 1 FROM agent_catalog_sessions a WHERE a.owner=r.owner AND a.session=r.session)
+         ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?;
+    if let Some(owner) = owner {
+        mark_worker_read_in_tx(c, session, owner)?;
+    }
+    Ok(())
+}
+
+pub fn mark_worker_run_read_in_tx(
+    c: &Connection,
+    session: &str,
+    expected: RunId,
+) -> Result<bool, StoreError> {
+    let latest: Option<(String, String, Option<String>)> = c
+        .prepare_cached(
+            "SELECT owner, run, terminal FROM agent_runs
+             WHERE session=?1 AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((owner, run, terminal)) = latest else {
+        return Ok(false);
+    };
+    if run != expected.to_string()
+        || terminal.is_none()
+        || terminal.as_deref() == Some(r#""failed""#)
+    {
+        return Ok(false);
+    }
+    mark_worker_read_in_tx(c, session, owner)
+}
+
+fn mark_worker_read_in_tx(
+    c: &Connection,
+    session: &str,
+    owner: String,
+) -> Result<bool, StoreError> {
+    let tail: Option<Option<String>> = c
+        .prepare_cached(
+            "SELECT (SELECT message FROM agent_catalog_messages m
+                     WHERE m.owner=a.owner AND m.session=a.session ORDER BY sequence DESC LIMIT 1)
+             FROM agent_catalog_sessions a
+             LEFT JOIN agent_catalog_controls k ON k.owner=a.owner AND k.session=a.session
+             WHERE a.owner=?1 AND a.session=?2
+               AND (a.terminal_sequence>COALESCE(k.read_through,0) OR EXISTS (
+                   SELECT 1 FROM agent_catalog_runs r WHERE r.owner=a.owner AND r.session=a.session
+                     AND r.late_sequence>COALESCE(k.read_through,0)
+               ))",
+        )?
+        .query_row(params![&owner, session], |row| row.get(0))
+        .optional()?;
+    let Some(message) = tail else {
+        return Ok(false);
     };
     let command = MarkReadCommand {
         id: FactId::new(),
         at: crate::sql::now()?,
         expected_message_id: None,
     };
-    append_read_through(c, &owner, session, command, message)
+    append_read_through(c, &owner, session, command, message)?;
+    Ok(true)
 }
 
+// Migration 118 runs this before `agent_catalog_sessions.unread_count` exists (migration 126).
 fn append_read_through(
     c: &Connection,
     owner: &str,
@@ -667,6 +722,27 @@ fn append_read_through(
         ],
     )?;
     fold_event(c, owner, session, next, &event)
+}
+
+pub(super) fn refresh_room_unread_count(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    c.execute(
+        "UPDATE agent_catalog_sessions
+         SET unread_count = (
+             SELECT COUNT(*) FROM agent_room_messages m
+             WHERE m.owner=?1 AND m.session=?2
+               AND m.sequence > COALESCE((SELECT read_through FROM agent_catalog_controls WHERE owner=?1 AND session=?2),0)
+               AND m.deleted_at IS NULL
+               AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+         )
+         WHERE owner=?1 AND session=?2
+           AND EXISTS(SELECT 1 FROM agent_rooms room WHERE room.owner=?1 AND room.session=?2)",
+        params![owner, session],
+    )?;
+    Ok(())
 }
 
 pub(super) fn rebuild(
@@ -756,6 +832,7 @@ pub(super) fn rebuild(
             revision = rev;
         }
     }
+    refresh_room_unread_count(c, &owner, session)?;
     c.execute(
         "UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1",
         [],

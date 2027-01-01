@@ -18,7 +18,11 @@
  */
 
 //! Bounded single-directory snapshots and native invalidation within a Session workspace.
-use crate::{directory::Observation, path::WorkspacePath, worktree::Binding};
+use crate::{
+    directory::Observation,
+    path::{FileReadPath, WorkspacePath},
+    worktree::Binding,
+};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use gix::bstr::ByteSlice;
@@ -85,6 +89,50 @@ pub enum FileKind {
     Directory,
     Symlink,
     Other,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentDirectoryListCursor")]
+pub enum DirectoryListCursor {
+    Workspace {
+        #[schemars(with = "String")]
+        directory_identity: Observation,
+        is_directory: bool,
+        after: WorkspacePath,
+    },
+    External {
+        #[schemars(with = "String")]
+        directory_identity: Observation,
+        is_directory: bool,
+        after: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDirectoryListEntry")]
+pub struct DirectoryListEntry {
+    pub name: String,
+    pub path: FileReadPath,
+    pub kind: FileKind,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDirectoryListPage")]
+pub struct DirectoryListPage {
+    #[schemars(with = "String")]
+    pub directory_identity: Observation,
+    pub entries: Vec<DirectoryListEntry>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<DirectoryListCursor>")]
+    pub next: Option<DirectoryListCursor>,
+    #[serde(default)]
+    pub has_omitted_entries: bool,
+    #[serde(default)]
+    pub workspace_root: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -702,12 +750,422 @@ impl Directory {
         self.validate_inner()?;
         Ok(page)
     }
+    pub fn list_permitted(
+        &self,
+        after: Option<&DirectoryListCursor>,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        cancel: &AtomicBool,
+    ) -> io::Result<DirectoryListPage> {
+        expose(self.list_permitted_inner(after, policy, cancel))
+    }
+
+    fn list_permitted_inner(
+        &self,
+        after: Option<&DirectoryListCursor>,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        cancel: &AtomicBool,
+    ) -> io::Result<DirectoryListPage> {
+        interrupted(cancel)?;
+        self.validate_inner()?;
+        let target = self.anchors.last().expect("target anchor");
+        if let Some(policy) = policy {
+            if !policy_access(policy, &target.path).can_read() {
+                return Err(error("files_private"));
+            }
+        }
+        let after_key = match after {
+            None => None,
+            Some(DirectoryListCursor::Workspace {
+                directory_identity,
+                is_directory,
+                after,
+            }) => {
+                if directory_identity != self.directory_identity() {
+                    return Err(error("files_invalid_cursor"));
+                }
+                let bytes = after.bytes().map_err(|_| error("files_invalid_cursor"))?;
+                let rel_path = gix::path::from_bstr(bytes.as_bstr())
+                    .map_err(|_| error("files_invalid_cursor"))?;
+                if rel_path.parent().unwrap_or(Path::new("")) != self.relative {
+                    return Err(error("files_invalid_cursor"));
+                }
+                let name_bytes = bytes.rsplit(|&b| b == b'/').next().unwrap_or(&bytes);
+                let name = String::from_utf8_lossy(name_bytes).into_owned();
+                Some(workspace_sort_key(*is_directory, &name, bytes))
+            }
+            Some(DirectoryListCursor::External { .. }) => {
+                return Err(error("files_invalid_cursor"));
+            }
+        };
+
+        let mut candidates = BTreeMap::new();
+        let mut has_omitted_entries = false;
+        for entry in target.directory.entries()? {
+            interrupted(cancel)?;
+            let Ok(entry) = entry else {
+                has_omitted_entries = true;
+                continue;
+            };
+            let os_name = entry.file_name();
+            if self.excluded_child(&target.path, &os_name) {
+                continue;
+            }
+            if let Some(policy) = policy {
+                if !policy_access(policy, &target.path.join(&os_name)).can_read() {
+                    continue;
+                }
+            }
+            let Ok(relative) = gix::path::into_bstr(self.relative.join(&os_name))
+                .map(|b| gix::path::to_unix_separators_on_windows(b).into_owned())
+            else {
+                has_omitted_entries = true;
+                continue;
+            };
+            let Ok(ws_path) = WorkspacePath::from_bytes(&relative) else {
+                has_omitted_entries = true;
+                continue;
+            };
+            let Some(kind) =
+                resolve_entry_kind(entry.file_type().ok().map(file_kind_from_cap_type), || {
+                    target
+                        .directory
+                        .symlink_metadata(&os_name)
+                        .map(|m| file_kind_from_cap_type(m.file_type()))
+                })
+            else {
+                has_omitted_entries = true;
+                continue;
+            };
+            let is_dir = kind == FileKind::Directory;
+            let name_bytes = relative.rsplit(|&b| b == b'/').next().unwrap_or(&relative);
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let sort_key = workspace_sort_key(is_dir, &name, relative.to_vec());
+            if after_key.as_ref().is_some_and(|cursor| sort_key <= *cursor) {
+                continue;
+            }
+            candidates.insert(sort_key, (name, ws_path, kind));
+            if candidates.len() > PAGE_SIZE + 1 {
+                candidates.pop_last();
+            }
+        }
+        let has_more = candidates.len() > PAGE_SIZE;
+        if has_more {
+            candidates.pop_last();
+        }
+        let entries = candidates
+            .into_values()
+            .map(|(name, ws_path, kind)| DirectoryListEntry {
+                name,
+                path: FileReadPath::Workspace(ws_path),
+                kind,
+            })
+            .collect();
+        let identity = self.directory_identity().clone();
+        let mut page = DirectoryListPage {
+            directory_identity: identity.clone(),
+            entries,
+            next: None,
+            has_omitted_entries,
+            workspace_root: self.relative.as_os_str().is_empty(),
+        };
+        let mut more = has_more;
+        loop {
+            page.next = if more {
+                page.entries.last().and_then(|entry| match &entry.path {
+                    FileReadPath::Workspace(ws_path) => Some(DirectoryListCursor::Workspace {
+                        directory_identity: identity.clone(),
+                        is_directory: entry.kind == FileKind::Directory,
+                        after: ws_path.clone(),
+                    }),
+                    FileReadPath::External { .. } => None,
+                })
+            } else {
+                None
+            };
+            if page.entries.len() <= 1
+                || serde_json::to_vec(&page).map_err(io::Error::other)?.len() <= MAX_PAGE_BYTES
+            {
+                break;
+            }
+            page.entries.pop();
+            more = true;
+        }
+        interrupted(cancel)?;
+        self.validate_inner()?;
+        Ok(page)
+    }
+
+    pub fn list_external_directory(
+        path: &Path,
+        after: Option<&DirectoryListCursor>,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        excluded: &[PathBuf],
+        allowed_root: Option<&Path>,
+        control: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<DirectoryListPage> {
+        expose((|| {
+            interrupted(cancel)?;
+            if !path.is_absolute() {
+                return Err(error("files_invalid_path"));
+            }
+            let after_cursor = match after {
+                None => None,
+                Some(DirectoryListCursor::External {
+                    directory_identity,
+                    is_directory,
+                    after,
+                }) => {
+                    if after.is_empty() || !is_valid_entry_name(after) {
+                        return Err(error("files_invalid_cursor"));
+                    }
+                    Some((directory_identity, *is_directory, after.as_str()))
+                }
+                Some(DirectoryListCursor::Workspace { .. }) => {
+                    return Err(error("files_invalid_cursor"));
+                }
+            };
+            let link_meta = fs::symlink_metadata(path)?;
+            if link_meta.file_type().is_symlink() {
+                let target_meta = fs::metadata(path)?;
+                if !target_meta.is_dir() {
+                    return Err(error("files_not_directory"));
+                }
+            } else if !link_meta.is_dir() {
+                return Err(error("files_not_directory"));
+            }
+
+            let (canonical_raw, dir_handle, observed) =
+                crate::directory::capture_directory(path).map_err(map_capture_error)?;
+            let canonical_dir = normalize_compare_path(&canonical_raw)?;
+            if let Some((cursor_identity, _, _)) = after_cursor {
+                if cursor_identity != &observed {
+                    return Err(error("files_invalid_cursor"));
+                }
+            }
+
+            let canonical_control = canonicalize_exclusion_prefix(control)?;
+            let mut canonical_excluded = Vec::with_capacity(excluded.len());
+            for prefix in excluded {
+                canonical_excluded.push(canonicalize_exclusion_prefix(prefix)?);
+            }
+            let canonical_allowed = allowed_root
+                .map(canonicalize_exclusion_prefix)
+                .transpose()?;
+            let is_excluded = |candidate: &Path| -> io::Result<bool> {
+                let normalized = normalize_compare_path(candidate)?;
+                Ok(
+                    crate::scoped::within_canonical_root(&normalized, &canonical_control)
+                        || (canonical_excluded.iter().any(|prefix| {
+                            crate::scoped::within_canonical_root(&normalized, prefix)
+                        }) && !canonical_allowed.as_ref().is_some_and(|ws| {
+                            crate::scoped::within_canonical_root(&normalized, ws)
+                        })),
+                )
+            };
+            if is_excluded(&canonical_dir)?
+                || policy.is_some_and(|p| !policy_access(p, &canonical_dir).can_read())
+            {
+                return Err(error("files_private"));
+            }
+
+            let after_key = after_cursor.map(|(_, is_dir, name)| external_sort_key(is_dir, name));
+            let mut candidates = BTreeMap::new();
+            let mut has_omitted_entries = false;
+            for item in dir_handle.entries()? {
+                interrupted(cancel)?;
+                let Ok(item) = item else {
+                    has_omitted_entries = true;
+                    continue;
+                };
+                let os_name = item.file_name();
+                let Ok(name) = os_name.clone().into_string() else {
+                    has_omitted_entries = true;
+                    continue;
+                };
+                if name.is_empty() || !is_valid_entry_name(&name) {
+                    has_omitted_entries = true;
+                    continue;
+                }
+                let child_path = canonical_dir.join(&name);
+                match is_excluded(&child_path) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => {
+                        has_omitted_entries = true;
+                        continue;
+                    }
+                }
+                if policy.is_some_and(|p| !policy_access(p, &child_path).can_read()) {
+                    continue;
+                }
+                let Some(absolute) = child_path.to_str().map(str::to_owned) else {
+                    has_omitted_entries = true;
+                    continue;
+                };
+                let Some(kind) =
+                    resolve_entry_kind(item.file_type().ok().map(file_kind_from_cap_type), || {
+                        dir_handle
+                            .symlink_metadata(&os_name)
+                            .map(|m| file_kind_from_cap_type(m.file_type()))
+                    })
+                else {
+                    has_omitted_entries = true;
+                    continue;
+                };
+                let is_dir = kind == FileKind::Directory;
+                let sort_key = external_sort_key(is_dir, &name);
+                if after_key.as_ref().is_some_and(|cursor| sort_key <= *cursor) {
+                    continue;
+                }
+                candidates.insert(sort_key, (name, absolute, kind));
+                if candidates.len() > PAGE_SIZE + 1 {
+                    candidates.pop_last();
+                }
+            }
+            let has_more = candidates.len() > PAGE_SIZE;
+            if has_more {
+                candidates.pop_last();
+            }
+            let entries = candidates
+                .into_values()
+                .map(|(name, absolute, kind)| DirectoryListEntry {
+                    name,
+                    path: FileReadPath::External { absolute },
+                    kind,
+                })
+                .collect();
+            let mut page = DirectoryListPage {
+                directory_identity: observed.clone(),
+                entries,
+                next: None,
+                has_omitted_entries,
+                workspace_root: false,
+            };
+            let mut more = has_more;
+            loop {
+                page.next = if more {
+                    page.entries
+                        .last()
+                        .map(|entry| DirectoryListCursor::External {
+                            directory_identity: observed.clone(),
+                            is_directory: entry.kind == FileKind::Directory,
+                            after: entry.name.clone(),
+                        })
+                } else {
+                    None
+                };
+                if page.entries.len() <= 1
+                    || serde_json::to_vec(&page).map_err(io::Error::other)?.len() <= MAX_PAGE_BYTES
+                {
+                    break;
+                }
+                page.entries.pop();
+                more = true;
+            }
+            interrupted(cancel)?;
+            if !observed.matches(&dir_handle)? {
+                return Err(error("files_changed"));
+            }
+            crate::directory::open(&canonical_raw, &observed).map_err(map_capture_error)?;
+            Ok(page)
+        })())
+    }
+
     /// Install the nonrecursive anchor chain before emitting Ready or reading a list.
     pub fn watch(&self) -> io::Result<Watch> {
         expose(watch::open(self))
     }
 }
 
+fn file_kind_from_cap_type(file_type: cap_std::fs::FileType) -> FileKind {
+    if file_type.is_symlink() {
+        FileKind::Symlink
+    } else if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_file() {
+        FileKind::File
+    } else {
+        FileKind::Other
+    }
+}
+
+fn workspace_sort_key(is_dir: bool, name: &str, relative: Vec<u8>) -> (u8, String, Vec<u8>) {
+    (if is_dir { 0 } else { 1 }, name.to_lowercase(), relative)
+}
+
+fn resolve_entry_kind(
+    known_kind: Option<FileKind>,
+    fallback: impl FnOnce() -> io::Result<FileKind>,
+) -> Option<FileKind> {
+    match known_kind {
+        Some(kind) => Some(kind),
+        None => fallback().ok(),
+    }
+}
+
+fn external_sort_key(is_dir: bool, name: &str) -> (u8, String, String) {
+    (
+        if is_dir { 0 } else { 1 },
+        name.to_lowercase(),
+        name.to_owned(),
+    )
+}
+
+fn is_valid_entry_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        !name.contains(['/', '\\', '\0'])
+    }
+    #[cfg(not(windows))]
+    {
+        !name.contains(['/', '\0'])
+    }
+}
+
+fn map_capture_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::PermissionDenied
+        && err
+            .to_string()
+            .contains("authorized directory was replaced")
+    {
+        return error("files_changed");
+    }
+    err
+}
+
+fn normalize_compare_path(path: &Path) -> io::Result<PathBuf> {
+    maka_sandbox::policy_path_from_resolved(path)
+        .map(|resolved| resolved.into_owned())
+        .map_err(|_| error("files_invalid_path"))
+}
+
+fn canonicalize_exclusion_prefix(path: &Path) -> io::Result<PathBuf> {
+    match canonicalize_anchor(path) {
+        Ok(resolved) => normalize_compare_path(&resolved),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut missing = Vec::new();
+            let mut current = path;
+            while let Some(parent) = current.parent() {
+                if let Some(name) = current.file_name() {
+                    missing.push(name.to_os_string());
+                }
+                match canonicalize_anchor(parent) {
+                    Ok(mut resolved) => {
+                        for part in missing.into_iter().rev() {
+                            resolved.push(part);
+                        }
+                        return normalize_compare_path(&resolved);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => current = parent,
+                    Err(e) => return Err(e),
+                }
+            }
+            normalize_compare_path(path)
+        }
+        Err(err) => Err(err),
+    }
+}
 #[derive(Debug)]
 struct Failure(&'static str);
 impl std::fmt::Display for Failure {
@@ -723,6 +1181,12 @@ fn expose<T>(value: io::Result<T>) -> io::Result<T> {
     value.map_err(|e| {
         if e.get_ref().is_some_and(|v| v.is::<Failure>()) {
             e
+        } else if e.kind() == io::ErrorKind::PermissionDenied {
+            error("files_permission_denied")
+        } else if e.kind() == io::ErrorKind::NotFound {
+            error("files_not_found")
+        } else if e.kind() == io::ErrorKind::NotADirectory {
+            error("files_not_directory")
         } else {
             error("files_unavailable")
         }
@@ -840,5 +1304,82 @@ mod tests {
                 Some("src".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn unknown_file_type_fallback_preserves_directory_sort_and_monotonic_cursor() {
+        let raw = vec![
+            (
+                "a_file.txt",
+                Some(FileKind::File),
+                Err(io::ErrorKind::Other),
+            ),
+            ("b_unknown_dir", None, Ok(FileKind::Directory)),
+            (
+                "c_dir",
+                Some(FileKind::Directory),
+                Err(io::ErrorKind::Other),
+            ),
+            ("d_broken", None, Err(io::ErrorKind::PermissionDenied)),
+            (
+                "z_file.txt",
+                Some(FileKind::File),
+                Err(io::ErrorKind::Other),
+            ),
+        ];
+        let page_from =
+            |after: Option<(bool, &str)>| -> (Vec<(&str, FileKind)>, Option<(bool, &str)>, bool) {
+                let after_key = after.map(|(is_dir, name)| external_sort_key(is_dir, name));
+                let mut candidates = BTreeMap::new();
+                let mut omitted = false;
+                for &(name, known, ref fb) in &raw {
+                    let Some(kind) = resolve_entry_kind(known, || fb.map_err(io::Error::from))
+                    else {
+                        omitted = true;
+                        continue;
+                    };
+                    let key = external_sort_key(kind == FileKind::Directory, name);
+                    if after_key.as_ref().is_some_and(|c| key <= *c) {
+                        continue;
+                    }
+                    candidates.insert(key, (name, kind));
+                    if candidates.len() > 3 {
+                        candidates.pop_last();
+                    }
+                }
+                let has_more = candidates.len() > 2;
+                if has_more {
+                    candidates.pop_last();
+                }
+                let entries: Vec<_> = candidates.into_values().collect();
+                let next = if has_more {
+                    entries
+                        .last()
+                        .map(|&(name, kind)| (kind == FileKind::Directory, name))
+                } else {
+                    None
+                };
+                (entries, next, omitted)
+            };
+
+        let (p1, c1, o1) = page_from(None);
+        assert!(o1);
+        assert_eq!(
+            p1,
+            vec![
+                ("b_unknown_dir", FileKind::Directory),
+                ("c_dir", FileKind::Directory)
+            ]
+        );
+        assert_eq!(c1, Some((true, "c_dir")));
+        let (p2, c2, _) = page_from(c1);
+        assert_eq!(
+            p2,
+            vec![
+                ("a_file.txt", FileKind::File),
+                ("z_file.txt", FileKind::File)
+            ]
+        );
+        assert_eq!(c2, None);
     }
 }

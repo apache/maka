@@ -428,9 +428,6 @@ mod android_app {
             let mut selections = Vec::with_capacity(uris.len());
             let mut budget_left = MEDIA_PICK_MEMORY_BUDGET;
             for uri in uris {
-                if budget_left == 0 {
-                    return Err(error("Not enough attachment memory").with_code("memory"));
-                }
                 let (name, mut file) = open_uri_file(&uri)?;
                 let read_cap = MAX_BYTES.min(budget_left);
                 let mut bytes = Vec::new();
@@ -438,23 +435,22 @@ mod android_app {
                     .take((read_cap as u64).saturating_add(1))
                     .read_to_end(&mut bytes)
                     .map_err(error)?;
-                if bytes.len() > MAX_BYTES {
-                    return Err(error("Media exceeds upload limit").with_code("too_large"));
-                }
-                if bytes.len() > budget_left {
-                    return Err(error("Not enough attachment memory").with_code("memory"));
-                }
-                check_size(bytes.len() as u64)?;
-                budget_left -= bytes.len();
-                let mime = nsh_core::picker::mime_for_file(&name, &bytes).to_owned();
+                let loaded = check_size(bytes.len() as u64).and_then(|_| {
+                    if bytes.len() > budget_left {
+                        return Err(error("Not enough attachment memory").with_code("memory"));
+                    }
+                    budget_left -= bytes.len();
+                    let mime = nsh_core::picker::mime_for_file(&name, &bytes).to_owned();
+                    Ok(MediaLoaded {
+                        metadata: json!({ "name": name }),
+                        source: MediaSource::Photo(MediaBlob {
+                            data: ImageData::new(bytes),
+                            mime,
+                        }),
+                    })
+                });
                 let (tx, rx) = oneshot::channel();
-                let _ = tx.send(Ok(MediaLoaded {
-                    metadata: json!({ "name": name }),
-                    source: MediaSource::Photo(MediaBlob {
-                        data: ImageData::new(bytes),
-                        mime,
-                    }),
-                }));
+                let _ = tx.send(loaded);
                 selections.push(MediaSelection {
                     original: None,
                     on_drop: None,

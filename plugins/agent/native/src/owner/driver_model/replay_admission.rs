@@ -76,6 +76,15 @@ impl<'a> ReplayTarget<'a> {
             )
     }
 
+    pub fn is_chat_completions(self) -> bool {
+        matches!(
+            self.provider,
+            ProviderKind::OpenaiChatCompletions
+                | ProviderKind::OpenaiCompatible { .. }
+                | ProviderKind::BuiltinLocal
+        )
+    }
+
     fn reasoning(self, model: &str, source: Option<&CodexRequestProvenance>) -> Reasoning {
         if (self.codex.is_none() && source.is_none()) || self.encrypted_allowed(model, source) {
             return Reasoning::Original;
@@ -85,9 +94,7 @@ impl<'a> ReplayTarget<'a> {
 
     fn incompatible(self) -> Reasoning {
         match self.provider {
-            ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => {
-                Reasoning::Plaintext
-            }
+            _ if self.is_chat_completions() => Reasoning::Plaintext,
             ProviderKind::OpenResponses(contract)
                 if contract.reasoning_replay == PlaintextReasoningReplay::PlaintextContent =>
             {

@@ -94,8 +94,10 @@ mount(() => {
     ],
   } as const;
   const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const foldedPartial = row('partial', { offset: 1 });
+  const partialReply = signal(false);
   const actions = createReplyActions(
-    () => reply,
+    () => (partialReply() ? { ...reply, bodies: [foldedPartial] } : reply),
     async () => {
       throw new Error('The share fixture has no folded rows');
     },
@@ -120,7 +122,6 @@ mount(() => {
     runId: 'past-run',
     timing: { startedAt: 1, finished: null },
   });
-  const foldedPartial = row('partial', { offset: 1 });
   if (
     filteredMore.join(',') !== 'details,ask-side' ||
     !canShowReplyActions({
@@ -163,6 +164,7 @@ mount(() => {
   const status = signal('ready');
   const replyActionsEnabled = signal(true);
   const senderMenuEnabled = signal(true);
+  const bottomMenu = signal(false);
   let closed = 0;
   const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);
   return (
@@ -207,13 +209,24 @@ mount(() => {
       >
         <Text>Toggle sender menu</Text>
       </Button>
+      <Button accessibilityLabel="Toggle bottom menu" onPress={() => bottomMenu.update((v) => !v)}>
+        <Text>Toggle bottom menu</Text>
+      </Button>
+      <Button
+        accessibilityLabel="Toggle partial reply"
+        onPress={() => partialReply.update((v) => !v)}
+      >
+        <Text>Toggle partial reply</Text>
+      </Button>
       <ReplyActions
         sender="Maka"
+        bottomMenu={bottomMenu()}
+        preserveMenuSpace
         drag={() => {}}
         menuEnabled={senderMenuEnabled()}
         enabled={replyActionsEnabled()}
         details={{ label: 'Details', onSelect: () => status.set('details') }}
-        bodies={bodies}
+        bodies={partialReply() ? [foldedPartial] : bodies}
         actions={actions}
         onQuote={() => false}
         onAskSide={() => status.set('ask-side')}

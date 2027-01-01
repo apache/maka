@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { messageBytes, type Row } from './history.ts';
+import type { Row } from './history.ts';
 
 export type AnswerSource = {
   key: string;
@@ -62,46 +62,4 @@ export function urlSource(target: string, label?: string | null): AnswerSource {
     : { key: target, title };
 }
 
-/** Provider ranges count Unicode scalars. TextView anchors count original UTF-8 bytes. */
-export function citationOffsets(
-  text: string,
-  citations: readonly InlineCitation[],
-  totalBytes: number | undefined,
-) {
-  const ranges = new Map<number, InlineCitation[]>();
-  const blockEnds: InlineCitation[] = [];
-  for (const citation of citations) {
-    const a = citation.anchor;
-    if (a.kind === 'block_end') blockEnds.push(citation);
-    else if (
-      Number.isInteger(a.start) &&
-      Number.isInteger(a.end) &&
-      a.start >= 0 &&
-      a.end > a.start
-    ) {
-      const entries = ranges.get(a.end) ?? [];
-      entries.push(citation);
-      ranges.set(a.end, entries);
-    }
-  }
-  const markers = new Map<number, Map<string, AnswerSource>>();
-  const insert = (at: number, group: InlineCitation[]) => {
-    if (!at || !group.length) return;
-    const sources = markers.get(at) ?? new Map<string, AnswerSource>();
-    for (const { source } of group) sources.set(source.key, source);
-    markers.set(at, sources);
-  };
-  let points = 0;
-  let bytes = 0;
-  let lastContent = 0;
-  for (const ch of text) {
-    bytes += messageBytes(ch);
-    if (!/\s/u.test(ch)) lastContent = bytes;
-    const group = ranges.get(++points);
-    if (group) insert(lastContent, group);
-  }
-  if (totalBytes === undefined || totalBytes === bytes) insert(lastContent, blockEnds);
-  return [...markers].flatMap(([byte, sources]) =>
-    [...sources.values()].map((source) => ({ byte, source })),
-  );
-}
+export { citationOffsets } from './citationOffsets.ts';

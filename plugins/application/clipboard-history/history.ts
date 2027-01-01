@@ -198,18 +198,18 @@ export function remember(
         dimensions: entry.dimensions ?? existing.dimensions,
       }
     : entry;
+  const remaining = history.filter((older) => !sameEntry(older, entry));
   // Only check serialized pinned budget when an already-pinned entry is refreshed.
   if (existing && isPinned(existing)) {
-    const candidate = [merged, ...history.filter((older) => !sameEntry(older, entry))];
-    if (!checkPinnedBudget(candidate, maxPinnedBytes).ok) {
+    if (!checkPinnedBudget([merged, ...remaining], maxPinnedBytes).ok) {
       merged = {
         ...existing,
         change: entry.change,
         copiedAt: entry.copiedAt,
       };
+      if (!checkPinnedBudget([merged, ...remaining], maxPinnedBytes).ok) merged = existing;
     }
   }
-  const remaining = history.filter((older) => !sameEntry(older, entry));
   return trimHistory([merged, ...remaining], limit, maxBytes);
 }
 

@@ -26,6 +26,8 @@ export type EditorKeyOptions = { repeat?: boolean; fallback?: boolean };
 /** All offsets and replacement expectations refer to the original draft's UTF-16 text. */
 export interface ComposerEditor {
   readonly anchor: ViewRef;
+  /** True only when replaceRange commits an isolated native undo step (e.g. ComposerInput). */
+  readonly undoableReplace?: boolean;
   focus(): void;
   blur(): void;
   composing(): boolean;
@@ -46,6 +48,9 @@ export interface ControlledInputState {
 export function inputEditor(node: InputRef, state: ControlledInputState): ComposerEditor {
   return {
     anchor: node,
+    // Controlled Input.setValue clears macOS native undo history, so background
+    // raw-to-polished replacement must not run on plain controlled inputs.
+    undoableReplace: false,
     focus: () => node.focus(),
     blur: () => node.blur(),
     composing: state.composing,

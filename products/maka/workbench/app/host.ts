@@ -21,6 +21,7 @@ import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
 import { parseSafeRemoteImageUrl } from './remoteImageUrl';
+import { rejectsExcludeScheduled } from './catalogStatus';
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -457,14 +458,15 @@ export function createHost(application: UiHost) {
     setRecentModel: (model: RecentModel) =>
       nativeHost.setRecentModel(model) as Promise<RecentModel>,
     hasService: (endpoint: string) => nativeHost.hasService(endpoint),
+    hasMethod: (endpoint: string, method: string) => nativeHost.hasMethod(endpoint, method),
     refresh: () => nativeHost.refresh(),
     subscribe,
     readFile,
     get initialSession() {
       return nativeHost.initialSession;
     },
-    session(sessionId: string) {
-      return nativeHost.session(sessionId);
+    session(sessionId: string, draftSlot: 'composer' | 'voice_relay' = 'composer') {
+      return nativeHost.session(sessionId, draftSlot);
     },
     pathLabel(path: unknown) {
       return nativeHost.pathLabel(path);
@@ -528,14 +530,35 @@ export async function searchSessions(
   kind: AgentSessionKind,
   query: string,
 ) {
-  const page = await host.query('agent', 'list', {
-    kind,
+  return (
+    await host.query('agent', 'list', {
+      kind,
+      filter: 'all',
+      scope: { kind: 'all' },
+      position: { kind: 'start' },
+      titleQuery: query,
+    })
+  ).sessions;
+}
+
+/** Conversations a person can bring into a Room: the checks of a plan are not offered. */
+export async function searchRoomAgents(
+  list: (input: Input<'agent', 'list'>) => Promise<Output<'agent', 'list'>>,
+  query: string,
+) {
+  const input = {
+    kind: 'agent',
     filter: 'all',
     scope: { kind: 'all' },
     position: { kind: 'start' },
     titleQuery: query,
-  });
-  return page.sessions;
+  } satisfies Input<'agent', 'list'>;
+  try {
+    return (await list({ ...input, excludeScheduled: true })).sessions;
+  } catch (reason) {
+    if (!rejectsExcludeScheduled(reason)) throw reason;
+    return (await list(input)).sessions;
+  }
 }
 
 // Independent UI bundles share the context key so embedded plugin views (such as

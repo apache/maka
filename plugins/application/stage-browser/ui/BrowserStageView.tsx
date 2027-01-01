@@ -42,18 +42,20 @@ import type {
 import { Icon, type IconName } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  fontWeights,
-  isTouchIdiom,
-  quietFocusStyle,
-  sheetStyle,
-  stateLayer,
-  textTooltip,
-  lineWidth as uiLineWidth,
-  radius as uiRadius,
-} from '../../../../products/maka/workbench/app/ui';
+  darkBackground,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  MakaUiProvider,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  resolveSurfaceStyle,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import { probeWebViewAvailability, type WebViewAvailabilityState } from '../sessionStore';
 import {
   beginNativeHistoryStep,
@@ -111,7 +113,7 @@ function rejectReasonMessage(reason: UrlRejectReason | undefined, t: BrowserTran
   }
 }
 
-export function BrowserStageView(props: {
+type BrowserStageViewProps = {
   readonly stageProps: StageViewProps<BrowserStageRouteParams, JSX.Element>;
   readonly context: UiContext<UiHost, JSX.Element>;
   readonly state: () => BrowserState;
@@ -123,15 +125,78 @@ export function BrowserStageView(props: {
     readonly limitReached?: boolean;
   };
   readonly t: BrowserTranslator;
-}) {
+};
+
+export function BrowserStageView(props: BrowserStageViewProps) {
+  const ui = props.context.ui;
+  if (ui) {
+    return (
+      <MakaUiProvider runtime={ui}>
+        <BrowserStageViewBody {...props} />
+      </MakaUiProvider>
+    );
+  }
+  return <BrowserStageViewBody {...props} />;
+}
+
+function BrowserStageViewBody(props: BrowserStageViewProps) {
   const { stageProps, context, state, setState, consumeRouteParams, t } = props;
-  const theme = context.ui?.theme;
-  const colors = theme ? theme.colors : C;
-  const rad = (n: number) => (theme ? theme.radius(n) : uiRadius(n));
-  const lw = () => (theme ? theme.lineWidth() : uiLineWidth());
-  const isTerminal = () => platform.idiom === 'terminal';
+  const resolved = () => useResolvedTheme();
+  const shared = useUiShared();
+  const isTouchIdiom = () => shared.isTouchIdiom();
+  const isTerminal = () => resolved().terminal;
+  const colors = new Proxy(
+    {} as ReturnType<typeof useResolvedTheme>['colors'] & {
+      chrome: string;
+      panel: string;
+      card: string;
+      cardRaised: string;
+      sheet: string;
+    },
+    {
+      get: (_, key) => {
+        const current = resolved();
+        switch (key) {
+          case 'chrome':
+            return current.surfaces.canvas.background;
+          case 'panel':
+            return current.surfaces.panel.background;
+          case 'card':
+            return current.surfaces.group.background;
+          case 'cardRaised':
+            return current.surfaces.inline.background;
+          case 'sheet':
+            return current.surfaces.sheet.background;
+          default:
+            return current.colors[key as keyof typeof current.colors];
+        }
+      },
+    },
+  );
+  const rad = (n: number) => (resolved().terminal ? 0 : lookRadius(resolved().look, n));
+  const lw = () => resolved().geometry.lineWidth;
   const controlSize = () => (isTouchIdiom() ? 36 : 32);
-  const maybeTooltip = (label: () => string) => (isTerminal() ? undefined : textTooltip(label));
+  const bodyTextStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: resolved().terminal ? 16 : 24,
+  });
+  const captionTextStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: resolved().terminal ? 16 : 20,
+  });
+  const quietFocusStyle = () => resolveFocusRingStyle(resolved());
+  const sheetCardStyle = () => {
+    const s = resolveSurfaceStyle(resolved(), { level: 'sheet', bordered: true, radius: 12 });
+    return {
+      backgroundColor: s.backgroundColor,
+      borderRadius: s.borderRadius,
+      ...(s.borderWidth > 0 && s.borderColor
+        ? { borderWidth: s.borderWidth, borderColor: s.borderColor }
+        : {}),
+    };
+  };
+  const maybeTooltip = (label: () => string) =>
+    isTerminal() ? undefined : <Tooltip content={label()} />;
 
   const renderIcon = (name: IconName, size: number, color: string | (() => string)) => {
     if (context.ui) {
@@ -421,8 +486,8 @@ export function BrowserStageView(props: {
                     }}
                   >
                     <Button
+                      emphasis="bare"
                       selected={isSelected()}
-                      surface="bare"
                       accessibilityLabel={label()}
                       onPress={() => handleSelectTab(tab().id)}
                       focusStyle={quietFocusStyle()}
@@ -436,15 +501,19 @@ export function BrowserStageView(props: {
                       }}
                     >
                       {renderIcon(tab().loading ? 'loader' : 'globe', 12, () =>
-                        isSelected() ? colors.accentText : colors.muted,
+                        isSelected()
+                          ? resolved().surfaces.panel.foregrounds.accentText
+                          : resolved().surfaces.canvas.foregrounds.muted,
                       )}
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
+                            ...captionTextStyle(),
                             flex: 1,
-                            color: isSelected() ? colors.text : colors.secondary,
-                            fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                            color: isSelected()
+                              ? resolved().surfaces.panel.foregrounds.text
+                              : resolved().surfaces.canvas.foregrounds.secondary,
+                            fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                           },
                           { numberOfLines: 1 },
                         ]}
@@ -453,19 +522,27 @@ export function BrowserStageView(props: {
                       </Text>
                     </Button>
                     <Button
+                      emphasis="quiet"
+                      size="sm"
+                      surface={isSelected() ? 'panel' : 'canvas'}
                       accessibilityLabel={t('closeTabAction')}
                       tooltip={maybeTooltip(() => t('closeTabAction'))}
                       onPress={() => handleCloseTab(tab().id)}
                       focusStyle={quietFocusStyle()}
                       style={{
+                        minHeight: isTouchIdiom() ? 26 : 20,
                         width: isTouchIdiom() ? 26 : 20,
                         height: isTouchIdiom() ? 26 : 20,
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
                         borderRadius: rad(4),
-                        alignItems: 'center',
-                        justifyContent: 'center',
                       }}
                     >
-                      {renderIcon('close', 11, () => colors.muted)}
+                      {renderIcon('close', 11, () =>
+                        isSelected()
+                          ? resolved().surfaces.panel.foregrounds.muted
+                          : resolved().surfaces.canvas.foregrounds.muted,
+                      )}
                     </Button>
                   </View>
                 );
@@ -475,12 +552,21 @@ export function BrowserStageView(props: {
         </Scroll>
 
         <If when={tabs().length >= 8}>
-          <Text style={{ ...captionTextStyle, color: colors.muted, paddingHorizontal: 4 }}>
+          <Text
+            style={{
+              ...captionTextStyle(),
+              color: resolved().surfaces.canvas.foregrounds.muted,
+              paddingHorizontal: 4,
+            }}
+          >
             {t('tabCountLabel', { count: tabs().length, max: MAX_BROWSER_TABS })}
           </Text>
         </If>
 
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="canvas"
           accessibilityLabel={t('newTabAction')}
           tooltip={maybeTooltip(() =>
             atTabLimit() ? t('tabLimitToast', { max: MAX_BROWSER_TABS }) : t('newTabAction'),
@@ -489,15 +575,16 @@ export function BrowserStageView(props: {
           onPress={handleNewTab}
           focusStyle={quietFocusStyle()}
           style={{
+            minHeight: isTouchIdiom() ? 30 : 24,
             width: isTouchIdiom() ? 30 : 24,
             height: isTouchIdiom() ? 30 : 24,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             borderRadius: rad(6),
-            alignItems: 'center',
-            justifyContent: 'center',
             flexShrink: 0,
           }}
         >
-          {renderIcon('plus', 13, () => colors.secondary)}
+          {renderIcon('plus', 13, () => resolved().surfaces.canvas.foregrounds.secondary)}
         </Button>
       </View>
 
@@ -517,38 +604,49 @@ export function BrowserStageView(props: {
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={t('backAction')}
             tooltip={maybeTooltip(() => t('backAction'))}
             disabled={!canTabGoBack(activeTab())}
             onPress={handleBack}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: controlSize(),
               width: controlSize(),
               height: controlSize(),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(6),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
-            {renderIcon('back', 16, () => colors.secondary)}
+            {renderIcon('back', 16, () => resolved().surfaces.canvas.foregrounds.secondary)}
           </Button>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={t('forwardAction')}
             tooltip={maybeTooltip(() => t('forwardAction'))}
             disabled={!canTabGoForward(activeTab())}
             onPress={handleForward}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: controlSize(),
               width: controlSize(),
               height: controlSize(),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(6),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
-            {renderIcon('right', 16, () => colors.secondary)}
+            {renderIcon('right', 16, () => resolved().surfaces.canvas.foregrounds.secondary)}
           </Button>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={activeTab().loading ? t('stopAction') : t('reloadAction')}
             tooltip={maybeTooltip(() =>
               activeTab().loading ? t('stopAction') : t('reloadAction'),
@@ -557,14 +655,19 @@ export function BrowserStageView(props: {
             onPress={handleReloadOrStop}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: controlSize(),
               width: controlSize(),
               height: controlSize(),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(6),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
-            {renderIcon(activeTab().loading ? 'close' : 'refresh', 14, () => colors.secondary)}
+            {renderIcon(
+              activeTab().loading ? 'close' : 'refresh',
+              14,
+              () => resolved().surfaces.canvas.foregrounds.secondary,
+            )}
           </Button>
         </View>
 
@@ -581,7 +684,7 @@ export function BrowserStageView(props: {
             borderRadius: rad(8),
             borderWidth: lw(),
             borderColor: validationError()
-              ? colors.danger
+              ? resolveSurfaceStatusForeground(resolved(), 'panel', 'danger')
               : addressFocused()
                 ? colors.line
                 : colors.lineSoft,
@@ -589,7 +692,9 @@ export function BrowserStageView(props: {
           }}
         >
           {renderIcon(activeUrlInfo()?.isSecure ? 'lock' : 'globe', 13, () =>
-            activeUrlInfo()?.isSecure ? colors.success : colors.muted,
+            activeUrlInfo()?.isSecure
+              ? resolveSurfaceStatusForeground(resolved(), 'panel', 'success')
+              : resolved().surfaces.panel.foregrounds.muted,
           )}
           <Input
             value={activeTab().addressDraft}
@@ -608,7 +713,7 @@ export function BrowserStageView(props: {
               }
             }}
             style={{
-              ...bodyTextStyle,
+              ...bodyTextStyle(),
               fontSize: 13,
               flex: 1,
               minWidth: 0,
@@ -632,7 +737,7 @@ export function BrowserStageView(props: {
                 backgroundColor: colors.card,
               }}
             >
-              <Text style={{ ...captionTextStyle, fontSize: 11, color: colors.secondary }}>
+              <Text style={{ ...captionTextStyle(), fontSize: 11, color: colors.secondary }}>
                 {t('localLabel')}
               </Text>
             </View>
@@ -642,36 +747,44 @@ export function BrowserStageView(props: {
         {/* External & Chat actions */}
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={t('openInSystemBrowser')}
             tooltip={maybeTooltip(() => t('openInSystemBrowser'))}
             disabled={!activeUrlInfo()}
             onPress={handleOpenExternal}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: controlSize(),
               width: controlSize(),
               height: controlSize(),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(6),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
-            {renderIcon('arrow', 15, () => colors.secondary)}
+            {renderIcon('arrow', 15, () => resolved().surfaces.canvas.foregrounds.secondary)}
           </Button>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={t('sendLinkToChat')}
             tooltip={maybeTooltip(() => t('sendLinkToChat'))}
             disabled={!activeUrlInfo() || stageProps.sessionId === null}
             onPress={handleSendToChat}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: controlSize(),
               width: controlSize(),
               height: controlSize(),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(6),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
-            {renderIcon('send', 15, () => colors.accentText)}
+            {renderIcon('send', 15, () => resolved().surfaces.canvas.foregrounds.accentText)}
           </Button>
         </View>
       </View>
@@ -691,20 +804,32 @@ export function BrowserStageView(props: {
             flexShrink: 0,
           }}
         >
-          {renderIcon('warning', 13, () => colors.danger)}
-          <Text style={{ ...captionTextStyle, flex: 1, color: colors.danger }}>
+          {renderIcon('warning', 13, () =>
+            resolveSurfaceStatusForeground(resolved(), 'group', 'danger'),
+          )}
+          <Text
+            style={{
+              ...captionTextStyle(),
+              flex: 1,
+              color: resolveSurfaceStatusForeground(resolved(), 'group', 'danger'),
+            }}
+          >
             {validationError() ?? ''}
           </Text>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="group"
             accessibilityLabel={t('closeTabAction')}
             onPress={() => validationError.set(null)}
             focusStyle={quietFocusStyle()}
             style={{
+              minHeight: isTouchIdiom() ? 30 : 22,
               width: isTouchIdiom() ? 30 : 22,
               height: isTouchIdiom() ? 30 : 22,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               borderRadius: rad(4),
-              alignItems: 'center',
-              justifyContent: 'center',
             }}
           >
             {renderIcon('close', 11, () => colors.muted)}
@@ -751,9 +876,9 @@ export function BrowserStageView(props: {
                   </View>
                   <Text
                     style={{
-                      ...bodyTextStyle,
+                      ...bodyTextStyle(),
                       fontSize: 15,
-                      fontWeight: fontWeights.semibold,
+                      fontWeight: FONT_WEIGHTS.semibold,
                       color: colors.text,
                     }}
                   >
@@ -763,7 +888,7 @@ export function BrowserStageView(props: {
 
                 <Text
                   style={{
-                    ...captionTextStyle,
+                    ...captionTextStyle(),
                     fontSize: 13,
                     color: colors.secondary,
                     lineHeight: 19,
@@ -773,29 +898,29 @@ export function BrowserStageView(props: {
                 </Text>
 
                 <View style={{ gap: 8, width: '100%' }}>
-                  <Text style={{ ...captionTextStyle, color: colors.muted }}>
+                  <Text style={{ ...captionTextStyle(), color: colors.muted }}>
                     {t('quickLinksLabel')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                     {QUICK_OPEN_PRESETS.map((preset) => (
                       <Button
+                        emphasis="default"
+                        size="sm"
+                        fill={colors.sheet}
                         accessibilityLabel={preset.url}
                         onPress={() => handleNavigatePreset(preset.url)}
                         focusStyle={quietFocusStyle()}
                         style={{
+                          minHeight: isTouchIdiom() ? 36 : 30,
                           height: isTouchIdiom() ? 36 : 30,
                           paddingHorizontal: 10,
+                          paddingVertical: 0,
                           borderRadius: rad(8),
-                          borderWidth: lw(),
-                          borderColor: colors.lineSoft,
-                          backgroundColor: colors.sheet,
-                          flexDirection: 'row',
-                          alignItems: 'center',
                           gap: 6,
                         }}
                       >
                         {renderIcon('globe', 12, () => colors.muted)}
-                        <Text style={{ ...captionTextStyle, color: colors.text }}>
+                        <Text style={{ ...captionTextStyle(), color: colors.text }}>
                           {preset.label}
                         </Text>
                       </Button>
@@ -871,7 +996,7 @@ export function BrowserStageView(props: {
                 >
                   <View
                     style={{
-                      ...sheetStyle(12),
+                      ...sheetCardStyle(),
                       width: '100%',
                       maxWidth: 420,
                       padding: 16,
@@ -879,65 +1004,86 @@ export function BrowserStageView(props: {
                     }}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      {renderIcon('warning', 16, () => colors.warning)}
+                      {renderIcon('warning', 16, () =>
+                        resolveSurfaceStatusForeground(resolved(), 'sheet', 'warning'),
+                      )}
                       <Text
                         style={{
-                          ...bodyTextStyle,
-                          fontWeight: fontWeights.semibold,
-                          color: colors.text,
+                          ...bodyTextStyle(),
+                          fontWeight: FONT_WEIGHTS.semibold,
+                          color: resolved().surfaces.sheet.foregrounds.text,
                         }}
                       >
                         {t('loadErrorTitle')}
                       </Text>
                     </View>
-                    <Text style={{ ...captionTextStyle, color: colors.secondary }}>
+                    <Text
+                      style={{
+                        ...captionTextStyle(),
+                        color: resolved().surfaces.sheet.foregrounds.secondary,
+                      }}
+                    >
                       {activeTab().error ?? ''}
                     </Text>
                     <Text
-                      style={[{ ...captionTextStyle, color: colors.muted }, { numberOfLines: 1 }]}
+                      style={[
+                        {
+                          ...captionTextStyle(),
+                          color: resolved().surfaces.sheet.foregrounds.muted,
+                        },
+                        { numberOfLines: 1 },
+                      ]}
                     >
                       {activeTab().url ?? activeTab().requestedUrl ?? ''}
                     </Text>
                     <View style={{ flexDirection: 'row', gap: 8, paddingTop: 4 }}>
                       <Button
-                        surface="filled"
+                        emphasis="default"
+                        size="sm"
+                        fill={colors.cardRaised}
                         accessibilityLabel={t('retryAction')}
                         onPress={handleReloadOrStop}
                         focusStyle={quietFocusStyle()}
                         style={{
+                          minHeight: isTouchIdiom() ? 36 : 30,
                           height: isTouchIdiom() ? 36 : 30,
                           paddingHorizontal: 12,
+                          paddingVertical: 0,
                           borderRadius: rad(8),
-                          backgroundColor: colors.cardRaised,
-                          alignItems: 'center',
-                          justifyContent: 'center',
                         }}
                       >
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            color: colors.text,
-                            fontWeight: fontWeights.medium,
+                            ...captionTextStyle(),
+                            color: resolved().surfaces.inline.foregrounds.text,
+                            fontWeight: FONT_WEIGHTS.medium,
                           }}
                         >
                           {t('retryAction')}
                         </Text>
                       </Button>
                       <Button
+                        emphasis="quiet"
+                        size="sm"
                         accessibilityLabel={t('openInSystemBrowser')}
                         onPress={handleOpenExternal}
                         focusStyle={quietFocusStyle()}
                         style={{
+                          minHeight: isTouchIdiom() ? 36 : 30,
                           height: isTouchIdiom() ? 36 : 30,
                           paddingHorizontal: 12,
+                          paddingVertical: 0,
                           borderRadius: rad(8),
                           borderWidth: lw(),
                           borderColor: colors.lineSoft,
-                          alignItems: 'center',
-                          justifyContent: 'center',
                         }}
                       >
-                        <Text style={{ ...captionTextStyle, color: colors.secondary }}>
+                        <Text
+                          style={{
+                            ...captionTextStyle(),
+                            color: resolved().surfaces.sheet.foregrounds.secondary,
+                          }}
+                        >
                           {t('openInSystemBrowser')}
                         </Text>
                       </Button>
@@ -958,7 +1104,7 @@ export function BrowserStageView(props: {
             >
               <View
                 style={{
-                  ...sheetStyle(12),
+                  ...sheetCardStyle(),
                   width: '100%',
                   maxWidth: 460,
                   padding: 16,
@@ -966,58 +1112,104 @@ export function BrowserStageView(props: {
                 }}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  {renderIcon('globe', 15, () => colors.accentText)}
+                  {renderIcon('globe', 15, () => resolved().surfaces.sheet.foregrounds.accentText)}
                   <Text
                     style={{
-                      ...bodyTextStyle,
-                      fontWeight: fontWeights.semibold,
-                      color: colors.text,
+                      ...bodyTextStyle(),
+                      fontWeight: FONT_WEIGHTS.semibold,
+                      color: resolved().surfaces.sheet.foregrounds.text,
                     }}
                   >
                     {activeDisplayTitle()}
                   </Text>
                 </View>
-                <Text style={[{ ...captionTextStyle, color: colors.muted }, { numberOfLines: 1 }]}>
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle(),
+                      color: resolved().surfaces.sheet.foregrounds.muted,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
                   {activeTab().url ?? activeTab().requestedUrl ?? ''}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: colors.secondary }}>
+                <Text
+                  style={{
+                    ...captionTextStyle(),
+                    color: resolved().surfaces.sheet.foregrounds.secondary,
+                  }}
+                >
                   {isTerminal()
                     ? `${t('terminalUnsupportedTitle')} — ${t('terminalUnsupportedHint')}`
                     : `${t('webviewUnavailableTitle')} — ${t('webviewUnavailableHint')}`}
                 </Text>
                 <View style={{ flexDirection: 'row', gap: 8, paddingTop: 4 }}>
                   <Button
-                    surface="filled"
+                    emphasis="default"
+                    size="sm"
+                    fill={resolveOpaqueLayer(
+                      resolved().surfaces.sheet.states.selected,
+                      resolved().surfaces.sheet.background,
+                    )}
                     accessibilityLabel={t('openInSystemBrowser')}
                     onPress={handleOpenExternal}
                     style={{
+                      minHeight: 30,
                       height: 30,
                       paddingHorizontal: 12,
+                      paddingVertical: 0,
                       borderRadius: rad(8),
-                      backgroundColor: stateLayer('selected'),
-                      alignItems: 'center',
-                      justifyContent: 'center',
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: colors.accentText }}>
+                    <Text
+                      style={{
+                        ...captionTextStyle(),
+                        color: resolveReadableToneAcross(
+                          resolved().colors.accentText,
+                          [
+                            resolveOpaqueLayer(
+                              resolved().surfaces.sheet.states.selected,
+                              resolved().surfaces.sheet.background,
+                            ),
+                          ],
+                          {
+                            dark: darkBackground(
+                              resolveOpaqueLayer(
+                                resolved().surfaces.sheet.states.selected,
+                                resolved().surfaces.sheet.background,
+                              ),
+                            ),
+                            highContrast: resolved().highContrast,
+                          },
+                        ),
+                      }}
+                    >
                       {t('openInSystemBrowser')}
                     </Text>
                   </Button>
                   <If when={stageProps.sessionId !== null}>
                     <Button
+                      emphasis="quiet"
+                      size="sm"
                       accessibilityLabel={t('sendLinkToChat')}
                       onPress={handleSendToChat}
                       style={{
+                        minHeight: 30,
                         height: 30,
                         paddingHorizontal: 12,
+                        paddingVertical: 0,
                         borderRadius: rad(8),
                         borderWidth: lw(),
                         borderColor: colors.lineSoft,
-                        alignItems: 'center',
-                        justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: colors.secondary }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle(),
+                          color: resolved().surfaces.sheet.foregrounds.secondary,
+                        }}
+                      >
                         {t('sendLinkToChat')}
                       </Text>
                     </Button>

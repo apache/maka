@@ -18,16 +18,36 @@
  */
 
 import { Text, View } from 'nsh';
+import {
+  Button,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { type FileDrag, NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';
-import { Button, C, captionTextStyle, quietFocusStyle, quietHoverStyle } from './ui';
 import { tr } from './locale';
 import type { WorkspaceFilesModel } from './workspaceFileState';
 
 export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: FileDrag }) {
+  const theme = () => useResolvedTheme();
   const model = props.model;
+  const mutedStatic = () =>
+    resolveReadableToneForeground(theme().colors.muted, theme().surfaces.panel.background, theme());
+  const mutedInteractive = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.muted,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const status = () =>
     model.error() ||
     (model.items().length
@@ -50,31 +70,38 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: F
           paddingHorizontal: 6,
         }}
       >
-        <Icon name="search" size={13} color={C.muted} />
+        <Icon name="search" size={13} color={mutedStatic()} />
         <Input
           value={model.query()}
           onChange={({ value }) => model.query.set(value)}
           placeholder={tr('Search files…')}
           accessibilityLabel={tr('Search files…')}
-          style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
+          style={{
+            ...resolveSecondaryTextStyle(theme()),
+            flex: 1,
+            minWidth: 0,
+            color: theme().colors.text,
+          }}
         />
         <If when={!!model.query()}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Clear')}
             onPress={() => model.query.set('')}
-            style={{ padding: 4 }}
-            focusStyle={quietFocusStyle()}
+            style={{ minHeight: 0, padding: 4 }}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" size={13} color={C.muted} />
+            <Icon name="close" size={13} color={mutedInteractive()} />
           </Button>
         </If>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Refresh workspace files')}
           onPress={model.refresh}
-          style={{ padding: 4 }}
-          focusStyle={quietFocusStyle()}
+          style={{ minHeight: 0, padding: 4 }}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="refresh" size={13} color={C.muted} />
+          <Icon name="refresh" size={13} color={mutedInteractive()} />
         </Button>
       </View>
       <If
@@ -89,7 +116,15 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: F
               />
             </If>
             <If when={!model.error() && Boolean(status())}>
-              <Text style={{ ...captionTextStyle, padding: 6, color: C.muted }}>{status()}</Text>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  padding: 6,
+                  color: mutedStatic(),
+                }}
+              >
+                {status()}
+              </Text>
             </If>
             <NativeFileTree
               label={tr('Files')}
@@ -102,7 +137,14 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: F
               demand={model.demand}
               detail={(id) => (
                 <If when={!!model.note(id)}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{model.note(id)}</Text>
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: mutedStatic(),
+                    }}
+                  >
+                    {model.note(id)}
+                  </Text>
                 </If>
               )}
             />

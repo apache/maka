@@ -35,6 +35,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
     println!("cargo:rerun-if-env-changed=NSH_BIN");
+    println!("cargo:rerun-if-env-changed=NSH_RUNTIME");
     println!("cargo:rerun-if-env-changed=KATEX_FONTS");
 
     watch_path(&repo_root.join("package.json"));

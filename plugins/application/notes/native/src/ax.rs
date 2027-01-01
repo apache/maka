@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -41,21 +42,20 @@ const MAX_SNIPPET_CHARS: usize = 180;
 
 pub(crate) fn normalize_note_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("note://")
-        .or_else(|| trimmed.strip_prefix("NOTE://"))
-    {
-        let without_query = rest.split(['#', '?']).next().unwrap_or(rest);
-        percent_decode(without_query)
-    } else {
-        trimmed.to_owned()
-    };
+    let candidate =
+        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"note://") {
+            let rest = &trimmed[7..];
+            let without_query = rest.split(['#', '?']).next().unwrap_or(rest);
+            percent_decode(without_query)
+        } else {
+            trimmed.to_owned()
+        };
     let cleaned = candidate.trim().trim_matches('/');
     validate_id(cleaned)?;
     Ok(cleaned.to_owned())
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -380,7 +380,9 @@ pub(crate) fn search_notes_sync(
         .take(limit)
         .map(|cached| {
             let matches = match query.as_deref() {
-                Some(q) => collect_line_matches(&note_path(notes_dir, &cached.summary.id), q),
+                Some(q) => {
+                    collect_line_matches(&note_path(notes_dir, &cached.summary.id), q, cached.len)
+                }
                 None => Vec::new(),
             };
             NoteSearchHit {
@@ -409,23 +411,47 @@ pub(crate) fn search_notes_sync(
     })
 }
 
-fn collect_line_matches(path: &Path, query_lower: &str) -> Vec<NoteSearchMatch> {
-    let Ok(content) = fs::read_to_string(path) else {
+fn collect_line_matches(path: &Path, query_lower: &str, len: u64) -> Vec<NoteSearchMatch> {
+    let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
+    let mut reader = BufReader::with_capacity(len.clamp(4 * 1024, 64 * 1024) as usize, file);
     let mut hits = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        if line.to_lowercase().contains(query_lower) {
-            hits.push(NoteSearchMatch {
-                line: idx + 1,
-                snippet: trim_snippet(line),
-            });
-            if hits.len() >= MAX_MATCHES_PER_NOTE {
+    let mut number = 0;
+    let mut long_line = String::new();
+    loop {
+        let Ok(bytes) = reader.fill_buf() else {
+            return Vec::new();
+        };
+        if bytes.is_empty() {
+            return hits;
+        }
+        let (chunk, used) = if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+            let Ok(chunk) = str::from_utf8(&bytes[..=end]) else {
+                return Vec::new();
+            };
+            (chunk, end + 1)
+        } else {
+            long_line.clear();
+            if reader.read_line(&mut long_line).is_err() {
+                return Vec::new();
+            }
+            (long_line.as_str(), 0)
+        };
+        for line in chunk.lines() {
+            if hits.len() == MAX_MATCHES_PER_NOTE {
                 break;
             }
+            number += 1;
+            if line.to_lowercase().contains(query_lower) {
+                hits.push(NoteSearchMatch {
+                    line: number,
+                    snippet: trim_snippet(line),
+                });
+            }
         }
+        reader.consume(used);
     }
-    hits
 }
 
 fn trim_snippet(line: &str) -> String {
@@ -1014,6 +1040,34 @@ mod tests {
             ranged.note.unwrap().content,
             "# Architecture\nOverview line."
         );
+    }
+
+    #[test]
+    fn search_snippets_keep_line_boundaries_and_reject_invalid_tails() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("search.md");
+        let text = format!(
+            "header\r\n{}界 Needle\r\nNeedle 2\r\nNeedle 3\nNeedle 4\nNeedle 5\nNeedle 6\nFinal",
+            "x".repeat(64 * 1024 - 9),
+        );
+        fs::write(&path, &text).unwrap();
+        let hits = collect_line_matches(&path, "needle", text.len() as u64);
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [2, 3, 4, 5, 6]
+        );
+        assert_eq!(hits[0].snippet, format!("{}…", "x".repeat(180)));
+        assert_eq!(hits[1].snippet, "Needle 2");
+        let last = collect_line_matches(&path, "final", 0);
+        assert_eq!(last[0].line, 8);
+        assert_eq!(last[0].snippet, "Final");
+        assert!(collect_line_matches(&path, "missing", 0).is_empty());
+
+        let mut invalid = b"needle\n".repeat(5);
+        invalid.resize(128 * 1024, b'x');
+        invalid.push(0xff);
+        fs::write(&path, invalid).unwrap();
+        assert!(collect_line_matches(&path, "needle", 0).is_empty());
     }
 
     #[test]

@@ -20,6 +20,12 @@
 //! A Baka reports a worker's finished Run on the route it has now, not the one it
 //! cached when the worker was created.
 
+// The Unix peer suite also covers these IPC scenarios. Its other fixtures
+// depend on Unix files, while the Baka pair runs on Windows named pipes too.
+#[cfg(windows)]
+#[path = "integration/remote_transport/maka_server/baka_work.rs"]
+mod baka_work;
+
 use crate::host_support as host;
 use host::{Host, Sandbox};
 use maka_capabilities::call::Attachments;
@@ -28,8 +34,8 @@ use maka_host_runtime::application::{
     transport::Reply,
 };
 use maka_mock_ai::{
-    ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry, NormalizedRequest,
-    NormalizedRole, Protocol, TurnContext, TurnPlan, Usage,
+    ControlPlaneConfig, FinishReason, HttpErrorSpec, MockAiBuilder, MockAiServer, ModelEntry,
+    NormalizedRequest, NormalizedRole, Protocol, TurnContext, TurnPlan, Usage,
 };
 use maka_plugin_core::{
     contract::ResourceType,
@@ -168,9 +174,9 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                     .push(request.model.clone());
                 return TurnPlan::new()
                     .with_response_id("baka-watch")
-                    .push_text("Acknowledged.")
+                    .push_tool_call(format!("wake-sleep-{nonce}"), "sleep", json!({}))
                     .with_usage(Usage::new(100, 10))
-                    .finish(FinishReason::Stop);
+                    .finish(FinishReason::ToolCalls);
             }
             if let Some(created) = request.messages.last().and_then(|message| {
                 (message.role == NormalizedRole::Tool
@@ -182,9 +188,9 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                 *state.worker.lock().unwrap() = Some(created);
                 return TurnPlan::new()
                     .with_response_id("baka-watch")
-                    .push_text("Delegated.")
+                    .push_tool_call(format!("delegate-sleep-{nonce}"), "sleep", json!({}))
                     .with_usage(Usage::new(100, 10))
-                    .finish(FinishReason::Stop);
+                    .finish(FinishReason::ToolCalls);
             }
             if text.contains(&format!("finish-{nonce}")) {
                 return TurnPlan::new()
@@ -1561,6 +1567,13 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
                     m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some(&call_id)
                 });
                 if already_created {
+                    if request.tools.iter().any(|t| t.name == "sleep") {
+                        return TurnPlan::new()
+                            .with_response_id("spawn-done")
+                            .push_tool_call(format!("spawn-sleep-{title}"), "sleep", json!({}))
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::ToolCalls);
+                    }
                     return TurnPlan::new()
                         .with_response_id("spawn-done")
                         .push_text(format!("spawned-{title}"))
@@ -2021,6 +2034,18 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
     .await;
     assert_eq!(restored_a["kind"], "changed", "{restored_a}");
     let restored_child = spawn_under(baka_a.clone(), "restored-former-baka-child").await;
+    for (id, ownership) in [(&worker_a1, json!(false)), (&restored_child, Value::Null)] {
+        let obs = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(obs["session"]["parentSessionId"], baka_a);
+        assert_eq!(obs["session"]["bakaChat"], ownership, "{id}");
+    }
     let baka_a_restored_obs = call(
         &client,
         "agent",
@@ -2053,6 +2078,23 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
     assert_eq!(
         restored_child_obs["session"]["archived"], false,
         "re-archiving a restored former Baka must not cascade-archive its children: {restored_child_obs}"
+    );
+
+    let roots = call(
+        &client,
+        "agent",
+        "list",
+        json!({"kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}}),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        roots["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == restored_child && s.get("bakaChat").is_none()),
+        "{restored_child}"
     );
 
     server.assert_no_panics();
@@ -2345,9 +2387,9 @@ async fn baka_reset_cascades_side_questions_and_preserves_standalone_forks() {
                 }
                 return TurnPlan::new()
                     .with_response_id("baka-done")
-                    .push_text("done")
+                    .push_tool_call("baka-done-sleep", "sleep", json!({}))
                     .with_usage(Usage::new(5, 2))
-                    .finish(FinishReason::Stop);
+                    .finish(FinishReason::ToolCalls);
             }
 
             if last_user.contains(&format!("side-question-{mock_nonce}"))
@@ -3666,9 +3708,9 @@ async fn baka_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
                 }
                 return TurnPlan::new()
                     .with_response_id("esc-done")
-                    .push_text("done")
+                    .push_tool_call("esc-sleep", "sleep", json!({}))
                     .with_usage(Usage::new(5, 2))
-                    .finish(FinishReason::Stop);
+                    .finish(FinishReason::ToolCalls);
             }
             if last_user.contains("Direct member question") {
                 return TurnPlan::new()
@@ -4539,9 +4581,9 @@ async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
                     *worker_id_mock.lock().unwrap() = Some(created);
                     return TurnPlan::new()
                         .with_response_id("delegate-done")
-                        .push_text("Delegated.")
+                        .push_tool_call(format!("delegate-sleep-{mock_nonce}"), "sleep", json!({}))
                         .with_usage(Usage::new(10, 5))
-                        .finish(FinishReason::Stop);
+                        .finish(FinishReason::ToolCalls);
                 }
                 if !request
                     .tools
@@ -4628,9 +4670,9 @@ async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
                 if !last_user.contains(r#""view":"status_only""#) {
                     return TurnPlan::new()
                         .with_response_id("worker-wake")
-                        .push_text("Acknowledged.")
+                        .push_tool_call(format!("wake-sleep-{mock_nonce}"), "sleep", json!({}))
                         .with_usage(Usage::new(10, 5))
-                        .finish(FinishReason::Stop);
+                        .finish(FinishReason::ToolCalls);
                 }
                 let mut seen = attention_seen_mock.lock().unwrap();
                 if seen.is_none() {
@@ -4645,9 +4687,9 @@ async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
                 if responded {
                     return TurnPlan::new()
                         .with_response_id("attention-handled")
-                        .push_text("Handled.")
+                        .push_tool_call(format!("attention-sleep-{mock_nonce}"), "sleep", json!({}))
                         .with_usage(Usage::new(10, 5))
-                        .finish(FinishReason::Stop);
+                        .finish(FinishReason::ToolCalls);
                 }
                 if !request
                     .tools
@@ -4777,6 +4819,522 @@ async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
     assert!(
         answers.iter().any(|answer| answer.contains("Yes")),
         "worker must receive the Baka's answer, got: {answers:?}"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn baka_requires_tool_choice_across_providers_and_recovers_once_from_plaintext_stop() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+        Protocol,
+        Value,
+        tokio::sync::oneshot::Sender<TurnPlan>,
+    )>();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![
+                ModelEntry::simple("gpt-4.1"),
+                ModelEntry::simple("claude-sonnet-4-5"),
+                ModelEntry::simple("llama3.2"),
+            ],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = message_text(request);
+            if !request.tools.is_empty()
+                && (text.contains("ordinary-")
+                    || text.contains("baka-")
+                    || request
+                        .tools
+                        .iter()
+                        .any(|t| t.name == "SendUser" || t.name == "exec"))
+            {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send((request.protocol, request.raw_body.clone(), reply_tx));
+                return tokio::task::block_in_place(|| {
+                    reply_rx.blocking_recv().unwrap_or_else(|_| {
+                        TurnPlan::new()
+                            .with_response_id("fallback-stop")
+                            .push_text("cancelled")
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::Stop)
+                    })
+                });
+            }
+            TurnPlan::new()
+                .with_response_id("auxiliary")
+                .push_text("auxiliary")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let base = server.base_url();
+
+    async fn create_conn(
+        client: &Client,
+        base: &str,
+        slug: &str,
+        provider_name: &str,
+        model_id: &str,
+        api_protocol: &str,
+        code_mode: bool,
+        thinking_level: Value,
+    ) -> Value {
+        let catalog = call(
+            client,
+            "settings",
+            "connections",
+            json!({"kind": "start"}),
+            Attachments::new(),
+        )
+        .await;
+        let created = call(
+            client,
+            "settings",
+            "create",
+            json!({
+                "expectedCatalogRevision": catalog["revision"],
+                "connection": {
+                    "slug": slug,
+                    "name": slug,
+                    "provider": {
+                        "packageId": "maka.providers",
+                        "entryId": "maka.providers",
+                        "scope": "profile",
+                        "name": provider_name,
+                    },
+                    "configuration": {"baseUrl": base},
+                    "enabled": true,
+                    "enabledModelIds": [model_id],
+                    "modelOverrides": {
+                        model_id: {"codeMode": code_mode, "apiProtocol": api_protocol}
+                    },
+                },
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let conn_id = created["connection"]["connectionId"].clone();
+        let detail = call(
+            client,
+            "settings",
+            "connection",
+            json!({"connectionId": conn_id}),
+            Attachments::new(),
+        )
+        .await;
+        let secret: Arc<dyn maka_capabilities::call::ReadResource> = Arc::new(FixtureKey);
+        let saved = call(
+            client,
+            "settings",
+            "saveCredential",
+            json!({"expected": detail["target"], "expectedCredential": null}),
+            Attachments::from([("secret".into(), secret)]),
+        )
+        .await;
+        assert_eq!(saved["kind"], "saved");
+        json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": model_id,
+            "thinkingLevel": thinking_level,
+        })
+    }
+
+    let chat_backend = create_conn(
+        &client,
+        &base,
+        "baka-chat-req",
+        "openai-compatible",
+        "llama3.2",
+        "openai-chat-completions",
+        false,
+        Value::Null,
+    )
+    .await;
+    let code_mode_backend = create_conn(
+        &client,
+        &base,
+        "baka-codemode-req",
+        "openai-compatible",
+        "gpt-4.1",
+        "openai-chat-completions",
+        true,
+        Value::Null,
+    )
+    .await;
+    let anthropic_backend = create_conn(
+        &client,
+        &base,
+        "baka-anthropic-req",
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        false,
+        json!("off"),
+    )
+    .await;
+    let responses_backend = create_conn(
+        &client,
+        &base,
+        "baka-responses-req",
+        "openai",
+        "gpt-4.1",
+        "openai-responses",
+        false,
+        Value::Null,
+    )
+    .await;
+
+    // 1. Ordinary session stays on tool_choice: "auto".
+    let ordinary = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Ordinary session",
+            "automaticTitle": false,
+            "labels": [],
+            "workspace": {"kind": "directory", "path": sandbox.workspace},
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let ordinary_id = ordinary["session"]["id"].as_str().unwrap().to_owned();
+    let sent_ordinary = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": ordinary_id,
+            "message": format!("ordinary-{nonce}"),
+            "delivery": "queue",
+            "backend": chat_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(proto, Protocol::OpenaiChatCompletions);
+    assert_eq!(body["tool_choice"], json!("auto"), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("ordinary-1")
+            .push_text("Hello.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    wait_completed(&client, &ordinary_id, &sent_ordinary["messageId"]).await;
+
+    // 2. Registered Baka session across Anthropic Messages, OpenAI Responses, and Chat Completions.
+    let opened = call(
+        &client,
+        "agent",
+        "openBaka",
+        json!({"title": "Multi-provider Baka"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
+
+    // 2a. Anthropic Messages sends tool_choice: {"type": "any"}.
+    let sent_ant = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-ant-{nonce}"),
+            "delivery": "queue",
+            "backend": anthropic_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(proto, Protocol::AnthropicMessages);
+    assert_eq!(body["tool_choice"], json!({"type": "any"}), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("ant-1")
+            .push_tool_call(
+                "call-ant-send",
+                "SendUser",
+                json!({"messageId": format!("ant-{nonce}"), "messages": [{"text": "Anthropic ok"}]}),
+            )
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    let (_proto, _body, reply) = rx.recv().await.unwrap();
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("ant-2")
+            .push_tool_call("call-ant-sleep", "sleep", json!({}))
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    wait_completed(&client, &baka, &sent_ant["messageId"]).await;
+
+    // 2b. OpenAI Responses sends tool_choice: "required".
+    let sent_resp = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-resp-{nonce}"),
+            "delivery": "queue",
+            "backend": responses_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (proto, body, reply) = rx.recv().await.unwrap();
+    assert!(
+        matches!(
+            proto,
+            Protocol::OpenaiResponsesHttp | Protocol::OpenaiResponsesWs
+        ),
+        "unexpected Responses protocol: {proto:?}"
+    );
+    assert_eq!(body["tool_choice"], json!("required"), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("resp-1")
+            .push_tool_call(
+                "call-resp-send",
+                "SendUser",
+                json!({"messageId": format!("resp-{nonce}"), "messages": [{"text": "Responses ok"}]}),
+            )
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    let (_proto, _body, reply) = rx.recv().await.unwrap();
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("resp-2")
+            .push_tool_call("call-resp-sleep", "sleep", json!({}))
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    wait_completed(&client, &baka, &sent_resp["messageId"]).await;
+
+    // 2c. OpenAI Chat Completions sends tool_choice: "required", downgrades on HTTP 400, and recovers once.
+    let sent_chat1 = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-chat1-{nonce}"),
+            "delivery": "queue",
+            "backend": chat_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(proto, Protocol::OpenaiChatCompletions);
+    assert_eq!(body["tool_choice"], json!("required"), "{body}");
+    let _ = reply.send(TurnPlan::http_error(HttpErrorSpec::new(
+        400,
+        "invalid_request_error",
+        "tool_choice required is not supported",
+    )));
+
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(body["tool_choice"], json!("auto"), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("chat1-plain")
+            .push_text("Internal plain-text answer.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    let cue = maka_agent_facts::i18n::driver::required_tool_fallback_cue(
+        maka_agent_facts::language::Language::EN,
+    );
+    let body_text = serde_json::to_string(&body).unwrap();
+    assert!(body_text.contains(cue), "fallback cue missing: {body_text}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("chat1-send")
+            .push_tool_call(
+                "call-chat1-send",
+                "SendUser",
+                json!({"messageId": format!("chat1-{nonce}"), "messages": [{"text": "Chat ok"}]}),
+            )
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    let (_proto, _body, reply) = rx.recv().await.unwrap();
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("chat1-sleep")
+            .push_tool_call("call-chat1-sleep", "sleep", json!({}))
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    wait_completed(&client, &baka, &sent_chat1["messageId"]).await;
+
+    let outbox = call(
+        &client,
+        "agent",
+        "bakaOutbox",
+        json!({"sessionId": baka, "tail": true}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(outbox["through"], 3, "{outbox}");
+    assert_eq!(outbox["messages"][0]["text"], "Anthropic ok", "{outbox}");
+    assert_eq!(outbox["messages"][1]["text"], "Responses ok", "{outbox}");
+    assert_eq!(outbox["messages"][2]["text"], "Chat ok", "{outbox}");
+
+    // 2d. Cached endpoint omits tool_choice on next Turn; ignoring fallback once must not loop.
+    let sent_chat2 = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-chat2-{nonce}"),
+            "delivery": "queue",
+            "backend": chat_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(body["tool_choice"], json!("auto"), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("chat2-plain-1")
+            .push_text("Plain text again.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    let body_text = serde_json::to_string(&body).unwrap();
+    assert!(
+        body_text.contains(cue),
+        "second turn fallback cue missing: {body_text}"
+    );
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("chat2-plain-2")
+            .push_text("Still ignoring SendUser.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    wait_completed(&client, &baka, &sent_chat2["messageId"]).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "fallback must run at most once per Turn"
+    );
+
+    // 2e. Code Mode (where SendUser is nested inside exec) still enforces tool_choice: "required" and fallback.
+    let sent_cm = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-codemode-{nonce}"),
+            "delivery": "queue",
+            "backend": code_mode_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    assert_eq!(body["tool_choice"], json!("required"), "{body}");
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("cm-plain-1")
+            .push_text("Code mode plain text.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    let body_text = serde_json::to_string(&body).unwrap();
+    assert!(
+        body_text.contains(cue),
+        "code mode fallback cue missing: {body_text}"
+    );
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("cm-sleep")
+            .push_tool_call("call-cm-sleep", "sleep", json!({}))
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    wait_completed(&client, &baka, &sent_cm["messageId"]).await;
+
+    // 2f. Per-turn single-fallback bound holds after calling a non-terminal tool (Stop -> fallback -> SendUser -> Stop).
+    let sent_carry = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": baka,
+            "message": format!("baka-carry-{nonce}"),
+            "delivery": "queue",
+            "backend": chat_backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let (_proto, _body, reply) = rx.recv().await.unwrap();
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("carry-plain-1")
+            .push_text("First plain text.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    let (_proto, body, reply) = rx.recv().await.unwrap();
+    let body_text = serde_json::to_string(&body).unwrap();
+    assert!(
+        body_text.contains(cue),
+        "carry-forward turn fallback cue missing: {body_text}"
+    );
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("carry-send")
+            .push_tool_call(
+                "call-carry-send",
+                "SendUser",
+                json!({"messageId": format!("carry-{nonce}"), "messages": [{"text": "Carry ok"}]}),
+            )
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::ToolCalls),
+    );
+    let (_proto, _body, reply) = rx.recv().await.unwrap();
+    let _ = reply.send(
+        TurnPlan::new()
+            .with_response_id("carry-plain-2")
+            .push_text("Plain text after non-terminal tool.")
+            .with_usage(Usage::new(10, 5))
+            .finish(FinishReason::Stop),
+    );
+    wait_completed(&client, &baka, &sent_carry["messageId"]).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "fallback must not fire a second time after a non-terminal tool call in the same turn"
     );
 
     server.assert_no_panics();

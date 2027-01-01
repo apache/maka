@@ -694,6 +694,10 @@ fn gesture_move(raw: f32, p: f32, d: f32, min: f32, max: f32, r: Rubber) -> (f32
     (raw, stretched(raw, min, max, r))
 }
 
+fn gesture_edge_intent(prev: f32, raw: f32, min: f32, max: f32, delta: f32) -> Option<f32> {
+    ((prev >= min && raw < min) || (prev <= max && raw > max)).then_some(delta)
+}
+
 /// The fingers' speed through a trackpad gesture as AppKit's scrolling
 /// measures it, which `NSScrollView` glides at once they lift
 /// ([`momentum_begin`]): `_NSScrollingConcurrentEventMonitor`'s `velocity`
@@ -4156,15 +4160,20 @@ pub(crate) fn wheel(
             );
             let raw = Offset::new(rx, ry);
             let along = s.horizontal;
-            let crossed =
-                prev.along(along) <= max.along(along) && raw.along(along) > max.along(along);
+            let intent = gesture_edge_intent(
+                prev.along(along),
+                raw.along(along),
+                min.along(along),
+                max.along(along),
+                d.along(along),
+            );
             (
                 Offset::new(x, y),
                 total,
                 raw,
                 false,
                 Glide::default(),
-                crossed.then(|| d.along(along)),
+                intent,
             )
         } else if smooth && b.wheel_momentum {
             let (glide, to) = Glide::notch(
@@ -4199,7 +4208,7 @@ pub(crate) fn wheel(
         }
     };
     if let Some(delta) = intent {
-        // A gesture stretching past the end can keep the same reported offset.
+        // A gesture stretching past either edge can keep the same reported offset.
         scroll_intent(surface, view, "scroll", Some(delta));
     }
     set_phase(
@@ -4503,12 +4512,13 @@ pub(crate) fn key_scroll(
             max.along(axis),
         ),
     );
-    let intent = match m {
-        KeyMove::Start => "start",
-        KeyMove::End => "end",
-        _ => "scroll",
+    let (intent, delta) = match m {
+        KeyMove::Start => ("start", None),
+        KeyMove::End => ("end", None),
+        KeyMove::Points(d) => ("scroll", Some(d)),
+        KeyMove::Pages(n) => ("scroll", Some(n * (viewport * KEY_PAGE).max(KEY_LINE))),
     };
-    scroll_intent(surface, &view, intent, None);
+    scroll_intent(surface, &view, intent, delta);
     interrupt(surface, &view);
     let doc_edge = !axis
         && matches!(m, KeyMove::Start | KeyMove::End)
@@ -4669,6 +4679,24 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trackpad_paging_reports_signed_intent_once_at_each_clamped_edge() {
+        let rigid = Rubber {
+            bounces: false,
+            refresh: None,
+        };
+        for (edge, delta) in [(0.0, -12.0), (600.0, 12.0)] {
+            let (raw, shown) = gesture_move(edge, edge, delta, 0.0, 600.0, rigid);
+            assert_eq!(shown, edge);
+            assert_eq!(
+                gesture_edge_intent(edge, raw, 0.0, 600.0, delta),
+                Some(delta)
+            );
+            let (next, _) = gesture_move(raw, shown, delta, 0.0, 600.0, rigid);
+            assert_eq!(gesture_edge_intent(raw, next, 0.0, 600.0, delta), None);
+        }
+    }
 
     /// A view at rest goes back within its limits from past either end:
     /// a `ScrollBy` that left a list 144 pt before its start comes back

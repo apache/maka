@@ -1147,6 +1147,12 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if (key == self.root || node.kind == Kind::Modal)
+            && let Some(window) = self.windows.get(&node.id)
+            && let Some(color) = window.background_color()
+        {
+            style.background_color = color;
+        }
         if self.class_env.reduce_motion {
             crate::transition::reduce_motion(&mut style);
         }
@@ -1326,6 +1332,7 @@ impl<M: TextEngine> Core<M> {
             (None, Some(c)) => parts.classes.push((part, c)),
             (None, None) => return,
         }
+        self.sync_window_classes(key);
         self.part_changed(key, part);
     }
 
@@ -1561,6 +1568,7 @@ impl<M: TextEngine> Core<M> {
         node.classes = classes;
         let new = node.classes.clone();
         let containers_changed = had_containers != containers(&node.classes);
+        self.sync_window_classes(key);
         self.group_reader_changed(key, was_reader);
         self.update_tracking(key);
         self.restyle(key);
@@ -1780,6 +1788,21 @@ impl<M: TextEngine> Core<M> {
         self.components.environment.window
     }
 
+    fn sync_window_classes(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        let reads = |c: &ClassList| c.deps() & (deps::WIDTH | deps::HEIGHT) != 0;
+        if node.classes.as_deref().is_some_and(reads)
+            || node
+                .parts
+                .as_ref()
+                .is_some_and(|p| p.classes.iter().any(|(_, c)| reads(c)))
+        {
+            self.window_class_readers.insert(key);
+        } else {
+            self.window_class_readers.remove(&key);
+        }
+    }
+
     /// Restyles the nodes and node parts whose classes depend on any of `changed`.
     pub(super) fn restyle_where(&mut self, changed: u16) {
         if changed == 0 {
@@ -1787,19 +1810,28 @@ impl<M: TextEngine> Core<M> {
         }
         let mut keys = Vec::new();
         let mut parts = Vec::new();
-        for (k, n) in self.nodes.iter() {
+        let mut collect = |k: Key, n: &super::Node| {
             let classes = n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0);
             let motion = changed & deps::MOTION != 0
                 && (n.view_style.transition.is_some() || n.view_style.animation.is_some());
             if classes || motion {
-                keys.push((k as Key, classes, motion));
+                keys.push((k, classes, motion));
             }
             if let Some(node_parts) = n.parts.as_deref() {
                 for (part, classes) in &node_parts.classes {
                     if classes.deps() & changed != 0 {
-                        parts.push((k as Key, *part));
+                        parts.push((k, *part));
                     }
                 }
+            }
+        };
+        if changed == (deps::WIDTH | deps::HEIGHT) {
+            for &key in &self.window_class_readers {
+                collect(key, &self.nodes[key as usize]);
+            }
+        } else {
+            for (k, n) in self.nodes.iter() {
+                collect(k as Key, n);
             }
         }
         for (key, classes, motion) in keys {

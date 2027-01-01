@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ConnectionDiagnostics } from './ConnectionDiagnostics';
 import {
   computed,
   cleanup,
@@ -55,7 +56,6 @@ import {
   hostById,
   hostStatusText,
   hostStatusKind,
-  retryDisconnectedHosts,
   manualHostConnection,
   openChatLink,
   showToast,
@@ -63,6 +63,7 @@ import {
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 import { LinkPaste } from '../ui/LinkPaste';
+import { duplicateHostIds } from './settings/hostDisplay';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -105,6 +106,7 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
 export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
   const insets = safeAreaInsets();
   const computers = computed(() => savedHosts().filter((host) => host.mirrored));
+  const duplicateIds = computed(() => duplicateHostIds(computers()));
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -146,7 +148,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
           </InsetGroup>
         </If>
         <If when={computers().length}>
-          <InsetGroup header={tr('Paired Computers')}>
+          <InsetGroup header={tr('Computers')}>
             <Each of={computers()} key={(host) => host.rootId}>
               {(host, index) => {
                 const rootId = host().rootId;
@@ -156,22 +158,19 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     first={index() === 0}
                     divider={index() < computers().length - 1}
                     title={host().hostName}
-                    subtitle={hostStatusText(rootId)}
+                    subtitle={[duplicateIds().get(host().rootId), hostStatusText(rootId)]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    multiline={duplicateIds().has(host().rootId)}
                     value={canRetry() ? tr('Retry') : undefined}
-                    onPress={
-                      canRetry()
-                        ? () => {
-                            if (manualHostConnection(rootId)) void connectSavedHost(rootId);
-                            else retryDisconnectedHosts(rootId);
-                          }
-                        : undefined
-                    }
+                    onPress={canRetry() ? () => void connectSavedHost(rootId) : undefined}
                   />
                 );
               }}
             </Each>
           </InsetGroup>
         </If>
+        <ConnectionDiagnostics />
         <InsetGroup>
           <GroupRow
             title={joinedServer() ? tr('Use a new invitation') : tr('Join Maka Server')}
@@ -280,6 +279,7 @@ export function ServerEnrollmentScreen(props: {
                 disabled={action.disabled}
                 onPress={action.submit}
               />
+              <ConnectionDiagnostics />
               <If when={entry.invitation}>
                 <ActionButton
                   title={tr('Use a new invitation')}

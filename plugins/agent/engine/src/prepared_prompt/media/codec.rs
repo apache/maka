@@ -49,104 +49,24 @@ pub(super) struct CodecPlan {
 }
 
 pub(super) fn probe(encoded: &[u8]) -> Result<ImageProbe, String> {
-    let format = image::guess_format(encoded).map_err(|error| error.to_string())?;
-    if !matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-    ) {
-        return Err("image format cannot be prepared".into());
-    }
-    let size = imagesize::blob_size(encoded).map_err(|error| error.to_string())?;
-    let width = u32::try_from(size.width).map_err(|_| "image width overflows u32")?;
-    let height = u32::try_from(size.height).map_err(|_| "image height overflows u32")?;
-    if width == 0 || height == 0 {
-        return Err("image dimensions must be nonzero".into());
-    }
-    let bytes_per_pixel = if format == ImageFormat::Png {
-        let depth = *encoded
-            .get(24)
-            .ok_or("PNG probe requires the 26-byte header")?;
-        let color = *encoded
-            .get(25)
-            .ok_or("PNG probe requires the 26-byte header")?;
-        // EXPAND resolves packed samples/palettes and tRNS. A header-only probe
-        // reserves a possible transparency channel for grayscale/RGB originals.
-        let samples = match color {
-            0 | 4 => 2,
-            2 | 6 | 3 => 4,
-            _ => return Err("invalid PNG color type".into()),
-        };
-        let sample_bytes = match depth {
-            1 | 2 | 4 | 8 => 1,
-            16 if color != 3 => 2,
-            _ => return Err("invalid PNG sample depth".into()),
-        };
-        samples * sample_bytes
-    } else {
-        4
-    };
-    let jpeg_samples = if format == ImageFormat::Jpeg {
-        jpeg_samples(encoded)?
-    } else {
-        0
+    let header = maka_agent_facts::tool_output::probe_preparable_image_header(encoded)
+        .map_err(str::to_owned)?;
+    let format = match header.mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => return Err("image format cannot be prepared".into()),
     };
     Ok(ImageProbe {
-        geometry: Geometry { width, height },
+        geometry: Geometry {
+            width: header.width,
+            height: header.height,
+        },
         format,
-        bytes_per_pixel,
-        jpeg_samples,
+        bytes_per_pixel: header.bytes_per_pixel,
+        jpeg_samples: header.jpeg_samples,
     })
-}
-
-// SOF component sampling factors determine the progressive coefficient allocation.
-fn jpeg_samples(encoded: &[u8]) -> Result<usize, String> {
-    let mut position = 2usize;
-    while position < encoded.len() {
-        if encoded[position] != 0xff {
-            return Err("invalid JPEG marker".into());
-        }
-        while encoded.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *encoded.get(position).ok_or("incomplete JPEG header")?;
-        position += 1;
-        if matches!(marker, 0x01 | 0xd0..=0xd9) {
-            continue;
-        }
-        let bytes = encoded
-            .get(position..position + 2)
-            .ok_or("incomplete JPEG header")?;
-        let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-        if length < 2 {
-            return Err("invalid JPEG segment length".into());
-        }
-        let end = position
-            .checked_add(length)
-            .ok_or("JPEG header length overflow")?;
-        let segment = encoded
-            .get(position..end)
-            .ok_or("JPEG probe prefix does not include the SOF segment")?;
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            let components = usize::from(*segment.get(7).ok_or("incomplete JPEG SOF")?);
-            if !(1..=4).contains(&components) {
-                return Err("unsupported JPEG component count".into());
-            }
-            let mut samples = 0;
-            for index in 0..components {
-                let factor = *segment
-                    .get(9 + index * 3)
-                    .ok_or("incomplete JPEG component")?;
-                let (horizontal, vertical) = (usize::from(factor >> 4), usize::from(factor & 15));
-                if !(1..=4).contains(&horizontal) || !(1..=4).contains(&vertical) {
-                    return Err("invalid JPEG sampling factor".into());
-                }
-                samples += horizontal * vertical;
-            }
-            return Ok(samples);
-        }
-        position = end;
-    }
-    Err("JPEG probe prefix does not include the SOF segment".into())
 }
 
 pub(super) fn plan_format(

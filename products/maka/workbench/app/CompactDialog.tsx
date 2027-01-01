@@ -26,7 +26,12 @@ import { SettingsEditor } from './SettingsField';
 import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { C, bodyTextStyle, isTouchIdiom } from './ui';
+import {
+  FONT_SIZES,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 export function CompactDialog(props: {
   owner: ConversationHandle;
@@ -34,6 +39,8 @@ export function CompactDialog(props: {
   close(): void;
 }) {
   const host = useHost();
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const draft = signal('');
   const state = signal<'loading' | 'ready' | 'failed' | 'submitting'>('loading');
   const composing = signal(false);
@@ -91,12 +98,20 @@ export function CompactDialog(props: {
           change={(value) => draft.set(value)}
           composing={composing.set}
           disabled={state() === 'submitting'}
-          autoFocus={!isTouchIdiom()}
+          autoFocus={!shared.isTouchIdiom()}
           selectedRange={{ start: 0 }}
         />
       </If>
       <If when={error()}>
-        <Text style={{ color: C.danger, ...bodyTextStyle }}>{error()}</Text>
+        <Text
+          style={{
+            color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+            fontSize: FONT_SIZES.body,
+            lineHeight: theme().terminal ? 16 : 24,
+          }}
+        >
+          {error()}
+        </Text>
       </If>
       <DialogFooter>
         <If when={state() === 'failed'}>

@@ -81,13 +81,23 @@ pub async fn model_metadata(
     snapshot: Arc<crate::catalog::Snapshot>,
 ) -> Result<crate::api::ModelMetadata, String> {
     let request = model_request(row, model, overrides);
-    if row.provider.package_id == crate::codex::ID {
-        let overrides = &request.overrides;
-        let default_thinking_level = overrides.as_ref().and_then(|o| o.default_thinking_level);
+    if row.provider.package_id == crate::codex::ID
+        || row.provider.package_id == crate::builtin_local::ID
+    {
+        let override_default = request
+            .overrides
+            .as_ref()
+            .and_then(|o| o.default_thinking_level);
         let resolved = crate::definition(&row.provider, snapshot.clone())?
             .prepare(request)
             .await
             .map_err(|error| error.to_string())?;
+        let default_thinking_level = override_default.or_else(|| {
+            resolved
+                .info
+                .default_thinking_level
+                .filter(|level| resolved.thinking_levels.contains(level))
+        });
         Ok(crate::api::ModelMetadata {
             info: resolved.info,
             thinking_levels: resolved.thinking_levels,
@@ -101,5 +111,63 @@ pub async fn model_metadata(
             request.model,
             request.overrides,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::provider::Identity;
+
+    #[tokio::test]
+    async fn builtin_local_model_metadata_exposes_off_default_and_honors_override() {
+        let model_info = crate::builtin_local::builtin_local_model_info(
+            &crate::builtin_local::BUILTIN_LOCAL_MODELS[0],
+        );
+        let provider: Identity = serde_json::from_value(serde_json::json!({
+            "packageId": crate::builtin_local::ID,
+            "entryId": crate::builtin_local::ID,
+            "scope": "profile",
+            "name": crate::builtin_local::NAME,
+        }))
+        .expect("builtin provider identity");
+        let row = ConnectionCatalogEntry {
+            connection_id: crate::builtin_local::CONNECTION_ID.into(),
+            revision: 1,
+            slug: crate::builtin_local::CONNECTION_SLUG.into(),
+            name: crate::builtin_local::CONNECTION_NAME.into(),
+            provider,
+            configuration: serde_json::json!({}),
+            enabled: true,
+            enabled_model_ids: vec![model_info.id.clone()],
+            models: vec![model_info.clone()],
+            model_overrides: None,
+            request_body_overlay: None,
+            model_source: None,
+            models_fetched_at: None,
+            last_test: None,
+        };
+        let snapshot = Arc::new(crate::catalog::Snapshot::bundled().expect("bundled snapshot"));
+
+        let meta = model_metadata(&row, &model_info.id, None, Arc::clone(&snapshot))
+            .await
+            .expect("builtin local metadata");
+        assert_eq!(
+            meta.thinking_levels,
+            crate::builtin_local::SUPPORTED_THINKING_LEVELS
+        );
+        assert_eq!(meta.default_thinking_level, Some(ThinkingLevel::Off));
+
+        let custom = ModelOverride {
+            default_thinking_level: Some(ThinkingLevel::Medium),
+            ..Default::default()
+        };
+        let overridden = model_metadata(&row, &model_info.id, Some(custom), snapshot)
+            .await
+            .expect("overridden builtin local metadata");
+        assert_eq!(
+            overridden.default_thinking_level,
+            Some(ThinkingLevel::Medium)
+        );
     }
 }

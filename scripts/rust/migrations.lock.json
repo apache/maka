@@ -477,6 +477,42 @@
       "plugins/agent/state/migrations/0120_remove_work_acceptance.sql": {
         "version": 120,
         "sha384": "65c349b5f0c27b884e69898e44cc796cbbf0ae6bab0a1151aa0ead8bae805e2e2c0f14e4eb73b3d798286ea1362a70da"
+      },
+      "plugins/agent/state/migrations/0121_restore_scheduled_baka_workers.sql": {
+        "version": 121,
+        "sha384": "47ea2a717156b7153aa635b9aa16e7d8f565a417aaf9e42a08aa4150aace8a88ee37498811655cac4abb42620b3c3a02"
+      },
+      "plugins/agent/state/migrations/0122_agent_queue_items_interrupted_run.sql": {
+        "version": 122,
+        "sha384": "6ac96d4c769aae42c12c0226f3f2d5496a57bb758ad9e760d319e562bbfadca58ea50847f5b1610679e3e70d7a80eb38"
+      },
+      "plugins/agent/state/migrations/0123_room_default_responder.sql": {
+        "version": 123,
+        "sha384": "7004c09d57bec741ab6599d1ee1353b5343245c383d3fb3f9bb62ea49b4364e7d060ac0c2c42b9cbfbf7caf6347cced3"
+      },
+      "plugins/agent/state/migrations/0124_session_schedule_origin.sql": {
+        "version": 124,
+        "sha384": "3d1365f89279c0c07b2aa38fbc59a17e6c22da7a0683348530cd00ea8311aae335d9f74053478a09c2cc8a389e6036b0"
+      },
+      "plugins/agent/state/migrations/0125_room_muted.sql": {
+        "version": 125,
+        "sha384": "4eddc41d2c545aa698aea56a520cbb10c51c9af076ce65d4047a29fd580612b5698a71545e5526d5fe5fee50f85d9c36"
+      },
+      "plugins/agent/state/migrations/0126_room_unread_count.sql": {
+        "version": 126,
+        "sha384": "b7566a6f6a5fd68861df140c8a9bea3f470ab50ace2987ae3dbba73e640bf83417a49a46e20727e3805db6f12cd4c9a7"
+      },
+      "plugins/agent/state/migrations/0127_realtime_calls.sql": {
+        "version": 127,
+        "sha384": "32cd6694287c82b069e2459d13cda109823c0fb2dfcc9b08852d4242c7f2b46842ed1e3694bee67b0d8fa2a3a4c94492"
+      },
+      "plugins/agent/state/migrations/0128_room_plan_members.sql": {
+        "version": 128,
+        "sha384": "e33a05dcc8a2ebb7e6b277adeed08e0dc59b0ab27ae0a1bd4b329c167e4e8eac0b97ed5812ba2314f963754f8f9836de"
+      },
+      "plugins/agent/state/migrations/0129_detached_baka_chats.sql": {
+        "version": 129,
+        "sha384": "e9e6e4f1775d54d6e8c0d26081198922af263017ed99cf7e963192b1d900e9c23eaa3ea46cf2a7dda6e93ca9ebd8b27b"
       }
     },
     "checkpoint-repository": {

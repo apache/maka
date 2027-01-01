@@ -269,3 +269,15 @@ test('narrow headers stack the inline summary and compact trailing actions at th
   assert.deepEqual(layout(560, true, true), single);
   assert.deepEqual(layout(632, true, true), single);
 });
+
+test('a dispatch summary never becomes the first visible worker byline', () => {
+  const hidden = bakaMessage(1, { text: '' });
+  const worker = bakaMessage(2, { text: 'A', workerResult: { title: 'A' } });
+  const other = bakaMessage(3, { text: 'B', workerResult: { title: 'B' } });
+  const baka = bakaMessage(4, { text: 'Summary' });
+  const header = (...messages) =>
+    firstVisibleBakaGroupHeader(messages, (message) => isVisibleBakaMessage(message));
+  assert.equal(header(worker, other), null);
+  assert.equal(header(hidden, worker, baka), null);
+  assert.equal(header(hidden, baka, worker)?.firstVisibleSequence, 4);
+});

@@ -173,6 +173,9 @@ pub trait NativeOwner: Send + Sync + 'static {
     /// Must return promptly; close must settle any work started here, even if
     /// this hook panics. Rejected or already retiring activations never start.
     fn activated(&self) {}
+    fn try_reconfigure(&self, _next: &Value) -> bool {
+        false
+    }
     /// Signal retirement before accepted calls drain. This nonblocking hook may
     /// cancel owned pre-admission work that would otherwise delay those calls.
     /// It does not release resources or acknowledge cleanup; close still owns it.

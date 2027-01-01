@@ -18,6 +18,7 @@
  */
 
 import {
+  platform,
   cleanup,
   computed,
   effect,
@@ -33,7 +34,7 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { Input, NavPage } from 'nsh/base';
+import { Input, MenuButton, NavPage } from 'nsh/base';
 import {
   formatGuestAgentName,
   formatRoomLatency,
@@ -57,7 +58,7 @@ import type { RoomComputer } from '../../state/roomInvite';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { OfflineComputer } from '../settings/ComputerContext';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
@@ -224,6 +225,7 @@ export function JoinedRoomScreen(props: {
     if (!message) return tr('Reply');
     if (isOwnRoomMessage(message, membershipId)) return tr('You');
     const author = message.author;
+    if (author.kind === 'scheduled') return tr('Scheduled');
     if (author.kind === 'guest_human') return author.displayName;
     if (author.kind === 'guest_agent') {
       const owner = resolveGuestAgentOwner(
@@ -322,6 +324,31 @@ export function JoinedRoomScreen(props: {
       hidesBottomBarWhenPushed
       style={{ flex: 1 }}
       ios={nativeHeader()}
+      headerRight={
+        platform.os === 'android' ? (
+          <MenuButton
+            accessibilityLabel={tr('More')}
+            items={nativeHeader().headerRightItems.map(({ key, label, disabled }) => ({
+              id: key,
+              label,
+              disabled,
+            }))}
+            onSelect={({ id }) =>
+              nativeHeader()
+                .headerRightItems.find((item) => item.key === id)
+                ?.onPress()
+            }
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" color={token('primary')} size={22} />
+          </MenuButton>
+        ) : undefined
+      }
       header={
         <ScreenHeader
           title={sameComputer() ? title : tr('Unavailable')}

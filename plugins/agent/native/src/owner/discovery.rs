@@ -144,6 +144,7 @@ impl CaptureError {
             Self::RouteChanged => Ok(MODEL_ROUTE_CHANGED),
             Self::AuthenticationRequired => Ok("agent_authentication_required"),
             Self::WorkspaceUnavailable => Ok("agent_workspace_unavailable"),
+            Self::McpTrustRequired => Ok("agent_mcp_trust_required"),
             Self::Other(error) => Err(error),
         }
     }
@@ -206,6 +207,32 @@ fn report_message(
 }
 
 impl scheduler::Scheduler {
+    pub(in crate::owner) async fn read_active_discovery(
+        &self,
+    ) -> Result<Option<(String, ScheduledInvestigation)>, String> {
+        let record = self.storage.read(ACTIVE.into()).await.map_err(reason)?;
+        let job: Option<Job> = record
+            .and_then(|r| r.data.value().cloned())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(reason)?;
+        Ok(job.and_then(|job| {
+            let execution = job.execution.as_ref()?;
+            let phase = match job.phase {
+                Phase::Investigating { .. } => InvestigationPhase::Investigating,
+                Phase::Delivering => InvestigationPhase::Delivering,
+                Phase::Stopping => InvestigationPhase::Stopping,
+            };
+            Some((
+                job.task_id,
+                ScheduledInvestigation {
+                    session_id: execution.session_id.clone(),
+                    turn_id: execution.turn_id.clone(),
+                    phase,
+                },
+            ))
+        }))
+    }
     pub(in crate::owner) async fn discovery_status(
         &self,
         task: &str,
@@ -1003,6 +1030,7 @@ impl Owner {
                         incognito: source.configuration.incognito,
                         parent_session_id: Some(job.baka.clone()),
                         home_room: None,
+                        schedule_id: Some(job.task_id.clone()),
                         backend: Some(BackendPreference::model(
                             job.approval.model.clone(),
                             job.approval.thinking_level,
@@ -1051,7 +1079,7 @@ impl Owner {
                     job.approval.thinking_level,
                 )),
                 job.request.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 native.scope(),
             )
             .await;
@@ -1124,7 +1152,6 @@ impl Owner {
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
-                None,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {

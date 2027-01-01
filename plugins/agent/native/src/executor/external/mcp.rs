@@ -229,6 +229,7 @@ impl Endpoint {
         let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
             finish: tools.finish_signal(),
+            finish_acked: CancellationToken::new(),
             tools,
             history_delivery,
             endpoint: Arc::downgrade(self),
@@ -237,6 +238,7 @@ impl Endpoint {
                 phase: Phase::Opening,
                 pending: 0,
                 requests: 0,
+                completed_calls: 0,
                 handlers: 0,
                 failure: None,
             }),
@@ -334,6 +336,7 @@ struct Admission {
     phase: Phase,
     pending: usize,
     requests: usize,
+    completed_calls: usize,
     handlers: usize,
     failure: Option<Error>,
 }
@@ -361,6 +364,7 @@ pub(super) struct Bridge {
     state: Mutex<Admission>,
     changed: Notify,
     pub finish: CancellationToken,
+    pub finish_acked: CancellationToken,
     pub cancelled: CancellationToken,
     pub failed: CancellationToken,
     pub listed: CancellationToken,
@@ -464,6 +468,21 @@ impl Bridge {
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
     }
+    pub async fn wait_idle_after_finish(&self) -> usize {
+        self.finish.cancelled().await;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self.state.lock().expect("MCP admission lock poisoned");
+                if state.idle() {
+                    return state.completed_calls;
+                }
+            }
+            changed.await;
+        }
+    }
     pub fn admit(&self) -> Result<(), Error> {
         let mut state = self.state.lock().expect("MCP admission lock poisoned");
         if state.phase == Phase::Closed {
@@ -551,6 +570,13 @@ impl Bridge {
         let state = self.state.lock().expect("MCP admission lock poisoned");
         state.phase == Phase::Closed && state.idle() && state.handlers == 0
     }
+    #[cfg(test)]
+    pub(super) fn set_call_counts_for_test(&self, pending: usize, completed_calls: usize) {
+        let mut state = self.state.lock().expect("MCP admission lock poisoned");
+        state.pending = pending;
+        state.completed_calls = completed_calls;
+        self.changed.notify_waiters();
+    }
     async fn call(
         self: &Arc<Self>,
         request: CallToolRequestParams,
@@ -566,6 +592,7 @@ impl Bridge {
                 ));
             }
             if self.finish.is_cancelled() {
+                state.completed_calls += 1;
                 return Ok(
                     CallToolResult::error(vec![ContentBlock::text(super::TURN_ENDED)]).into(),
                 );
@@ -600,6 +627,7 @@ impl Bridge {
                         bridge.cancelled.cancel();
                     }
                     state.pending -= 1;
+                    state.completed_calls += 1;
                 }
                 let _ = send.send(reply);
                 bridge.changed.notify_waiters();

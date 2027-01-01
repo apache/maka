@@ -25,6 +25,7 @@ import {
   applyRoomWatchUpdate,
   buildRoomMentionChoices,
   canHydrateRoomTailFromCache,
+  effectiveRoomDeliveryTargets,
   estimateRoomHistoryPageChars,
   shouldOpenRoomAtUnread,
   extractInlineMentionIds,
@@ -43,13 +44,59 @@ import {
   normalizeRestoredRoomDraft,
   planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
+  roomDefaultResponderCandidates,
   roomInlineSegments,
   roomOwnerLabel,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
   visibleRoomExtraMentions,
+  visibleRoomMessageMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
 const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('roomStoppableDeliveries keeps only stoppable queued, working, and waiting deliveries', () => {
+  const stoppable = [
+    { kind: 'queued', sessionId: 'agent_1', messageId: 'm1', stoppable: true },
+    { kind: 'working', sessionId: 'agent_2', messageId: 'm1', stoppable: true },
+    { kind: 'waiting', sessionId: 'agent_3', messageId: 'm1', pendingCount: 2, stoppable: true },
+  ];
+  const excluded = [
+    { kind: 'queued', sessionId: 'agent_4', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_5', messageId: 'm1', stoppable: false },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stoppable: false },
+    { kind: 'stopped', sessionId: 'agent_7', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_8', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_9', messageId: 'm1', reason: 'agent_model_unavailable' },
+    { kind: 'reacted', sessionId: 'agent_10', messageId: 'm1', emoji: '👍' },
+    { kind: 'silent', sessionId: 'agent_11', messageId: 'm1' },
+    { kind: 'rejected', sessionId: 'agent_12', reason: 'agent_room_hop_limit_reached' },
+  ];
+  assert.deepEqual(roomStoppableDeliveries([...stoppable, ...excluded]), stoppable);
+  assert.deepEqual(roomStoppableDeliveries(undefined), []);
+  assert.deepEqual(roomStoppableDeliveries([]), []);
+});
+
+test('roomStoppingDeliveries keeps only working and waiting deliveries flagged stopping', () => {
+  const stopping = [
+    { kind: 'working', sessionId: 'agent_1', messageId: 'm1', stopping: true },
+    { kind: 'waiting', sessionId: 'agent_2', messageId: 'm1', pendingCount: 1, stopping: true },
+  ];
+  const excluded = [
+    { kind: 'working', sessionId: 'agent_3', messageId: 'm1' },
+    { kind: 'working', sessionId: 'agent_4', messageId: 'm1', stopping: false },
+    { kind: 'waiting', sessionId: 'agent_5', messageId: 'm1', pendingCount: 1 },
+    { kind: 'waiting', sessionId: 'agent_6', messageId: 'm1', pendingCount: 1, stopping: false },
+    { kind: 'queued', sessionId: 'agent_7', messageId: 'm1', stopping: true },
+    { kind: 'stopped', sessionId: 'agent_8', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'agent_9', messageId: 'm1', replyMessageId: 'r1' },
+    { kind: 'failed', sessionId: 'agent_10', messageId: 'm1', reason: 'agent_model_unavailable' },
+  ];
+  assert.deepEqual(roomStoppingDeliveries([...stopping, ...excluded]), stopping);
+  assert.deepEqual(roomStoppingDeliveries(undefined), []);
+  assert.deepEqual(roomStoppingDeliveries([]), []);
+});
 
 test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
   const text =
@@ -164,6 +211,74 @@ test('extractInlineMentionIds and extractInlineRoleMentions match shared inline 
 
   assert.deepEqual(extractInlineMentionIds(body), ['s1', REMOTE_SESSION]);
   assert.deepEqual(extractInlineRoleMentions(body), ['code-reviewer']);
+});
+
+test('visibleRoomMessageMentions returns structured-only mentions across local, remote, and guest IDs', () => {
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text: 'Hello team',
+      mentions: ['s_local', REMOTE_SESSION, 'agent_0123456789abcdef'],
+    }),
+    ['s_local', REMOTE_SESSION, 'agent_0123456789abcdef'],
+  );
+  assert.deepEqual(visibleRoomMessageMentions({ text: 'Hello team' }), []);
+  assert.deepEqual(visibleRoomMessageMentions({ text: 'Hello team', mentions: null }), []);
+});
+
+test('visibleRoomMessageMentions deduplicates inline links and session-prefixed mentions', () => {
+  const text = `ping [@Local](maka://session/s_local) [@Remote](${REMOTE_SESSION})`;
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text,
+      mentions: ['s_local', 'maka://session/s_local', REMOTE_SESSION, 's_other'],
+    }),
+    ['s_other'],
+  );
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text: '',
+      mentions: ['s_local', 'maka://session/s_local', ' s_local '],
+    }),
+    ['s_local'],
+  );
+});
+
+test('visibleRoomMessageMentions keeps structured chips when only plain-text @Name appears', () => {
+  assert.deepEqual(
+    visibleRoomMessageMentions({ text: '@Local please check', mentions: ['s_local'] }),
+    ['s_local'],
+  );
+});
+
+test('visibleRoomMessageMentions ignores blockquoted inline links', () => {
+  const text = `> [@Local](maka://session/s_local)\n[@Other](maka://session/s_other)`;
+  assert.deepEqual(visibleRoomMessageMentions({ text, mentions: ['s_local', 's_other'] }), [
+    's_local',
+  ]);
+});
+
+test('visibleRoomMessageMentions keeps structured chips when literal mention appears only in code or escaped brackets', () => {
+  const fenced = '```markdown\n[@Local](maka://session/s_local)\n```\nPlease check.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: fenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const tildeFenced = '~~~\n[@Local](maka://session/s_local)\n~~~';
+  assert.deepEqual(visibleRoomMessageMentions({ text: tildeFenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const inlineCode = 'Use `[@Local](maka://session/s_local)` as an example.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: inlineCode, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escaped = 'Literal \\[@Local](maka://session/s_local) syntax';
+  assert.deepEqual(visibleRoomMessageMentions({ text: escaped, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escapedBackslashThenLink = 'Prefix \\\\[@Local](maka://session/s_local) real link';
+  assert.deepEqual(
+    visibleRoomMessageMentions({ text: escapedBackslashThenLink, mentions: ['s_local'] }),
+    [],
+  );
 });
 
 test('isGroupContinuation respects explicit timeZone across UTC midnight', () => {
@@ -714,4 +829,86 @@ test('applyRoomWatchUpdate calibrates metadata when initial revision is unset ev
   assert.equal(okBehind, true);
   assert.deepEqual(appendArgs, { refreshExisting: true, targetThrough: 12 });
   assert.deepEqual(behind, { through: 12, revision: 5 });
+});
+
+test('roomDefaultResponderCandidates excludes humans, unavailable, archived, and self room', () => {
+  const members = [
+    { sessionId: 'human', title: 'Owner', activity: 'idle', workspacePath: '' },
+    { sessionId: 'guest_human_m1', title: 'Guest', activity: 'idle', workspacePath: '' },
+    { sessionId: 'room_1', title: 'Self', activity: 'idle', workspacePath: '' },
+    { sessionId: 'agent_1', title: 'Local Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'remote_1',
+      rootId: REMOTE_ROOT,
+      title: 'Remote Bot',
+      activity: 'idle',
+      workspacePath: '',
+    },
+    { sessionId: 'guest_agent_m1', title: 'Guest Bot', activity: 'idle', workspacePath: '' },
+    {
+      sessionId: 'agent_archived',
+      title: 'Archived Bot',
+      activity: 'idle',
+      workspacePath: '',
+      archived: true,
+    },
+    {
+      sessionId: 'agent_gone',
+      title: 'Deleted Bot',
+      activity: 'idle',
+      workspacePath: '',
+      unavailable: true,
+    },
+  ];
+  const candidates = roomDefaultResponderCandidates(members, 'room_1');
+  assert.deepEqual(
+    candidates.map((m) =>
+      m.rootId ? `maka://root/${m.rootId}/session/${m.sessionId}` : m.sessionId,
+    ),
+    ['agent_1', REMOTE_SESSION, 'guest_agent_m1'],
+  );
+});
+
+test('effectiveRoomDeliveryTargets applies default responder only when no mentions or reply target exist', () => {
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_1'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: ['agent_2'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    ['agent_2'],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      inlineRoles: ['reviewer'],
+      replyTo: null,
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: 'msg_1',
+      defaultResponder: 'agent_1',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    effectiveRoomDeliveryTargets({
+      mentions: [],
+      replyTo: null,
+      defaultResponder: null,
+    }),
+    [],
+  );
 });

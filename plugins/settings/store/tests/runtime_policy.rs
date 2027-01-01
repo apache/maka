@@ -884,7 +884,7 @@ async fn baka_choice_auto_expire_policy_defaults_commits_and_omits_default_in_st
 #[tokio::test]
 async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage() {
     use maka_agent_facts::configuration::policy::{
-        DictationPolicy, DictationProtocol, DictationTarget,
+        DictationPolicy, DictationPolishPolicy, DictationProtocol, DictationTarget,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -942,6 +942,7 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: DictationPolishPolicy::default(),
                 }
             )
             .await,
@@ -956,6 +957,7 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
                     allow_loopback: false,
                     language: Some("en\x00".into()),
                     prompt: None,
+                    polish: DictationPolishPolicy::default(),
                 }
             )
             .await,
@@ -971,6 +973,17 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
         allow_loopback: true,
         language: Some("  zh  ".into()),
         prompt: Some("  Maka, RFC 8174  ".into()),
+        polish: DictationPolishPolicy {
+            enabled: true,
+            connection_id: Some("  conn-fast  ".into()),
+            model_id: Some("  gpt-4o-mini  ".into()),
+            dictionary_terms: vec![
+                "  Maka  ".into(),
+                "".into(),
+                "Qwen3-ASR".into(),
+                "Maka".into(),
+            ],
+        },
     };
     assert_eq!(
         store.set_dictation(1, custom).await.unwrap(),
@@ -990,8 +1003,31 @@ async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage
             allow_loopback: true,
             language: Some("zh".into()),
             prompt: Some("Maka, RFC 8174".into()),
+            polish: DictationPolishPolicy {
+                enabled: true,
+                connection_id: Some("conn-fast".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                dictionary_terms: vec!["Maka".into(), "Qwen3-ASR".into()],
+            },
         }
     );
+    reopened.close().await.unwrap();
+
+    // Legacy dictation row that predates the polish field must decode cleanly with polish disabled.
+    {
+        let db = database(&owner);
+        db.execute(
+            "UPDATE runtime_policy SET document = json_remove(document, '$.policy.dictation.polish') WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let legacy_dictation = reopened.runtime_policy().await.unwrap().policy.dictation;
+    assert_eq!(legacy_dictation.polish, DictationPolishPolicy::default());
+    assert!(!legacy_dictation.polish.enabled);
+    assert_eq!(legacy_dictation.language.as_deref(), Some("zh"));
+
     assert_eq!(
         reopened
             .set_dictation(2, DictationPolicy::default())

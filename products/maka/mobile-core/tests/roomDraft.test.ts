@@ -25,6 +25,8 @@ import {
   mergeRoomParticipants,
   roomAddress,
   roomDeliveryNotices,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
   roomText,
 } from '../app/state/roomDraft.ts';
 
@@ -87,18 +89,75 @@ test('history participants merge by full Room identity and newest data wins', ()
   assert.deepEqual(mergeRoomParticipants([former, remote], [updated]), [updated, remote]);
 });
 
-test('page cache retains only historical senders and delivery recipients', () => {
+test('page cache retains only historical senders, mentions, and delivery recipients', () => {
   const member = (sessionId: string) =>
     ({ sessionId, title: sessionId }) as Parameters<typeof mergeRoomParticipants>[0][number];
   const sender = member('sender');
+  const mentioned = member('mentioned');
   const recipient = member('recipient');
   const unrelated = member('unrelated');
   const message = {
     author: { kind: 'session', execution: { sessionId: 'sender' } },
+    mentions: ['mentioned'],
     deliveryStates: [{ kind: 'failed', sessionId: 'recipient' }],
   } as Parameters<typeof historyRoomParticipants>[0][number];
-  assert.deepEqual(historyRoomParticipants([message], [sender, recipient, unrelated]), [
+  assert.deepEqual(historyRoomParticipants([message], [sender, mentioned, recipient, unrelated]), [
     sender,
+    mentioned,
     recipient,
   ]);
+});
+
+test("only the local member's in-flight deliveries are stoppable", () => {
+  const states = [
+    { kind: 'queued', sessionId: 'local', messageId: 'm1', stoppable: true },
+    { kind: 'working', sessionId: 'local', messageId: 'm1', stoppable: true },
+    { kind: 'waiting', sessionId: 'local', messageId: 'm1', pendingCount: 2, stoppable: true },
+    { kind: 'queued', sessionId: 'shared', messageId: 'm1', stoppable: false },
+    { kind: 'working', sessionId: 'remote', messageId: 'm1' },
+    { kind: 'waiting', sessionId: 'guest', messageId: 'm1', pendingCount: 1 },
+    { kind: 'replied', sessionId: 'local', messageId: 'm1', replyMessageId: 'r' },
+    { kind: 'silent', sessionId: 'local', messageId: 'm1' },
+    { kind: 'failed', sessionId: 'local', messageId: 'm1' },
+    { kind: 'stopped', sessionId: 'local', messageId: 'm1' },
+    { kind: 'rejected', sessionId: 'local', reason: 'agent_model_unavailable' },
+  ];
+  assert.deepEqual(roomStoppableDeliveries(states), [
+    { kind: 'queued', sessionId: 'local', messageId: 'm1', stoppable: true },
+    { kind: 'working', sessionId: 'local', messageId: 'm1', stoppable: true },
+    { kind: 'waiting', sessionId: 'local', messageId: 'm1', pendingCount: 2, stoppable: true },
+  ]);
+  assert.deepEqual(roomStoppableDeliveries(undefined), []);
+});
+
+test('a stopped delivery reports a stopped notice alongside live ones', () => {
+  const notices = roomDeliveryNotices([
+    { kind: 'stopped', sessionId: 'local', messageId: 'm1' },
+    { kind: 'waiting', sessionId: 'peer', messageId: 'm1', pendingCount: 1 },
+    { kind: 'failed', sessionId: 'peer', messageId: 'm1' },
+    { kind: 'rejected', sessionId: 'author', reason: 'agent_room_self_mention' },
+  ]);
+  assert.deepEqual(notices, [
+    { kind: 'stopped', sessionId: 'local' },
+    { kind: 'waiting', sessionId: 'peer', messageId: 'm1', pendingCount: 1 },
+    { kind: 'failed', sessionId: 'peer', messageId: 'm1' },
+  ]);
+});
+
+test('only working and waiting deliveries flagged as stopping are reported as stopping', () => {
+  const states = [
+    { kind: 'working', sessionId: 'local', messageId: 'm1', stopping: true },
+    { kind: 'waiting', sessionId: 'peer', messageId: 'm1', pendingCount: 2, stopping: true },
+    { kind: 'working', sessionId: 'local', messageId: 'm1', stopping: false },
+    { kind: 'waiting', sessionId: 'peer', messageId: 'm1', pendingCount: 1 },
+    { kind: 'queued', sessionId: 'local', messageId: 'm1', stoppable: true },
+    { kind: 'stopped', sessionId: 'local', messageId: 'm1' },
+    { kind: 'replied', sessionId: 'local', messageId: 'm1', replyMessageId: 'r' },
+    { kind: 'failed', sessionId: 'local', messageId: 'm1' },
+  ];
+  assert.deepEqual(roomStoppingDeliveries(states), [
+    { kind: 'working', sessionId: 'local', messageId: 'm1', stopping: true },
+    { kind: 'waiting', sessionId: 'peer', messageId: 'm1', pendingCount: 2, stopping: true },
+  ]);
+  assert.deepEqual(roomStoppingDeliveries(undefined), []);
 });

@@ -200,6 +200,46 @@ export function beginBatch(
   };
 }
 
+export function canMarkUnreadRows(
+  rows: Iterable<{
+    rootId: string;
+    session: Pick<AgentSession, 'hasUnread' | 'tailMessageId'>;
+  }>,
+  generations: ReadonlyMap<string, number>,
+) {
+  for (const { rootId, session } of rows) {
+    if (session.hasUnread && (!generations.has(rootId) || !session.tailMessageId)) return false;
+  }
+  return true;
+}
+
+export function unreadTargets(
+  rows: Iterable<{
+    rootId: string;
+    session: Pick<AgentSession, 'id' | 'tailMessageId' | 'hasUnread' | 'archived'>;
+  }>,
+  generations: ReadonlyMap<string, number>,
+) {
+  const targets = new Map<
+    string,
+    { generation: number; messages: { sessionId: string; messageId: string }[] }
+  >();
+  for (const { rootId, session } of rows) {
+    const generation = generations.get(rootId);
+    if (
+      generation === undefined ||
+      session.archived ||
+      !session.hasUnread ||
+      !session.tailMessageId
+    )
+      continue;
+    const host = targets.get(rootId) ?? { generation, messages: [] };
+    host.messages.push({ sessionId: session.id, messageId: session.tailMessageId });
+    targets.set(rootId, host);
+  }
+  return targets;
+}
+
 export function bakaReadTarget(baka: {
   host: { rootId: string };
   generation: number;

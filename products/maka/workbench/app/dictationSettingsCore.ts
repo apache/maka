@@ -20,6 +20,7 @@
 import type {
   ConnectionVersionBasis,
   DictationPolicy,
+  DictationPolishPolicy,
   DictationProtocol,
   DictationTarget,
   SettingsPreferencesUpdated,
@@ -27,6 +28,9 @@ import type {
 import type { Output } from './host';
 
 export type DictationStatus = Output<'settings', 'dictationStatus'>;
+export type DictationPolishTargetSummary = NonNullable<DictationStatus['polishTarget']>;
+export type DictationPolishResult = Output<'agent', 'polishDictation'>;
+export type { DictationPolishPolicy };
 export type DictationChoice = DictationStatus['choices'][number];
 export type DictationResolved = NonNullable<DictationStatus['resolved']>;
 export type DictationLocalNativeStatus = NonNullable<DictationStatus['localNative']>;
@@ -35,15 +39,50 @@ export type VoiceAssetsStatus = Output<'settings', 'voiceAssetsStatus'>;
 export type VoiceAssetItemSummary = VoiceAssetsStatus['assets'][number];
 export type DictationRecordingTarget =
   | ConnectionVersionBasis
-  | { localNative: true; modelId: string };
+  | { localNative: true; modelId: string; language?: string };
 
 export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
+export const WHISPER_BASE_BUNDLE_IDS = [
+  'whisper-base-int8-encoder',
+  'whisper-base-int8-decoder',
+  'whisper-base-int8-tokens',
+] as const;
+export const WHISPER_SMALL_LOCAL_VOICE_MODEL_ID = 'whisper-small-int8';
+export const WHISPER_SMALL_BUNDLE_IDS = [
+  'whisper-small-int8-encoder',
+  'whisper-small-int8-decoder',
+  'whisper-small-int8-tokens',
+] as const;
+export const QWEN3_ASR_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-0.6b-q8';
+export const QWEN3_ASR_BUNDLE_IDS = [
+  'qwen3-asr-0.6b-config',
+  'qwen3-asr-0.6b-vocab',
+  'qwen3-asr-0.6b-merges',
+  'qwen3-asr-0.6b-weights',
+] as const;
+export const QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID = 'qwen3-asr-1.7b-q8';
+export const QWEN3_ASR_1_7B_BUNDLE_IDS = [
+  'qwen3-asr-1.7b-config',
+  'qwen3-asr-1.7b-vocab',
+  'qwen3-asr-1.7b-merges',
+  'qwen3-asr-1.7b-weights-1',
+  'qwen3-asr-1.7b-weights-2',
+] as const;
+export const MAX_DICTATION_POLISH_DICTIONARY_TERMS = 200;
+export const MAX_DICTATION_POLISH_TERM_CHARS = 64;
+export const POLISH_DEFAULT_MODEL_VALUE = '__default__';
+
+export type DictationDictionaryErrorKey =
+  | 'Each dictionary term can be at most 64 characters.'
+  | 'You can add up to 200 dictionary terms.'
+  | 'Dictionary terms cannot contain control characters.';
 
 export type DictationPolicyPatch = {
   target?: DictationTarget | null;
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: DictationPolishPolicy | null;
 };
 
 export type DictationTextDraft = {
@@ -82,6 +121,11 @@ export type DictationPreferencesHost = {
     method: 'dictationStatus',
     input: Record<string, never>,
   ): Promise<unknown>;
+  mutation?(
+    endpoint: 'agent',
+    method: 'polishDictation',
+    input: { rawText: string },
+  ): Promise<unknown>;
   settingsMutation(
     endpoint: 'settings',
     method: 'updateAssistantPreferences',
@@ -109,6 +153,138 @@ export type DictationPreferencesDeps = {
   extractMutationValue: (reply: unknown) => SettingsPreferencesUpdated;
 };
 
+export function emptyDictationPolishPolicy(): DictationPolishPolicy {
+  return {
+    enabled: false,
+    connectionId: null,
+    modelId: null,
+    dictionaryTerms: [],
+  };
+}
+
+export function normalizeDictationPolishPolicy(
+  polish?: DictationPolishPolicy | null,
+): DictationPolishPolicy {
+  if (!polish) return emptyDictationPolishPolicy();
+  const connectionId = normalizeOptionalText(polish.connectionId);
+  const modelId = normalizeOptionalText(polish.modelId);
+  const paired = connectionId !== null && modelId !== null;
+  const seen = new Set<string>();
+  const dictionaryTerms: string[] = [];
+  if (Array.isArray(polish.dictionaryTerms)) {
+    for (const raw of polish.dictionaryTerms) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      dictionaryTerms.push(trimmed);
+    }
+  }
+  return {
+    enabled: Boolean(polish.enabled),
+    connectionId: paired ? connectionId : null,
+    modelId: paired ? modelId : null,
+    dictionaryTerms,
+  };
+}
+
+export function isDefaultDictationPolishPolicy(polish?: DictationPolishPolicy | null): boolean {
+  const norm = normalizeDictationPolishPolicy(polish);
+  return (
+    !norm.enabled &&
+    norm.connectionId === null &&
+    norm.modelId === null &&
+    (norm.dictionaryTerms?.length ?? 0) === 0
+  );
+}
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * Parses user-entered custom dictionary text (strictly one term per line) into
+ * deduplicated trimmed terms and validates length/count limits matching the Rust codec.
+ */
+export function parsePolishDictionaryTerms(raw: string): {
+  terms: string[];
+  errorKey: DictationDictionaryErrorKey | null;
+} {
+  if (!raw) return { terms: [], errorKey: null };
+  const parts = raw.split(/\r\n|\n|\r/);
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const part of parts) {
+    if (CONTROL_CHAR_RE.test(part)) {
+      return { terms, errorKey: 'Dictionary terms cannot contain control characters.' };
+    }
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (Array.from(trimmed).length > MAX_DICTATION_POLISH_TERM_CHARS) {
+      return { terms, errorKey: 'Each dictionary term can be at most 64 characters.' };
+    }
+    if (!seen.has(trimmed)) {
+      if (terms.length >= MAX_DICTATION_POLISH_DICTIONARY_TERMS) {
+        return { terms, errorKey: 'You can add up to 200 dictionary terms.' };
+      }
+      seen.add(trimmed);
+      terms.push(trimmed);
+    }
+  }
+  return { terms, errorKey: null };
+}
+
+export function formatPolishDictionaryTerms(terms?: readonly string[] | null): string {
+  if (!Array.isArray(terms) || terms.length === 0) return '';
+  return terms
+    .map((term) => (typeof term === 'string' ? term.trim() : ''))
+    .filter((term) => term.length > 0)
+    .join('\n');
+}
+
+export function encodePolishModelChoice(
+  connectionId?: string | null,
+  modelId?: string | null,
+): string {
+  const conn = normalizeOptionalText(connectionId);
+  const model = normalizeOptionalText(modelId);
+  if (!conn || !model) return POLISH_DEFAULT_MODEL_VALUE;
+  return JSON.stringify([conn, model]);
+}
+
+export function decodePolishModelChoice(value: string): {
+  connectionId: string | null;
+  modelId: string | null;
+} {
+  if (!value || value === POLISH_DEFAULT_MODEL_VALUE) {
+    return { connectionId: null, modelId: null };
+  }
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed) && parsed.length === 2) {
+      const connectionId = normalizeOptionalText(typeof parsed[0] === 'string' ? parsed[0] : null);
+      const modelId = normalizeOptionalText(typeof parsed[1] === 'string' ? parsed[1] : null);
+      if (connectionId && modelId) {
+        return { connectionId, modelId };
+      }
+    }
+  } catch {
+    // Fall back to default model if encoded selection is invalid.
+  }
+  return { connectionId: null, modelId: null };
+}
+
+export function savedPolishDictionaryDraft(status: DictationStatus | null): string {
+  const polish = normalizeDictationPolishPolicy(status?.policy?.polish);
+  return formatPolishDictionaryTerms(polish.dictionaryTerms);
+}
+
+export function isPolishDictionaryDirty(draftText: string, savedText: string): boolean {
+  const draftParsed = parsePolishDictionaryTerms(draftText);
+  const savedParsed = parsePolishDictionaryTerms(savedText);
+  if (draftParsed.errorKey !== null) return true;
+  if (draftParsed.terms.length !== savedParsed.terms.length) return true;
+  return draftParsed.terms.some((term, index) => term !== savedParsed.terms[index]);
+}
+
 export function emptyDictationPolicy(): DictationPolicy {
   return {
     target: null,
@@ -127,6 +303,132 @@ export function buildLocalNativeTarget(modelId?: string | null): DictationTarget
     kind: 'local_native',
     modelId: normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID,
   };
+}
+
+export function selectedLocalVoiceModelId(target?: DictationTarget | null): string {
+  if (target?.kind === 'local_native') {
+    return normalizeOptionalText(target.modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
+  }
+  return DEFAULT_LOCAL_VOICE_MODEL_ID;
+}
+
+export function isOnnxWhisperModelId(modelId?: string | null): boolean {
+  const normalized = normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID;
+  return (
+    normalized === DEFAULT_LOCAL_VOICE_MODEL_ID || normalized === WHISPER_SMALL_LOCAL_VOICE_MODEL_ID
+  );
+}
+
+export function isQwen3AsrModelId(modelId?: string | null): boolean {
+  const normalized = normalizeOptionalText(modelId);
+  return (
+    normalized === QWEN3_ASR_LOCAL_VOICE_MODEL_ID ||
+    normalized === QWEN3_ASR_1_7B_LOCAL_VOICE_MODEL_ID
+  );
+}
+
+export function hasQwen3AsrAssets(status?: VoiceAssetsStatus | null): boolean {
+  const assets = status?.assets ?? [];
+  return assets.some((item) => (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id));
+}
+
+export function hasQwen3Asr17bAssets(status?: VoiceAssetsStatus | null): boolean {
+  const assets = status?.assets ?? [];
+  return assets.some((item) => (QWEN3_ASR_1_7B_BUNDLE_IDS as readonly string[]).includes(item.id));
+}
+
+export type Qwen3Acceleration = 'metal' | 'cpu';
+
+export function resolveQwen3Acceleration(status?: VoiceAssetsStatus | null): Qwen3Acceleration {
+  return status?.qwen3Acceleration === 'metal' ? 'metal' : 'cpu';
+}
+
+export type Qwen3ModelOptionTitleKey =
+  | 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+  | 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+
+export function qwen3ModelOptionTitleKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelOptionTitleKey {
+  return acceleration === 'metal'
+    ? 'Qwen3-ASR 0.6B (Apple Silicon GPU · High quality)'
+    : 'Qwen3-ASR 0.6B (CPU · High quality, slower)';
+}
+
+export type Qwen3ModelDescriptionKey =
+  | 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+  | 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+
+export function qwen3ModelDescriptionKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3ModelDescriptionKey {
+  return acceleration === 'metal'
+    ? 'High-quality offline recognition accelerated by Apple Silicon Metal GPU.'
+    : 'High-quality cross-platform CPU offline recognition. Slower on CPU; 8+ cores recommended.';
+}
+
+export type Qwen3AssetDescriptionKey =
+  | 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+  | 'Apple Silicon Metal GPU high-quality recognition'
+  | 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+  | 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+
+export function qwen3AssetDescriptionKey(
+  acceleration: Qwen3Acceleration,
+  isNotInstalled: boolean,
+): Qwen3AssetDescriptionKey {
+  if (acceleration === 'metal') {
+    return isNotInstalled
+      ? 'Apple Silicon Metal GPU (~1.75 GB download, ~950 MB on disk)'
+      : 'Apple Silicon Metal GPU high-quality recognition';
+  }
+  return isNotInstalled
+    ? 'Cross-platform CPU (~1.75 GB download, ~950 MB on disk · slower, 8+ cores recommended)'
+    : 'Cross-platform CPU high-quality recognition (slower, 8+ cores recommended)';
+}
+
+export type Qwen3_1_7bModelOptionTitleKey =
+  | 'Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)'
+  | 'Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)';
+
+export function qwen3_1_7bModelOptionTitleKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3_1_7bModelOptionTitleKey {
+  return acceleration === 'metal'
+    ? 'Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)'
+    : 'Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)';
+}
+
+export type Qwen3_1_7bModelDescriptionKey =
+  | 'Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.'
+  | 'Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.';
+
+export function qwen3_1_7bModelDescriptionKey(
+  acceleration: Qwen3Acceleration,
+): Qwen3_1_7bModelDescriptionKey {
+  return acceleration === 'metal'
+    ? 'Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.'
+    : 'Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.';
+}
+
+export type Qwen3_1_7bAssetDescriptionKey =
+  | 'Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)'
+  | 'Apple Silicon Metal GPU highest-accuracy recognition'
+  | 'Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)'
+  | 'Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)';
+
+export function qwen3_1_7bAssetDescriptionKey(
+  acceleration: Qwen3Acceleration,
+  isNotInstalled: boolean,
+): Qwen3_1_7bAssetDescriptionKey {
+  if (acceleration === 'metal') {
+    return isNotInstalled
+      ? 'Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)'
+      : 'Apple Silicon Metal GPU highest-accuracy recognition';
+  }
+  return isNotInstalled
+    ? 'Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)'
+    : 'Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)';
 }
 
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
@@ -150,11 +452,13 @@ export function normalizeDictationPolicy(policy?: DictationPolicy | null): Dicta
       };
     }
   }
+  const polish = normalizeDictationPolishPolicy(policy.polish);
   return {
     target,
     allowLoopback: Boolean(policy.allowLoopback),
     language: normalizeOptionalText(policy.language),
     prompt: normalizeOptionalText(policy.prompt),
+    ...(isDefaultDictationPolishPolicy(polish) ? {} : { polish }),
   };
 }
 
@@ -174,12 +478,17 @@ export function applyDictationPolicyPatch(
 ): DictationPolicy {
   const current = normalizeDictationPolicy(base);
   const nextTarget = patch.target !== undefined ? patch.target : current.target;
+  const nextPolish =
+    patch.polish !== undefined
+      ? normalizeDictationPolishPolicy(patch.polish)
+      : normalizeDictationPolishPolicy(current.polish);
   return normalizeDictationPolicy({
     target: nextTarget,
     allowLoopback:
       patch.allowLoopback !== undefined ? patch.allowLoopback : Boolean(current.allowLoopback),
     language: patch.language !== undefined ? patch.language : current.language,
     prompt: patch.prompt !== undefined ? patch.prompt : current.prompt,
+    polish: nextPolish,
   });
 }
 
@@ -187,30 +496,6 @@ export function isLoopbackDestination(
   destination: DictationAudioDestination | null | undefined,
 ): boolean {
   return destination === 'host_loopback';
-}
-
-const IPV4_LOOPBACK_RE =
-  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-
-/**
- * Returns true when `baseUrl` is an HTTP(S) URL targeting the local loopback
- * interface (`localhost`, `127.0.0.0/8`, or `::1`), matching backend
- * `is_loopback_url` so keyless local endpoints can be saved and selected.
- */
-export function isLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
-  if (typeof baseUrl !== 'string') return false;
-  const trimmed = baseUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === 'localhost' || host === '::1' || host === '[::1]' || IPV4_LOOPBACK_RE.test(host)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -223,6 +508,12 @@ export function hasRelevantLoopback(status: DictationStatus | null): boolean {
   if (status.policy.allowLoopback) return true;
   if (isLoopbackDestination(status.resolved?.audioDestination)) return true;
   return status.choices.some((choice) => isLoopbackDestination(choice.audioDestination));
+}
+
+export function canAutoSelectDictationChoice(
+  choice: Pick<DictationChoice, 'apiKeyRequired' | 'hasCredential'> | null | undefined,
+): boolean {
+  return Boolean(choice && (!choice.apiKeyRequired || choice.hasCredential));
 }
 
 export function buildConnectionTarget(
@@ -713,18 +1004,60 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const setAllowLoopback = (allowLoopback: boolean) =>
     patchDiscreteField(() => ({ allowLoopback }));
 
+  const setPolishEnabled = (polishEnabled: boolean) =>
+    patchDiscreteField((latest) => {
+      const currentPolish = normalizeDictationPolishPolicy(latest.policy.polish);
+      return {
+        polish: {
+          ...currentPolish,
+          enabled: polishEnabled,
+        },
+      };
+    });
+
+  const setPolishModel = (selection: { connectionId: string; modelId: string } | null) =>
+    patchDiscreteField((latest) => {
+      const currentPolish = normalizeDictationPolishPolicy(latest.policy.polish);
+      return {
+        polish: {
+          ...currentPolish,
+          connectionId: selection?.connectionId ?? null,
+          modelId: selection?.modelId ?? null,
+        },
+      };
+    });
+
   /**
-   * Multi-field text save (model, language, prompt) against the revision the user
-   * edited from. Never blindly replays on revision_conflict: refreshes the latest
-   * snapshot and returns { kind: 'conflict' } so the caller keeps the user's draft
-   * and surfaces an explicit conflict notice. Never rethrows IPC errors so UI
-   * fire-and-forget callers cannot trigger unhandled Promise rejections.
+   * Atomically enable dictation polishing and bind a specific target model in one
+   * revision-checked write so concurrent edits cannot enable a cloud model unexpectedly.
+   */
+  const enablePolishWithModel = (selection: { connectionId: string; modelId: string }) =>
+    patchDiscreteField((latest) => {
+      const currentPolish = normalizeDictationPolishPolicy(latest.policy.polish);
+      return {
+        polish: {
+          ...currentPolish,
+          enabled: true,
+          connectionId: selection.connectionId,
+          modelId: selection.modelId,
+        },
+      };
+    });
+
+  /**
+   * Multi-field text save (model, language, prompt, optional polish dictionary)
+   * against the revision the user edited from. Never blindly replays on
+   * revision_conflict: refreshes the latest snapshot and returns { kind: 'conflict' }
+   * so the caller keeps the user's draft and surfaces an explicit conflict notice.
+   * Never rethrows IPC errors so UI fire-and-forget callers cannot trigger
+   * unhandled Promise rejections.
    */
   const saveTextFields = async (
     fields: {
       model?: string | null;
       language: string | null;
       prompt: string | null;
+      polishDictionaryTerms?: string[];
     },
     expectedRevision: number,
   ): Promise<TextSaveOutcome> => {
@@ -763,10 +1096,18 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
           };
         }
       }
+      const nextPolish =
+        fields.polishDictionaryTerms !== undefined
+          ? {
+              ...normalizeDictationPolishPolicy(basePolicy.polish),
+              dictionaryTerms: fields.polishDictionaryTerms,
+            }
+          : undefined;
       const nextPolicy = applyDictationPolicyPatch(basePolicy, {
         target: nextTarget,
         language: fields.language,
         prompt: fields.prompt,
+        ...(nextPolish !== undefined ? { polish: nextPolish } : {}),
       });
       const result = await commitPolicy(expectedRevision, nextPolicy);
       const refreshed = await fetchStatus();
@@ -792,14 +1133,23 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     }
   };
 
-  const enableForConnection = async (connectionId: string) => {
+  const autoSelectConnection = async (connectionId: string): Promise<boolean> => {
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
+    return (await selectConnection(connectionId)) !== null;
+  };
+
+  const enableForConnection = async (connectionId: string): Promise<boolean> => {
     await initialize();
+    const latest = await refresh({ force: true });
+    const choice = latest?.choices.find((item) => item.basis.connectionId === connectionId);
+    if (!canAutoSelectDictationChoice(choice)) return false;
     if (!enabled()) {
       await storage.setItem(prefix() + 'enabled', 'true');
       enabled.set(true);
     }
-    await refresh({ force: true });
-    await selectConnection(connectionId);
+    return (await selectConnection(connectionId)) !== null;
   };
 
   const policy = (): DictationPolicy => status()?.policy ?? emptyDictationPolicy();
@@ -846,8 +1196,67 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         setError(String(e), 'save');
         return null;
       }),
+    setPolishEnabled: (polishEnabled: boolean): Promise<DiscreteCommitOutcome | null> =>
+      setPolishEnabled(polishEnabled).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    setPolishModel: (
+      selection: { connectionId: string; modelId: string } | null,
+    ): Promise<DiscreteCommitOutcome | null> =>
+      setPolishModel(selection).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    enablePolishWithModel: (selection: {
+      connectionId: string;
+      modelId: string;
+    }): Promise<DiscreteCommitOutcome | null> =>
+      enablePolishWithModel(selection).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
     saveTextFields,
+    autoSelectConnection,
     enableForConnection,
+    /**
+     * Post-processes a raw speech-to-text transcript using the configured polish
+     * model and custom dictionary. Strictly fail-open: when polish is disabled,
+     * rawText is blank, or the IPC fails, returns rawText with polished: false.
+     */
+    async polishTranscript(rawText: string): Promise<DictationPolishResult> {
+      const fallback: DictationPolishResult = { text: rawText, rawText, polished: false };
+      if (!rawText.trim()) return fallback;
+      const currentStatus = status();
+      if (!currentStatus?.policy.polish?.enabled) return fallback;
+      if (typeof host.mutation !== 'function') return fallback;
+      try {
+        const attempt = (await host.mutation('agent', 'polishDictation', {
+          rawText,
+        })) as { reply?: unknown } | null;
+        const value = (
+          attempt && typeof attempt === 'object' && 'reply' in attempt
+            ? extractMutationValue(attempt.reply)
+            : attempt
+        ) as Partial<DictationPolishResult> | null;
+        if (
+          value &&
+          typeof value.text === 'string' &&
+          typeof value.rawText === 'string' &&
+          typeof value.polished === 'boolean' &&
+          value.text.trim().length > 0
+        ) {
+          return {
+            text: value.text,
+            rawText: value.rawText,
+            polished: value.polished,
+          };
+        }
+        return fallback;
+      } catch {
+        return fallback;
+      }
+    },
     async recordingConnection(): Promise<DictationRecordingTarget | undefined> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
@@ -863,7 +1272,9 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         case 'ready':
           return outcome.basis;
         case 'local_native':
-          return { localNative: true, modelId: outcome.modelId };
+          return latest.policy.language
+            ? { localNative: true, modelId: outcome.modelId, language: latest.policy.language }
+            : { localNative: true, modelId: outcome.modelId };
         case 'legacy':
           return undefined;
         case 'blocked':

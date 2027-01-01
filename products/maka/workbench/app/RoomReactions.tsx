@@ -35,8 +35,6 @@ import {
   ContextMenu,
   EmojiPicker,
   HoverCard,
-  MenuItem,
-  Popover,
   type EmojiAnnotation,
   type EmojiEntry,
   type EmojiGroup,
@@ -44,6 +42,27 @@ import {
   type EmojiPickerRef,
   type EmojiSkinTone,
 } from 'nsh/base';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MenuItem,
+  PILL,
+  Popover,
+  Tooltip,
+  darkBackground,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  layeredColor,
+  resolveControlFocusStyle,
+  resolveHoverRevealClass,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSectionHeaderStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 import type {
   AgentRoomActor,
   AgentRoomReaction,
@@ -53,30 +72,9 @@ import { ProfileAvatar } from './ProfileAvatar';
 import { tr } from './locale';
 import { RoomAvatar } from './RoomAvatar';
 import { motionEnabled, ROOM_SPRING } from './roomMotion';
-import {
-  Button,
-  C,
-  dropdownMotionProps,
-  durations,
-  easeOut,
-  motion,
-  captionTextStyle,
-  controlFocusStyle,
-  floatingStyle,
-  hoverRevealClass,
-  layered,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
-  PILL,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  sectionHeaderTextStyle,
-} from './ui';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const REACTION_EASE_OUT = [0.16, 1, 0.3, 1] as const;
 
 const RECENT_KEY = 'maka.room.reactions.recent';
 const DEFAULT_REACT_KEY = 'maka.room.reactions.default';
@@ -142,19 +140,22 @@ export function quickReactionChoices(): string[] {
 const SPARK_ANGLES = [18, 76, 142, 204, 268, 326].map((deg) => (deg * Math.PI) / 180);
 const SPARK_REACH = [22, 24, 21, 25, 22, 23];
 
-function reactionBurstColor(emoji: string): string {
+function reactionBurstColor(
+  emoji: string,
+  colors: { readonly accent: string; readonly success: string; readonly danger: string },
+): string {
   if (
     emoji.startsWith('❤') ||
     emoji.startsWith('🔥') ||
     emoji.startsWith('🫶') ||
     emoji.startsWith('🎉')
   ) {
-    return '#E87A64';
+    return colors.danger;
   }
   if (emoji.startsWith('✅') || emoji.startsWith('🌿') || emoji.startsWith('🍀')) {
-    return C.success;
+    return colors.success;
   }
-  return C.accent;
+  return colors.accent;
 }
 
 /**
@@ -162,8 +163,9 @@ function reactionBurstColor(emoji: string): string {
  * mounted only on reaction add/toggle-on and unmounted after 420ms.
  */
 export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
+  const theme = () => useResolvedTheme();
   const p = createAnimatedValue(0);
-  const color = reactionBurstColor(props.emoji);
+  const color = () => reactionBurstColor(props.emoji, theme().colors);
   const ringRadius = p.interpolate({ inputRange: [0, 1], outputRange: [6, 22] });
   const ringAlpha = p.interpolate({ inputRange: [0, 0.25, 1], outputRange: [0, 0.36, 0] });
   const sparkAlpha = p.interpolate({
@@ -184,7 +186,7 @@ export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
 
   effect(() => {
     let alive = true;
-    void p.timing(1, { duration: 420, easing: Easing.bezier(...easeOut) }).then(() => {
+    void p.timing(1, { duration: 420, easing: Easing.bezier(...REACTION_EASE_OUT) }).then(() => {
       if (alive) props.onDone();
     });
     cleanup(() => {
@@ -211,7 +213,7 @@ export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
       draw={(cx) => {
         cx.save();
         cx.globalAlpha = ringAlpha as unknown as number;
-        cx.strokeStyle = color;
+        cx.strokeStyle = color();
         cx.lineWidth = 1.25;
         cx.beginPath();
         cx.arc(28, 28, ringRadius as unknown as number, 0, Math.PI * 2);
@@ -220,7 +222,7 @@ export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
 
         cx.save();
         cx.globalAlpha = sparkAlpha as unknown as number;
-        cx.fillStyle = color;
+        cx.fillStyle = color();
         for (const s of sparks) {
           cx.beginPath();
           cx.arc(
@@ -358,6 +360,7 @@ export function RoomEmojiPickerPopover(props: {
   trigger: JSX.Element;
 }) {
   ensureReactionPrefsLoaded();
+  const theme = () => useResolvedTheme();
   const tone = signal<EmojiSkinTone>('none');
   const activeGroup = signal<EmojiGroupId>('smileysEmotion');
   const hovered = signal<EmojiEntry | null>(null);
@@ -372,6 +375,11 @@ export function RoomEmojiPickerPopover(props: {
     tone.set(next.tone);
   };
 
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   return (
     <Popover
       open={props.open()}
@@ -380,9 +388,7 @@ export function RoomEmojiPickerPopover(props: {
       align={props.align ?? 'end'}
       offset={6}
       margin={8}
-      {...dropdownMotionProps('top', props.align ?? 'end')}
       popupStyle={{
-        ...floatingStyle(),
         padding: 0,
       }}
       trigger={props.trigger}
@@ -394,16 +400,16 @@ export function RoomEmojiPickerPopover(props: {
         style={{
           width: 316,
           height: 344,
-          borderRadius: radius(12),
+          borderRadius: resolveThemeNominalRadius(theme(), 12),
           overflow: 'hidden',
-          backgroundColor: C.floating,
+          backgroundColor: theme().surfaces.floating.background,
         }}
         recent={recentEmojis()}
         annotations={reactionAnnotations()}
         skinTone={tone()}
         columns={8}
         emojiVersion="15.1"
-        autoFocus={platform.idiom !== 'terminal'}
+        autoFocus={!theme().terminal}
         placeholder={tr('Search emoji')}
         accessibilityLabel={tr('Add reaction')}
         searchAccessibilityLabel={tr('Search emoji')}
@@ -424,35 +430,41 @@ export function RoomEmojiPickerPopover(props: {
           height: 30,
           paddingLeft: 9,
           paddingRight: 4,
-          borderRadius: radius(8),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.background,
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.line,
+          backgroundColor: theme().colors.background,
         }}
         searchStyle={{
           flex: 1,
-          fontSize: fontSizes.secondary,
-          color: C.text,
-          placeholderColor: C.muted,
+          fontSize: FONT_SIZES.secondary,
+          color: theme().colors.text,
+          placeholderColor: theme().colors.muted,
         }}
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-transform duration-[${motion.press}ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:bg-[${stateLayer('hover')}] focus:bg-[${stateLayer('hover')}] active:scale-[${motion.pressScaleIcon}]`}
-        searchPrefix={<Icon name="search" size={13} color={C.muted} />}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-transform duration-[${theme().motion.press}ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:bg-[${theme().surfaces.floating.states.hover}] focus:bg-[${theme().surfaces.floating.states.hover}] active:scale-[${theme().motion.pressScaleIcon}]`}
+        searchPrefix={<Icon name="search" size={13} color={theme().colors.muted} />}
         searchSuffix={
           <Button
+            surface="floating"
+            emphasis="quiet"
+            pressScale="icon"
             accessibilityLabel={SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
             onPress={cycleTone}
             style={{
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              minHeight: 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Text style={{ fontSize: fontSizes.body }}>
+            <Text style={{ fontSize: FONT_SIZES.body }}>
               {SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
             </Text>
           </Button>
@@ -467,12 +479,15 @@ export function RoomEmojiPickerPopover(props: {
               paddingTop: 6,
               paddingBottom: 2,
               borderBottomWidth: 1,
-              borderBottomColor: C.lineSoft,
+              borderBottomColor: theme().colors.lineSoft,
             }}
           >
             <Each of={visibleGroups()} key={(g) => g.id}>
               {(g) => (
                 <Button
+                  surface="floating"
+                  emphasis="quiet"
+                  pressScale="icon"
                   accessibilityLabel={g().id}
                   onPress={() => {
                     activeGroup.set(g().id);
@@ -481,14 +496,19 @@ export function RoomEmojiPickerPopover(props: {
                   style={{
                     width: 28,
                     height: 26,
-                    borderRadius: radius(6),
+                    minHeight: 26,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
                     alignItems: 'center',
                     justifyContent: 'center',
                     backgroundColor:
-                      activeGroup() === g().id ? stateLayer('selected') : 'transparent',
+                      activeGroup() === g().id
+                        ? theme().surfaces.floating.states.selected
+                        : 'transparent',
                   }}
                 >
-                  <Text style={{ fontSize: fontSizes.body }}>{g().glyph}</Text>
+                  <Text style={{ fontSize: FONT_SIZES.body }}>{g().glyph}</Text>
                 </Button>
               )}
             </Each>
@@ -503,21 +523,29 @@ export function RoomEmojiPickerPopover(props: {
               gap: 8,
               paddingHorizontal: 12,
               borderTopWidth: 1,
-              borderTopColor: C.lineSoft,
+              borderTopColor: theme().colors.lineSoft,
             }}
           >
             <If
               when={hovered()}
               else={
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Pick an emoji…')}</Text>
+                <Text
+                  style={{ ...captionStyle(), color: theme().surfaces.floating.foregrounds.muted }}
+                >
+                  {tr('Pick an emoji…')}
+                </Text>
               }
             >
               {(entry) => (
                 <>
-                  <Text style={{ fontSize: fontSizes.title }}>{entry().emoji}</Text>
+                  <Text style={{ fontSize: FONT_SIZES.title }}>{entry().emoji}</Text>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary, flex: 1 },
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.secondary,
+                        flex: 1,
+                      },
                       { numberOfLines: 1 },
                     ]}
                   >
@@ -530,10 +558,14 @@ export function RoomEmojiPickerPopover(props: {
         }
         empty={
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No emoji found')}</Text>
+            <Text style={{ ...captionStyle(), color: theme().surfaces.floating.foregrounds.muted }}>
+              {tr('No emoji found')}
+            </Text>
           </View>
         }
-        renderGroup={(g: EmojiGroup) => <Text style={sectionHeaderTextStyle()}>{g.label}</Text>}
+        renderGroup={(g: EmojiGroup) => (
+          <Text style={resolveSectionHeaderStyle(theme(), 'floating')}>{g.label}</Text>
+        )}
       />
     </Popover>
   );
@@ -549,142 +581,198 @@ export function RoomQuickReactBar(props: {
   timestampLabel?: () => string | null;
   timestampTooltip?: () => string | undefined;
 }) {
-  if (platform.idiom === 'terminal' || isTouchIdiom()) return null;
+  const theme = () => useResolvedTheme();
   const choices = () => quickReactionChoices();
+  const floatingIconColor = () => {
+    const t = theme();
+    const fl = t.surfaces.floating;
+    return resolveReadableToneAcross(
+      fl.foregrounds.secondary,
+      [
+        fl.background,
+        resolveOpaqueLayer(fl.states.hover, fl.background),
+        resolveOpaqueLayer(fl.states.press, fl.background),
+      ],
+      { dark: darkBackground(fl.background), highContrast: t.highContrast },
+    );
+  };
   return (
-    <View
-      class={hoverRevealClass({ keepVisible: props.pickerOpen() })}
-      style={{
-        position: 'absolute',
-        top: -12,
-        ...(props.align === 'left' ? { left: 8 } : { right: 8 }),
-        zIndex: 10,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 1,
-        paddingHorizontal: 5,
-        paddingVertical: 3,
-        borderRadius: radius(PILL),
-        backgroundColor: C.floating,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-      }}
-    >
-      <If when={Boolean(props.timestampLabel?.())}>
-        <Text
-          tooltip={textTooltip(() => props.timestampTooltip?.())}
-          style={{
-            fontSize: fontSizes.caption,
-            color: C.muted,
-            paddingLeft: 5,
-            paddingRight: 4,
-          }}
-        >
-          {props.timestampLabel?.()}
-        </Text>
-        <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
-      </If>
-      <Each of={choices()} key={(emoji) => emoji}>
-        {(emoji) => (
-          <ContextMenu
-            offset={4}
-            margin={8}
-            {...dropdownMotionProps()}
-            popupStyle={floatingStyle()}
-            trigger={
-              <Button
-                accessibilityLabel={emoji()}
-                onPress={() => {
-                  recordRecentReaction(emoji());
-                  props.onReact(emoji());
-                }}
-                class={
-                  motionEnabled()
-                    ? `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
-                    : undefined
-                }
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: radius(PILL),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-                hoverStyle={
-                  motionEnabled()
-                    ? {
-                        backgroundColor: stateLayer('hover'),
-                        transform: [{ scale: 1.24 }, { translateY: -2 }],
-                      }
-                    : { backgroundColor: stateLayer('hover') }
-                }
-                activeStyle={
-                  motionEnabled()
-                    ? { backgroundColor: stateLayer('press'), transform: [{ scale: 0.9 }] }
-                    : { backgroundColor: stateLayer('press') }
-                }
-                focusStyle={controlFocusStyle()}
-              >
-                <Text style={{ fontSize: fontSizes.secondary }}>{emoji()}</Text>
-              </Button>
-            }
-          >
-            <MenuItem
-              accessibilityLabel={tr('Set as double-click reaction') + ' (' + emoji() + ')'}
-              onSelect={() => setDefaultDoubleClickReaction(emoji())}
-              style={{ ...menuRowStyle(), minWidth: 180 }}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Set as double-click reaction') + ' (' + emoji() + ')'}
-              </Text>
-            </MenuItem>
-          </ContextMenu>
-        )}
-      </Each>
-
-      <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
-
-      <RoomEmojiPickerPopover
-        open={props.pickerOpen}
-        setOpen={props.setPickerOpen}
-        onPick={props.onReact}
-        align={props.align === 'left' ? 'start' : 'end'}
-        trigger={
-          <Button
-            accessibilityLabel={tr('Add reaction')}
-            tooltip={textTooltip(() => tr('Add reaction'))}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Icon name="smilePlus" size={13} color={C.secondary} />
-          </Button>
-        }
-      />
-
-      <Button
-        accessibilityLabel={tr('Reply to message')}
-        tooltip={textTooltip(() => tr('Reply to message'))}
-        onPress={props.onReply}
+    <If when={!theme().terminal && !isTouchIdiom()}>
+      <View
+        class={resolveHoverRevealClass(theme(), {
+          keepVisible: props.pickerOpen(),
+          touch: isTouchIdiom(),
+        })}
         style={{
-          width: 24,
-          height: 24,
-          borderRadius: radius(PILL),
+          position: 'absolute',
+          top: -12,
+          ...(props.align === 'left' ? { left: 8 } : { right: 8 }),
+          zIndex: 10,
+          flexDirection: 'row',
           alignItems: 'center',
-          justifyContent: 'center',
+          gap: 1,
+          paddingHorizontal: 5,
+          paddingVertical: 3,
+          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+          backgroundColor: theme().surfaces.floating.background,
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
         }}
-        focusStyle={controlFocusStyle()}
       >
-        <Icon name="reply" size={13} color={C.secondary} />
-      </Button>
-    </View>
+        <If when={Boolean(props.timestampLabel?.())}>
+          <Text
+            tooltip={
+              props.timestampTooltip?.() ? (
+                <Tooltip content={props.timestampTooltip?.()} />
+              ) : undefined
+            }
+            style={{
+              fontSize: FONT_SIZES.caption,
+              color: theme().surfaces.floating.foregrounds.muted,
+              paddingLeft: 5,
+              paddingRight: 4,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
+            {props.timestampLabel?.()}
+          </Text>
+          <View
+            style={{
+              width: 1,
+              height: 14,
+              backgroundColor: theme().colors.lineSoft,
+              marginHorizontal: 3,
+            }}
+          />
+        </If>
+        <Each of={choices()} key={(emoji) => emoji}>
+          {(emoji) => (
+            <ContextMenu
+              offset={4}
+              margin={8}
+              popupStartingStyle={dropdownMotionConfig(theme()).popupStartingStyle}
+              popupEndingStyle={dropdownMotionConfig(theme()).popupEndingStyle}
+              popupStyle={[
+                floatingSurfaceStyle(theme()),
+                dropdownMotionConfig(theme()).popupTransitionStyle,
+              ]}
+              trigger={
+                <Button
+                  surface="floating"
+                  emphasis="quiet"
+                  pressScale="icon"
+                  accessibilityLabel={emoji()}
+                  onPress={() => {
+                    recordRecentReaction(emoji());
+                    props.onReact(emoji());
+                  }}
+                  class={
+                    motionEnabled()
+                      ? `transition-transform duration-150 ease-[cubic-bezier(${REACTION_EASE_OUT.join(',')})]`
+                      : undefined
+                  }
+                  style={{
+                    width: 24,
+                    height: 24,
+                    minHeight: 24,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                  hoverStyle={
+                    motionEnabled()
+                      ? {
+                          backgroundColor: theme().surfaces.floating.states.hover,
+                          transform: [{ scale: 1.24 }, { translateY: -2 }],
+                        }
+                      : { backgroundColor: theme().surfaces.floating.states.hover }
+                  }
+                  activeStyle={
+                    motionEnabled()
+                      ? {
+                          backgroundColor: theme().surfaces.floating.states.press,
+                          transform: [{ scale: 0.9 }],
+                        }
+                      : { backgroundColor: theme().surfaces.floating.states.press }
+                  }
+                  focusStyle={resolveControlFocusStyle(theme())}
+                >
+                  <Text style={{ fontSize: FONT_SIZES.secondary }}>{emoji()}</Text>
+                </Button>
+              }
+            >
+              <MenuItem
+                label={tr('Set as double-click reaction') + ' (' + emoji() + ')'}
+                onSelect={() => setDefaultDoubleClickReaction(emoji())}
+                style={{ minWidth: 180 }}
+              />
+            </ContextMenu>
+          )}
+        </Each>
+
+        <View
+          style={{
+            width: 1,
+            height: 14,
+            backgroundColor: theme().colors.lineSoft,
+            marginHorizontal: 3,
+          }}
+        />
+
+        <RoomEmojiPickerPopover
+          open={props.pickerOpen}
+          setOpen={props.setPickerOpen}
+          onPick={props.onReact}
+          align={props.align === 'left' ? 'start' : 'end'}
+          trigger={
+            <Button
+              surface="floating"
+              emphasis="quiet"
+              pressScale="icon"
+              accessibilityLabel={tr('Add reaction')}
+              tooltip={<Tooltip content={tr('Add reaction')} />}
+              style={{
+                width: 24,
+                height: 24,
+                minHeight: 24,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              focusStyle={resolveControlFocusStyle(theme())}
+            >
+              <Icon name="smilePlus" size={13} color={floatingIconColor()} />
+            </Button>
+          }
+        />
+
+        <Button
+          surface="floating"
+          emphasis="quiet"
+          pressScale="icon"
+          accessibilityLabel={tr('Reply to message')}
+          tooltip={<Tooltip content={tr('Reply to message')} />}
+          onPress={props.onReply}
+          style={{
+            width: 24,
+            height: 24,
+            minHeight: 24,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          focusStyle={resolveControlFocusStyle(theme())}
+        >
+          <Icon name="reply" size={13} color={floatingIconColor()} />
+        </Button>
+      </View>
+    </If>
   );
 }
 
@@ -710,19 +798,21 @@ function MiniActorAvatar(props: {
   size?: number;
   overlap?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const size = props.size ?? 14;
-  const wrapStyle = props.overlap
-    ? {
-        marginLeft: -4,
-        borderRadius: size / 2 + 1,
-        borderWidth: 1,
-        borderColor: C.surface,
-      }
-    : undefined;
+  const wrapStyle = () =>
+    props.overlap
+      ? {
+          marginLeft: -4,
+          borderRadius: size / 2 + 1,
+          borderWidth: 1,
+          borderColor: theme().colors.surface,
+        }
+      : undefined;
   const id = roomActorKey(props.actor);
   const customAvatar = () => props.avatarId?.(id);
   return (
-    <View style={wrapStyle}>
+    <View style={wrapStyle()}>
       <If
         when={props.actor.kind === 'human' && !customAvatar()}
         else={
@@ -759,6 +849,7 @@ function RoomReactionPill(props: {
   onToggle(emoji: string): void;
   onOpenAgent(id: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const mine = () => props.reaction().actors.some((a) => a.kind === 'human');
   const count = () => props.reaction().actors.length;
   const scale = createAnimatedValue(1);
@@ -799,7 +890,7 @@ function RoomReactionPill(props: {
       if (motionEnabled()) {
         scale.stop();
         scale.set(0.92);
-        void scale.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
+        void scale.timing(1, { duration: 150, easing: Easing.bezier(...REACTION_EASE_OUT) });
       }
     } else if (nextCount > prevCount && nextMine === prevMine) {
       // Passive remote reaction from an Agent or another client: gentle spring pop without particle burst.
@@ -808,7 +899,7 @@ function RoomReactionPill(props: {
     if (nextCount !== prevCount && nextCount >= 3 && motionEnabled()) {
       countSlide.stop();
       countSlide.set(nextCount > prevCount ? 6 : -6);
-      void countSlide.timing(0, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
+      void countSlide.timing(0, { duration: 150, easing: Easing.bezier(...REACTION_EASE_OUT) });
     }
     prevMine = nextMine;
     prevCount = nextCount;
@@ -823,7 +914,35 @@ function RoomReactionPill(props: {
   const actorLabel = (actor: AgentRoomActor) =>
     actor.kind === 'human' ? tr('You') : props.name(roomActorKey(actor));
 
-  const pillButton = (
+  const pillColors = () => {
+    const t = theme();
+    const baseBg = t.colors.surface;
+    const panelBg = t.surfaces.panel.background;
+    if (mine()) {
+      const restBg = resolveOpaqueLayer(withAlpha(t.colors.accent, 0.13), panelBg);
+      const hoverBg = resolveOpaqueLayer(withAlpha(t.colors.accent, 0.19), panelBg);
+      const pressBg = resolveOpaqueLayer(withAlpha(t.colors.accent, 0.26), panelBg);
+      const fg = resolveReadableToneAcross(t.colors.accentText, [restBg, hoverBg, pressBg], {
+        dark: darkBackground(restBg),
+        highContrast: t.highContrast,
+      });
+      return { restBg, hoverBg, pressBg, fg };
+    }
+    const hoverBg = layeredColor(baseBg, t.colors.text, 'hover', t.dark, t.highContrast);
+    const pressBg = layeredColor(baseBg, t.colors.text, 'press', t.dark, t.highContrast);
+    const fg = resolveReadableToneAcross(t.colors.secondary, [baseBg, hoverBg, pressBg], {
+      dark: darkBackground(baseBg),
+      highContrast: t.highContrast,
+    });
+    return { restBg: baseBg, hoverBg, pressBg, fg };
+  };
+
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
+  const pillButton = () => (
     <View style={{ position: 'relative' }}>
       <If when={burstId() > 0 && motionEnabled()}>
         <Each of={[burstId()]} key={(id) => id}>
@@ -838,6 +957,7 @@ function RoomReactionPill(props: {
         </Each>
       </If>
       <Button
+        emphasis="bare"
         accessibilityLabel={props.reaction().emoji + ' ' + String(count())}
         onPress={() => {
           recordRecentReaction(props.reaction().emoji);
@@ -847,19 +967,20 @@ function RoomReactionPill(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 5,
+          minHeight: 22,
           paddingHorizontal: 8,
           paddingVertical: 3,
-          borderRadius: radius(PILL),
-          backgroundColor: mine() ? C.accent + '22' : C.surface,
+          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+          backgroundColor: pillColors().restBg,
           transform: [{ scale }],
         }}
-        hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : layered(C.surface, 'hover') }}
-        activeStyle={{ backgroundColor: mine() ? C.accent + '42' : layered(C.surface, 'press') }}
-        focusStyle={controlFocusStyle()}
+        hoverStyle={{ backgroundColor: pillColors().hoverBg }}
+        activeStyle={{ backgroundColor: pillColors().pressBg }}
+        focusStyle={resolveControlFocusStyle(theme())}
       >
         <Text
           style={{
-            fontSize: fontSizes.secondary,
+            fontSize: FONT_SIZES.secondary,
             transform: [
               {
                 rotate: tilt.interpolate({
@@ -878,9 +999,10 @@ function RoomReactionPill(props: {
             <View style={{ overflow: 'hidden', height: 15, justifyContent: 'center' }}>
               <Text
                 style={{
-                  fontSize: fontSizes.small,
-                  fontWeight: fontWeights.medium,
-                  color: mine() ? C.accentText : C.secondary,
+                  fontSize: FONT_SIZES.small,
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: pillColors().fg,
+                  fontVariant: ['tabular-nums'],
                   transform: [{ translateY: countSlide }],
                 }}
               >
@@ -907,90 +1029,119 @@ function RoomReactionPill(props: {
     </View>
   );
 
-  if (platform.idiom === 'terminal') return pillButton;
-
   return (
-    <HoverCard
-      openDelay={240}
-      closeDelay={120}
-      placement="top"
-      align="start"
-      offset={6}
-      margin={8}
-      {...dropdownMotionProps('top', 'start')}
-      popupStyle={{
-        ...floatingStyle(),
-        padding: 10,
-        gap: 6,
-        minWidth: 140,
-        maxWidth: 230,
-      }}
-      trigger={pillButton}
-    >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-        <Text style={{ fontSize: fontSizes.title }}>{props.reaction().emoji}</Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{String(count())}</Text>
-      </View>
-      <View style={{ gap: 4 }}>
-        <Each of={props.reaction().actors} key={roomActorKey}>
-          {(actor) =>
-            actor().kind === 'session' ? (
-              <Button
-                accessibilityLabel={actorLabel(actor())}
-                onPress={() => {
-                  const a = actor();
-                  if (a.kind === 'session') props.onOpenAgent(a.sessionId);
-                }}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  paddingHorizontal: 4,
-                  paddingVertical: 2,
-                  borderRadius: radius(6),
-                }}
-              >
-                <MiniActorAvatar
-                  actor={actor()}
-                  sessionId={props.sessionId}
-                  avatarId={props.avatarId}
-                  name={props.name}
-                  size={16}
-                />
-                <Text
-                  style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+    <If when={!theme().terminal} else={pillButton()}>
+      <HoverCard
+        openDelay={240}
+        closeDelay={120}
+        placement="top"
+        align="start"
+        offset={6}
+        margin={8}
+        popupStartingStyle={dropdownMotionConfig(theme(), 'top', 'start').popupStartingStyle}
+        popupEndingStyle={dropdownMotionConfig(theme(), 'top', 'start').popupEndingStyle}
+        popupStyle={[
+          floatingSurfaceStyle(theme(), { padding: 10 }),
+          dropdownMotionConfig(theme(), 'top', 'start').popupTransitionStyle,
+          {
+            gap: 6,
+            minWidth: 140,
+            maxWidth: 230,
+          },
+        ]}
+        trigger={pillButton()}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text style={{ fontSize: FONT_SIZES.title }}>{props.reaction().emoji}</Text>
+          <Text
+            style={{
+              ...captionStyle(),
+              color: theme().surfaces.floating.foregrounds.muted,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
+            {String(count())}
+          </Text>
+        </View>
+        <View style={{ gap: 4 }}>
+          <Each of={props.reaction().actors} key={roomActorKey}>
+            {(actor) =>
+              actor().kind === 'session' ? (
+                <Button
+                  surface="floating"
+                  emphasis="quiet"
+                  accessibilityLabel={actorLabel(actor())}
+                  onPress={() => {
+                    const a = actor();
+                    if (a.kind === 'session') props.onOpenAgent(a.sessionId);
+                  }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'flex-start',
+                    gap: 6,
+                    minHeight: 24,
+                    paddingHorizontal: 4,
+                    paddingVertical: 2,
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
+                  }}
                 >
-                  {actorLabel(actor())}
-                </Text>
-              </Button>
-            ) : (
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  paddingHorizontal: 4,
-                  paddingVertical: 2,
-                }}
-              >
-                <MiniActorAvatar
-                  actor={actor()}
-                  sessionId={props.sessionId}
-                  avatarId={props.avatarId}
-                  name={props.name}
-                  size={16}
-                />
-                <Text
-                  style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+                  <MiniActorAvatar
+                    actor={actor()}
+                    sessionId={props.sessionId}
+                    avatarId={props.avatarId}
+                    name={props.name}
+                    size={16}
+                  />
+                  <Text
+                    style={[
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.text,
+                        flex: 1,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {actorLabel(actor())}
+                  </Text>
+                </Button>
+              ) : (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 4,
+                    paddingVertical: 2,
+                  }}
                 >
-                  {actorLabel(actor())}
-                </Text>
-              </View>
-            )
-          }
-        </Each>
-      </View>
-    </HoverCard>
+                  <MiniActorAvatar
+                    actor={actor()}
+                    sessionId={props.sessionId}
+                    avatarId={props.avatarId}
+                    name={props.name}
+                    size={16}
+                  />
+                  <Text
+                    style={[
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.text,
+                        flex: 1,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {actorLabel(actor())}
+                  </Text>
+                </View>
+              )
+            }
+          </Each>
+        </View>
+      </HoverCard>
+    </If>
   );
 }
 
@@ -1007,6 +1158,7 @@ export function RoomReactionStrip(props: {
   onToggle(emoji: string): void;
   onOpenAgent(id: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const pickerOpen = signal(false);
   let lastMessageId: string | undefined;
   effect(() => {
@@ -1016,6 +1168,16 @@ export function RoomReactionStrip(props: {
     }
     lastMessageId = id;
   });
+  const addBg = () => theme().colors.surface;
+  const addHover = () =>
+    layeredColor(addBg(), theme().colors.text, 'hover', theme().dark, theme().highContrast);
+  const addPress = () =>
+    layeredColor(addBg(), theme().colors.text, 'press', theme().dark, theme().highContrast);
+  const addIconColor = () =>
+    resolveReadableToneAcross(theme().colors.secondary, [addBg(), addHover(), addPress()], {
+      dark: darkBackground(addBg()),
+      highContrast: theme().highContrast,
+    });
   return (
     <If when={props.reactions().length > 0}>
       <View
@@ -1048,7 +1210,12 @@ export function RoomReactionStrip(props: {
             />
           )}
         </Each>
-        <View class={hoverRevealClass({ keepVisible: pickerOpen() })}>
+        <View
+          class={resolveHoverRevealClass(theme(), {
+            keepVisible: pickerOpen(),
+            touch: isTouchIdiom(),
+          })}
+        >
           <RoomEmojiPickerPopover
             open={pickerOpen}
             setOpen={(v) => pickerOpen.set(v)}
@@ -1056,21 +1223,26 @@ export function RoomReactionStrip(props: {
             align={props.align === 'right' ? 'end' : 'start'}
             trigger={
               <Button
+                emphasis="bare"
+                pressScale="icon"
                 accessibilityLabel={tr('Add reaction')}
-                tooltip={textTooltip(() => tr('Add reaction'))}
+                tooltip={<Tooltip content={tr('Add reaction')} />}
                 style={{
                   width: 24,
                   height: 22,
-                  borderRadius: radius(PILL),
+                  minHeight: 22,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
-                  backgroundColor: C.surface,
+                  backgroundColor: addBg(),
                 }}
-                surface="filled"
-                fill={C.surface}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: addHover() }}
+                activeStyle={{ backgroundColor: addPress() }}
+                focusStyle={resolveControlFocusStyle(theme())}
               >
-                <Icon name="smilePlus" size={12} color={C.secondary} />
+                <Icon name="smilePlus" size={12} color={addIconColor()} />
               </Button>
             }
           />

@@ -249,6 +249,7 @@ impl From<Quote> for QuoteRef {
             text: quote.text,
             label: quote.label,
             source_turn_id: quote.source_turn_id,
+            source_snapshot: None,
             source,
             note: quote
                 .comment

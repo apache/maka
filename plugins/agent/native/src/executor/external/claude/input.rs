@@ -392,6 +392,14 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
         }
         return Ok(Startup::Answer(b"y\r"));
     }
+    // Claude Code 2.1.352's theme picker requires a numbered choice before Enter;
+    // option 1 is the current theme, while bare Enter draws "Nothing was chosen".
+    if (lower.contains("choose the text style") || lower.contains("nothing was chosen"))
+        && lower.contains("select with numbers")
+        && lower.contains("enter to submit")
+    {
+        return Ok(Startup::Answer(b"1\r"));
+    }
     if lower.contains("choose the text style") && lower.contains("enter") {
         return Ok(Startup::Answer(b"\r"));
     }
@@ -400,6 +408,14 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
     }
     if lower.contains("terminal setup?") && lower.contains("esc to skip") {
         return Ok(Startup::Answer(b"\x1b"));
+    }
+    // Claude Code 2.1.352 asks whether to use the ANTHROPIC_API_KEY from the launch environment.
+    if lower.contains("detected a custom api key")
+        && lower.contains("do you want to use this api key")
+        && lower.contains("y. yes")
+        && lower.contains("enter y/n:")
+    {
+        return Ok(Startup::Answer(b"y\r"));
     }
     if lower.contains("bypass permissions mode") && lower.contains("yes, i accept") {
         // Native highest-permission mode was explicitly selected in the captured runtime configuration.
@@ -415,6 +431,51 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
     }
     Ok(Startup::Wait)
 }
+/// Claude Code 2.1.352 discards keys typed right after a confirm dialog draws;
+/// answer only once the screen has been quiet this long, and never wait longer
+/// than `SETTLE_LIMIT` on a still-changing screen.
+const SETTLE: Duration = Duration::from_millis(200);
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+async fn settle(screen: &mut watch::Receiver<Screen>) -> Result<(), Error> {
+    let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Ok(());
+        };
+        match tokio::time::timeout(SETTLE.min(remaining), changed(screen)).await {
+            Err(_) => return Ok(()),
+            Ok(result) => result?,
+        }
+    }
+}
+async fn await_ready(
+    io: &mut (impl AsyncWrite + Unpin),
+    screen: &mut watch::Receiver<Screen>,
+    cwd: &str,
+) -> Result<(), Error> {
+    let mut mark = 0;
+    loop {
+        let text = screen.borrow().after(mark);
+        match startup(&text, cwd)? {
+            Startup::Ready => return Ok(()),
+            Startup::Answer(key) => {
+                settle(screen).await?;
+                let (text, end) = {
+                    let s = screen.borrow();
+                    (s.after(mark), s.end)
+                };
+                match startup(&text, cwd)? {
+                    Startup::Answer(settled) if settled == key => {
+                        mark = end;
+                        write(io, key).await?;
+                    }
+                    _ => continue,
+                }
+            }
+            Startup::Wait => changed(screen).await?,
+        }
+    }
+}
 pub(super) async fn submit(
     io: &mut (impl AsyncWrite + Unpin),
     screen: &mut watch::Receiver<Screen>,
@@ -424,24 +485,7 @@ pub(super) async fn submit(
     bridge: &mcp::Bridge,
     start: &mut Start,
 ) -> Result<Submitted, Error> {
-    let mut mark = 0;
-    let ready = async {
-        loop {
-            let (text, end) = {
-                let s = screen.borrow();
-                (s.after(mark), s.end)
-            };
-            match startup(&text, cwd)? {
-                Startup::Ready => return Ok::<_, Error>(()),
-                Startup::Answer(key) => {
-                    mark = end;
-                    write(io, key).await?;
-                }
-                Startup::Wait => changed(screen).await?,
-            }
-        }
-    };
-    tokio::time::timeout(runtime::SETUP_TIMEOUT, ready)
+    tokio::time::timeout(runtime::SETUP_TIMEOUT, await_ready(&mut *io, screen, cwd))
         .await
         .map_err(|_| {
             let screen = screen.borrow();
@@ -768,5 +812,90 @@ mod tests {
                 "C:\\Users\\i\u{0307}"
             ));
         }
+    }
+
+    #[test]
+    fn startup_answers_claude_code_2_1_352_theme_picker_and_api_key_prompt() {
+        let cwd = if cfg!(windows) {
+            r"C:\Users\Alice\Repo"
+        } else {
+            "/home/alice/repo"
+        };
+        let theme = "Welcome to Claude Code v2.1.352\nLet's get started.\nChoose the text style that looks best with your terminal\nTo change this later, run /theme\n1. current: Auto (match terminal)\n2. Dark mode\nSelect with numbers [1-7]. Then Enter to submit:\n 1   function greet() {\nctrl+t to disable highlighting\n";
+        assert!(matches!(
+            startup(theme, cwd).unwrap(),
+            Startup::Answer(b"1\r")
+        ));
+        let rejected = "Nothing was chosen. Enter a number between 1 and 7.\nSelect with numbers [1-7]. Then Enter to submit:\n";
+        assert!(matches!(
+            startup(rejected, cwd).unwrap(),
+            Startup::Answer(b"1\r")
+        ));
+        let legacy = "Choose the text style that looks best with your terminal\nDark mode\nLight mode\nEnter to confirm\n";
+        assert!(matches!(
+            startup(legacy, cwd).unwrap(),
+            Startup::Answer(b"\r")
+        ));
+        let api_key = "Detected a custom API key in your environment\nANTHROPIC_API_KEY: sk-ant-...deadbeef\nDo you want to use this API key?\ny. Yes\nn. No (recommended)\nEnter y/n:\nenter to confirm · esc to cancel\n";
+        assert!(matches!(
+            startup(api_key, cwd).unwrap(),
+            Startup::Answer(b"y\r")
+        ));
+    }
+
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl AsyncWrite for Capture {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_for_confirm_dialogs_to_settle_before_answering() {
+        let cwd = if cfg!(windows) {
+            r"C:\Users\Alice\Repo"
+        } else {
+            "/home/alice/repo"
+        };
+        let trust = format!(
+            "Permission Required: Accessing workspace:\n{cwd}\nQuick safety check: Is this a project you created or one you trust?\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:\nenter to confirm · esc to cancel\n"
+        );
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = Capture(output.clone());
+        let mut decoder = Decoder::default();
+        let (sender, mut screen) = watch::channel(Screen::default());
+        sender.send_modify(|screen| decoder.push(screen, trust.as_bytes()));
+        let ready = tokio::spawn(async move { await_ready(&mut io, &mut screen, cwd).await });
+        tokio::task::yield_now().await;
+        assert!(
+            output.lock().unwrap().is_empty(),
+            "answer written before the dialog settled"
+        );
+        // A redraw restarts the quiet window.
+        sender.send_modify(|screen| decoder.push(screen, b"\x1b[2K\n"));
+        tokio::time::advance(SETTLE / 2).await;
+        tokio::task::yield_now().await;
+        assert!(output.lock().unwrap().is_empty());
+        tokio::time::advance(SETTLE).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*output.lock().unwrap(), b"y\r");
+        ready.abort();
     }
 }

@@ -29,14 +29,12 @@ import { SettingsConfirm } from '../SettingsPage';
 import type { TableRange } from '../stageFileQuote';
 import { errorText, renderText } from '../text';
 import {
-  ActionButton,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  floatingStyle,
-  lineWidth,
-  radius,
-} from '../ui';
+  Button,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  lookRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { PdfFileView } from './PdfViewer';
 import type { PdfTextRange } from './pdfTransport';
 import type { DocxFileView } from './DocxDocumentView';
@@ -121,10 +119,17 @@ export function SelectionQuestionGuard(props: {
     q.text.set('');
     next?.discard();
   };
+  const theme = () => useResolvedTheme();
   return (
     <If when={q.pending() !== null || (!q.editing() && q.hasText())}>
-      <View style={{ gap: 4, padding: 6, backgroundColor: C.surface }}>
-        <Text style={{ ...captionTextStyle, color: C.text }}>
+      <View style={{ gap: 4, padding: 6, backgroundColor: theme().surfaces.group.background }}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().surfaces.group.foregrounds.text,
+          }}
+        >
           {q.pending()
             ? tr('Discard the unsent question?')
             : props.textSelection
@@ -133,18 +138,31 @@ export function SelectionQuestionGuard(props: {
         </Text>
         <If when={!q.editing()}>
           <Scroll style={{ maxHeight: 64 }}>
-            <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>{q.text()}</Text>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: theme().terminal ? 16 : 24,
+                color: theme().surfaces.group.foregrounds.text,
+                userSelect: 'text',
+              }}
+            >
+              {q.text()}
+            </Text>
           </Scroll>
         </If>
         <View style={{ flexDirection: 'row', gap: 4 }}>
           <If when={!q.editing()}>
-            <ActionButton
+            <Button
+              emphasis="default"
+              size="sm"
               label={tr('Copy')}
               onPress={() => void writeClipboardText(q.text()).catch(reportClipboardError)}
             />
           </If>
           <If when={q.pending() !== null}>
-            <ActionButton
+            <Button
+              emphasis="default"
+              size="sm"
               label={tr('Keep editing')}
               onPress={() => {
                 q.pending.set(null);
@@ -152,7 +170,13 @@ export function SelectionQuestionGuard(props: {
               }}
             />
           </If>
-          <ActionButton tone="danger" label={tr('Discard')} onPress={discard} />
+          <Button
+            emphasis="quiet"
+            tone="danger"
+            size="sm"
+            label={tr('Discard')}
+            onPress={discard}
+          />
         </View>
       </View>
     </If>
@@ -287,7 +311,12 @@ export function createSelectionEditor(
     },
     viewChat: () => (
       <If when={accepted() && !!ask.delivery?.viewChat}>
-        <ActionButton label={tr('View conversation')} onPress={() => ask.delivery?.viewChat?.()} />
+        <Button
+          emphasis="default"
+          size="sm"
+          label={tr('View conversation')}
+          onPress={() => ask.delivery?.viewChat?.()}
+        />
       </If>
     ),
     panel: () => (
@@ -295,12 +324,11 @@ export function createSelectionEditor(
         <View
           onLayout={({ bounds }) => panelHeight.set(bounds.size.height)}
           style={{
-            ...floatingStyle(),
+            ...floatingSurfaceStyle(useResolvedTheme(), { padding: 8 }),
             position: 'absolute',
             ...anchor(panelWidth(), panelHeight()),
             width: panelWidth(),
             maxHeight: height(),
-            padding: 8,
           }}
         >
           <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
@@ -361,6 +389,11 @@ function SelectionEditor(props: {
     if (!focused() || hasOpenModalSurface()) return;
     cleanup(keymap.bind('escape', () => props.cancel(), { when: 'always' }));
   });
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -370,8 +403,8 @@ function SelectionEditor(props: {
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
         <Text
           style={{
-            ...captionTextStyle,
-            color: C.accentText,
+            ...captionStyle(),
+            color: theme().surfaces.floating.foregrounds.accentText,
             flex: 1,
             numberOfLines: 2,
             textOverflow: 'ellipsis',
@@ -383,19 +416,22 @@ function SelectionEditor(props: {
             s.kind === 'pdf' ? s.quote.label : props.source,
           ].join(' · ')}
         </Text>
-        <ActionButton
-          tone="quiet"
+        <Button
+          emphasis="quiet"
+          size="sm"
           label={expanded() ? tr('Hide excerpt') : tr('Show excerpt')}
           onPress={() => expanded.set(!expanded())}
         />
       </View>
       <If when={expanded()}>
-        <Scroll style={{ maxHeight: 110, backgroundColor: C.surface }}>
-          <Text style={{ ...captionTextStyle, color: C.text }}>{s.quote.text}</Text>
+        <Scroll style={{ maxHeight: 110, backgroundColor: theme().surfaces.group.background }}>
+          <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.text }}>
+            {s.quote.text}
+          </Text>
         </Scroll>
       </If>
       <If when={s.kind === 'table' && s.truncated}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text style={{ ...captionStyle(), color: theme().surfaces.floating.foregrounds.secondary }}>
           {tr('Some cells may be shortened.')}
         </Text>
       </If>
@@ -415,30 +451,36 @@ function SelectionEditor(props: {
         placeholder={placeholder()}
         accessibilityLabel={placeholder()}
         style={{
-          ...bodyTextStyle,
+          fontSize: FONT_SIZES.body,
+          lineHeight: theme().terminal ? 16 : 24,
           minHeight: 56,
           maxHeight: 116,
           padding: 6,
-          borderRadius: radius(6),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.card,
-          color: C.text,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.line,
+          backgroundColor: theme().surfaces.inline.background,
+          color: theme().surfaces.inline.foregrounds.text,
         }}
       />
       <If when={!!notice()}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{notice()}</Text>
+        <Text style={{ ...captionStyle(), color: theme().surfaces.floating.foregrounds.secondary }}>
+          {notice()}
+        </Text>
       </If>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' }}>
-        <ActionButton tone="quiet" label={tr('Cancel')} onPress={props.cancel} />
-        <ActionButton
+        <Button emphasis="quiet" size="sm" label={tr('Cancel')} onPress={props.cancel} />
+        <Button
+          emphasis="default"
+          size="sm"
           label={props.mode() === 'roomDraft' ? tr('Add to Room draft') : tr('Add to draft')}
           disabled={disabled()}
           onPress={() => props.submit(s, 'insert')}
         />
         <If when={props.mode() === 'send'}>
-          <ActionButton
-            tone="primary"
+          <Button
+            emphasis="primary"
+            size="sm"
             label={tr('Send')}
             disabled={disabled() || !q.hasText()}
             onPress={() => props.submit(s, 'send')}

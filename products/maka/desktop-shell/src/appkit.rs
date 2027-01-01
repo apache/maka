@@ -70,6 +70,50 @@ pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     run_deferred(root_path, started, connect_rx, runtime)
 }
 
+fn input_monitor(shell: &Shell) -> Option<Retained<nsh_platform_macos::objc2::runtime::AnyObject>> {
+    use objc2_app_kit::{
+        NSEvent, NSEventMask as Mask, NSEventType, NSStatusWindowLevel, NSWindowSharingType,
+    };
+    use objc2_core_graphics::{CGEvent, CGEventField};
+
+    let events = shell.events.clone();
+    let handler = block2::RcBlock::new(move |ptr: std::ptr::NonNull<NSEvent>| {
+        // SAFETY: AppKit supplies a live event for the duration of this callback.
+        let event = unsafe { ptr.as_ref() };
+        // Sharing exclusions hide the call panel from video but do not exclude it from HID hit testing.
+        if let Some(window) = event.window(MainThreadMarker::new().expect("AppKit event loop"))
+            && window.level() == NSStatusWindowLevel
+            && window.sharingType() == NSWindowSharingType::None
+            && let Some(cg) = event.CGEvent()
+            && CGEvent::integer_value_field(Some(&cg), CGEventField::EventSourceUserData)
+                == maka_computer_use::desktop::CUA_TAG
+        {
+            return std::ptr::null_mut();
+        }
+        if event.r#type() == NSEventType::FlagsChanged
+            && let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            let _ = host.send(
+                "quickLauncher.commandChanged",
+                JsonValue::Bool(command_only(event.modifierFlags())),
+            );
+        }
+        ptr.as_ptr()
+    });
+    let mask = Mask::FlagsChanged
+        | Mask::KeyDown
+        | Mask::KeyUp
+        | Mask::ScrollWheel
+        | Mask::LeftMouseDown
+        | Mask::LeftMouseUp
+        | Mask::RightMouseDown
+        | Mask::RightMouseUp
+        | Mask::OtherMouseDown
+        | Mask::OtherMouseUp;
+    // SAFETY: the block returns the original event or null and is removed after the event loop.
+    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }
+}
+
 fn run_deferred(
     root_path: std::path::PathBuf,
     started: Instant,
@@ -89,26 +133,7 @@ fn run_deferred(
         );
     crate::shell::enable_links(&mut startup_config);
     let startup_links = StartupLinks::capture(&mut startup_config);
-    let events = shell.events.clone();
-    let flags_changed =
-        block2::RcBlock::new(move |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
-            // SAFETY: AppKit supplies a live event for the duration of this callback.
-            let flags = unsafe { event.as_ref() }.modifierFlags();
-            if let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                let _ = host.send(
-                    "quickLauncher.commandChanged",
-                    JsonValue::Bool(command_only(flags)),
-                );
-            }
-            event.as_ptr()
-        });
-    // SAFETY: the monitor returns each event unchanged and is removed after the event loop.
-    let monitor = unsafe {
-        objc2_app_kit::NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            objc2_app_kit::NSEventMask::FlagsChanged,
-            &flags_changed,
-        )
-    };
+    let monitor = input_monitor(&shell);
     carry_out(requests, &runtime);
     let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
         Arc::default();
@@ -302,27 +327,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     let config = shell.attach(config);
     let reload_config = config.clone();
     let permission_storage = permissions::ParentStorage::from(&config);
-    // Keyboard-only navigation also works when the pointer is outside the panel.
-    let events = shell.events.clone();
-    let flags_changed =
-        block2::RcBlock::new(move |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
-            // SAFETY: AppKit supplies a live event for the duration of this callback.
-            let flags = unsafe { event.as_ref() }.modifierFlags();
-            if let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                let _ = host.send(
-                    "quickLauncher.commandChanged",
-                    JsonValue::Bool(command_only(flags)),
-                );
-            }
-            event.as_ptr()
-        });
-    // SAFETY: the monitor returns each event unchanged and is removed after the event loop.
-    let monitor = unsafe {
-        objc2_app_kit::NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            objc2_app_kit::NSEventMask::FlagsChanged,
-            &flags_changed,
-        )
-    };
+    let monitor = input_monitor(&shell);
     carry_out(requests, &runtime);
     shell.enable_permission_restart(&bindings);
     let (quit, quitting) = watch::channel(false);

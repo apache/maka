@@ -36,7 +36,7 @@ A plugin package (`package.ts`) is an authored deployment unit (`host`, `ui`, or
 3. The State Root commits the desired deployment source and package bytes at a new monotonic revision.
 4. `maka-host-runtime` reconciles enabled Host services in the background, while the NSH workbench observes the same source and mounts enabled UI contributions.
 
-Installing a package adds it to the local store without activating it; explicit composition nodes control what runs. Reconfiguring a deployment keeps unchanged service activations alive, while modified or removed instances stop admitting new requests and drain in-flight operations before retiring.
+Installing a package adds it to the local store. Explicit composition nodes control what runs. Reconfiguration keeps unchanged services active. A native owner may apply an isolated configuration change to one active service in place if it can preserve bindings and accepted work without blocking. Otherwise the Host stops new admissions, drains in-flight operations and retires the instance, replacing it if still enabled.
 
 Both the terminal shell (cell grid or pixel graphics) and the desktop window execute the same TSX/NSH workbench in a single shared VM. Trusted UI modules export `activate(context)` to register roots, views, commands, panels, settings pages, and tool cards; an optional `prepareReload()` hands off JSON state across live UI reloads for the same instance identity.
 
@@ -69,7 +69,12 @@ Core execution guarantees:
 - **Obligation frontier** — Streamed tool calls, user prompts, and background cells form an explicit obligation set. On restart, the engine reconciles original receipts first; if an effect's outcome cannot be established, the run fails explicitly rather than re-running side effects under a new ID.
 - **Code Mode (`Cell` and `SessionData`)** — Code Mode persists cell lifecycles, nested tool bindings, and key-value `SessionData` (published atomically when a cell completes). Maka never snapshots V8/Python heaps or replays scripts on recovery.
 - **External CLI executors** — Built-in adapters for Claude Code, Codex, and Antigravity run in the user's workspace under `TaskOwner` process custody, while the ACP service adapter (`acp-executor`) runs in an isolated workspace and publishes accepted edits through the Host.
+- **Runtime enablement** — Enabling additional built-in runtimes in place preserves existing executor identities and lets the Agent retry waiting work.
 
 ## Build, SDK generation, and CI
 
 `maka-schema` (`tools/schema`) exports Rust contracts into [`@maka-agent/plugin-sdk`](packages/plugin-sdk/README.md) without compiling V8 or the full product. CLI builds embed the default product bundle and workbench UI, while installed plugins load dynamically from the package store. Local `just` recipes and GitHub Actions share change-based test routing and `cargo nextest` archive execution in [`scripts/ci.mjs`](scripts/ci.mjs).
+
+## Subsystem architecture documents
+
+- [Full-Duplex Floating Baka Architecture](docs/full-duplex-floating-baka.md): unified hardware-AEC audio, realtime call runs, multi-provider adapters, filtered screen capture, physical stop, and the single-window fused glass desktop overlay.

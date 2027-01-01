@@ -1054,6 +1054,136 @@ impl Owner {
         .await
     }
 
+    fn effective_preview_policy(
+        &self,
+        sandbox: &maka_sandbox::Sandbox,
+    ) -> Result<maka_sandbox::filesystem::Compiled, String> {
+        let effective = match sandbox {
+            maka_sandbox::Sandbox::Managed { .. } => sandbox
+                .intersect(&self.private_path_protection)
+                .map_err(|e| e.to_string())?,
+            maka_sandbox::Sandbox::Disabled => self.private_path_protection.clone(),
+            maka_sandbox::Sandbox::External { .. } => {
+                return Err("File preview requires a local workspace.".into());
+            }
+        };
+        match effective {
+            maka_sandbox::Sandbox::Managed { filesystem, .. } => {
+                filesystem.compile().map_err(|e| e.to_string())
+            }
+            _ => Err("File preview requires a local workspace.".into()),
+        }
+    }
+
+    pub async fn list_directory(
+        self: &Arc<Self>,
+        input: DirectoryListRead,
+        scope: &Scope,
+    ) -> Result<DirectoryListPage, String> {
+        require_user_file_client(&scope.identity)?;
+        self.resource_work(scope, move |owner, scope| {
+            Box::pin(async move {
+                let (original, result) = match input.path {
+                    None => {
+                        let (original, directory) = owner
+                            .file_directory(&input.session_id, None, &scope)
+                            .await?;
+                        let sandbox = owner
+                            .capture_sandbox(&original, scope.sandbox_floor())
+                            .await?;
+                        let policy = owner.effective_preview_policy(&sandbox)?;
+                        let after = input.after;
+                        let result = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                            directory
+                                .list_permitted(after.as_ref(), Some(&policy), &cancel)
+                                .map_err(file_failure)
+                        })
+                        .await;
+                        (original, result)
+                    }
+                    Some(FileReadPath::Workspace(path)) => {
+                        let (original, directory) = owner
+                            .file_directory(&input.session_id, Some(path), &scope)
+                            .await?;
+                        let sandbox = owner
+                            .capture_sandbox(&original, scope.sandbox_floor())
+                            .await?;
+                        let policy = owner.effective_preview_policy(&sandbox)?;
+                        let after = input.after;
+                        let result = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                            directory
+                                .list_permitted(after.as_ref(), Some(&policy), &cancel)
+                                .map_err(file_failure)
+                        })
+                        .await;
+                        (original, result)
+                    }
+                    Some(FileReadPath::External { absolute }) => {
+                        let (original, directory) = owner
+                            .file_directory(&input.session_id, None, &scope)
+                            .await?;
+                        let sandbox = owner
+                            .capture_sandbox(&original, scope.sandbox_floor())
+                            .await?;
+                        let policy = owner.effective_preview_policy(&sandbox)?;
+                        let excluded = owner.private_exclusions()?;
+                        let root = owner
+                            .store
+                            .owned_root()
+                            .map_err(|_| "agent_root_unavailable")?;
+                        let control = root.control_directory().to_owned();
+                        let allowed_root = original
+                            .workspace
+                            .worktree
+                            .as_ref()
+                            .map(|_| directory.root_path().to_path_buf());
+                        let after = input.after;
+                        let result = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                            let target_path = Path::new(&absolute);
+                            if target_path.is_absolute() {
+                                if let Ok((captured_path, _, captured_id)) =
+                                    maka_fs_tools::directory::capture_directory(target_path)
+                                {
+                                    let same_root = &captured_id == directory.directory_identity()
+                                        || maka_sandbox::policy_path_from_resolved(&captured_path)
+                                            .ok()
+                                            .zip(
+                                                maka_sandbox::policy_path_from_resolved(
+                                                    directory.root_path(),
+                                                )
+                                                .ok(),
+                                            )
+                                            .is_some_and(|(a, b)| a == b);
+                                    if same_root {
+                                        return directory
+                                            .list_permitted(after.as_ref(), Some(&policy), &cancel)
+                                            .map_err(file_failure);
+                                    }
+                                }
+                            }
+                            Directory::list_external_directory(
+                                target_path,
+                                after.as_ref(),
+                                Some(&policy),
+                                &excluded,
+                                allowed_root.as_deref(),
+                                &control,
+                                &cancel,
+                            )
+                            .map_err(file_failure)
+                        })
+                        .await;
+                        (original, result)
+                    }
+                };
+                owner
+                    .check_file_session(&input.session_id, &original, &scope)
+                    .await?;
+                result
+            })
+        })
+        .await
+    }
     pub async fn file_candidates(
         self: &Arc<Self>,
         input: FileCandidatesRead,
@@ -1607,9 +1737,15 @@ fn file_failure(error: io::Error) -> String {
         "files_invalid_cursor" => "agent_files_invalid_cursor",
         "files_invalid_range" => "agent_files_invalid_range",
         "files_private" => "agent_files_private",
+        "files_permission_denied" => "agent_files_permission_denied",
+        "files_not_found" => "agent_files_not_found",
+        "files_not_directory" => "agent_files_not_directory",
         "files_changed" => "agent_files_changed",
         "files_cancelled" => "agent_files_cancelled",
         "files_watch_unavailable" => "agent_files_watch_unavailable",
+        _ if error.kind() == io::ErrorKind::PermissionDenied => "agent_files_permission_denied",
+        _ if error.kind() == io::ErrorKind::NotFound => "agent_files_not_found",
+        _ if error.kind() == io::ErrorKind::NotADirectory => "agent_files_not_directory",
         _ => "agent_files_unavailable",
     };
 
@@ -1684,6 +1820,7 @@ mod tests {
         _dir: tempfile::TempDir,
         ws_dir: std::path::PathBuf,
         outside_dir: std::path::PathBuf,
+        control_dir: std::path::PathBuf,
         state: maka_agent_state::Store,
         _host: Arc<Host>,
         services: NativeServices,
@@ -1709,6 +1846,7 @@ mod tests {
 
             let mut migrations = ROOT_MIGRATIONS.to_vec();
             migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let control_dir = root.control_directory().to_owned();
             let store = Arc::new(
                 RootStore::open(root, &migrations)
                     .await
@@ -1881,6 +2019,7 @@ mod tests {
                 _dir: dir,
                 ws_dir,
                 outside_dir,
+                control_dir,
                 state: test_state,
                 _host: host,
                 services,
@@ -3326,12 +3465,142 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn list_directory_rpc_enforces_auth_policy_consistency_and_workspace_root_routing() {
+        let fx = FileRangeFixture::start().await;
+        let session_id = fx.create_session().await;
+
+        std::fs::create_dir_all(fx.ws_dir.join("sub")).expect("create ws sub");
+        std::fs::write(fx.ws_dir.join("sub/file.rs"), "fn main() {}").expect("write ws file");
+        std::fs::write(fx.outside_dir.join("ext.txt"), "hello").expect("write ext file");
+
+        let agent_err = fx
+            .query(
+                &fx.agent_req(&session_id),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": null,
+                    "after": null,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(agent_err.contains("user client"), "unexpected: {agent_err}");
+
+        let root_via_ext = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": fx.ws_dir.to_str().unwrap() },
+                    "after": null,
+                }),
+            )
+            .await
+            .expect("list workspace root via external path");
+        let root_page: DirectoryListPage =
+            serde_json::from_value(root_via_ext).expect("decode workspace root page");
+        assert!(
+            root_page.workspace_root,
+            "workspace root must keep Workspace semantics"
+        );
+        assert!(
+            root_page
+                .entries
+                .iter()
+                .any(|e| e.name == "sub" && matches!(e.path, FileReadPath::Workspace(_)))
+        );
+
+        let root_via_null = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": null,
+                    "after": null,
+                }),
+            )
+            .await
+            .expect("list workspace root via null");
+        let null_page: DirectoryListPage =
+            serde_json::from_value(root_via_null).expect("decode null root page");
+        assert_eq!(null_page.directory_identity, root_page.directory_identity);
+        assert!(null_page.workspace_root);
+
+        let ext_raw = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": fx.outside_dir.to_str().unwrap() },
+                    "after": null,
+                }),
+            )
+            .await
+            .expect("list external dir");
+        let ext_page: DirectoryListPage = serde_json::from_value(ext_raw).expect("decode ext page");
+        assert!(!ext_page.workspace_root);
+        assert!(
+            ext_page
+                .entries
+                .iter()
+                .any(|e| e.name == "ext.txt" && matches!(e.path, FileReadPath::External { .. }))
+        );
+
+        let not_dir_err = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": fx.outside_dir.join("ext.txt").to_str().unwrap() },
+                    "after": null,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(not_dir_err, "agent_files_not_directory");
+
+        let private_err = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": fx._dir.path().join("root").to_str().unwrap() },
+                    "after": null,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(private_err, "agent_files_private");
+        let control_err = fx
+            .query(
+                &fx.remote_req(),
+                "listDirectory",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": fx.control_dir.to_str().unwrap() },
+                    "after": null,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(control_err, "agent_files_private");
+    }
     #[test]
     fn file_failure_maps_static_range_and_policy_causes() {
         for (engine_cause, expected_rpc_cause) in [
             ("files_invalid_range", "agent_files_invalid_range"),
             ("files_invalid_path", "agent_files_invalid_path"),
             ("files_private", "agent_files_private"),
+            ("files_permission_denied", "agent_files_permission_denied"),
+            ("files_not_found", "agent_files_not_found"),
+            ("files_not_directory", "agent_files_not_directory"),
             ("files_changed", "agent_files_changed"),
             ("files_cancelled", "agent_files_cancelled"),
             ("/raw/os/path/must/not/leak", "agent_files_unavailable"),

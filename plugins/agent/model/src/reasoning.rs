@@ -197,6 +197,7 @@ pub fn anchor_thinking_level(
         ProviderKind::OpenaiResponses => configured_responses_effort(options, "openai"),
         ProviderKind::OpenResponses(_) => configured_responses_effort(options, "openResponses"),
         ProviderKind::Anthropic => options["anthropic"]["effort"].as_str(),
+        ProviderKind::BuiltinLocal => options["builtinLocal"]["thinkingLevel"].as_str(),
         ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => None,
     }?;
     parse_effort_str(effort)
@@ -247,7 +248,8 @@ pub fn ephemeral_effort_directive(
         }
         ProviderKind::OpenResponses(_)
         | ProviderKind::OpenaiChatCompletions
-        | ProviderKind::OpenaiCompatible { .. } => None,
+        | ProviderKind::OpenaiCompatible { .. }
+        | ProviderKind::BuiltinLocal => None,
     }
 }
 
@@ -332,6 +334,21 @@ mod tests {
             anchor_thinking_level(&ProviderKind::OpenaiChatCompletions, &openai_high),
             None
         );
+        assert_eq!(
+            anchor_thinking_level(
+                &ProviderKind::BuiltinLocal,
+                &json!({ "builtinLocal": { "disableThinking": true, "thinkingLevel": "none" } })
+            ),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            anchor_thinking_level(
+                &ProviderKind::BuiltinLocal,
+                &json!({ "builtinLocal": { "disableThinking": false, "thinkingLevel": "medium" } })
+            ),
+            Some(ThinkingLevel::Medium)
+        );
+        assert!(!supports_ephemeral_effort(&ProviderKind::BuiltinLocal));
 
         assert!(
             ephemeral_effort_directive(

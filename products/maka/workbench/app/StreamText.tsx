@@ -26,7 +26,7 @@ import {
   STREAM_TOKENS,
   subscribeStreamFrame,
 } from './streamPacing';
-import { C } from './ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 type Segment = { kind: 'plain'; text: string } | { kind: 'tinted'; text: string; color: string };
 
@@ -227,7 +227,7 @@ export function StreamText(props: {
     if (nowMs === null) return [{ kind: 'plain', text: visible }];
 
     const front = frontPos();
-    const baseColor = props.color?.() ?? C.text;
+    const baseColor = props.color?.() ?? useResolvedTheme().colors.text;
     const out: Segment[] = [];
 
     if (reduceMotion()) {
@@ -280,7 +280,7 @@ export function StreamText(props: {
   return (
     <Text
       accessibilityState={{ busy: Boolean(props.active?.()) || shownLen() < raw().length }}
-      style={[props.style ?? {}, { color: props.color?.() ?? C.text }]}
+      style={[props.style ?? {}, { color: props.color?.() ?? useResolvedTheme().colors.text }]}
     >
       <If when={animating()} else={() => raw().slice(0, shownLen())}>
         <Each of={segments()}>

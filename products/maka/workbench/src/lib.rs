@@ -109,6 +109,14 @@ pub fn bootstrap_bundle() -> Bundle {
 pub fn bootstrap_bundle_with_media_roots(media_roots: impl IntoIterator<Item = PathBuf>) -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec!["*".into()];
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        capabilities
+            .windows
+            .as_mut()
+            .expect("workbench windows")
+            .overlay = true;
+    }
     for root in media_roots {
         if let Some(normalized) = normalize_fs_read_root(&root)
             && !capabilities.fs.read.contains(&normalized)
@@ -176,6 +184,11 @@ fn startup_progress_bundle() -> Bundle {
         declared: Some(capabilities),
         ..Policy::development()
     })
+}
+
+/// Returns the standard `nsh-base` UI element registry for standalone NSH surfaces (such as the Design System Gallery).
+pub fn base_ui_registry() -> nsh_core::element::Registry {
+    nsh_base::registry()
 }
 
 /// Minimal cross-platform startup view shown when Host boot or database

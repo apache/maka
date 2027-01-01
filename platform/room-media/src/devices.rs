@@ -17,8 +17,96 @@
  * under the License.
  */
 
+use crate::{MediaFrame, MediaKind};
+use bytes::Bytes;
+use maka_audio_duplex::{CapturePosition, Subscription};
 #[cfg(target_os = "macos")]
-pub use macos::{Capture, Output, microphones};
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub enum Position {
+    Audio(CapturePosition),
+    #[cfg(target_os = "macos")]
+    Video(Instant),
+}
+
+impl Position {
+    pub fn accepts(self, at: Self) -> bool {
+        match (self, at) {
+            (Self::Audio(start), Self::Audio(frame)) => frame >= start,
+            #[cfg(target_os = "macos")]
+            (Self::Video(start), Self::Video(frame)) => frame >= start,
+            #[cfg(target_os = "macos")]
+            _ => false,
+        }
+    }
+}
+pub use maka_audio_duplex::microphones;
+
+pub enum Capture {
+    Audio(Subscription),
+    #[cfg(target_os = "macos")]
+    Video(macos::Video),
+}
+
+impl Capture {
+    pub fn start(
+        kind: MediaKind,
+        device_id: Option<&str>,
+        emit: impl Fn(Position, MediaFrame) + Send + Sync + 'static,
+        failed: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
+        match kind {
+            MediaKind::Audio => Subscription::start(
+                device_id,
+                move |at, frame| {
+                    let mut bytes = [0; crate::PCM_SAMPLES * 2];
+                    for (dst, value) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(frame) {
+                        *dst = value.to_le_bytes();
+                    }
+                    emit(
+                        Position::Audio(at),
+                        MediaFrame::Pcm(Bytes::copy_from_slice(&bytes)),
+                    );
+                    Ok(())
+                },
+                move |result| {
+                    if result.is_err() {
+                        failed();
+                    }
+                },
+            )
+            .map(Self::Audio),
+            #[cfg(target_os = "macos")]
+            MediaKind::Video => macos::Video::start(device_id, move |frame| {
+                emit(Position::Video(Instant::now()), frame)
+            })
+            .map(Self::Video),
+            #[cfg(not(target_os = "macos"))]
+            MediaKind::Video => Err("Room video capture requires macOS".into()),
+        }
+    }
+
+    pub fn position(&self) -> Position {
+        match self {
+            Self::Audio(input) => Position::Audio(input.position()),
+            #[cfg(target_os = "macos")]
+            Self::Video(_) => Position::Video(Instant::now()),
+        }
+    }
+
+    pub fn stop(self) {
+        match self {
+            Self::Audio(input) => {
+                if let Err(error) = input.stop() {
+                    log::error!("{error}");
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Video(video) => drop(video),
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -29,15 +117,10 @@ mod macos {
 
     use bytes::Bytes;
 
-    use crate::{MediaFrame, MediaKind, Microphone};
+    use crate::MediaFrame;
 
     unsafe extern "C" {
-        fn maka_room_microphones(
-            context: *mut c_void,
-            visit: extern "C" fn(*mut c_void, *const c_char, *const c_char),
-        );
         fn maka_room_capture_start(
-            video: bool,
             id: *const c_char,
             context: *mut c_void,
             emit: extern "C" fn(*mut c_void, *const u8, usize, u32, u32),
@@ -45,26 +128,7 @@ mod macos {
             error: *mut *mut c_char,
         ) -> *mut c_void;
         fn maka_room_capture_stop(handle: *mut c_void);
-        fn maka_room_output_start(error: *mut *mut c_char) -> *mut c_void;
-        fn maka_room_output_play(handle: *mut c_void, pcm: *const i16, count: usize);
-        fn maka_room_output_stop(handle: *mut c_void);
         fn free(ptr: *mut c_void);
-    }
-
-    pub fn microphones() -> Result<Vec<Microphone>, String> {
-        extern "C" fn visit(context: *mut c_void, id: *const c_char, name: *const c_char) {
-            // SAFETY: Objective-C visits synchronously with two borrowed, NUL-terminated UTF-8 strings.
-            unsafe {
-                (*context.cast::<Vec<Microphone>>()).push(Microphone {
-                    id: CStr::from_ptr(id).to_str().unwrap().to_owned(),
-                    name: CStr::from_ptr(name).to_str().unwrap().to_owned(),
-                });
-            }
-        }
-        let mut devices = Vec::new();
-        // SAFETY: The exclusive borrow lasts until the last synchronous visit.
-        unsafe { maka_room_microphones(ptr::from_mut(&mut devices).cast(), visit) };
-        Ok(devices)
     }
 
     pub(super) fn start(
@@ -84,13 +148,13 @@ mod macos {
         })
     }
 
-    pub struct Capture(NonNull<c_void>);
+    pub struct Video(NonNull<c_void>);
 
     // SAFETY: AVFoundation delivers callbacks on its own queue. Only the owner can stop the session.
-    unsafe impl Send for Capture {}
+    unsafe impl Send for Video {}
 
-    impl Capture {
-        pub fn start<F>(kind: MediaKind, device_id: Option<&str>, emit: F) -> Result<Self, String>
+    impl Video {
+        pub fn start<F>(device_id: Option<&str>, emit: F) -> Result<Self, String>
         where
             F: Fn(MediaFrame) + Send + Sync + 'static,
         {
@@ -108,14 +172,10 @@ mod macos {
                         Bytes::copy_from_slice(std::slice::from_raw_parts(data, len)),
                     )
                 };
-                emit(if width == 0 {
-                    MediaFrame::Pcm(bytes)
-                } else {
-                    MediaFrame::Rgba {
-                        width,
-                        height,
-                        rgba: bytes,
-                    }
+                emit(MediaFrame::Rgba {
+                    width,
+                    height,
+                    rgba: bytes,
                 });
             }
             extern "C" fn release<F>(context: *mut c_void) {
@@ -130,7 +190,6 @@ mod macos {
             // SAFETY: Objective-C borrows id during start and owns the box even when startup fails.
             start(|error| unsafe {
                 maka_room_capture_start(
-                    matches!(kind, MediaKind::Video),
                     id.as_ref().map_or(ptr::null(), |id| id.as_ptr()),
                     Box::into_raw(Box::new(emit)).cast(),
                     frame::<F>,
@@ -142,84 +201,10 @@ mod macos {
         }
     }
 
-    impl Capture {
-        pub fn stop(self) {
-            drop(self);
-        }
-    }
-
-    impl Drop for Capture {
+    impl Drop for Video {
         fn drop(&mut self) {
             // SAFETY: Consumes the sole retained handle returned by capture_start.
             unsafe { maka_room_capture_stop(self.0.as_ptr()) }
-        }
-    }
-
-    pub struct Output(NonNull<c_void>);
-
-    // SAFETY: AVAudioEngine and its player can be driven and stopped from any owning thread.
-    unsafe impl Send for Output {}
-
-    impl Output {
-        pub fn start() -> Result<Self, String> {
-            // SAFETY: start lends a writable error slot for the duration of construction.
-            start(|error| unsafe { maka_room_output_start(error) }).map(Self)
-        }
-
-        pub fn play(&self, pcm: &[i16]) {
-            if !pcm.is_empty() {
-                // SAFETY: The live player copies the samples before the slice borrow ends.
-                unsafe { maka_room_output_play(self.0.as_ptr(), pcm.as_ptr(), pcm.len()) }
-            }
-        }
-    }
-
-    impl Drop for Output {
-        fn drop(&mut self) {
-            // SAFETY: Consumes the sole retained handle returned by output_start.
-            unsafe { maka_room_output_stop(self.0.as_ptr()) }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub use unsupported::{Capture, Output, microphones};
-
-#[cfg(not(target_os = "macos"))]
-mod unsupported {
-    use crate::{MediaFrame, MediaKind, Microphone};
-
-    const UNSUPPORTED: &str = "Unsupported: Room media devices require macOS";
-
-    pub fn microphones() -> Result<Vec<Microphone>, String> {
-        Err(UNSUPPORTED.into())
-    }
-
-    pub enum Capture {}
-
-    impl Capture {
-        pub fn stop(self) {
-            match self {}
-        }
-
-        pub fn start(
-            _kind: MediaKind,
-            _device_id: Option<&str>,
-            _emit: impl Fn(MediaFrame) + Send + Sync + 'static,
-        ) -> Result<Self, String> {
-            Err(UNSUPPORTED.into())
-        }
-    }
-
-    pub enum Output {}
-
-    impl Output {
-        pub fn start() -> Result<Self, String> {
-            Err(UNSUPPORTED.into())
-        }
-
-        pub fn play(&self, _pcm: &[i16]) {
-            match *self {}
         }
     }
 }
@@ -259,9 +244,14 @@ mod tests {
         ] {
             let drops = Arc::new(AtomicUsize::new(0));
             let guard = DropCounter(Arc::clone(&drops));
-            let result = Capture::start(kind, None, move |_frame| {
-                let _ = &guard;
-            });
+            let result = Capture::start(
+                kind,
+                None,
+                move |_, _frame| {
+                    let _ = &guard;
+                },
+                || panic!("capture never started"),
+            );
             let err = result
                 .err()
                 .expect("test binary without Info.plist usage key must fail capture start");
@@ -278,9 +268,14 @@ mod tests {
     fn capture_start_rejects_interior_nul_device_id_and_drops_closure() {
         let drops = Arc::new(AtomicUsize::new(0));
         let guard = DropCounter(Arc::clone(&drops));
-        let result = Capture::start(MediaKind::Audio, Some("bad\0id"), move |_frame| {
-            let _ = &guard;
-        });
+        let result = Capture::start(
+            MediaKind::Audio,
+            Some("bad\0id"),
+            move |_, _frame| {
+                let _ = &guard;
+            },
+            || panic!("capture never started"),
+        );
         assert!(result.is_err());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -293,13 +288,15 @@ mod tests {
 
     #[test]
     fn output_lifecycle_and_backpressure_do_not_crash() {
-        match Output::start() {
-            Ok(output) => {
-                output.play(&[]);
+        match crate::client::room_output() {
+            Ok(mut output) => {
+                output.push(&[]).unwrap();
                 let silence = [0i16; PCM_SAMPLES];
                 // Exceed the 5-buffer playback slot budget to exercise backpressure drops.
                 for _ in 0..8 {
-                    output.play(&silence);
+                    if output.queued_samples() <= PCM_SAMPLES * 4 {
+                        output.push(&silence).unwrap();
+                    }
                 }
                 drop(output);
             }

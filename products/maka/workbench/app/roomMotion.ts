@@ -25,7 +25,7 @@ import {
   reduceMotion,
   type AnimatedValue,
 } from 'nsh';
-import { durations, easeOut, motion } from './ui';
+import { MOTION_TOKENS } from '@maka-agent/ui';
 
 /** Single gate for all Room animations: strictly disabled under Reduce Motion or terminal idiom. */
 export const motionEnabled = () => !reduceMotion() && platform.idiom !== 'terminal';
@@ -40,7 +40,10 @@ export const ROOM_SPRING = {
 export function useLiveMessageStyle(isLive: boolean) {
   if (!isLive || !motionEnabled()) return undefined;
   const p = createAnimatedValue(0);
-  void p.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) });
+  void p.timing(1, {
+    duration: MOTION_TOKENS.panelEnter,
+    easing: Easing.bezier(...MOTION_TOKENS.easeCurve),
+  });
   cleanup(() => p.stop());
   return {
     opacity: p,
@@ -53,7 +56,7 @@ export function useBreathingStyle(slow = false) {
   if (!motionEnabled()) return undefined;
   const p = createAnimatedValue(0);
   void p.keyframes([0, 1, 0], {
-    duration: slow ? 3200 : motion.pulse,
+    duration: slow ? 3200 : MOTION_TOKENS.pulse,
     easing: Easing.inOut(Easing.sin),
     iterations: 'infinite',
     frameRate: 30,

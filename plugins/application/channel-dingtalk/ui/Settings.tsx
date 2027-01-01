@@ -33,7 +33,7 @@ import {
   SettingsSection,
   SettingsSegmented,
 } from '../../../../products/maka/workbench/app/SettingsPage';
-import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import {
   ChannelAccountActions,
   ChannelPairingsSections,
@@ -170,6 +170,7 @@ export function DingTalkSettings(props: {
             >
               <Each<DingTalkChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
                 {(acc) => {
+                  const theme = () => useResolvedTheme();
                   const meta = () => channelStatusMeta(acc(), statusLabels());
                   const cfg = () => readAccountConfig(acc());
                   const confirming = () => store.confirmRemoveId() === acc().id;
@@ -191,8 +192,12 @@ export function DingTalkSettings(props: {
                       detail={
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            fontWeight: fontWeights.medium,
+                            fontSize: theme().typography.fontSizes.secondary,
+                            lineHeight: proportionalLineHeight(
+                              theme().typography.fontSizes.secondary,
+                              theme().terminal,
+                            ),
+                            fontWeight: FONT_WEIGHTS.medium,
                             color: meta().color,
                           }}
                         >

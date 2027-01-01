@@ -1230,6 +1230,7 @@ where
         .map_err(|error| ToolError::Failed(error.to_string()))?;
     let target_id = location.id;
     let write_workspace = workspace.clone();
+    let home_path = owner.mcp_projects.home_path();
     let (path, output, post_trust) = tokio::task::spawn_blocking(move || {
         if cancellation.is_cancelled() {
             return Err(format!("{tool_name} cancelled"));
@@ -1250,7 +1251,7 @@ where
             ));
         }
         let pre_project_revision = if is_project_location(target_id) {
-            crate::mcp::Projects::project_revision_blocking(&write_workspace)?
+            crate::mcp::Projects::project_revision_blocking(&write_workspace, home_path.as_deref())?
         } else {
             None
         };
@@ -1265,7 +1266,7 @@ where
         let output = mutate(&location, entries)?;
         location.write(&value)?;
         let post_project_revision = if is_project_location(target_id) {
-            crate::mcp::Projects::project_revision_blocking(&write_workspace)?
+            crate::mcp::Projects::project_revision_blocking(&write_workspace, home_path.as_deref())?
         } else {
             None
         };

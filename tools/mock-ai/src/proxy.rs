@@ -1870,7 +1870,8 @@ impl ProxyRecorder {
                 }
             }
 
-            drop(tx);
+            // EOF can trigger the next request. Keep tx alive until this exchange is
+            // recorded so sequential replay sees the same order as the client.
             let exchange = RecordedExchange {
                 kind: ExchangeKind::Http,
                 fingerprint,

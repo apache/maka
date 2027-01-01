@@ -96,6 +96,7 @@ pub(super) fn resolve(
             }
             json!({"openResponses":options})
         }
+        ProviderKind::BuiltinLocal => return Err(Error::UnsupportedProtocol),
     };
     if let Some(tier) = service_tier {
         if !row.model.service_tiers.iter().any(|entry| entry.id == tier) {
@@ -107,7 +108,9 @@ pub(super) fn resolve(
             ProviderKind::OpenaiResponses | ProviderKind::OpenaiChatCompletions => "openai",
             ProviderKind::OpenaiCompatible { .. } => "openaiCompatible",
             ProviderKind::OpenResponses(_) => "openResponses",
-            ProviderKind::Anthropic => return Err(Error::UnsupportedProtocol),
+            ProviderKind::Anthropic | ProviderKind::BuiltinLocal => {
+                return Err(Error::UnsupportedProtocol);
+            }
         };
         options[namespace]["serviceTier"] = json!(tier);
     }
@@ -181,7 +184,12 @@ fn anthropic(
 
 fn claude_family(model: &str) -> Cow<'_, str> {
     let family = model.rsplit('/').next().unwrap_or(model);
-    for prefix in ["claude-haiku-", "claude-opus-", "claude-sonnet-"] {
+    for prefix in [
+        "claude-fable-",
+        "claude-haiku-",
+        "claude-opus-",
+        "claude-sonnet-",
+    ] {
         let Some((major, rest)) = family
             .strip_prefix(prefix)
             .and_then(|tail| tail.split_once('.'))

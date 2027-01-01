@@ -19,13 +19,14 @@
 
 use super::{anthropic, anthropic_documents, body, error, events, request};
 
-use crate::{ModelError, ProviderFailureReason};
+use crate::{ModelError, ProviderFailureReason, ProviderKind};
 use maka_agent_facts::model::{ModelUsage, budget};
 use maka_agent_ports::model::{Context, Emission, Lifetime, ProviderAdapter, Request, Session};
 use maka_capabilities::http;
 use maka_provider_protocol::{
     anthropic as protocol_anthropic, chat_completions as chat, output::Event,
 };
+use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -40,18 +41,28 @@ const OUTPUT_WINDOW: u32 = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const WITHOUT_USAGE_CAPACITY: usize = 1024;
 
-#[derive(Default)]
-struct BoundedRouteSet {
-    entries: HashSet<(u64, String)>,
-    order: VecDeque<(u64, String)>,
+pub(super) type ToolChoiceRouteKey = (u64, String, String, bool);
+
+pub(super) struct BoundedRouteSet<K = (u64, String)> {
+    entries: HashSet<K>,
+    order: VecDeque<K>,
 }
 
-impl BoundedRouteSet {
-    fn contains(&self, route: &(u64, String)) -> bool {
+impl<K> Default for BoundedRouteSet<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedRouteSet<K> {
+    pub(super) fn contains(&self, route: &K) -> bool {
         self.entries.contains(route)
     }
 
-    fn insert(&mut self, route: (u64, String)) {
+    pub(super) fn insert(&mut self, route: K) {
         if self.entries.contains(&route) {
             return;
         }
@@ -65,15 +76,83 @@ impl BoundedRouteSet {
     }
 }
 
+pub(super) fn wire_body_has_active_thinking(body: &Value) -> bool {
+    if let Some(thinking) = body.get("thinking") {
+        if thinking
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive" | "between_tools"))
+        {
+            return true;
+        }
+        if thinking.get("enabled").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    if body.get("enable_thinking").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| !effort.is_empty() && effort != "none")
+    {
+        return true;
+    }
+    body.get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .is_some_and(|effort| !effort.is_empty() && effort != "none")
+}
+
+pub(super) fn body_has_forced_tool_choice(body: &Value) -> bool {
+    let Some(choice) = body.get("tool_choice") else {
+        return false;
+    };
+    choice.as_str() == Some("required") || choice.get("type").and_then(Value::as_str) == Some("any")
+}
+
+pub(super) fn downgrade_tool_choice_field(body: &mut Value, is_anthropic: bool) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if is_anthropic && let Some(Value::Object(choice)) = obj.get_mut("tool_choice") {
+        choice.insert("type".to_owned(), Value::String("auto".to_owned()));
+        return;
+    }
+    if obj.contains_key("tool_choice") {
+        obj.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
+    }
+}
+
+pub(super) fn is_tool_choice_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("tool_choice")
+        && [
+            "unsupported",
+            "not supported",
+            "invalid",
+            "cannot",
+            "not allowed",
+            "required",
+            "any",
+            "thinking",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 struct Shared {
     output: Arc<Semaphore>,
-    without_usage: Mutex<BoundedRouteSet>,
+    without_usage: Mutex<BoundedRouteSet<(u64, String)>>,
+    without_forced_tool_choice: Mutex<BoundedRouteSet<ToolChoiceRouteKey>>,
 }
 impl Default for Shared {
     fn default() -> Self {
         Self {
             output: Arc::new(Semaphore::new(OUTPUT_WINDOW as usize)),
             without_usage: Mutex::default(),
+            without_forced_tool_choice: Mutex::default(),
         }
     }
 }
@@ -293,12 +372,31 @@ async fn run_inner(
     shared: Arc<Shared>,
     response_body: &mut Option<Arc<dyn http::Body>>,
 ) -> Result<(), ModelError> {
+    let is_anthropic = matches!(request.provider.kind, ProviderKind::Anthropic);
+    let model_name = request.provider.model.clone();
     let quota_scope = error::QuotaScope::endpoint(&request.provider.base_url);
     let mut prepared = tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
         result = request::prepare(request) => result?,
     };
+    let thinking_active = wire_body_has_active_thinking(&prepared.body);
+    let forced_tool_choice = body_has_forced_tool_choice(&prepared.body);
+    let tool_choice_route = (
+        context.transport.identity(),
+        prepared.url.clone(),
+        model_name,
+        thinking_active,
+    );
+    let remembered_tool_choice = forced_tool_choice
+        && shared
+            .without_forced_tool_choice
+            .lock()
+            .expect("tool_choice cache")
+            .contains(&tool_choice_route);
+    if remembered_tool_choice {
+        downgrade_tool_choice_field(&mut prepared.body, is_anthropic);
+    }
     let route = (context.transport.identity(), prepared.url.clone());
     let remembered = prepared.compatible
         && shared
@@ -331,6 +429,8 @@ async fn run_inner(
     let mut events = events::Events::new();
     events.evidence.quota_scope = quota_scope;
     let mut retried = remembered;
+    let mut retried_tool_choice = remembered_tool_choice;
+    let mut pending_tool_choice_cache = false;
     let encoding = if let Some((_, options, language)) = &chat {
         BodyEncoding::Chat(options.clone(), *language)
     } else {
@@ -457,9 +557,13 @@ async fn run_inner(
                 }
                 Err(error) => return Err(error),
             };
-            if compatible && !retried && status == 400 && encoded_header.has_stream_options() {
+            if status == 400 {
                 let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                if text.contains("stream_options") || text.contains("include_usage") {
+                if compatible
+                    && !retried
+                    && encoded_header.has_stream_options()
+                    && (text.contains("stream_options") || text.contains("include_usage"))
+                {
                     {
                         let mut cache = shared.without_usage.lock().expect("usage cache");
                         cache.insert(route.clone());
@@ -470,6 +574,17 @@ async fn run_inner(
                         header = encoded_header.without_usage() => header,
                     };
                     retried = true;
+                    body.0.close().await.map_err(body_error)?;
+                    continue;
+                }
+                if forced_tool_choice && !retried_tool_choice && is_tool_choice_rejection(&text) {
+                    encoded_header = tokio::select! {
+                        biased;
+                        _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
+                        header = encoded_header.downgrade_tool_choice(is_anthropic) => header,
+                    };
+                    retried_tool_choice = true;
+                    pending_tool_choice_cache = true;
                     body.0.close().await.map_err(body_error)?;
                     continue;
                 }
@@ -485,6 +600,13 @@ async fn run_inner(
             return Err(events
                 .evidence
                 .provider(error::http_error(status, &bytes), retry_after));
+        }
+        if pending_tool_choice_cache {
+            shared
+                .without_forced_tool_choice
+                .lock()
+                .expect("tool_choice cache")
+                .insert(tool_choice_route.clone());
         }
         // Request bytes have been dispatched. Retain only the decoder and
         // protocol metadata while receiving; output owns its actual queue budget.

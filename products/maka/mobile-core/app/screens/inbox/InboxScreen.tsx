@@ -24,6 +24,7 @@ import {
   lifecycle,
   network,
   platform,
+  safeAreaInsets,
   screenReaderEnabled,
   Scroll,
   setAccessibilityFocus,
@@ -95,6 +96,7 @@ export function InboxScreen(props: {
   onOpenItem: (item: InboxItem) => void;
   onOpenConversation: (rootId: string, sessionId: string, hostName: string) => void;
 }) {
+  const insets = safeAreaInsets();
   const category = signal<CategoryFilter>('all');
   const drafts = new Map<string, { rootId: string; draft: ReturnType<typeof questionDraft> }>();
   const draftFor = (item: InboxItem) => {
@@ -247,6 +249,8 @@ export function InboxScreen(props: {
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
+            paddingLeft: platform.os === 'android' ? insets().left : undefined,
+            paddingRight: platform.os === 'android' ? insets().right : undefined,
             paddingBottom: props.bottomPadding,
           }}
         >
@@ -286,7 +290,10 @@ export function InboxScreen(props: {
                   <BannerNotice
                     source={host().hostName}
                     title={hostStatusText(host().rootId)}
-                    actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
+                    actionLabel={
+                      hostConnectionProgress(host().rootId) ? tr('Reconnecting…') : tr('Connect')
+                    }
+                    actionDisabled={!!hostConnectionProgress(host().rootId)}
                     onAction={() => void connectSavedHost(host().rootId)}
                   />
                 </If>
