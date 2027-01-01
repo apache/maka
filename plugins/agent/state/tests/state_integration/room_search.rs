@@ -199,7 +199,7 @@ async fn room_search_expanding_unicode_lowercase_snippet_does_not_panic() {
             author: RoomAuthor::Human,
             content: MessageInput {
                 preparation: Vec::new(),
-                text: "alpha  beta gamma".to_owned(),
+                text: format!("alpha  beta gamma {}µs", "x".repeat(130)),
                 display_text: None,
                 attachments: None,
                 quotes: None,
@@ -223,6 +223,15 @@ async fn room_search_expanding_unicode_lowercase_snippet_does_not_panic() {
     assert_eq!(unicode_hits.items.len(), 1);
     assert_eq!(unicode_hits.items[0].message.id, "m-expanding");
     assert!(unicode_hits.items[0].snippet.contains('É'));
+
+    for query in ["μs", "xμs"] {
+        let hits = rooms
+            .search(session_id, query.to_owned(), 10, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.items.len(), 1, "query={query}");
+        assert!(hits.items[0].snippet.ends_with("µs"), "query={query}");
+    }
 
     let spaced_hits = rooms
         .search(session_id, " beta ".to_owned(), 10, None)

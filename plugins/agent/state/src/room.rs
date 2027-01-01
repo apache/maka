@@ -2377,7 +2377,7 @@ impl Query for SearchQuery {
                 s.to_lowercase()
                     .replace('ς', "σ")
                     .replace('ſ', "s")
-                    .replace('K', "k")
+                    .replace('µ', "μ")
             };
             let needle_folded = fold(needle);
             let mut scan_stmt = c.prepare_cached(
@@ -3854,7 +3854,7 @@ fn fold_snippet_char(ch: char, out: &mut String) {
         match lower {
             'ς' => out.push('σ'),
             'ſ' => out.push('s'),
-            'K' => out.push('k'),
+            'µ' => out.push('μ'),
             other => out.push(other),
         }
     }
