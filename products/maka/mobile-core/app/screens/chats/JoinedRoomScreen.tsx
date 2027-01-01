@@ -301,7 +301,7 @@ export function JoinedRoomScreen(props: {
           style={{
             ...type.body,
             flex: 1,
-            minHeight: ios ? 36 : 44,
+            minHeight: ios ? undefined : 44,
             ...(ios
               ? {
                   minWidth: 0,

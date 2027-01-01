@@ -21,7 +21,12 @@ import { cleanup, platform, signal, Text, token, View, type ViewRef } from 'nsh'
 import { Input } from 'nsh/base';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
-import { questionAnswer, type QuestionAnswer, type QuestionValues } from '../questionAnswer';
+import {
+  questionAnswer,
+  type QuestionAnswer,
+  type QuestionValue,
+  type QuestionValues,
+} from '../questionAnswer';
 import { hapticSelection } from '../state/preferences';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
@@ -45,7 +50,7 @@ export function questionDraft() {
         return next;
       });
     },
-    set(index: number, value: string | null) {
+    set(index: number, value: QuestionValue) {
       answers.update((previous) => ({ ...previous, [index]: value }));
     },
   };
@@ -59,6 +64,12 @@ export function QuestionFields(props: {
   surface?: 'grouped';
 }) {
   cleanup(props.draft.endComposition);
+  const ios = platform.os === 'ios';
+  const fieldValue = (index: number) => {
+    const answer = props.draft.answers()[index];
+    if (typeof answer === 'string') return ios ? '' : answer;
+    return answer?.custom ?? '';
+  };
   const grouped = () => props.surface === 'grouped';
   const disabled = (index: number) => props.busy || props.draft.isComposing(index);
   const choose = (index: number, value: string | null) => {
@@ -137,20 +148,28 @@ export function QuestionFields(props: {
               </Each>
             </View>
             <GroupDivider inset={spacing.pageX} />
-            <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 12, gap: 6 }}>
-              <If when={platform.os !== 'ios'}>
+            <View
+              style={{
+                paddingHorizontal: spacing.pageX,
+                paddingVertical: 12,
+                gap: 6,
+                ...(ios ? { minHeight: spacing.rowMinHeight, justifyContent: 'center' } : {}),
+              }}
+            >
+              <If when={!ios}>
                 <Text style={{ ...type.footnote, color: token('glass-muted') }}>
                   {tr('Write your own answer')}
                 </Text>
               </If>
               <Input
-                placeholder={platform.os === 'ios' ? tr('Write your own answer') : undefined}
+                hitSlop={ios ? { top: 12, bottom: 12 } : undefined}
+                placeholder={ios ? tr('Write your own answer') : undefined}
                 accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
-                value={props.draft.answers()[index()] ?? ''}
+                value={fieldValue(index())}
                 multiline
                 disabled={props.busy}
                 onChange={({ value }) => {
-                  if (!props.busy) props.draft.set(index(), value);
+                  if (!props.busy) props.draft.set(index(), ios ? { custom: value } : value);
                 }}
                 onCompositionChange={({ composing }) =>
                   props.draft.setComposing(index(), composing)
@@ -158,9 +177,8 @@ export function QuestionFields(props: {
                 style={{
                   ...type.body,
                   color: token('foreground'),
-                  ...(platform.os === 'ios'
+                  ...(ios
                     ? {
-                        minHeight: spacing.rowMinHeight,
                         maxHeight: 220,
                         backgroundColor: 'transparent',
                         placeholderColor: token('muted-foreground'),
