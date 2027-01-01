@@ -798,21 +798,20 @@ function refreshDirectory() {
 }
 
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
-  if (scopeRootId !== null) {
-    const state = hostConnectionState(scopeRootId);
-    if (state.status !== 'offline' && state.status !== 'error') return false;
-    return connectSavedHost(scopeRootId);
-  }
   const hosts = savedHosts();
-  let refreshMirrors = !hosts.some((host) => host.mirrored);
+  let retrying = false;
+  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
   for (const { rootId, mirrored, ephemeral } of hosts) {
-    if (ephemeral) continue;
+    if (ephemeral || (scopeRootId !== null && rootId !== scopeRootId)) continue;
     const state = hostConnectionState(rootId);
     if (state.status !== 'offline' && state.status !== 'error') continue;
+    if (state.autoReconnect === false) continue;
+    retrying = true;
     if (mirrored) refreshMirrors = true;
-    else if (state.autoReconnect !== false) retrySavedHostNow(rootId);
+    else retrySavedHostNow(rootId);
   }
   if (refreshMirrors) refreshDirectory();
+  return retrying || refreshMirrors;
 }
 
 async function manualHostAction(

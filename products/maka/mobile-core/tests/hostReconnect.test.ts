@@ -105,6 +105,7 @@ async function loadHostPool() {
       contents: `
         export {
           startHostPool,
+          connectSavedHost,
           retryDisconnectedHosts,
           currentToastMessage,
           hostConnectionErrorDetail,
@@ -213,6 +214,36 @@ test('a scoped refresh does not reconnect an already connected Host', async () =
   assert.equal(connectCalls.length, 0);
 });
 
+test('pull to refresh respects paused and temporary Hosts; explicit reconnect resumes a paused Host', async () => {
+  const { pool, connectCalls, refreshCalls } = await startPool(() => Promise.resolve(snapshot()));
+  const temporary = snapshot(undefined, 3);
+  Object.assign(temporary.hosts[0], { ephemeral: true, mirrored: false });
+  for (const state of [
+    temporary,
+    snapshot({ status: 'connecting' }, 4),
+    snapshot({ status: 'offline', autoReconnect: false }, 5),
+  ]) {
+    globalThis.__hostRetryTest.emit(state);
+    pool.retryDisconnectedHosts('mac');
+    await flushMicrotasks();
+    assert.equal(connectCalls.length, 0);
+    assert.equal(refreshCalls.length, 0);
+  }
+  await pool.connectSavedHost('mac');
+  assert.equal(connectCalls.length, 1);
+});
+
+test('scoped refresh of an eligible mirror refreshes Directory without a manual dial', async () => {
+  const { pool, connectCalls, refreshCalls } = await startPool(() => Promise.resolve(snapshot()));
+  for (const [index, status] of ['offline', 'error'].entries()) {
+    globalThis.__hostRetryTest.emit(snapshot({ status, autoReconnect: true }, 3 + index));
+    pool.retryDisconnectedHosts('mac');
+    await flushMicrotasks();
+    assert.equal(refreshCalls.length, index + 1);
+    assert.equal(connectCalls.length, 0);
+  }
+});
+
 test('manual retry shows phases without persistent toasts, deduplicates taps and confirms a live connection', async () => {
   let finish: (value: unknown) => void = () => {};
   const { pool, connectCalls, refreshCalls } = await startPool(
@@ -222,7 +253,7 @@ test('manual retry shows phases without persistent toasts, deduplicates taps and
       }),
   );
 
-  const pending = pool.retryDisconnectedHosts('mac');
+  const pending = pool.connectSavedHost('mac');
   assert.equal(connectCalls.length, 1);
   assert.notEqual(connectCalls[0][3], true, 'a button must not become an automatic retry');
   assert.equal(refreshCalls.length, 0, 'manual connect owns the Directory refresh');
@@ -231,7 +262,7 @@ test('manual retry shows phases without persistent toasts, deduplicates taps and
   assert.equal(pool.hostStatusText('mac'), 'Contacting Maka Server…');
   assert.equal(pool.currentToastMessage(), undefined, 'Directory progress has no persistent toast');
 
-  assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(await pool.connectSavedHost('mac'), false);
   assert.equal(connectCalls.length, 1, 'a duplicate tap joins the visible attempt');
   assert.equal(pool.currentToastMessage(), undefined, 'a duplicate tap adds no toast');
 
@@ -268,7 +299,7 @@ test('manual retry reports Directory failure and explains an offline tap', async
     Promise.reject(new Error('Directory unavailable')),
   );
 
-  assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(await pool.connectSavedHost('mac'), false);
   assert.equal(
     pool.currentToastMessage(),
     'Could not reconnect to Mac. Maka Server: Directory unavailable',
@@ -276,7 +307,7 @@ test('manual retry reports Directory failure and explains an offline tap', async
   assert.equal(pool.hostConnectionProgress('mac'), null);
 
   globalThis.__hostRetryTest.network = { online: false };
-  assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(await pool.connectSavedHost('mac'), false);
   assert.equal(connectCalls.length, 1, 'an offline tap does not start another dial');
   assert.equal(pool.currentToastMessage(), 'You’re offline. Connect to a network and try again.');
 });
@@ -293,7 +324,7 @@ test('a resolved retry without a connection reports its Host timeout instead of 
   );
   const { pool } = await startPool(() => Promise.resolve(failed));
 
-  assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(await pool.connectSavedHost('mac'), false);
   assert.equal(pool.hostStatusText('mac'), 'Connection timed out.');
   assert.equal(pool.currentToastMessage(), 'Could not reconnect to Mac. Connection timed out.');
 });
@@ -313,7 +344,7 @@ test('unrecognized serverConnectFailure values never leak raw error strings', as
     const { pool } = await startPool(() => Promise.resolve(failed));
 
     assert.equal(pool.hostConnectionErrorDetail(raw, failure), 'Could not connect.');
-    assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+    assert.equal(await pool.connectSavedHost('mac'), false);
     assert.equal(pool.hostStatusText('mac'), failure ? 'Could not connect.' : 'Connection error');
     assert.equal(pool.currentToastMessage(), 'Could not reconnect to Mac. Could not connect.');
   }

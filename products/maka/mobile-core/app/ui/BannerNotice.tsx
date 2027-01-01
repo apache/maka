@@ -121,6 +121,9 @@ export function BannerNotice(props: {
         <Button
           accessibilityLabel={props.actionLabel}
           disabled={props.actionDisabled}
+          disabledStyle={
+            tone() === 'warning' ? { backgroundColor: token('warning-tint') } : undefined
+          }
           onPress={props.onAction}
           style={{
             minWidth: spacing.rowMinHeight,

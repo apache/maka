@@ -67,7 +67,8 @@ export function DeviceDetailScreen(props: {
   const relayToken = signal('');
   const relayUrl = signal('');
   const showDiagnostics = signal(false);
-  const operation = signal<'connection' | 'rename' | null>(null);
+  type Operation = 'check' | 'reconnect' | 'disconnect' | 'unpair' | 'rename';
+  const operation = signal<Operation | null>(null);
   const busy = () => operation() !== null;
   const editedName = signal<string | null>(null);
   const savingName = () => operation() === 'rename';
@@ -108,7 +109,7 @@ export function DeviceDetailScreen(props: {
   const copyText = (value: string, label: string) =>
     void copy(value, tr('{label} copied', { label }));
 
-  const run = async (kind: 'connection' | 'rename', action: () => Promise<unknown>) => {
+  const run = async (kind: Operation, action: () => Promise<unknown>) => {
     if (busy()) return;
     operation.set(kind);
     try {
@@ -119,7 +120,7 @@ export function DeviceDetailScreen(props: {
   };
 
   const handleConnect = (withRelayToken = false) =>
-    run('connection', async () => {
+    run('reconnect', async () => {
       if (hostConnectionProgress(props.rootId)) return;
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
       const ok = await connectSavedHost(
@@ -158,7 +159,7 @@ export function DeviceDetailScreen(props: {
       ],
     });
     if (action !== kind || host()?.peerId !== current.peerId) return;
-    await run('connection', async () => {
+    await run(kind, async () => {
       if (unpair) {
         if (canUnpair() && (await removeSavedHost(current.rootId))) props.onBack();
       } else if ((await disconnectSavedHost(current.rootId)) && current.ephemeral) {
@@ -241,7 +242,7 @@ export function DeviceDetailScreen(props: {
               <If when={!conn() && !host()?.ephemeral}>
                 <GroupRow
                   title={
-                    operation() === 'connection' || hostConnectionProgress(props.rootId)
+                    operation() === 'reconnect' || hostConnectionProgress(props.rootId)
                       ? tr('Reconnecting…')
                       : tr('Reconnect')
                   }
@@ -383,11 +384,11 @@ export function DeviceDetailScreen(props: {
                   tone="primary"
                   disabled={busy()}
                   divider
-                  onPress={() => void run('connection', () => checkHostConnection(props.rootId))}
+                  onPress={() => void run('check', () => checkHostConnection(props.rootId))}
                 />
                 <If when={props.settings && !host()?.ephemeral && !host()?.mirrored}>
                   <GroupRow
-                    title={operation() === 'connection' ? tr('Reconnecting…') : tr('Reconnect')}
+                    title={operation() === 'reconnect' ? tr('Reconnecting…') : tr('Reconnect')}
                     tone="primary"
                     disabled={busy()}
                     divider

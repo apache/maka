@@ -28,6 +28,17 @@ export function disconnected(value: Feedback) {
   return value === 'offline' || value === 'error';
 }
 
+export function connectionAnnouncements(announce: (message: string) => void) {
+  let previous: string | undefined;
+  let wasOnline: boolean | undefined;
+  return (online: boolean, message: string | undefined) => {
+    const notify = online ? wasOnline === false : message !== previous;
+    previous = message;
+    wasOnline = online;
+    if (notify && message) announce(message);
+  };
+}
+
 export function bakaReconnectPrimary(
   feedback: Feedback,
   online: boolean,

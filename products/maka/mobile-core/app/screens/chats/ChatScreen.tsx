@@ -137,7 +137,13 @@ import {
 } from '../../state/hostPool';
 import { normalizeNoteUriTarget } from '../../state/notes';
 import { workbenchAvatar } from '../../../../workbench/app/bakaAvatarState';
-import { bakaReconnectPrimary, connecting, disconnected, type Feedback } from './bakaFeedback';
+import {
+  connectionAnnouncements,
+  bakaReconnectPrimary,
+  connecting,
+  disconnected,
+  type Feedback,
+} from './bakaFeedback';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -1460,23 +1466,18 @@ export function ChatScreen(
       : turns(),
   );
   const isRunning = () => ctrl.runTarget() !== null;
-  let lastConnectionAnnouncement: string | undefined;
+  const announceConnection = connectionAnnouncements(announce);
   effect(() => {
     if (!props.active() || lifecycle() !== 'active') return;
-    const retrying =
-      (props.bakaHome ? props.bakaHome.feedback() : hostConnectionProgress(rootId)) ===
-      'reconnecting';
-    const message = retrying
-      ? hostStatusText(rootId)
-      : hostOnline()
-        ? tr('Connected')
-        : (props.bakaHome && disconnected(props.bakaHome.feedback())) ||
-            manualHostConnection(rootId)?.status === 'error'
-          ? hostStatusText(rootId)
-          : undefined;
-    if (message === lastConnectionAnnouncement) return;
-    lastConnectionAnnouncement = message;
-    if (message) announce(message);
+    const online = hostOnline();
+    const notify =
+      hostConnectionProgress(rootId) === 'reconnecting' ||
+      (props.bakaHome && disconnected(props.bakaHome.feedback())) ||
+      manualHostConnection(rootId)?.status === 'error';
+    announceConnection(
+      online,
+      online ? tr('Connected') : notify ? hostStatusText(rootId) : undefined,
+    );
   });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
@@ -5127,7 +5128,7 @@ export function ChatScreen(
           icon: 'text.viewfinder',
           disabled: !composerAvailable() || !canScanText(),
         });
-      if (canReconnect() && primaryAction().kind !== 'reconnect')
+      if (!props.bakaHome && canReconnect() && primaryAction().kind !== 'reconnect')
         items.unshift({ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' });
       if (hasChatSettings())
         items.push({
@@ -6567,7 +6568,12 @@ export function ChatScreen(
         </If>
         <BottomDock>
           <Presence
-            when={!!props.bakaHome && disconnected(props.bakaHome.feedback()) && canReconnect()}
+            when={
+              !!props.bakaHome &&
+              !hostOnline() &&
+              !!hostById(rootId) &&
+              (disconnected(props.bakaHome.feedback()) || connecting(props.bakaHome.feedback()))
+            }
             class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
             startingClass="opacity-0"
             endingClass={`opacity-0 duration-${motion.connectionFade}`}
@@ -6578,7 +6584,8 @@ export function ChatScreen(
               title={tr('{name} disconnected. History and drafts are preserved.', {
                 name: hostName(),
               })}
-              actionLabel={tr('Retry')}
+              actionLabel={primaryAction().kind === 'reconnect' ? undefined : tr('Retry')}
+              actionDisabled={!canReconnect()}
               onAction={() => void connectSavedHost(rootId)}
             />
           </Presence>

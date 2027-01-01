@@ -125,6 +125,12 @@ function connectionLabel(value: Feedback) {
   if (value === 'offline') return tr('Currently offline');
 }
 
+function connectionStatus(rootId: string, value: Feedback) {
+  return hostConnectionProgress(rootId) || hostConnectionState(rootId).status === 'error'
+    ? hostStatusText(rootId)
+    : connectionLabel(value);
+}
+
 function pulse(active: () => boolean, low: number, duration: number) {
   const opacity = createAnimatedValue(1);
   effect(() => {
@@ -167,12 +173,7 @@ export function BakaTitle(props: {
     return 'online';
   };
   const busyConnection = () => connecting(props.feedback);
-  const label = () => {
-    const state = hostConnectionState(props.rootId);
-    return hostConnectionProgress(props.rootId) || state.status === 'error'
-      ? hostStatusText(props.rootId)
-      : connectionLabel(props.feedback);
-  };
+  const label = () => connectionStatus(props.rootId, props.feedback);
   const opacity = pulse(busyConnection, 0.35, motion.connectionPulse);
   const scale = createAnimatedValue(1);
   effect(() => {
@@ -410,7 +411,7 @@ export function BakaTitle(props: {
                     minimumFontScale={0.78}
                     style={{ ...subtitle(), flexShrink: 1 }}
                   >
-                    {connectionLabel(phase) ?? name()}
+                    {(phase === props.feedback ? label() : connectionLabel(phase)) ?? name()}
                   </Text>
                 </View>
               ),
@@ -489,11 +490,12 @@ export function BakaHome(props: {
     (disconnected(props.feedback) && !progress() && !activeHostInfo(root()!));
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
-    if (!root()) return;
+    const id = root();
+    if (!id) return;
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
-    return connectionLabel(props.feedback) ?? (opening() ? tr('Loading…') : undefined);
+    return connectionStatus(id, props.feedback) ?? (opening() ? tr('Loading…') : undefined);
   };
   return (
     <NavPage
