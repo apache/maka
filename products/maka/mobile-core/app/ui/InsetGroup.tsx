@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, token, type JSX } from 'nsh';
+import { fontScale, Text, View, token, type JSX } from 'nsh';
 import { motion, spacing, type } from '../theme/tokens';
 import { Icon } from './Icon';
 
@@ -33,6 +33,7 @@ export function GroupHeader(props: { title: string; trailing?: JSX.Element; vari
       }}
     >
       <Text
+        role="header"
         style={{
           ...type.footnote,
           flex: 1,
@@ -159,6 +160,7 @@ export function GroupRow(props: {
   const hasLeading = () => props.leading !== undefined;
   const inset = () => props.dividerInset ?? (hasLeading() ? 56 : 16);
 
+  const stacked = () => props.multiline && props.value && fontScale() >= 1.3;
   const rowContent = (
     <View
       style={{
@@ -202,8 +204,11 @@ export function GroupRow(props: {
             {props.subtitle}
           </Text>
         </If>
+        <If when={stacked()}>
+          <Text style={{ ...type.footnote, color: accessoryColor() }}>{props.value}</Text>
+        </If>
       </View>
-      <If when={props.value}>
+      <If when={props.value && !stacked()}>
         <Text
           style={{
             ...type.body,
@@ -254,7 +259,10 @@ export function GroupRow(props: {
             accessible={props.accessible}
             accessibilityActions={props.accessibilityActions}
             onAccessibilityAction={props.onAccessibilityAction}
-            accessibilityState={{ selected: props.selected, disabled: props.disabled }}
+            accessibilityState={{
+              selected: props.selected,
+              disabled: props.disabled,
+            }}
             accessibilityValue={props.accessible === false ? undefined : value()}
             accessibilityLabel={
               props.accessible === false ? undefined : (props.accessibilityLabel ?? props.title)
