@@ -90,6 +90,8 @@ import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
+import { ChannelEditor } from './screens/settings/ChannelEditor';
+import type { AccountTarget } from './state/settings/channelAccount';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
   MemoryEditor,
@@ -229,6 +231,7 @@ type SettingsRoute =
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
+  | { name: 'channelAccount'; rootId: string; target: AccountTarget }
   | { name: 'memory'; rootId: string; target: MemoryTarget }
   | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
   | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
@@ -1508,6 +1511,10 @@ function MainTabShell() {
           target={route.target}
         />
       );
+    if (route.name === 'channelAccount')
+      return (
+        <ChannelEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
+      );
     if (route.name === 'memory')
       return (
         <MemoryEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
@@ -1569,6 +1576,9 @@ function MainTabShell() {
         case 'channels':
           return (
             <ChannelsSettingsScreen
+              open={(target) =>
+                settingsNav.push({ name: 'channelAccount', rootId: route.rootId, target })
+              }
               rootId={route.rootId}
               active={active}
               onBack={back}
