@@ -18,6 +18,8 @@
  */
 
 import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
+import { canThumbnail } from '../../state/documentPreview.ts';
+import type { ReplyImageSource } from '../../state/replyImages.ts';
 
 export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 type Message = BakaOutbox['messages'][number];
@@ -31,6 +33,19 @@ export type BakaPublication = {
   workerTitle?: string;
   replyToMessageId?: string;
 };
+
+export function publicationAttachments(
+  items: NonNullable<Message['attachments']>,
+  images: readonly ReplyImageSource[],
+) {
+  if (!images.length) return items;
+  const shown = new Set(
+    images.flatMap((source) =>
+      source.kind === 'artifact' && !source.sessionId ? [source.id] : [],
+    ),
+  );
+  return items.filter((item) => !canThumbnail(item) || !shown.has(item.id));
+}
 
 export function retainedBakaPage<T extends { outbox: BakaWindow }>(
   page: T | undefined,
