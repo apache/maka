@@ -181,7 +181,7 @@ export function AdvancedConnectSheet(props: {
           if (dirty() && !isPairingBusy()) void cancel();
         }}
         onOpenChange={({ open }) => {
-          if (!open && canDismiss()) close();
+          if (!open) close();
         }}
         style={{ flex: 1 }}
       >
