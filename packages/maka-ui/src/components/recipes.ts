@@ -2339,10 +2339,18 @@ export type SidebarSelectedRowInteractiveColors = {
  * hover and press stay opaque light layers derived from `surfaces.sheet` rather than falling back
  * to dark `canvas.states` overlays.
  */
+const sidebarSelectedRowColorsCache = new WeakMap<
+  ResolvedTheme,
+  SidebarSelectedRowInteractiveColors
+>();
+
 export function resolveSidebarSelectedRowInteractiveColors(
   theme: ResolvedTheme,
 ): SidebarSelectedRowInteractiveColors {
+  const cached = sidebarSelectedRowColorsCache.get(theme);
+  if (cached) return cached;
   const usesSheet = sidebarSelectedUsesSheet(theme);
+  let result: SidebarSelectedRowInteractiveColors;
   if (usesSheet) {
     const sheet = theme.surfaces.sheet;
     const restBg = sheet.background;
@@ -2350,7 +2358,7 @@ export function resolveSidebarSelectedRowInteractiveColors(
     const pressBg = resolveOpaqueLayer(sheet.states.press, restBg);
     const bgs = [restBg, hoverBg, pressBg];
     const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
-    return {
+    result = {
       usesSheet: true,
       restBg,
       hoverBg,
@@ -2363,32 +2371,35 @@ export function resolveSidebarSelectedRowInteractiveColors(
       dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
       successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
     };
+  } else {
+    const canvas = theme.surfaces.canvas;
+    const restBg = theme.terminal
+      ? theme.colors.raised
+      : resolveOpaqueLayer(canvas.states.selected, canvas.background);
+    const hoverBg = theme.terminal
+      ? theme.colors.pressed
+      : resolveOpaqueLayer(canvas.states.hover, restBg);
+    const pressBg = theme.terminal
+      ? theme.colors.pressed
+      : resolveOpaqueLayer(canvas.states.press, restBg);
+    const bgs = [restBg, hoverBg, pressBg];
+    const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+    result = {
+      usesSheet: false,
+      restBg,
+      hoverBg,
+      pressBg,
+      textColor: resolveReadableToneAcross(canvas.foregrounds.text, bgs, ctx),
+      secondaryColor: resolveReadableToneAcross(canvas.foregrounds.secondary, bgs, ctx),
+      mutedColor: resolveReadableToneAcross(canvas.foregrounds.muted, bgs, ctx),
+      accentColor: resolveReadableToneAcross(canvas.foregrounds.accentText, bgs, ctx),
+      warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+      dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+      successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+    };
   }
-  const canvas = theme.surfaces.canvas;
-  const restBg = theme.terminal
-    ? theme.colors.raised
-    : resolveOpaqueLayer(canvas.states.selected, canvas.background);
-  const hoverBg = theme.terminal
-    ? theme.colors.pressed
-    : resolveOpaqueLayer(canvas.states.hover, restBg);
-  const pressBg = theme.terminal
-    ? theme.colors.pressed
-    : resolveOpaqueLayer(canvas.states.press, restBg);
-  const bgs = [restBg, hoverBg, pressBg];
-  const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
-  return {
-    usesSheet: false,
-    restBg,
-    hoverBg,
-    pressBg,
-    textColor: resolveReadableToneAcross(canvas.foregrounds.text, bgs, ctx),
-    secondaryColor: resolveReadableToneAcross(canvas.foregrounds.secondary, bgs, ctx),
-    mutedColor: resolveReadableToneAcross(canvas.foregrounds.muted, bgs, ctx),
-    accentColor: resolveReadableToneAcross(canvas.foregrounds.accentText, bgs, ctx),
-    warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
-    dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
-    successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
-  };
+  sidebarSelectedRowColorsCache.set(theme, result);
+  return result;
 }
 
 /**
@@ -2590,11 +2601,20 @@ export type InteractiveSurfaceTextColors = {
  * Solves primary, secondary, muted, accent, and status foregrounds across the actual composited
  * rest/hover/press (and optional selected) backgrounds of an interactive row or card on `surface`.
  */
+const interactiveSurfaceTextCache = new WeakMap<
+  ResolvedTheme,
+  Map<string, InteractiveSurfaceTextColors>
+>();
+
 export function resolveInteractiveSurfaceTextColors(
   theme: ResolvedTheme,
   surface: SurfaceLevel = 'panel',
   options: { readonly includeSelected?: boolean; readonly backdrop?: string } = {},
 ): InteractiveSurfaceTextColors {
+  const cacheKey = `${surface}|${options.includeSelected ? 1 : 0}|${options.backdrop ?? ''}`;
+  let byKey = interactiveSurfaceTextCache.get(theme);
+  const cached = byKey?.get(cacheKey);
+  if (cached) return cached;
   const host = theme.surfaces[surface];
   const restBg =
     options.backdrop !== undefined
@@ -2670,7 +2690,7 @@ export function resolveInteractiveSurfaceTextColors(
 
   const ctx = { dark: restDark, highContrast: theme.highContrast };
 
-  return {
+  const result: InteractiveSurfaceTextColors = {
     restBg,
     hoverBg,
     pressBg,
@@ -2683,6 +2703,12 @@ export function resolveInteractiveSurfaceTextColors(
     warning: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
     success: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
   };
+  if (!byKey) {
+    byKey = new Map();
+    interactiveSurfaceTextCache.set(theme, byKey);
+  }
+  byKey.set(cacheKey, result);
+  return result;
 }
 
 /**

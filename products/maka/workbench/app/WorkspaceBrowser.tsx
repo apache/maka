@@ -43,6 +43,7 @@ import {
   resolveSidebarSelectedRowStyle,
   resolveThemeNominalRadius,
   useResolvedTheme,
+  type ResolvedTheme,
 } from '@maka-agent/ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { appUpdater } from './appUpdater';
@@ -78,10 +79,28 @@ const bodyTextStyle = () => ({
   fontSize: FONT_SIZES.body,
   lineHeight: useResolvedTheme().terminal ? 16 : 24,
 });
-const canvasText = () =>
-  resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas', { includeSelected: true });
-const floatingText = () => resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'floating');
-const sidebarSelectedColors = () => resolveSidebarSelectedRowInteractiveColors(useResolvedTheme());
+type SidebarPalette = {
+  readonly canvas: ReturnType<typeof resolveInteractiveSurfaceTextColors>;
+  readonly floating: ReturnType<typeof resolveInteractiveSurfaceTextColors>;
+  readonly selected: ReturnType<typeof resolveSidebarSelectedRowInteractiveColors>;
+  readonly sectionHeader: ReturnType<typeof resolveSectionHeaderStyle>;
+};
+const sidebarPaletteCache = new WeakMap<ResolvedTheme, SidebarPalette>();
+const resolveSidebarPalette = (theme: ResolvedTheme): SidebarPalette => {
+  const cached = sidebarPaletteCache.get(theme);
+  if (cached) return cached;
+  const palette: SidebarPalette = {
+    canvas: resolveInteractiveSurfaceTextColors(theme, 'canvas', { includeSelected: true }),
+    floating: resolveInteractiveSurfaceTextColors(theme, 'floating'),
+    selected: resolveSidebarSelectedRowInteractiveColors(theme),
+    sectionHeader: resolveSectionHeaderStyle(theme, 'canvas'),
+  };
+  sidebarPaletteCache.set(theme, palette);
+  return palette;
+};
+const canvasText = () => resolveSidebarPalette(useResolvedTheme()).canvas;
+const floatingText = () => resolveSidebarPalette(useResolvedTheme()).floating;
+const sidebarSelectedColors = () => resolveSidebarPalette(useResolvedTheme()).selected;
 import { duplicateProjectNameCounts, projectParentFolder } from './sidebarHierarchyCore';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
 import {
@@ -417,6 +436,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     platform.idiom !== 'terminal' &&
     browser.filter() === 'all' &&
     sidebarPreferences.conversationsCollapsed();
+  const sidebarPalette = computed(() => resolveSidebarPalette(useResolvedTheme()));
+  const canvasText = () => sidebarPalette().canvas;
+  const floatingText = () => sidebarPalette().floating;
+  const sidebarSelectedColors = () => sidebarPalette().selected;
+  const sidebarSectionHeaderStyle = () => sidebarPalette().sectionHeader;
   const roomActive = () => props.fleet?.roomActive?.() ?? false;
   const navText = () => (useResolvedTheme().terminal ? canvasText().text : canvasText().secondary);
   const automationsSelected = () =>
@@ -1908,7 +1932,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     <Text
                       role="header"
                       style={{
-                        ...resolveSectionHeaderStyle(useResolvedTheme(), 'canvas'),
+                        ...sidebarSectionHeaderStyle(),
                         color: canvasText().muted,
                         ...singleLineText,
                         flexShrink: 1,
@@ -2915,7 +2939,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                           : canvasText().secondary,
                                     }
                                   : {
-                                      ...resolveSectionHeaderStyle(useResolvedTheme(), 'canvas'),
+                                      ...sidebarSectionHeaderStyle(),
                                       color: canvasText().muted,
                                     },
                                 { ...singleLineText, flexShrink: 1, minWidth: 0 },
@@ -3420,10 +3444,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
                                 <Text
                                   role="header"
-                                  style={[
-                                    resolveSectionHeaderStyle(useResolvedTheme(), 'canvas'),
-                                    { numberOfLines: 1 },
-                                  ]}
+                                  style={[sidebarSectionHeaderStyle(), { numberOfLines: 1 }]}
                                 >
                                   {tr('Groups')}
                                 </Text>
@@ -3503,10 +3524,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               >
                                 <Text
                                   role="header"
-                                  style={[
-                                    resolveSectionHeaderStyle(useResolvedTheme(), 'canvas'),
-                                    { numberOfLines: 1 },
-                                  ]}
+                                  style={[sidebarSectionHeaderStyle(), { numberOfLines: 1 }]}
                                 >
                                   {group().name}
                                 </Text>
@@ -3571,7 +3589,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   <Text
                                     role="header"
                                     style={[
-                                      resolveSectionHeaderStyle(useResolvedTheme(), 'canvas'),
+                                      sidebarSectionHeaderStyle(),
                                       { color: canvasText().muted, flexShrink: 1, minWidth: 0 },
                                       { numberOfLines: 1 },
                                     ]}
