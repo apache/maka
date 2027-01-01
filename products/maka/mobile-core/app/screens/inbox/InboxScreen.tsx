@@ -55,7 +55,6 @@ import {
   hasOfflineMirror,
   hostById,
   hostConnectionProgress,
-  hostListConnectionNotice,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -170,18 +169,17 @@ export function InboxScreen(props: {
   };
   const syncing = ({ rootId }: { rootId: string }) =>
     hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing';
+  const showNotices = () => network().online && !pullRefreshing();
   const initialLoading = () =>
     pendingSummary().kind === 'unknown' &&
     allInboxItems().length === 0 &&
-    !pullRefreshing() &&
-    network().online &&
+    showNotices() &&
     savedHosts().length > 0 &&
     savedHosts().every(syncing);
-  const initialConnectionTitle = () => {
-    const hosts = savedHosts();
-    if (platform.os !== 'android' || hosts.length !== 1) return;
-    const notice = hostListConnectionNotice(hosts[0].rootId, false);
-    return notice?.kind === 'progress' ? notice.title : undefined;
+  const showIndividualHosts = () => {
+    if (initialLoading()) return true;
+    const count = unsynced().length;
+    return count === 1 || (count > 1 && expandedHosts());
   };
   const emptyTitle = () => {
     const summary = pendingSummary();
@@ -306,7 +304,7 @@ export function InboxScreen(props: {
               />
             </View>
           </If>
-          <If when={network().online && !initialLoading() && !pullRefreshing()}>
+          <If when={showNotices() && !initialLoading()}>
             <If when={directoryNotice() === 'blocking'}>
               <BannerNotice
                 title={directoryStatus()!}
@@ -358,18 +356,18 @@ export function InboxScreen(props: {
                 />
               </InsetGroup>
             </If>
-            <If when={unsynced().length === 1 || (unsynced().length > 1 && expandedHosts())}>
-              <HostListNotices
-                showOffline
-                hosts={savedHosts()}
-                sync={(id) =>
-                  pendingForHost(id).kind === 'ready' ? { kind: 'idle' } : hostInboxSync(id)
-                }
-                syncErrorTitle={tr('Could not sync Pending')}
-                onRetry={(rootId) => refreshHostInbox(rootId, true)}
-                showSyncProgress
-              />
-            </If>
+          </If>
+          <If when={showNotices() && showIndividualHosts()}>
+            <HostListNotices
+              showOffline={!initialLoading()}
+              hosts={savedHosts()}
+              sync={(id) =>
+                pendingForHost(id).kind === 'ready' ? { kind: 'idle' } : hostInboxSync(id)
+              }
+              syncErrorTitle={tr('Could not sync Pending')}
+              onRetry={(rootId) => refreshHostInbox(rootId, true)}
+              showSyncProgress={!initialLoading()}
+            />
           </If>
           <If when={!savedHosts().length}>
             <EmptyState
@@ -415,9 +413,6 @@ export function InboxScreen(props: {
                   </If>
                 }
               >
-                <If when={initialConnectionTitle()}>
-                  {(title) => <BannerNotice tone="info" title={title()} />}
-                </If>
                 <ListSkeleton />
               </If>
             }
