@@ -1031,7 +1031,7 @@ function RoleSkillsSheet(props: {
                 title={item().name}
                 value={item().status}
                 selected
-                trailing={<Icon name="check" color={token('accent')} size={18} />}
+                trailing={<Icon name="check" color={token('primary')} size={18} />}
                 divider={index() < props.unavailableSelected().length - 1}
                 onPress={() => props.onRemove(item().name)}
               />
@@ -1050,7 +1050,7 @@ function RoleSkillsSheet(props: {
                 selected={props.isSelected(entry())}
                 trailing={
                   <If when={props.isSelected(entry())}>
-                    <Icon name="check" color={token('accent')} size={18} />
+                    <Icon name="check" color={token('primary')} size={18} />
                   </If>
                 }
                 divider={index() < props.available().length - 1 || Boolean(props.customSkill())}
@@ -1060,7 +1060,7 @@ function RoleSkillsSheet(props: {
           </Each>
           <If when={props.customSkill()}>
             <GroupRow
-              leading={<Icon name="plus" color={token('accent')} size={18} />}
+              leading={<Icon name="plus" color={token('primary')} size={18} />}
               title={tr('Add "{name}"', { name: props.customSkill()! })}
               onPress={() => props.onAddCustom(props.customSkill()!)}
             />
