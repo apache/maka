@@ -18,7 +18,7 @@
  */
 
 use super::{Bridge, State, error};
-use crate::offline::{Access, Owner, Routes, Task};
+use crate::offline::{Access, Action, Owner, Routes, Task};
 use serde_json::Value;
 
 impl Bridge {
@@ -74,6 +74,29 @@ impl Bridge {
         let Some(keys) = crate::platform::platform().offline_keys() else {
             return Ok(Value::Null);
         };
+        if let Task::Chat {
+            session_id,
+            action:
+                Action::Recover {
+                    operation_id,
+                    root_id,
+                },
+            ..
+        } = &task
+        {
+            let value = self
+                .operations
+                .journal
+                .settled_value(*operation_id, root_id.clone(), "agent", "send")
+                .await
+                .map_err(error)?;
+            if !value.is_some_and(|v| {
+                v["sessionId"].as_str() == Some(session_id.as_str())
+                    && matches!(v["kind"].as_str(), Some("queued" | "started" | "posted"))
+            }) {
+                return Ok(Value::Null);
+            }
+        }
         let _edit = if matches!(task, Task::Index) {
             Some(self.profile_edits.lock().await)
         } else {

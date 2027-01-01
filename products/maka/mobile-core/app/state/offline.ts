@@ -24,6 +24,7 @@ import type { CachedMessage, Order, Projection } from './offlineHistory';
 export interface CachedChat {
   sessionId: string;
   draft: string;
+  operationId?: string | null;
   title?: string | null;
   preview: string;
   baka: boolean;
@@ -60,10 +61,50 @@ export const localHosts = signal<LocalHost[]>([]);
 type Failure = (LocalRef & { operation: 'draft' | 'history' | 'page' | 'forget' }) | 'index';
 export const offlineFailure = signal<Failure>();
 export const retryIndex = () => enqueue(loadIndex, 'index');
+async function recover(ref: LocalRef, rootId: string, operationId: string) {
+  return (await host.call('ios.offline', {
+    kind: 'chat',
+    ...ref,
+    action: { kind: 'recover', rootId, operationId },
+  })) as CachedChat | null;
+}
+export function recoverDraft(
+  rootId: string,
+  sessionId: string,
+  operationId: string,
+  cleared: (owner: string) => void,
+) {
+  void enqueue(async () => {
+    const item = localHosts().find(
+      (h) =>
+        h.owner.rootId === rootId &&
+        h.chats.some((c) => c.sessionId === sessionId && c.operationId === operationId),
+    );
+    if (!item) return;
+    const ref = { id: item.id, sessionId };
+    const value = await recover(ref, rootId, operationId);
+    if (value) {
+      cleared(item.draftOwner);
+      updateChat(ref, value);
+    }
+  }, 'index');
+}
 async function loadIndex() {
   const current = revision,
     ownerDevice = device;
   const result = (await host.call('ios.offline', { kind: 'index' })) as LocalHost[];
+  for (const item of result) {
+    for (const chat of item.chats) {
+      if (!chat.operationId) continue;
+      const value = await recover(
+        { id: item.id, sessionId: chat.sessionId },
+        item.owner.rootId,
+        chat.operationId,
+      );
+      if (value) Object.assign(chat, value);
+    }
+    item.chats = item.chats.filter((c) => c.draft || c.preview);
+  }
   if (current === revision && device === ownerDevice) {
     const owners = new Map(localHosts().map((h) => [h.id, h.draftOwner]));
     for (const item of result) {
@@ -131,7 +172,7 @@ export function refreshLocal(next: HostStateSnapshot) {
 function write(
   ref: LocalRef,
   action:
-    | { kind: 'draft'; text: string; title?: string; baka?: boolean }
+    | { kind: 'draft'; operationId?: string; text: string; title?: string; baka?: boolean }
     | { kind: 'forget' }
     | (() => object | undefined),
   accepted?: () => void,
@@ -159,29 +200,33 @@ function write(
       )
         offlineFailure.set(undefined);
       accepted?.();
-      localHosts.update((all) =>
-        all.map((h) => {
-          if (h.id !== ref.id) return h;
-          const chats = h.chats.filter((c) => c.sessionId !== ref.sessionId);
-          if (value.draft || value.preview) chats.unshift(value);
-          return { ...h, chats };
-        }),
-      );
+      updateChat(ref, value);
     },
     { ...ref, operation },
   );
 }
 
+function updateChat(ref: LocalRef, value: CachedChat) {
+  localHosts.update((all) =>
+    all.map((h) => {
+      if (h.id !== ref.id) return h;
+      const chats = h.chats.filter((c) => c.sessionId !== ref.sessionId);
+      if (value.draft || value.preview) chats.unshift(value);
+      return { ...h, chats };
+    }),
+  );
+}
 const edits = new Map<
   string,
   { ref: DraftRef; text: string; timer: ReturnType<typeof setTimeout> }
 >();
-function flush(key: string) {
+function flush(key: string, operationId?: string) {
   const edit = edits.get(key);
   if (!edit) return;
   clearTimeout(edit.timer);
   edits.delete(key);
-  void write(edit.ref, {
+  return write(edit.ref, {
+    operationId,
     kind: 'draft',
     text: edit.text,
     title: edit.ref.title,
@@ -210,11 +255,11 @@ export function watchOffline(prune: (ids: Set<string>) => void) {
   });
 }
 
-export function saveText(ref: DraftRef, text: string, immediate = false) {
+export function saveText(ref: DraftRef, text: string, immediate = false, operationId?: string) {
   const key = JSON.stringify([ref.id, ref.sessionId]);
   clearTimeout(edits.get(key)?.timer);
   edits.set(key, { ref, text, timer: setTimeout(() => flush(key), 300) });
-  if (immediate || !text || untracked(lifecycle) !== 'active') flush(key);
+  if (immediate || !text || untracked(lifecycle) !== 'active') return flush(key, operationId);
 }
 
 export function saveHistory(

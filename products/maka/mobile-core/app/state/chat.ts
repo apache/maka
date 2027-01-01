@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { draftOwner, localChat, saveText, type LocalRef } from './offline';
+import { draftOwner, localChat, recoverDraft, saveText, type LocalRef } from './offline';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -369,6 +369,7 @@ let nextQuoteId = 0;
 
 type DraftBinding = LocalRef & { title?: string; baka: boolean };
 const tracked = new Map<string, DraftBinding>();
+const draftOperations = new WeakMap<Draft['input'], string>();
 const durableInputs = new Map<string, Draft['input']>();
 export function pruneOfflineDrafts(owners: Set<string>) {
   const removed = (key: string) => key.startsWith('[') && !owners.has(JSON.parse(key)[0]);
@@ -400,13 +401,15 @@ function trackText(key: string, ref: DraftBinding) {
   if (prior) return;
   const input = durableInputs.get(key);
   if (input) {
-    saveText(ref, input.text, true);
+    saveText(ref, input.text, true, draftOperations.get(input));
     return;
   }
-  const restored = localChat(ref)?.draft;
+  const cached = localChat(ref);
+  const restored = cached?.draft;
   if (!restored) return;
   const current = draftMap()[key] ?? emptyDraft;
   const value = { text: restored };
+  if (cached.operationId) draftOperations.set(value, cached.operationId);
   durableInputs.set(key, value);
   draftMap.update((all) => ({ ...all, [key]: { ...current, input: value } }));
 }
@@ -719,9 +722,13 @@ function hasContent(draft: DraftContent) {
   return Boolean(sendText(draft) || draft.quotes.length || draft.attachments.length);
 }
 
-function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent, slot: string) {
+function recordSend(slot: string, input: Draft['input'], operationId: string) {
+  if (!input.text || durableInputs.get(slot) !== input) return;
+  draftOperations.set(input, operationId);
   const ref = tracked.get(slot);
-  if (ref && durableInputs.get(slot) === snapshot.input) saveText(ref, snapshot.input.text, true);
+  if (ref) return saveText(ref, input.text, true, operationId);
+}
+function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent, slot: string) {
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   changeDraft(slot, (draft) => ({
     ...draft,
@@ -849,6 +856,8 @@ export async function sendDraft(
       return fail(tr('Computer is offline'));
     let result: AgentSendResult;
     try {
+      const operationId = crypto.randomUUID();
+      await recordSend(slot, snapshot.input, operationId);
       result = await deliverDraft(
         rootId,
         sessionId,
@@ -857,7 +866,7 @@ export async function sendDraft(
         snapshot,
         { backend: selected, expectedRunId: null },
         'steer',
-        crypto.randomUUID(),
+        operationId,
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
@@ -939,6 +948,23 @@ function settledSend(
 
 onRecoveredSend((receipt) => {
   const key = draftKey(receipt.rootId, receipt.sessionId);
+  if ('value' in receipt && receipt.value.kind !== 'rejected') {
+    const clear = (slot: string) => {
+      const input = durableInputs.get(slot);
+      if (
+        !input ||
+        draftMap()[slot]?.input !== input ||
+        draftOperations.get(input) !== receipt.operationId
+      )
+        return;
+      durableInputs.delete(slot);
+      changeDraft(slot, (d) => ({ ...d, input: emptyDraft.input }));
+    };
+    clear(key);
+    recoverDraft(receipt.rootId, receipt.sessionId, receipt.operationId, (owner) =>
+      clear(JSON.stringify([owner, receipt.sessionId])),
+    );
+  }
   sendsByChat.update((all) => {
     const sends = all[key];
     if (!sends) return all;
@@ -2270,7 +2296,12 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
+        if (keep({ ...send, state: 'failed', detail })) {
+          const ref = tracked.get(slot);
+          if (ref && durableInputs.get(slot) === content.input)
+            saveText(ref, content.input.text, true, draftOperations.get(content.input));
+          notifyFailure(detail);
+        }
         return false;
       };
 
@@ -2318,6 +2349,7 @@ export function createConversationController(
       };
       let result: AgentSendResult;
       try {
+        await recordSend(slot, content.input, attempt.operationId);
         result = await deliverDraft(
           rootId,
           sessionId,
@@ -3249,7 +3281,7 @@ export function createConversationController(
     retryText: () => {
       const ref = tracked.get(slot),
         input = durableInputs.get(slot);
-      if (ref && input) saveText(ref, input.text, true);
+      if (ref && input) saveText(ref, input.text, true, draftOperations.get(input));
     },
     hasDraftContent,
     canDeliver,

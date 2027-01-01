@@ -141,7 +141,12 @@ pub(crate) enum Task {
     deny_unknown_fields
 )]
 pub(crate) enum Action {
+    Recover {
+        root_id: maka_remote_client::RootId,
+        operation_id: Uuid,
+    },
     Draft {
+        operation_id: Option<Uuid>,
         text: String,
         title: Option<String>,
         baka: Option<bool>,
@@ -230,6 +235,7 @@ struct Chat {
     title: Option<String>,
     baka: bool,
     draft: String,
+    operation_id: Option<Uuid>,
     preview: String,
     saved_at: u64,
 }
@@ -304,13 +310,27 @@ fn apply(db: &mut Connection, key: &Vault, session: String, action: Action) -> R
             title: None,
             baka: false,
             draft: String::new(),
+            operation_id: None,
             preview: String::new(),
             saved_at: 0,
         },
     };
     match action {
         Action::Page { .. } => unreachable!(),
-        Action::Draft { text, title, baka } => {
+        Action::Recover { operation_id, .. } => {
+            if chat.operation_id != Some(operation_id) {
+                return Ok(Value::Null);
+            }
+            chat.draft.clear();
+            chat.operation_id = None;
+        }
+        Action::Draft {
+            text,
+            title,
+            baka,
+            operation_id,
+        } => {
+            chat.operation_id = operation_id;
             chat.draft = text;
             if title.is_some() {
                 chat.title = title;
@@ -475,6 +495,11 @@ impl Store {
         {
             let dir = base.join(id.to_string());
             let (key, mut grant) = load(&dir, &id.to_string(), keys)?;
+            if let Action::Recover { root_id, .. } = &action
+                && grant.owner.root_id != root_id.as_str()
+            {
+                return Err("Authorization changed".into());
+            }
             if !access.refresh(&mut grant, server_fence(&fence, &access, false)?.as_deref()) {
                 return Err("Authorization changed".into());
             }
@@ -499,6 +524,7 @@ impl Store {
         fs::create_dir_all(&base).map_err(error)?;
         keys.protect(&base, true)?;
         let mut result = vec![];
+        let mut unknown_owner = false;
         let mut unavailable = false;
         for item in fs::read_dir(&base).map_err(error)? {
             let entry = item.map_err(error)?;
@@ -523,6 +549,7 @@ impl Store {
                 }
                 continue;
             }
+            let mut identified = false;
             let mut scan = || -> Result<()> {
                 let Some(bytes) = keys.load(&id)? else {
                     fs::remove_dir_all(&dir).map_err(error)?;
@@ -531,6 +558,7 @@ impl Store {
                 let key = Vault::new(&bytes)?;
                 let mut grant: Grant =
                     key.open(&id, fs::read(dir.join("grant")).map_err(error)?)?;
+                identified = true;
                 let old = grant.routes.clone();
                 if !access.refresh(&mut grant, allowed.as_deref()) {
                     keys.destroy(&id)?;
@@ -549,12 +577,10 @@ impl Store {
             if scan().is_err() {
                 log::error!("Could not reconcile one offline partition");
                 unavailable = true;
+                unknown_owner |= !identified;
             }
         }
-        if unavailable && result.is_empty() {
-            return Err("Offline storage unavailable".into());
-        }
-        if !unavailable && matches!(task, Task::Index) {
+        if !unknown_owner && matches!(task, Task::Index) {
             for (owner, routes) in access.routes {
                 let id = Uuid::new_v4().to_string();
                 let tmp = base.join(format!("creating-{id}"));
@@ -576,6 +602,9 @@ impl Store {
                 }
                 result.push(grant.summary(&id, &[]));
             }
+        }
+        if unavailable && result.is_empty() {
+            return Err("Offline storage unavailable".into());
         }
         Ok(Value::Array(result))
     }
@@ -772,6 +801,66 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_database_does_not_block_new_pairing_or_duplicate_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::default();
+        let index = |a| super::run(dir.path(), &keys, a, Task::Index).unwrap();
+        let first = index(access(true, false));
+        let bad = first[0]["id"].as_str().unwrap();
+        fs::write(
+            dir.path()
+                .join("Offline-v1")
+                .join(bad)
+                .join("messages.sqlite"),
+            b"not a database",
+        )
+        .unwrap();
+        let mut both = access(true, false);
+        both.routes.insert(
+            Owner {
+                root_id: "new".into(),
+                peer: "peer2".into(),
+            },
+            Routes {
+                direct: Some("pair2".into()),
+                ..Default::default()
+            },
+        );
+        let result = index(both);
+        assert_eq!(result.as_array().unwrap().len(), 1);
+        assert_eq!(result[0]["owner"]["rootId"], "new");
+        assert_eq!(keys.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recovered_send_only_clears_its_own_durable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::default();
+        let run = |t| super::run(dir.path(), &keys, access(true, false), t).unwrap();
+        let id = run(Task::Index)[0]["id"].clone();
+        let action = |action| {
+            run(serde_json::from_value(
+                json!({"kind":"chat","id":id,"sessionId":"a","action":action}),
+            )
+            .unwrap())
+        };
+        let op = Uuid::new_v4();
+        let draft = |operation: Option<Uuid>| {
+            action(json!({"kind":"draft","text":"same","operationId":operation}))
+        };
+        let recover = || action(json!({"kind":"recover","rootId":"root","operationId":op}));
+        draft(Some(op));
+        assert_eq!(run(Task::Index)[0]["chats"][0]["operationId"], json!(op));
+        assert_eq!(recover()["draft"], "");
+        assert_eq!(run(Task::Index)[0]["chats"], json!([]));
+        for newer in [None, Some(Uuid::new_v4())] {
+            draft(newer);
+            assert_eq!(recover(), Value::Null);
+            assert_eq!(run(Task::Index)[0]["chats"][0]["draft"], "same");
+        }
+    }
+
+    #[test]
     fn cannot_rebind_same_name_or_reuse_enrollment() {
         for mut changed in [
             access(true, false),
@@ -859,6 +948,7 @@ mod tests {
         let save =
             |action| apply(&mut db(dir.path()).unwrap(), &key, "session".into(), action).unwrap();
         save(Action::Draft {
+            operation_id: None,
             text: "unsubmitted text".into(),
             title: None,
             baka: None,
