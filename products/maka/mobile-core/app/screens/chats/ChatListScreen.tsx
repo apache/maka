@@ -1382,8 +1382,6 @@ export const canCompose = () =>
       (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
   );
 
-
-
 function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
   cleanup(() => props.onRef(undefined));
   // UIKit owns marked text. Only seed the field on mount or explicitly clear it.

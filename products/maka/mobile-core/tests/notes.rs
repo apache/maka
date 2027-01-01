@@ -269,13 +269,13 @@ fn chat_note_link_not_found_offers_view_all_notes() {
                 "complete":true,"next":null
             }),
             (Some("agent"), Some("joinedRooms")) => json!({"rooms":[]}),
-            (Some("notes"), Some("read")) => {
-                let _ = tx.send(request);
-                json!({"note": null})
-            }
-            (Some("notes"), Some("search")) => {
-                let _ = tx.send(request);
-                json!({"notes":[{"id":"alpha.md", "title":"Alpha note", "updatedAt": 1_798_750_000_000u64, "matches":[{"line":1,"snippet":"SECRET_FM"}]}], "folders":["projects"], "totalMatches":1, "truncated":false})
+            (Some("notes"), Some(method)) => {
+                let _ = tx.send(request.clone());
+                match method {
+                    "read" => json!({"note": null}),
+                    "search" => json!({"notes":[{"id":"alpha.md", "title":"Alpha note", "updatedAt": 1_798_750_000_000u64, "matches":[{"line":1,"snippet":"SECRET_FM"}]}], "folders":["projects"], "totalMatches":1, "truncated":false}),
+                    other => panic!("unexpected notes query {other}"),
+                }
             }
             _ => json!({}),
         };
@@ -341,12 +341,18 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
                         "totalLines": 10
                     })
                 } else if input["id"] == "projects/long.md" && input.get("startLine").is_some() {
+                    let start = input["startLine"].as_u64().unwrap_or(1);
+                    let content = if start >= 6 {
+                        "Details section linking [Target](note://target.md)"
+                    } else {
+                        "Intro section body"
+                    };
                     json!({
                         "note": {
                             "id": "projects/long.md",
                             "title": "Long spec",
                             "uri": "note://projects/long.md",
-                            "content": "Section text linking [Target](note://target.md)",
+                            "content": content,
                             "revision": "r1",
                             "updatedAt": 1_798_750_000_000u64
                         },
@@ -383,7 +389,8 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     });
     let mut config = engine_config(channel, runtime.handle().clone());
     config.environment.tab_bar = false;
-    config.environment.os = Os::Android;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
     config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
     let mut app = Headless::start(config).unwrap();
     app.wait_for("role:button[Settings]").unwrap();
@@ -397,6 +404,12 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     app.press("Long spec").unwrap();
     app.wait_for("This note is long; showing by section.")
         .unwrap();
+    app.wait_for("Intro section body").unwrap();
+    app.press("role:button[More]").unwrap();
+    app.choose_menu_item("Outline").unwrap();
+    app.wait_for("Details").unwrap();
+    app.press("Details").unwrap();
+    app.wait_for("Details section linking Target").unwrap();
     app.wait_for("text:Target").unwrap();
     assert!(app.screen().opened_urls().is_empty());
     app.press("text:Target").unwrap();
@@ -413,8 +426,115 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     );
     assert!(
         reqs.iter()
+            .any(|r| r["method"] == "read" && r["input"]["startLine"] == 6)
+    );
+    assert!(
+        reqs.iter()
             .any(|r| r["method"] == "read" && r["input"]["id"] == "target.md")
     );
     assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
     assert!(reqs.iter().all(|r| r["method"] != "backlinks"));
+}
+
+#[test]
+fn notes_folder_filter_preserves_siblings_and_headingless_long_note_renders() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (tx, rx) = mpsc::channel();
+    let huge_plain = "plain line
+"
+    .repeat(26 * 1024);
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        tx.send(request.clone()).unwrap();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => {
+                if request["input"]["folder"] == "projects" {
+                    json!({
+                        "notes": [],
+                        "folders": [],
+                        "totalMatches": 0,
+                        "truncated": false
+                    })
+                } else {
+                    json!({
+                        "notes": [
+                            {"id":"plain-long.md", "title":"Plain long", "updatedAt": 1_798_750_000_000u64}
+                        ],
+                        "folders": ["projects", "journal"],
+                        "totalMatches": 1,
+                        "truncated": false
+                    })
+                }
+            }
+            "read" => {
+                let input = &request["input"];
+                if input["id"] == "plain-long.md" && input["mode"] == "outline" {
+                    json!({
+                        "note": null,
+                        "outline": [],
+                        "totalLines": 500
+                    })
+                } else if input["id"] == "plain-long.md" && input.get("startLine").is_some() {
+                    json!({
+                        "note": {
+                            "id": "plain-long.md",
+                            "title": "Plain long",
+                            "uri": "note://plain-long.md",
+                            "content": "Rendered headingless chunk body",
+                            "revision": "r1",
+                            "updatedAt": 1_798_750_000_000u64
+                        },
+                        "startLine": input["startLine"],
+                        "endLine": input["endLine"]
+                    })
+                } else {
+                    json!({
+                        "note": {
+                            "id": "plain-long.md",
+                            "title": "Plain long",
+                            "uri": "note://plain-long.md",
+                            "content": huge_plain,
+                            "revision": "r1",
+                            "updatedAt": 1_798_750_000_000u64
+                        }
+                    })
+                }
+            }
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("Plain long").unwrap();
+    app.press("role:button[More]").unwrap();
+    app.choose_menu_item("projects").unwrap();
+    app.wait_for("No notes in this folder").unwrap();
+    app.press("role:button[More]").unwrap();
+    let menu_text = format!("{:?}", app.menu().unwrap());
+    assert!(menu_text.contains("All notes"));
+    assert!(menu_text.contains("journal"));
+    app.choose_menu_item("All notes").unwrap();
+    app.wait_for("Plain long").unwrap();
+    app.press("Plain long").unwrap();
+    app.wait_for("This note is long; showing by section.")
+        .unwrap();
+    app.wait_for("Rendered headingless chunk body").unwrap();
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert!(reqs.iter().any(|r| r["method"] == "read"
+        && r["input"]["startLine"] == 1
+        && r["input"]["endLine"] == 400));
+    assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
 }

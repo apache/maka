@@ -55,8 +55,13 @@ export function noteTitle(title: string) {
     : title;
 }
 
-export function noteUri(id: string) {
-  return `note://${id}`;
+export function noteUri(id: string, hostUri?: string | null) {
+  if (hostUri && hostUri.startsWith('note://')) return hostUri;
+  const encoded = id
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `note://${encoded}`;
 }
 
 export function noteFolder(id: string): string | null {
@@ -98,7 +103,8 @@ export function noteTitleHighlightParts(
 
 function localDayStart(ms: number) {
   const date = new Date(ms);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  // Use UTC midnight of local Y/M/D so 23-hour DST spring-forward days still differ by exactly 1.
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
 function formatMonthBucket(ms: number) {
@@ -119,7 +125,10 @@ function formatMonthBucket(ms: number) {
   }
 }
 
-export function noteTimeBucket(updatedAt: number, now = Date.now()): { key: string; label: string } {
+export function noteTimeBucket(
+  updatedAt: number,
+  now = Date.now(),
+): { key: string; label: string } {
   if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
     return { key: 'older', label: tr('Earlier') };
   }

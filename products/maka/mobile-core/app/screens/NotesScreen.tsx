@@ -84,6 +84,7 @@ import { OfflineComputer } from './settings/ComputerContext';
 
 type NoteListItem = {
   id: string;
+  uri?: string;
   title: string;
   updatedAt: number;
 };
@@ -225,7 +226,10 @@ function NotesListPage(props: {
       }));
     const menu = [
       ...(folderItems.length
-        ? [{ label: tr('All notes'), inline: true, submenu: folderItems }, { type: 'separator' as const }]
+        ? [
+            { label: tr('All notes'), inline: true, submenu: folderItems },
+            { type: 'separator' as const },
+          ]
         : []),
       {
         label: tr('Refresh'),
@@ -272,6 +276,7 @@ function NotesListPage(props: {
       headerShadowVisible={false}
       hidesBottomBarWhenPushed
       ios={{ headerRightItems: headerRightItems() }}
+      headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
       header={
         <ScreenHeader
           title={tr('Notes')}
@@ -310,20 +315,14 @@ function NotesListPage(props: {
           )}
         </Each>
         <If when={platform.os === 'ios'}>
-          <CatalogSearchBridge
-            search={props.search}
-            onChange={props.onChangeSearch}
-          />
+          <CatalogSearchBridge search={props.search} onChange={props.onChangeSearch} />
         </If>
       </View>
     </NavPage>
   );
 }
 
-function CatalogSearchBridge(props: {
-  search: Signal<string>;
-  onChange: (value: string) => void;
-}) {
+function CatalogSearchBridge(props: { search: Signal<string>; onChange: (value: string) => void }) {
   // UIKit owns marked text during IME composition; only seed on mount or explicit clear.
   const initialQuery = signal<string | undefined>(untracked(props.search));
   effect(() => {
@@ -360,9 +359,12 @@ function NotesList(props: {
   const totalMatches = signal(0);
   const truncated = signal(false);
   const hasLoaded = signal(false);
+  const refreshError = signal(false);
   const loadingMore = signal(false);
   const loadMoreError = signal(false);
   const activeQuery = signal('');
+  const activeFolder = signal<string | undefined>(undefined);
+  let seenIds = new Set<string>();
   let pageToken = 0;
 
   const requestKey = computed(() => ({
@@ -375,37 +377,51 @@ function NotesList(props: {
     const tokenId = ++pageToken;
     loadMoreError.set(false);
     loadingMore.set(false);
-    const result = await queryNotes(props.target, 'search', {
-      query: input.query,
-      ...(input.folder ? { folder: input.folder } : {}),
-      limit: pageSize,
-      offset: 0,
-    });
-    if (tokenId !== pageToken) return null;
-    // Never retain or render result.notes[].matches snippets (backend scans raw frontmatter/maka-* lines).
-    const mapped = result.notes.map(({ id, title, updatedAt }) => ({
-      id,
-      title: noteTitle(title),
-      updatedAt,
-    }));
-    items.set(mapped);
-    totalMatches.set(result.totalMatches);
-    truncated.set(result.truncated);
-    activeQuery.set(input.query);
-    if (Array.isArray(result.folders)) props.folders.set(result.folders);
-    hasLoaded.set(true);
-    if (input.query) {
-      announce(tr('{count} found', { count: result.totalMatches }));
+    refreshError.set(false);
+    try {
+      const result = await queryNotes(props.target, 'search', {
+        query: input.query,
+        ...(input.folder ? { folder: input.folder } : {}),
+        limit: pageSize,
+        offset: 0,
+      });
+      if (tokenId !== pageToken) return null;
+      // Never retain or render result.notes[].matches snippets (backend scans raw frontmatter/maka-* lines).
+      const mapped = result.notes.map(({ id, uri, title, updatedAt }) => ({
+        id,
+        uri,
+        title: noteTitle(title),
+        updatedAt,
+      }));
+      seenIds = new Set(mapped.map((n) => n.id));
+      items.set(mapped);
+      totalMatches.set(result.totalMatches);
+      truncated.set(result.truncated);
+      activeQuery.set(input.query);
+      activeFolder.set(input.folder);
+      // Backend returns only the selected subtree when folder is set; refresh the full list only when unfiltered.
+      if (!input.folder && Array.isArray(result.folders)) props.folders.set(result.folders);
+      hasLoaded.set(true);
+      if (input.query) {
+        announce(tr('{count} found', { count: result.totalMatches }));
+      }
+      return mapped;
+    } catch (err) {
+      if (tokenId === pageToken && hasLoaded()) {
+        refreshError.set(true);
+      }
+      throw err;
     }
-    return mapped;
   });
 
   const loadMore = async () => {
-    if (!truncated() || loadingMore() || loadMoreError() || firstPage.loading()) return;
+    if (!truncated() || loadingMore() || loadMoreError() || refreshError() || firstPage.loading()) {
+      return;
+    }
     const tokenId = pageToken;
     const currentOffset = items().length;
     const reqQuery = activeQuery();
-    const reqFolder = folder() ?? undefined;
+    const reqFolder = activeFolder();
     loadingMore.set(true);
     loadMoreError.set(false);
     try {
@@ -416,18 +432,23 @@ function NotesList(props: {
         offset: currentOffset,
       });
       if (tokenId !== pageToken) return;
-      const seen = new Set(items().map((n) => n.id));
-      const appended = result.notes
-        .filter((n) => !seen.has(n.id))
-        .map(({ id, title, updatedAt }) => ({
-          id,
-          title: noteTitle(title),
-          updatedAt,
-        }));
-      items.update((prev) => [...prev, ...appended]);
+      const appended: NoteListItem[] = [];
+      for (const hit of result.notes) {
+        if (seenIds.has(hit.id)) continue;
+        seenIds.add(hit.id);
+        appended.push({
+          id: hit.id,
+          uri: hit.uri,
+          title: noteTitle(hit.title),
+          updatedAt: hit.updatedAt,
+        });
+      }
+      if (appended.length > 0) {
+        items.update((prev) => prev.concat(appended));
+      }
       totalMatches.set(result.totalMatches);
       truncated.set(result.truncated && appended.length > 0);
-      if (Array.isArray(result.folders)) props.folders.set(result.folders);
+      if (!reqFolder && Array.isArray(result.folders)) props.folders.set(result.folders);
     } catch {
       if (tokenId !== pageToken) return;
       loadMoreError.set(true);
@@ -436,7 +457,7 @@ function NotesList(props: {
     }
   };
 
-  const rows = computed<ListRow[]>(() => {
+  const groupedRows = computed<ListRow[]>(() => {
     const groups = groupNotesByTime(items());
     const out: ListRow[] = [];
     for (const group of groups) {
@@ -451,10 +472,15 @@ function NotesList(props: {
         });
       }
     }
-    if (loadingMore() || loadMoreError()) {
-      out.push({ kind: 'footer', key: 'footer' });
-    }
     return out;
+  });
+
+  const rows = computed<ListRow[]>(() => {
+    const base = groupedRows();
+    if (loadingMore() || loadMoreError()) {
+      return base.concat({ kind: 'footer', key: 'footer' });
+    }
+    return base;
   });
 
   const footerText = computed(() => {
@@ -467,7 +493,8 @@ function NotesList(props: {
   const showColdSkeleton = () => !hasLoaded() && firstPage.loading();
   const showColdError = () => !hasLoaded() && firstPage.state() === 'errored';
   const showEmpty = () => hasLoaded() && items().length === 0;
-  const footerHeight = () => Math.max(footerBaseHeight, type.footnote.lineHeight * fontScale() + 20);
+  const footerHeight = () =>
+    Math.max(footerBaseHeight, type.footnote.lineHeight * fontScale() + 20);
 
   return (
     <View style={{ flex: 1 }}>
@@ -493,7 +520,9 @@ function NotesList(props: {
               gap: 8,
             }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+            <View
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}
+            >
               <Icon name="folder" size={14} color={token('primary')} />
               <Text
                 style={{
@@ -518,6 +547,17 @@ function NotesList(props: {
             </Button>
           </View>
         )}
+      </If>
+
+      <If when={refreshError()}>
+        <View style={{ paddingHorizontal: spacing.pageX, paddingTop: 8 }}>
+          <BannerNotice
+            tone="destructive"
+            title={tr('Could not load notes.')}
+            actionLabel={tr('Retry')}
+            onAction={props.onReload}
+          />
+        </View>
       </If>
 
       <If when={showColdSkeleton()}>
@@ -559,7 +599,9 @@ function NotesList(props: {
             <EmptyState
               icon="file"
               title={tr('No notes')}
-              subtitle={hostName() ? tr('No notes yet on {hostName}.', { hostName: hostName() }) : undefined}
+              subtitle={
+                hostName() ? tr('No notes yet on {hostName}.', { hostName: hostName() }) : undefined
+              }
               actionTitle={tr('Refresh')}
               onAction={props.onReload}
             />
@@ -815,7 +857,7 @@ function NoteListRow(props: {
       ]}
       onSelect={({ id }) => {
         if (id === 'open') props.onOpen(props.note().id);
-        else if (id === 'copy-link') void props.onCopy(noteUri(props.note().id));
+        else if (id === 'copy-link') void props.onCopy(noteUri(props.note().id, props.note().uri));
       }}
       trigger={trigger}
     />
@@ -825,6 +867,7 @@ function NoteListRow(props: {
 type Picture = { id: string; name: string };
 
 type ReaderState = {
+  uri?: string;
   title: string;
   content: string;
   updatedAt?: number;
@@ -843,14 +886,28 @@ function NoteReaderPage(props: {
   onOpenAllNotes?: () => void;
 }) {
   const showNavTitle = signal(false);
+  const currentUri = signal<string | undefined>(undefined);
   const currentTitle = signal(tr('Notes'));
   const currentContent = signal<string | null>(null);
   const localOutline = signal<LocalNoteHeading[]>([]);
   const remoteOutline = signal<NoteOutlineHeading[]>([]);
   const outlineOpen = signal(false);
   const backlinksOpen = signal(false);
-  const jumpLocal = signal<((heading: LocalNoteHeading) => void) | null>(null);
-  const jumpRemote = signal<((heading: NoteOutlineHeading) => void) | null>(null);
+  let jumpLocalFn: ((heading: LocalNoteHeading) => void) | null = null;
+  let jumpRemoteFn: ((heading: NoteOutlineHeading) => void) | null = null;
+
+  const resetReaderState = () => {
+    showNavTitle.set(false);
+    currentUri.set(undefined);
+    currentTitle.set(tr('Notes'));
+    currentContent.set(null);
+    localOutline.set([]);
+    remoteOutline.set([]);
+    outlineOpen.set(false);
+    backlinksOpen.set(false);
+    jumpLocalFn = null;
+    jumpRemoteFn = null;
+  };
 
   const copyNoteText = useNoteCopy();
   const hasOutline = () => localOutline().length >= 2 || remoteOutline().length >= 2;
@@ -905,7 +962,7 @@ function NoteReaderPage(props: {
     } else if (id === 'all') {
       props.onOpenAllNotes?.();
     } else if (id === 'copy-link') {
-      void copyNoteText(noteUri(props.noteId));
+      void copyNoteText(noteUri(props.noteId, currentUri()));
     } else if (id === 'copy-md') {
       const content = currentContent();
       if (content !== null) void copyNoteText(content);
@@ -933,11 +990,7 @@ function NoteReaderPage(props: {
         key: 'note-more',
         symbol: 'ellipsis.circle',
         label: tr('More'),
-        menu: [
-          ...g1,
-          ...(g1.length && g2.length ? [{ type: 'separator' as const }] : []),
-          ...g2,
-        ],
+        menu: [...g1, ...(g1.length && g2.length ? [{ type: 'separator' as const }] : []), ...g2],
       },
     ];
   });
@@ -969,6 +1022,7 @@ function NoteReaderPage(props: {
       headerShadowVisible={false}
       hidesBottomBarWhenPushed
       ios={{ headerRightItems: headerRightItems() }}
+      headerRight={platform.os === 'android' ? nonIosTrailing() : undefined}
       header={
         <ScreenHeader
           title={showNavTitle() ? currentTitle() : tr('Notes')}
@@ -981,12 +1035,16 @@ function NoteReaderPage(props: {
     >
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
         <If when={!activeHostInfo(props.target.rootId)}>
-          <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+          <View
+            style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}
+          >
             <OfflineComputer rootId={props.target.rootId} />
           </View>
         </If>
         <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
-          <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+          <View
+            style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}
+          >
             <EmptyState icon="file" title={tr('Connection is unavailable')} />
           </View>
         </If>
@@ -998,20 +1056,26 @@ function NoteReaderPage(props: {
               onOpen={props.onOpen}
               onOpenAllNotes={props.onOpenAllNotes}
               onScrollPastTitle={(past) => showNavTitle.set(past)}
+              onReset={resetReaderState}
               onLoaded={(info) => {
+                currentUri.set(info.uri);
                 currentTitle.set(info.title);
                 currentContent.set(info.content);
                 localOutline.set(info.localOutline);
               }}
               onRemoteOutline={(headings) => remoteOutline.set(headings)}
-              onBindJumpLocal={(fn) => jumpLocal.set(() => fn)}
-              onBindJumpRemote={(fn) => jumpRemote.set(() => fn)}
+              onBindJumpLocal={(fn) => {
+                jumpLocalFn = fn;
+              }}
+              onBindJumpRemote={(fn) => {
+                jumpRemoteFn = fn;
+              }}
+              onSelectLocal={(h) => jumpLocalFn?.(h)}
+              onSelectRemote={(h) => jumpRemoteFn?.(h)}
               outlineOpen={outlineOpen}
               backlinksOpen={backlinksOpen}
               localOutline={localOutline}
               remoteOutline={remoteOutline}
-              jumpLocal={jumpLocal}
-              jumpRemote={jumpRemote}
             />
           )}
         </Each>
@@ -1026,52 +1090,79 @@ function NoteReader(props: {
   onOpen: (id: string) => void;
   onOpenAllNotes?: () => void;
   onScrollPastTitle: (past: boolean) => void;
-  onLoaded: (info: { title: string; content: string; localOutline: LocalNoteHeading[] }) => void;
+  onReset: () => void;
+  onLoaded: (info: {
+    uri?: string;
+    title: string;
+    content: string;
+    localOutline: LocalNoteHeading[];
+  }) => void;
   onRemoteOutline: (headings: NoteOutlineHeading[]) => void;
   onBindJumpLocal: (fn: (heading: LocalNoteHeading) => void) => void;
   onBindJumpRemote: (fn: (heading: NoteOutlineHeading) => void) => void;
+  onSelectLocal: (heading: LocalNoteHeading) => void;
+  onSelectRemote: (heading: NoteOutlineHeading) => void;
   outlineOpen: Signal<boolean>;
   backlinksOpen: Signal<boolean>;
   localOutline: Signal<LocalNoteHeading[]>;
   remoteOutline: Signal<NoteOutlineHeading[]>;
-  jumpLocal: Signal<((heading: LocalNoteHeading) => void) | null>;
-  jumpRemote: Signal<((heading: NoteOutlineHeading) => void) | null>;
 }) {
   const insets = safeAreaInsets();
   const picture = signal<Picture | null>(null);
   const selectedSection = signal<NoteOutlineHeading | null>(null);
   let textViewRef: TextViewRef | undefined;
   let scrollRef: ScrollRef | undefined;
+  cleanup(props.onReset);
 
   const note = resource<ReaderState | null>(async ({ signal: abort }) => {
-    const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
-    if (!doc || abort.aborted) return null;
-    if (doc.id !== props.id) throw new Error('Unexpected note');
-    const document = noteDocument(doc.content);
-    const title = noteTitle(doc.title);
-    const first = document?.blocks[0];
-    const hasHeadingTitle =
-      first &&
-      (first.type === 'heading' || first.type === 'paragraph') &&
-      TextView.plainText({ blocks: [first] }) === title;
-    const localOutline = document ? extractNoteOutline(document.blocks) : [];
-    props.onLoaded({ title, content: doc.content, localOutline });
-    return {
-      title,
-      content: doc.content,
-      updatedAt: doc.updatedAt,
-      showInlineTitle: !hasHeadingTitle,
-      document,
-      localOutline,
-    };
+    try {
+      const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
+      if (!doc || abort.aborted) {
+        if (!abort.aborted) props.onReset();
+        return null;
+      }
+      if (doc.id !== props.id) throw new Error('Unexpected note');
+      const document = noteDocument(doc.content);
+      const title = noteTitle(doc.title);
+      const first = document?.blocks[0];
+      const hasHeadingTitle =
+        first &&
+        (first.type === 'heading' || first.type === 'paragraph') &&
+        TextView.plainText({ blocks: [first] }) === title;
+      const localOutline = document ? extractNoteOutline(document.blocks) : [];
+      props.onLoaded({ uri: doc.uri, title, content: doc.content, localOutline });
+      return {
+        uri: doc.uri,
+        title,
+        content: doc.content,
+        updatedAt: doc.updatedAt,
+        showInlineTitle: !hasHeadingTitle,
+        document,
+        localOutline,
+      };
+    } catch (err) {
+      if (!abort.aborted) props.onReset();
+      throw err;
+    }
   });
 
   // For > 256 KB notes, request outline mode only after full document parsing returns null.
+  // When a long note has no # ATX headings, synthesize 400-line sections from totalLines so it stays readable.
   const longOutline = resource(
     () => (note.state() === 'ready' && note() && note()!.document === null ? props.id : null),
     async (id) => {
       const result = await queryNotes(props.target, 'read', { id, mode: 'outline' });
-      const headings = result.outline ?? [];
+      let headings = result.outline ?? [];
+      if (headings.length === 0) {
+        const total = Math.max(result.totalLines ?? 0, 400);
+        const chunk = 400;
+        const synthetic: NoteOutlineHeading[] = [];
+        for (let start = 1; start <= total; start += chunk) {
+          const end = Math.min(total, start + chunk - 1);
+          synthetic.push({ level: 1, text: `${start}–${end}`, startLine: start, endLine: end });
+        }
+        headings = synthetic;
+      }
       props.onRemoteOutline(headings);
       if (headings.length > 0 && !selectedSection()) {
         selectedSection.set(headings[0]);
@@ -1252,7 +1343,13 @@ function NoteReader(props: {
                 backgroundColor: token('inline-card'),
               }}
             >
-              <Text style={{ ...type.footnote, color: token('muted-foreground'), fontVariant: ['tabular-nums'] }}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {noteUri(props.id)}
               </Text>
             </View>
@@ -1274,10 +1371,7 @@ function NoteReader(props: {
               when={entry().document !== null}
               else={
                 <View style={{ gap: 12 }}>
-                  <BannerNotice
-                    tone="info"
-                    title={tr('This note is long; showing by section.')}
-                  />
+                  <BannerNotice tone="info" title={tr('This note is long; showing by section.')} />
                   <If when={longOutline.loading()}>
                     <ListSkeleton />
                   </If>
@@ -1352,7 +1446,13 @@ function NoteReader(props: {
                               when={chunk().document}
                               else={
                                 <View selectable>
-                                  <Text style={{ ...type.body, lineHeight: 24, color: token('foreground') }}>
+                                  <Text
+                                    style={{
+                                      ...type.body,
+                                      lineHeight: 24,
+                                      color: token('foreground'),
+                                    }}
+                                  >
                                     {chunk().raw}
                                   </Text>
                                 </View>
@@ -1421,11 +1521,11 @@ function NoteReader(props: {
           remote={props.remoteOutline()}
           onSelectLocal={(h) => {
             props.outlineOpen.set(false);
-            props.jumpLocal()?.(h);
+            props.onSelectLocal(h);
           }}
           onSelectRemote={(h) => {
             props.outlineOpen.set(false);
-            props.jumpRemote()?.(h);
+            props.onSelectRemote(h);
           }}
           close={() => props.outlineOpen.set(false)}
         />
