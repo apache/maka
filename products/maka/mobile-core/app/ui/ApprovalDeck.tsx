@@ -205,7 +205,7 @@ function DeckHeader(props: {
 export type PendingCardAnchor = { top: number; heading: () => ViewRef | undefined };
 
 export function ApprovalDeck(props: {
-  onQuestionFocusChange?: (focused: boolean) => void;
+  onQuestionFocusChange?: (field: symbol, focused: boolean) => void;
   onAnchor?: (anchor: PendingCardAnchor) => void;
   pending: readonly AgentInteractionRecord[];
   receipts: readonly ApprovalReceipt[];
