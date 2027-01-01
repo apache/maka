@@ -549,6 +549,7 @@
   "Chat scope": "Chatumfang",
   "Direct messages only": "Nur Direktnachrichten",
   "Direct messages and group mentions": "Direktnachrichten und Erwähnungen in Gruppen",
+  "Changing the Telegram bot removes all pairings and cancels pending deliveries.": "Beim Wechsel des Telegram-Bots werden alle Kopplungen entfernt und ausstehende Zustellungen abgebrochen.",
   "All pairings will be removed. Senders must pair again.": "Alle Kopplungen werden entfernt. Absender müssen sich erneut koppeln.",
   "Configuration changes can close pending deliveries.": "Änderungen können ausstehende Zustellungen abbrechen.",
   "Enter the application ID.": "App-ID eingeben.",

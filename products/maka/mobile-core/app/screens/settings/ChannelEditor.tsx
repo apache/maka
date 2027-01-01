@@ -100,7 +100,11 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
             change.resetPairings
               ? tr('All pairings will be removed. Senders must pair again.')
               : null,
-            current ? tr('Configuration changes can close pending deliveries.') : null,
+            current && kind === 'telegram' && secret && !change.resetPairings
+              ? tr('Changing the Telegram bot removes all pairings and cancels pending deliveries.')
+              : current
+                ? tr('Configuration changes can close pending deliveries.')
+                : null,
           ]
             .filter(Boolean)
             .join('\n'),

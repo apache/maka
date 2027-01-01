@@ -550,6 +550,7 @@
   "Chat scope": "Messages reçus",
   "Direct messages only": "Messages directs uniquement",
   "Direct messages and group mentions": "Messages directs et mentions de groupe",
+  "Changing the Telegram bot removes all pairings and cancels pending deliveries.": "Changer de bot Telegram supprimera tous les jumelages et annulera les envois en attente.",
   "All pairings will be removed. Senders must pair again.": "Tous les jumelages seront supprimés. Les expéditeurs devront refaire le jumelage.",
   "Configuration changes can close pending deliveries.": "Les changements peuvent annuler les envois en attente.",
   "Enter the application ID.": "Saisissez l’ID de l’application.",

@@ -554,6 +554,7 @@
   "Chat scope": "聊天范围",
   "Direct messages only": "仅私聊",
   "Direct messages and group mentions": "私聊和群内 @ 提及",
+  "Changing the Telegram bot removes all pairings and cancels pending deliveries.": "更换 Telegram 机器人会移除所有配对，并取消待发送的消息。",
   "All pairings will be removed. Senders must pair again.": "所有配对都将移除，发送者需要重新配对。",
   "Configuration changes can close pending deliveries.": "修改配置可能会终止待发送的消息。",
   "Enter the application ID.": "请输入应用 ID。",

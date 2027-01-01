@@ -722,6 +722,46 @@ fn read_secret(tx: &Connection, id: Uuid) -> Result<Option<String>> {
         .flatten())
 }
 
+fn telegram_bot_id(raw: &str) -> Option<u128> {
+    #[derive(Deserialize)]
+    struct Credential {
+        token: String,
+    }
+    let credential: Credential;
+    let token = if raw.trim_start().starts_with('{') {
+        credential = serde_json::from_str(raw).ok()?;
+        &credential.token
+    } else {
+        raw
+    };
+    let (id, secret) = token.trim().split_once(':')?;
+    if !(1..=20).contains(&id.len())
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || !(16..=256).contains(&secret.len())
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    id.parse().ok()
+}
+
+fn telegram_bot_changed(
+    tx: &Connection,
+    provider: &str,
+    id: Uuid,
+    replacement: Option<&str>,
+) -> Result<bool> {
+    let ("maka.channel.telegram", Some(raw)) = (provider, replacement) else {
+        return Ok(false);
+    };
+    let Some(next) = telegram_bot_id(raw) else {
+        return Ok(true);
+    };
+    Ok(read_secret(tx, id)?.as_deref().and_then(telegram_bot_id) != Some(next))
+}
+
 fn has_secret(tx: &Connection, id: Uuid) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM plugin_credentials WHERE package_id = ? AND scope_id = ? AND key = ? AND secret IS NOT NULL)",
@@ -1282,6 +1322,9 @@ impl ConfigurationStore {
             let id_changed = prev
                 .as_ref()
                 .is_some_and(|(i, _, k, _, _, _)| i != &installation || k != &input.channel_kind);
+            let reset_pairings = id_changed || input.reset_pairings
+                || (prev.is_some()
+                    && telegram_bot_changed(tx, &input.provider_package, input.id, credential.as_deref())?);
             let cfg_changed = prev.as_ref().is_some_and(|(_, _, _, c, _, _)| c != &config);
             let cred_changed = matches!(
                 input.credential,
@@ -1331,7 +1374,7 @@ impl ConfigurationStore {
                     reset_status,
                 ],
             )?;
-            if id_changed || input.reset_pairings {
+            if reset_pairings {
                 tx.execute(
                     "DELETE FROM channel_pairings WHERE account_id = ?",
                     [input.id.to_string()],
@@ -1347,7 +1390,7 @@ impl ConfigurationStore {
             }
             let id_str = input.id.to_string();
             let mut deleted_media = Vec::new();
-            if id_changed || cfg_changed || input.reset_pairings || !input.enabled {
+            if reset_pairings || cfg_changed || !input.enabled {
                 deleted_media.extend(close_pending(tx, input.id, now)?);
             }
             if bump {
@@ -1689,6 +1732,9 @@ impl ConfigurationStore {
                 match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                     AccountFence::Active { .. } => {
                         let id_str = id.to_string();
+                        if telegram_bot_changed(tx, &provider_package, id, secret.as_deref())? {
+                            return Err(invalid());
+                        }
                         write_secret(tx, id, secret.as_deref())?;
                         let affected =
                             reset_proactive(tx, &id_str, None, "credential_replaced", true, now)?;
