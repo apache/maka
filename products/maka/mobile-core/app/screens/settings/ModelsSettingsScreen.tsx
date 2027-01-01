@@ -23,6 +23,7 @@ import { activeHostInfo } from '../../state/hostPool';
 import type {
   Identity,
   SettingsConnectionSummary,
+  SettingsPreferencesMutation,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { formatCount, thinkingLevelLabel, tr } from '../../locale';
 import { GroupRow, InsetGroup, SearchField, BannerNotice } from '../../ui';
@@ -38,8 +39,9 @@ import {
   setExternalRuntime,
   connectionBasis,
 } from '../../state/settings/models';
+import { DECISION_PROTOCOL_PRESETS } from '../../state/settings/decisions';
 import { imageGenerationMenu } from '../../state/settings/imageGeneration';
-import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import {
   SettingChoice,
   SettingSwitch,
@@ -50,6 +52,7 @@ import {
 
 export function ModelsSettingsScreen(
   props: SettingsPageProps & {
+    openSettings: (name: 'decisions') => void;
     revision: number;
     onChanged: () => void;
     openConnection: (row: SettingsConnectionSummary) => void;
@@ -58,19 +61,68 @@ export function ModelsSettingsScreen(
 ) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
-  const readImagePreferences = async () => {
-    const { revision, imageGeneration, imageGenerationChoices, imageGenerationResolved } =
-      await rpc.query('settings', 'assistantPreferences', {});
-    return { revision, imageGeneration, imageGenerationChoices, imageGenerationResolved };
+  const readPreferences = async () => {
+    const {
+      revision,
+      decisions,
+      imageGeneration,
+      imageGenerationChoices,
+      imageGenerationResolved,
+    } = await rpc.query('settings', 'assistantPreferences', {});
+    return {
+      revision,
+      decisions,
+      imageGeneration,
+      imageGenerationChoices,
+      imageGenerationResolved,
+    };
   };
-  const loadImages = () =>
-    readImagePreferences().then(
+  const policies = [
+    ['recommendTools', 'Recommend tools'],
+    ['recommendSkills', 'Recommend skills'],
+    ['computerRisk', 'Assess computer actions'],
+    ['dynamicEffort', 'Dynamic reasoning effort'],
+  ] as const;
+  const hasDecision = computed(
+    () => !!activeHostInfo(props.rootId)?.endpoints.includes('decisions_api'),
+  );
+  const generation = computed(() => activeHostInfo(props.rootId)?.generation);
+  const readDecision = () => rpc.query('workspaceDecisionsApi', 'snapshot', {});
+  const decision = signal<Awaited<ReturnType<typeof readDecision>> | null | undefined>(undefined);
+  const showPolicies = () =>
+    !!(decision()?.settings.enabled && decision()?.configured && data()?.preferences);
+  const loadDecision = () =>
+    readDecision().then(
+      (value) => ({ value }),
+      (error: unknown) => ({ value: null, error }),
+    );
+  const acceptDecision = (result: Awaited<ReturnType<typeof loadDecision>>) => {
+    if (!work.canWrite() || !hasDecision()) return;
+    decision.set(result.value);
+    if ('error' in result)
+      throw new LocalizedSettingsError('Could not read or update settings.', {
+        cause: result.error,
+      });
+  };
+  const decisionSummary = () => {
+    const snapshot = decision();
+    if (!snapshot) return tr(snapshot === undefined ? 'Loading…' : 'Unavailable');
+    const { settings } = snapshot;
+    const preset = DECISION_PROTOCOL_PRESETS.find((p) => p.protocol === settings.protocol);
+    return [
+      preset?.label ?? settings.protocol,
+      settings.model,
+      tr(!settings.enabled ? 'Off' : snapshot.configured ? 'Enabled' : 'Not configured'),
+    ].join(' · ');
+  };
+  const loadPreferences = () =>
+    readPreferences().then(
       (value) => ({ value }),
       (error: unknown) => ({ value: null, error }),
     );
   const data = signal<{
     // Undefined needs a fresh read after an interrupted save; null awaits manual retry.
-    images: Awaited<ReturnType<typeof readImagePreferences>> | null | undefined;
+    preferences: Awaited<ReturnType<typeof readPreferences>> | null | undefined;
     catalog: ConnectionCatalog;
     generation: number;
     revision: number;
@@ -81,36 +133,48 @@ export function ModelsSettingsScreen(
     activeHostInfo(props.rootId)?.endpoints.includes('agent')
       ? rpc.query('agent', 'externalAgents', {})
       : null;
-  const generation = () => activeHostInfo(props.rootId)?.generation;
+
   const load = async () => {
     const started = generation();
     const revision = props.revision;
     if (started === undefined) return;
-    const [catalog, models, external, images] = await Promise.all([
+    const [catalog, models, external, preferences, summary] = await Promise.all([
       connectionCatalog(rpc),
       modelChoices(rpc),
       loadExternal(),
-      loadImages(),
+      loadPreferences(),
+      hasDecision() ? loadDecision() : null,
     ]);
     if (started === generation() && revision === props.revision) {
       data.set({
         catalog,
         models,
         external,
-        images: images.value,
+        preferences: preferences.value,
         generation: started,
         revision,
       });
-      if ('error' in images) throw images.error;
+      if (summary) acceptDecision(summary);
+      if ('error' in preferences) throw preferences.error;
     }
   };
   const reload = () => void work.run(load);
   let requested: { generation: number; revision: number } | undefined;
+  let refreshDecision = false;
   effect(() => {
     const connected = generation();
     const revision = props.revision;
-    if (work.busy() || connected === undefined) return;
-    if (requested?.generation === connected && requested.revision === revision) return;
+    if (!hasDecision() || requested?.generation !== connected) decision.set(undefined);
+    if (props.active?.() === false || !hasDecision()) refreshDecision = true;
+    if (props.active?.() === false || work.busy() || connected === undefined) return;
+    if (requested?.generation === connected && requested.revision === revision) {
+      if (refreshDecision && hasDecision()) {
+        refreshDecision = false;
+        untracked(() => void work.run(async () => acceptDecision(await loadDecision())));
+      }
+      return;
+    }
+    refreshDecision = !hasDecision();
     requested = { generation: connected, revision };
     untracked(reload);
   });
@@ -170,53 +234,60 @@ export function ModelsSettingsScreen(
     ];
   };
   const imageMenu = computed(() => {
-    const images = data()?.images;
+    const preferences = data()?.preferences;
     return (
-      images &&
-      imageGenerationMenu(images, {
+      preferences &&
+      imageGenerationMenu(preferences, {
         automatic: tr('Automatic'),
         off: tr('Off'),
         unavailable: tr('Unavailable'),
       })
     );
   });
-  const refreshImages = async () => {
+  const refreshPreferences = async () => {
     const snapshot = data()!;
-    const images = await loadImages();
+    const preferences = await loadPreferences();
     if (!work.canWrite() || !ready()) return;
-    data.set({ ...snapshot, images: images.value });
-    if ('error' in images) throw images.error;
+    data.set({ ...snapshot, preferences: preferences.value });
+    if ('error' in preferences) throw preferences.error;
   };
   effect(() => {
-    if (work.busy() || !ready() || data()!.images !== undefined || props.active?.() === false)
+    if (work.busy() || !ready() || data()!.preferences !== undefined || props.active?.() === false)
       return;
-    untracked(() => void work.run(refreshImages));
+    untracked(() => void work.run(refreshPreferences));
   });
   const changeImage = (id: string) => {
     const snapshot = data();
     const menu = imageMenu();
-    if (!ready() || !snapshot?.images || !menu || id === menu.selected) return;
+    if (!ready() || !snapshot?.preferences || !menu || id === menu.selected) return;
     const option = menu.options.find((item) => item.id === id);
     if (!option) return;
-    const expectedRevision = snapshot.images.revision;
+    changePolicy({ kind: 'image_generation', value: option.policy });
+  };
+  const changePolicy = (
+    mutation: Extract<SettingsPreferencesMutation, { kind: 'decisions' | 'image_generation' }>,
+  ) => {
+    const snapshot = data();
+    if (!ready() || !snapshot?.preferences) return;
+    const expectedRevision = snapshot.preferences.revision;
     void work.run(async () => {
       try {
         const result = await rpc
           .mutate('settings', 'updateAssistantPreferences', {
             expectedRevision,
-            mutation: { kind: 'image_generation', value: option.policy },
+            mutation,
           })
           .catch((cause: unknown) => ({ kind: 'unknown' as const, cause }));
         if (!work.canWrite() || !ready()) return;
         if (result.kind === 'rejected')
           throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
         // A lost reply does not tell us whether the Host committed the change.
-        await refreshImages();
+        await refreshPreferences();
         if (result.kind === 'unknown') throw result.cause;
         if (result.kind === 'revision_conflict')
           throw new Error(tr('Refresh and try again.'), { cause: result.kind });
       } finally {
-        if (!work.canWrite() && ready()) data.set({ ...snapshot, images: undefined });
+        if (!work.canWrite() && ready()) data.set({ ...snapshot, preferences: undefined });
       }
     });
   };
@@ -244,6 +315,7 @@ export function ModelsSettingsScreen(
       work={work}
       ready={ready()}
       initialList={!data()}
+      refreshable={ready()}
       reload={reload}
     >
       <If when={data()?.models.length || selected()}>
@@ -313,7 +385,7 @@ export function ModelsSettingsScreen(
           else={
             <GroupRow
               title={tr('Image generation')}
-              value={data()?.images === undefined ? tr('Loading…') : tr('Retry')}
+              value={data()?.preferences === undefined ? tr('Loading…') : tr('Retry')}
               disabled={work.busy()}
               onPress={reload}
             />
@@ -329,6 +401,46 @@ export function ModelsSettingsScreen(
           />
         </If>
       </InsetGroup>
+      <If when={hasDecision()}>
+        <InsetGroup
+          header={tr('Smart decisions')}
+          footer={
+            decision()?.settings.enabled && decision()?.configured
+              ? tr(
+                  'Risk checks send the action and control description, not screenshots, typed text or clipboard contents.',
+                )
+              : undefined
+          }
+        >
+          <GroupRow
+            title={tr('Decision model')}
+            multiline
+            subtitle={decisionSummary()}
+            divider={showPolicies()}
+            chevron
+            disabled={work.busy()}
+            onPress={() => props.openSettings('decisions')}
+          />
+          <If when={showPolicies()}>
+            <Each of={policies} key={(p) => p[0]}>
+              {(p, i) => (
+                <SettingSwitch
+                  title={tr(p()[1])}
+                  checked={data()!.preferences!.decisions[p()[0]]}
+                  disabled={work.busy()}
+                  divider={i() < policies.length - 1}
+                  change={(checked) =>
+                    changePolicy({
+                      kind: 'decisions',
+                      value: { ...data()!.preferences!.decisions, [p()[0]]: checked },
+                    })
+                  }
+                />
+              )}
+            </Each>
+          </If>
+        </InsetGroup>
+      </If>
       <InsetGroup header={tr('Connections')}>
         <Each of={data()?.catalog.rows ?? []} key={(row) => row.basis.connectionId}>
           {(row) => (

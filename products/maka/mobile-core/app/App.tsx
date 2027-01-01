@@ -89,6 +89,7 @@ import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet'
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
+import { DecisionScreen } from './screens/settings/DecisionScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
@@ -232,6 +233,7 @@ type SettingsRoute =
   | { name: 'memory'; rootId: string; target: MemoryTarget }
   | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
   | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
+  | { name: 'decisions'; rootId: string }
   | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -1512,6 +1514,15 @@ function MainTabShell() {
       return (
         <MemoryEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
       );
+    if (route.name === 'decisions')
+      return (
+        <DecisionScreen
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          backLabel={tr('Models & Connections')}
+        />
+      );
     if (route.name === 'role')
       return (
         <RoleEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
@@ -1624,6 +1635,7 @@ function MainTabShell() {
         case 'models':
           return (
             <ModelsSettingsScreen
+              openSettings={(name) => settingsNav.push({ name, rootId: route.rootId })}
               active={active}
               rootId={route.rootId}
               onBack={back}
