@@ -6836,29 +6836,62 @@ export function SessionSurface(props: {
   const { target, editNote } = input;
   const { sessionId } = target;
   const actions = createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
-  const floatingViewer = signal<{
-    image: GalleryImage;
-    restoreFocus?: () => boolean;
-  } | null>(null);
+  type FloatingViewerEntry = {
+    readonly id: number;
+    readonly image: GalleryImage;
+    readonly restoreFocus?: () => boolean;
+    dismissed: boolean;
+    dismiss(): void;
+    close(): void;
+  };
+  const floatingViewer = signal<FloatingViewerEntry | null>(null);
   let floatingAlive = true;
+  let floatingViewerGen = 0;
+  let nextFloatingViewerId = 0;
+  effect(() => {
+    input.onViewerOpenChange?.(floatingViewer() !== null);
+  });
   cleanup(() => {
     floatingAlive = false;
+    floatingViewerGen++;
+    untracked(floatingViewer)?.dismiss();
+    input.onViewerOpenChange?.(false);
   });
-  const closeFloatingViewer = () => {
-    const current = floatingViewer();
-    if (!current) return;
-    floatingViewer.set(null);
-    current.restoreFocus?.();
-  };
-  const openFloatingViewer = (image: GalleryImage, restoreFocus?: () => boolean) => {
-    const entry = { image, restoreFocus };
+  const openFloatingViewer = (
+    image: GalleryImage,
+    restoreFocus?: () => boolean,
+    viewerOptions?: { onDismiss?: () => void },
+  ): FloatingViewerEntry => {
+    floatingViewerGen++;
+    untracked(floatingViewer)?.dismiss();
+    const id = ++nextFloatingViewerId;
+    const entry: FloatingViewerEntry = {
+      id,
+      image,
+      restoreFocus,
+      dismissed: false,
+      dismiss() {
+        if (entry.dismissed) return;
+        entry.dismissed = true;
+        viewerOptions?.onDismiss?.();
+      },
+      close() {
+        if (!floatingAlive || floatingViewer() !== entry) return;
+        entry.dismiss();
+        floatingViewer.set(null);
+        entry.restoreFocus?.();
+      },
+    };
     floatingViewer.set(entry);
     return entry;
   };
   const renderFloatingViewer = () => (
-    <If when={floatingViewer()}>
-      {(current) => <ImageViewer images={[current().image]} close={closeFloatingViewer} />}
-    </If>
+    <Each of={floatingViewer() ? [floatingViewer()!] : []} key={(entry) => entry.id}>
+      {(current) => {
+        const entry = current();
+        return <ImageViewer images={[entry.image]} onDismiss={entry.dismiss} close={entry.close} />;
+      }}
+    </Each>
   );
   const sharedActions = {
     editNote,
@@ -6987,9 +7020,10 @@ export function SessionSurface(props: {
     userScroll: () => scrollTick.update((n) => n + 1),
     ...sharedActions,
     openLink: async (target: string, restore: () => boolean) => {
+      const gen = ++floatingViewerGen;
       try {
         const link = await host.openLink(target, sessionId);
-        if (!floatingAlive) return;
+        if (!floatingAlive || gen !== floatingViewerGen) return;
         if (!link) return;
         if (link.kind === 'remote-image') {
           openFloatingViewer(
@@ -7018,26 +7052,85 @@ export function SessionSurface(props: {
           : isExternalFilePath(link.path)
             ? externalBasename(link.path.absolute)
             : link.title || tr('Attachment');
-        if (typeof link.line !== 'number' && isRasterImagePath(title)) {
+        const delegateResolvedFile = () => {
+          const ws = workspace();
+          if (ws?.openResolvedFile) {
+            ws.openResolvedFile(
+              {
+                sessionId,
+                path: link.path,
+                title,
+                ...(typeof link.line === 'number' ? { line: link.line } : {}),
+                ...(typeof link.endLine === 'number' ? { endLine: link.endLine } : {}),
+                ...(typeof link.column === 'number' ? { column: link.column } : {}),
+              },
+              restore,
+            );
+            return;
+          }
+          void ws?.openLink(sessionId, target, restore);
+        };
+        const isKnownDirectory = isExternalFilePath(link.path) && /[\\/]$/.test(link.path.absolute);
+        if (typeof link.line !== 'number' && !isKnownDirectory && isRasterImagePath(title)) {
           const fileActions = diskFileActions(host, platform.idiom, sessionId, link.path);
           const hasActions = Object.keys(fileActions).length > 0;
-          let entry: { image: GalleryImage; restoreFocus?: () => boolean } | null = null;
+          let entry: FloatingViewerEntry | null = null;
+          let activeCancel: (() => void) | null = null;
+          const cancelInFlight = () => {
+            const cancel = activeCancel;
+            activeCancel = null;
+            cancel?.();
+          };
           entry = openFloatingViewer(
             {
               id: `floating-local-image:${sessionId}:${filePathKey(link.path)}`,
               title,
               ...(hasActions ? { actions: fileActions } : {}),
-              async resolve() {
+              async resolve(signal) {
+                cancelInFlight();
+                let cancelled = Boolean(signal?.cancelled || entry?.dismissed);
+                let activeStream: Awaited<ReturnType<Host['readFile']>> | null = null;
+                const cancelRead = () => {
+                  if (cancelled) return;
+                  cancelled = true;
+                  const stream = activeStream;
+                  activeStream = null;
+                  if (stream) void stream.close().catch(() => {});
+                };
+                activeCancel = cancelRead;
+                signal?.onCancel(cancelRead);
+                if (cancelled) return new Promise<ResolvedGalleryImage>(() => {});
                 const stream = await host.readFile({
                   sessionId,
                   path: link.path,
                   imageOnly: true,
                 });
+                if (
+                  cancelled ||
+                  !floatingAlive ||
+                  !entry ||
+                  entry.dismissed ||
+                  floatingViewer() !== entry
+                ) {
+                  await stream.close().catch(() => {});
+                  return new Promise<ResolvedGalleryImage>(() => {});
+                }
+                activeStream = stream;
                 let keepOpen = false;
                 try {
                   const captured = await stream.readFile();
+                  if (
+                    cancelled ||
+                    !floatingAlive ||
+                    !entry ||
+                    entry.dismissed ||
+                    floatingViewer() !== entry
+                  ) {
+                    return new Promise<ResolvedGalleryImage>(() => {});
+                  }
                   if (captured.kind === 'image') {
                     keepOpen = true;
+                    activeStream = null;
                     return {
                       uri: captured.uri,
                       ...(hasActions ? { actions: fileActions } : {}),
@@ -7046,10 +7139,15 @@ export function SessionSurface(props: {
                       },
                     };
                   }
-                  if (captured.kind === 'binary' || captured.kind === 'text') {
-                    if (floatingAlive && entry && floatingViewer() === entry) {
+                  if (
+                    captured.kind === 'binary' ||
+                    captured.kind === 'text' ||
+                    (captured.kind === 'unsupported' && captured.fileKind === 'directory')
+                  ) {
+                    if (floatingAlive && entry && !entry.dismissed && floatingViewer() === entry) {
+                      entry.dismiss();
                       floatingViewer.set(null);
-                      void workspace()?.openLink(sessionId, target, restore);
+                      delegateResolvedFile();
                     }
                     return new Promise<ResolvedGalleryImage>(() => {});
                   }
@@ -7060,15 +7158,25 @@ export function SessionSurface(props: {
                     );
                   throw new UiError('This file is not a supported image.');
                 } finally {
+                  if (activeCancel === cancelRead) activeCancel = null;
+                  if (activeStream === stream) activeStream = null;
                   if (!keepOpen) await stream.close().catch(() => {});
                 }
               },
             },
             restore,
+            { onDismiss: cancelInFlight },
           );
           return;
         }
-      } catch {}
+        if (isKnownDirectory && isRasterImagePath(title)) {
+          delegateResolvedFile();
+          return;
+        }
+      } catch {
+        if (!floatingAlive || gen !== floatingViewerGen) return;
+      }
+      if (!floatingAlive || gen !== floatingViewerGen) return;
       await workspace()?.openLink(sessionId, target, restore);
     },
   };

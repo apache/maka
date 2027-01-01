@@ -47,6 +47,7 @@ import type {
   WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
+  WorkspaceResolvedFileTarget,
   WorkspaceSourceItem,
   WorkspaceViewInput,
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
@@ -61,7 +62,7 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { BodyImageGallerySession } from '../bodyImageGallery';
 import type { ImagePreview } from '../ImageThumbnail';
-import type { GalleryImage, ResolvedGalleryImage } from '../ImageViewer';
+import type { GalleryImage, GalleryImageResolveSignal, ResolvedGalleryImage } from '../ImageViewer';
 import { diskFileActions } from '../fileActions';
 import type { PullRequestShown } from '../PullRequestTab';
 import { registerMediaOpener, type MediaPreview } from '../viewers/mediaOpener';
@@ -162,6 +163,7 @@ type ImageViewerState = {
   gallery?: BodyImageGallerySession | null;
   start?: string;
   selection?: Signal<string>;
+  dismiss(): void;
   close(): void;
   dispose(): void;
 };
@@ -169,6 +171,9 @@ type ImageViewerState = {
 type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
+
+const isKnownDirectoryPath = (path: WorkspaceFileTarget['path']): boolean =>
+  isExternalFilePath(path) && /[\\/]$/.test(path.absolute);
 
 const resolveUiText = (text: UiText, locale?: string): string =>
   (locale && text.translations?.[locale]) || text.fallback;
@@ -236,6 +241,7 @@ export function createResources(
   const closeImageViewer = () => {
     const current = untracked(imageViewer);
     if (!current) return;
+    current.dismiss();
     imageViewer.set(null);
     current.dispose();
   };
@@ -714,6 +720,7 @@ export function createResources(
     focus = true,
   ) => {
     if (!admits(displaySession)) return;
+    pendingPreview = null;
     const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     if (
       (session() !== displaySession || activeTab()?.identity !== identity) &&
@@ -756,7 +763,8 @@ export function createResources(
     focus = true,
   ) => {
     if (!admits(displaySession)) return;
-    if (!target.anchor && isRasterImagePath(target.title)) {
+    pendingPreview = null;
+    if (!target.anchor && !isKnownDirectoryPath(target.path) && isRasterImagePath(target.title)) {
       openLocalImageFile(target, restoreFocus, displaySession, focus);
       return;
     }
@@ -838,14 +846,23 @@ export function createResources(
     viewerOptions?: {
       resolveGallery?: () => BodyImageGallerySession | null;
       restoreFocus?: () => boolean;
+      onDismiss?: () => void;
     },
   ): ImageViewerState | null => {
     if (!admits(sessionId)) return null;
+    pendingPreview = null;
     closeImageViewer();
     const gallery = viewerOptions?.resolveGallery?.() ?? null;
     const selection = gallery ? signal(gallery.start) : undefined;
+    let dismissed = false;
     let disposed = false;
+    const dismissViewer = () => {
+      if (dismissed) return;
+      dismissed = true;
+      viewerOptions?.onDismiss?.();
+    };
     const disposeViewer = () => {
+      dismissViewer();
       if (disposed) return;
       disposed = true;
       gallery?.release();
@@ -856,9 +873,11 @@ export function createResources(
       gallery,
       start: gallery?.start,
       selection,
+      dismiss: dismissViewer,
       dispose: disposeViewer,
       close() {
         if (!alive || imageViewer() !== state) return;
+        dismissViewer();
         imageViewer.set(null);
         disposeViewer();
         viewerOptions?.restoreFocus?.();
@@ -878,21 +897,62 @@ export function createResources(
     const hasActions = Object.keys(actions).length > 0;
     const key = `local-image:${target.sessionId}:${filePathKey(target.path)}`;
     let viewerState: ImageViewerState | null = null;
+    let viewerDismissed = false;
+    let activeCancel: (() => void) | null = null;
+    const cancelInFlight = () => {
+      const cancel = activeCancel;
+      activeCancel = null;
+      cancel?.();
+    };
     const image: GalleryImage = {
       id: key,
       title: target.title,
       ...(hasActions ? { actions } : {}),
-      async resolve() {
+      async resolve(signal?: GalleryImageResolveSignal) {
+        cancelInFlight();
+        let cancelled = Boolean(signal?.cancelled || viewerDismissed);
+        let activeStream: Awaited<ReturnType<Host['readFile']>> | null = null;
+        const cancelRead = () => {
+          if (cancelled) return;
+          cancelled = true;
+          const stream = activeStream;
+          activeStream = null;
+          if (stream) void stream.close().catch(() => {});
+        };
+        activeCancel = cancelRead;
+        signal?.onCancel(cancelRead);
+        if (cancelled) return new Promise<ResolvedGalleryImage>(() => {});
         const stream = await host.readFile({
           sessionId: target.sessionId,
           path: target.path,
           imageOnly: true,
         });
+        if (
+          cancelled ||
+          viewerDismissed ||
+          !alive ||
+          !viewerState ||
+          imageViewer() !== viewerState
+        ) {
+          await stream.close().catch(() => {});
+          return new Promise<ResolvedGalleryImage>(() => {});
+        }
+        activeStream = stream;
         let keepOpen = false;
         try {
           const captured = await stream.readFile();
+          if (
+            cancelled ||
+            viewerDismissed ||
+            !alive ||
+            !viewerState ||
+            imageViewer() !== viewerState
+          ) {
+            return new Promise<ResolvedGalleryImage>(() => {});
+          }
           if (captured.kind === 'image') {
             keepOpen = true;
+            activeStream = null;
             return {
               uri: captured.uri,
               ...(hasActions ? { actions } : {}),
@@ -901,8 +961,12 @@ export function createResources(
               },
             };
           }
-          if (captured.kind === 'binary' || captured.kind === 'text') {
-            if (alive && viewerState && imageViewer() === viewerState) {
+          if (
+            captured.kind === 'binary' ||
+            captured.kind === 'text' ||
+            (captured.kind === 'unsupported' && captured.fileKind === 'directory')
+          ) {
+            if (alive && !viewerDismissed && viewerState && imageViewer() === viewerState) {
               closeImageViewer();
               openFileRaw(target, restoreFocus, displaySession, focus);
             }
@@ -915,11 +979,51 @@ export function createResources(
             );
           throw new UiError('This file is not a supported image.');
         } finally {
+          if (activeCancel === cancelRead) activeCancel = null;
+          if (activeStream === stream) activeStream = null;
           if (!keepOpen) await stream.close().catch(() => {});
         }
       },
     };
-    viewerState = openStandaloneImageViewer(displaySession, image, { restoreFocus });
+    viewerState = openStandaloneImageViewer(displaySession, image, {
+      restoreFocus,
+      onDismiss() {
+        viewerDismissed = true;
+        cancelInFlight();
+      },
+    });
+  };
+  const openResolvedFile = (
+    target: WorkspaceResolvedFileTarget,
+    restoreFocus?: () => boolean,
+    focus = true,
+  ) => {
+    const sourceSessionId = target.sourceSessionId ?? target.sessionId;
+    const anchor: WorkspaceFileAnchor | undefined =
+      typeof target.line === 'number'
+        ? {
+            line: target.line,
+            ...(typeof target.endLine === 'number' ? { endLine: target.endLine } : {}),
+            ...(typeof target.column === 'number' ? { column: target.column } : {}),
+          }
+        : undefined;
+    const title = isWorkspacePath(target.path)
+      ? host.pathLabel(target.path)
+      : isExternalFilePath(target.path)
+        ? externalBasename(target.path.absolute)
+        : target.title || tr('Attachment');
+    openFileRaw(
+      {
+        sessionId: sourceSessionId,
+        path: target.path,
+        parent: isWorkspacePath(target.path) ? parentPathOf(target.path) : null,
+        title,
+        ...(anchor ? { anchor } : {}),
+      },
+      restoreFocus,
+      target.sessionId,
+      focus,
+    );
   };
   const openImage = (image: ImagePreview, _focus = true) => {
     openStandaloneImageViewer(
@@ -1039,7 +1143,7 @@ export function createResources(
         );
       }
     } catch (reason) {
-      if (admits(sessionId))
+      if (pendingPreview === request && admits(sessionId))
         options.report(
           new UiError('Could not open link: {reason}', {
             reason: errorText(reason, 'The link could not be opened'),
@@ -1667,11 +1771,13 @@ export function createResources(
       (tab) => tab.instance === target.instance && tab.sessionId === target.sessionId,
     );
     if (!tab || tab.kind !== 'file') return;
+    pendingPreview = null;
     closeImageViewer();
     const state: ImageViewerState = {
       sessionId: tab.sessionId,
       tab,
       image: target.image,
+      dismiss() {},
       dispose() {},
       close() {
         if (!alive || imageViewer() !== state || session() !== tab.sessionId) return;
@@ -1911,6 +2017,7 @@ export function createResources(
     openChanges,
     openFile,
     openFileRaw,
+    openResolvedFile,
     openDiff,
     openImage,
     openAttachment,

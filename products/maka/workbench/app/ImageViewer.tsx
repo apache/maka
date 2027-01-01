@@ -66,12 +66,17 @@ export type ResolvedGalleryImage = {
   actions?: FileActions;
   dispose?(): void;
 };
+export type GalleryImageResolveSignal = {
+  readonly cancelled: boolean;
+  onCancel(listener: () => void): void;
+};
+
 /** An image the viewer can page to; one without a URI or size resolves and measures when shown. */
 export type GalleryImage = {
   id?: string;
   uri?: string;
   version?: string;
-  resolve?(): Promise<ResolvedGalleryImage>;
+  resolve?(signal?: GalleryImageResolveSignal): Promise<ResolvedGalleryImage>;
   title: string;
   hostname?: string;
   externalUrl?: string;
@@ -329,12 +334,13 @@ export function createImageCanvas(
         }}
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
+          {/* NSH <Each> tracks `of`, not `key`, so `attempt` must be read in `of` for retry remounts. */}
           <Each
-            of={[image()]}
-            key={(item) => `${galleryResourceKey(item)}\0${options.attempt?.() ?? 0}`}
+            of={[{ image: image(), attempt: options.attempt?.() ?? 0 }]}
+            key={(entry) => `${galleryResourceKey(entry.image)}\0${entry.attempt}`}
           >
-            {(item) => {
-              const snapshot = item();
+            {(entry) => {
+              const snapshot = entry().image;
               const originalResourceKey = galleryResourceKey(snapshot);
               const originalUri = snapshot.uri ?? null;
               const isHostAsset =
@@ -352,19 +358,34 @@ export function createImageCanvas(
               );
               let itemAlive = true;
               let disposeResolved: (() => void) | undefined;
+              const cancelListeners = new Set<() => void>();
+              const resolveSignal: GalleryImageResolveSignal = {
+                get cancelled() {
+                  return !itemAlive || !alive;
+                },
+                onCancel(listener: () => void) {
+                  if (!itemAlive || !alive) {
+                    listener();
+                    return;
+                  }
+                  cancelListeners.add(listener);
+                },
+              };
               cleanup(() => {
                 itemAlive = false;
+                for (const listener of cancelListeners) listener();
+                cancelListeners.clear();
                 disposeResolved?.();
                 disposeResolved = undefined;
               });
               if (needsHostResolve && originalUri !== null) {
-                effect(() => {
+                untracked(() => {
                   void host.resolveImageUri!(originalUri)
                     .then((next) => {
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         resolved.set(next);
                       }
@@ -373,20 +394,20 @@ export function createImageCanvas(
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
                     });
                 });
               } else if (needsLazyResolve && snapshot.resolve) {
-                effect(() => {
-                  void snapshot.resolve!()
+                untracked(() => {
+                  void snapshot.resolve!(resolveSignal)
                     .then((next) => {
                       if (
                         !itemAlive ||
                         !alive ||
-                        galleryResourceKey(image()) !== originalResourceKey
+                        galleryResourceKey(untracked(image)) !== originalResourceKey
                       ) {
                         next.dispose?.();
                         return;
@@ -399,7 +420,7 @@ export function createImageCanvas(
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
@@ -427,7 +448,7 @@ export function createImageCanvas(
                     <Image
                       src={resolved()!}
                       role="image"
-                      accessibilityLabel={item().title}
+                      accessibilityLabel={entry().image.title}
                       onLoad={({ size: dimensions }) => {
                         if (!alive || galleryResourceKey(image()) !== originalResourceKey) return;
                         const unknown = !size();
@@ -494,6 +515,7 @@ export function ImageViewer(props: {
   /** The gallery key (`id` or `uri`) shown first; the first image when absent. */
   start?: string;
   selection?: Signal<string>;
+  onDismiss?(): void;
   close(): void;
 }) {
   const given = props.images;
@@ -561,7 +583,14 @@ export function ImageViewer(props: {
     failed: error.set,
   });
   const open = signal(true);
+  let dismissed = false;
+  const notifyDismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    props.onDismiss?.();
+  };
   const dismiss = () => {
+    notifyDismiss();
     if (platform.idiom === 'terminal') {
       props.close();
       return;
@@ -670,7 +699,10 @@ export function ImageViewer(props: {
       onOpenChange={({ open: next }) => {
         if (!next) dismiss();
       }}
-      onClose={props.close}
+      onClose={() => {
+        notifyDismiss();
+        props.close();
+      }}
       backdropStyle={
         platform.idiom === 'terminal' ? undefined : { backgroundColor: DARK.background }
       }

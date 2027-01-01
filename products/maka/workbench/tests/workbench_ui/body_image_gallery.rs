@@ -406,6 +406,9 @@ fn disguised_png_file_link_falls_back_to_stage_current_file() {
 fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action() {
     let mut app = gallery_app();
 
+    // Fail the first asset:/remote-image/ resolution so we exercise the real Retry button path.
+    app.send_host_event("fail-next-remote-resolves", serde_json::json!(1))
+        .unwrap();
     app.send_host_event(
         "open-link",
         serde_json::json!("https://cdn.example.com/remote-chart.png"),
@@ -414,7 +417,16 @@ fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action()
     app.wait_for("role:button[Close full screen image]")
         .unwrap();
     app.wait_for("text:remote-chart.png").unwrap();
+    app.wait_for("text:transient proxy timeout").unwrap();
+    app.wait_for("text:remote-resolves:1").unwrap();
+    app.wait_for("role:button[Retry image]").unwrap();
     app.wait_for("role:button[Open in browser]").unwrap();
+
+    // Clicking Retry remounts the image entry and re-invokes resolveImageUri.
+    app.press("role:button[Retry image]").unwrap();
+    app.wait_for("text:remote-resolves:2").unwrap();
+    app.wait_for_gone("text:transient proxy timeout", Duration::from_secs(2))
+        .unwrap();
     dispatch_image_load(&mut app, "remote-chart.png", 800, 600);
     wait_for_viewer_meta(&mut app, "cdn.example.com · 800 × 600");
 
@@ -422,25 +434,214 @@ fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action()
     app.wait_for("text:opened-browser:https://cdn.example.com/remote-chart.png")
         .unwrap();
 
-    // Error state in full-screen viewer also exposes Retry and Open in browser.
-    let selector = "role:image[remote-chart.png]";
-    let id = app.screen().id(selector).unwrap();
-    app.engine().control().dispatch_event(
-        id,
-        EventKind::Error,
-        EventPayload::Error {
-            message: "Remote fetch failed".into(),
-        },
-    );
-    app.wait_for("text:Remote fetch failed").unwrap();
-    app.wait_for("role:button[Retry image]").unwrap();
-
     app.press_key("escape").unwrap();
     app.wait_for_gone(
         "role:button[Close full screen image]",
         Duration::from_secs(2),
     )
     .unwrap();
+}
+
+#[test]
+fn direct_image_open_cancels_pending_slow_link_preview() {
+    let mut app = gallery_app();
+
+    // Start a slow openLink A, then immediately supersede it with direct openImage B.
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/slow-link.png"),
+    )
+    .unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.send_host_event("open-non-gallery-same-uri", serde_json::json!(null))
+        .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:user-shot.png").unwrap();
+
+    // Close B, then let stale slow link A resolve: it must not reopen the viewer or Stage.
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    app.send_host_event("resolve-slow-link", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(80)).unwrap();
+    assert!(
+        app.screen()
+            .layout("role:button[Close full screen image]")
+            .unwrap()
+            .is_none(),
+        "superseded slow link must not reopen ImageViewer after direct image closed"
+    );
+
+    // Superseding a slow link that later rejects must not report a stale error.
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/slow-link.png"),
+    )
+    .unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.send_host_event("open-non-gallery-same-uri", serde_json::json!(null))
+        .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.send_host_event("reject-slow-link", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(app.shows("reported-errors:0"));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+}
+
+#[test]
+fn dismissing_local_image_viewer_cancels_stream_and_suppresses_late_fallback_during_exit_animation()
+{
+    let mut app = gallery_app();
+
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/slow-disguised.png"),
+    )
+    .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:slow-disguised.png").unwrap();
+
+    // Press Escape to start the 150ms exit animation: stream must close immediately via onDismiss.
+    app.press_key("escape").unwrap();
+    app.wait_for("text:stream-closes:1").unwrap();
+
+    // Settle the in-flight non-image read while the exit animation is still running.
+    app.send_host_event("settle-slow-disguised", serde_json::json!(null))
+        .unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    app.run_for(Duration::from_millis(120)).unwrap();
+    assert!(
+        !app.shows("late slow disguised body"),
+        "late non-image result arriving during exit animation must not open Stage"
+    );
+    assert!(
+        app.screen()
+            .layout("id:compact-stage-header")
+            .unwrap()
+            .is_none(),
+        "Stage header must remain closed after dismissed viewer"
+    );
+}
+
+#[test]
+fn directory_with_image_extension_falls_back_to_directory_preview_while_missing_file_stays_in_error()
+ {
+    let mut app = gallery_app();
+
+    // A directory named demo.png falls back to Stage DirectoryPreview instead of staying on an error.
+    app.send_host_event("open-link", serde_json::json!("file:///work/maka/demo.png"))
+        .unwrap();
+    app.wait_for("text:nested.txt").unwrap();
+    assert!(
+        app.screen()
+            .layout("role:button[Close full screen image]")
+            .unwrap()
+            .is_none(),
+        "directory fallback must dismiss ImageViewer"
+    );
+
+    // A missing .png file stays in the ImageViewer error state instead of falling back to Stage.
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/missing.png"),
+    )
+    .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:This file no longer exists.").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+}
+
+#[test]
+fn floating_baka_viewer_tracks_focusable_guards_generations_and_uses_single_pass_fallback() {
+    let mut app = gallery_app();
+    app.send_host_event("set-mode", serde_json::json!("floating"))
+        .unwrap();
+    app.wait_for("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    assert!(app.shows("floating-focusable:false"));
+
+    // 1. Opening an attachment in floating Baka marks the floating window focusable,
+    //    and Escape closes the viewer and releases focusable state.
+    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:floating-focusable:true").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    app.wait_for("text:floating-focusable:false").unwrap();
+
+    // 2. Clicking a disguised .png link in floating Baka resolves once, reads imageOnly once,
+    //    and delegates directly via workspace.openResolvedFile (never calling workspace.openLink).
+    app.press("text:Disguised File").unwrap();
+    app.wait_for("text:ws-open-resolved:1").unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(app.shows("ws-open-link:0"));
+    assert!(app.shows("host-open-link:1"));
+    assert!(app.shows("image-only-reads:1"));
+    assert!(app.shows("floating-focusable:false"));
+
+    // 3. Superseding a pending slow link with previewImage drops the stale link when it resolves.
+    app.press("text:Slow File").unwrap();
+    app.run_for(Duration::from_millis(30)).unwrap();
+    app.press("role:button[Open attachment user-shot.png]")
+        .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:floating-focusable:true").unwrap();
+    app.send_host_event("resolve-slow-link", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(
+        !app.shows("local-shot.png"),
+        "stale slow link must not replace the active floating ImageViewer"
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    app.wait_for("text:floating-focusable:false").unwrap();
+
+    // 4. Unmounting floating Baka while a slow link is pending suppresses the catch fallback.
+    app.press("text:Slow File").unwrap();
+    app.run_for(Duration::from_millis(30)).unwrap();
+    app.send_host_event("set-mode", serde_json::json!("agent"))
+        .unwrap();
+    app.run_for(Duration::from_millis(30)).unwrap();
+    app.send_host_event("reject-slow-link", serde_json::json!(null))
+        .unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(app.shows("ws-open-link:0"));
 }
 
 #[test]

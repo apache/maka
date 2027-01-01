@@ -478,6 +478,7 @@ export interface FloatingSessionInput {
   open(): boolean;
   editNote(note: string): Promise<string | null>;
   engage(): void;
+  onViewerOpenChange?(open: boolean): void;
 }
 export type SessionViewInput = ConversationSessionInput | FloatingSessionInput;
 export const conversationSessionView = defineUiViewContract<SessionViewInput>(

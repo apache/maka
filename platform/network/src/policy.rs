@@ -59,13 +59,36 @@ impl Policy {
         }
     }
 
-    pub fn routes_via_proxy(&self, url: &Url) -> bool {
-        self.proxy_for(
-            url.scheme(),
-            url.host_str().unwrap_or_default(),
-            url.port_or_known_default().unwrap_or_default(),
-        )
-        .is_some()
+    /// Resolve the proxy route once for a specific URL. System proxy lookups run
+    /// on Tokio's blocking pool so callers can apply deadlines or cancellation.
+    pub async fn resolve_proxy(&self, url: &Url) -> Result<Option<Url>, Error> {
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or_default();
+        match self.0.as_deref() {
+            None => Ok(None),
+            Some(Route::Manual(route)) => {
+                Ok((!bypasses(host, &route.bypass)).then(|| route.url.clone()))
+            }
+            Some(Route::Environment(route)) => Ok(route.proxy_for(scheme, host).cloned()),
+            Some(Route::System(system)) => {
+                let system = system.clone();
+                let scheme = scheme.to_owned();
+                let host = host.to_owned();
+                tokio::task::spawn_blocking(move || system.proxy_for(&scheme, &host, port))
+                    .await
+                    .map_err(system::discovery_task_error)
+            }
+        }
+    }
+
+    /// Build a client pinned to a single already-resolved proxy URL without
+    /// re-evaluating dynamic system/PAC rules or falling back to direct.
+    pub fn client_builder_for_proxy(proxy: &Url) -> ClientBuilder {
+        let pinned = proxy.clone();
+        Self::default()
+            .client_builder()
+            .proxy(Proxy::custom(move |_| Some(pinned.clone())))
     }
 
     /// Check the finite header fields owned by our configured HTTP stack.
@@ -461,5 +484,39 @@ mod tests {
         ] {
             assert!(!is_valid_bypass_pattern(invalid), "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_returns_single_decision_for_manual_bypass_and_direct() {
+        let direct = Policy::default();
+        let target = Url::parse("https://images.example.com/a.png").unwrap();
+        assert_eq!(direct.resolve_proxy(&target).await.unwrap(), None);
+
+        let settings = NetworkProxy {
+            enabled: true,
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            auth_enabled: false,
+            username: String::new(),
+            bypass_list: vec!["*.internal.example".into()],
+            auto_bypass_domains: Vec::new(),
+        };
+        let manual = Policy::from_settings(&settings, None).unwrap();
+        assert_eq!(
+            manual
+                .resolve_proxy(&target)
+                .await
+                .unwrap()
+                .map(|url| url.to_string()),
+            Some("http://127.0.0.1:7890/".into())
+        );
+        let bypassed = Url::parse("https://cdn.internal.example/a.png").unwrap();
+        assert_eq!(manual.resolve_proxy(&bypassed).await.unwrap(), None);
+
+        let pinned = Url::parse("http://127.0.0.1:7890/").unwrap();
+        let _client = Policy::client_builder_for_proxy(&pinned)
+            .build()
+            .expect("pinned proxy client should build");
     }
 }

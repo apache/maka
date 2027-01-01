@@ -86,7 +86,7 @@ impl System {
     }
 }
 
-fn discovery_task_error(error: tokio::task::JoinError) -> Error {
+pub(super) fn discovery_task_error(error: tokio::task::JoinError) -> Error {
     Error::ProxyDiscovery(std::io::Error::other(error).into())
 }
 

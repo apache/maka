@@ -250,7 +250,8 @@ function CapsuleSurface(props: {
   autoPosition: (() => void) | undefined;
 }) {
   const editor = signal<Editor | null>(null);
-  const focused = computed(() => editor() !== null);
+  const viewerOpen = signal(false);
+  const focused = computed(() => editor() !== null || viewerOpen());
   const { edit, editNote, release } = createRelayInput(editor, editor.set);
   const releaseEditor = (note?: string | null) => {
     release(note);
@@ -299,7 +300,10 @@ function CapsuleSurface(props: {
   });
   const open = () => props.expanded && canType();
   effect(() => {
-    if (!open()) untracked(releaseEditor);
+    if (!open()) {
+      untracked(releaseEditor);
+      untracked(() => viewerOpen.set(false));
+    }
   });
   const target = computed(() => glassFrame(props.layout, open() ? content() : 0));
   let moving = false;
@@ -507,7 +511,14 @@ function CapsuleSurface(props: {
                     <Each of={[props.request!.target]} key={floatingTargetKey}>
                       {(item) => (
                         <BakaFloatingPanel
-                          input={{ chrome: 'floating', target: item(), open, engage, editNote }}
+                          input={{
+                            chrome: 'floating',
+                            target: item(),
+                            open,
+                            engage,
+                            editNote,
+                            onViewerOpenChange: viewerOpen.set,
+                          }}
                           editor={editor()}
                           edit={edit}
                           release={releaseEditor}

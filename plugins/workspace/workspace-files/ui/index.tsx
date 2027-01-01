@@ -105,6 +105,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     openAttachment: resources.openAttachment,
     openAgentTerminal: resources.openAgentTerminal,
     openLink: resources.openLink,
+    openResolvedFile: resources.openResolvedFile,
     attachOpener: resources.attachOpener,
   };
   const renderStage = () => (
@@ -158,6 +159,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                       images={current.gallery ? current.gallery.images : [current.image]}
                       start={current.start}
                       selection={current.selection}
+                      onDismiss={current.dismiss}
                       close={inputAction(current.close, {
                         sessionId: current.sessionId,
                         uri: current.image.uri ?? current.image.id ?? '',
