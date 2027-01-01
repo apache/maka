@@ -329,17 +329,33 @@ private struct ActivityAvatar: View {
     enum Placement { case compact, minimal, large }
     let placement: Placement
 
-    private var portrait: UIImage? {
+    private func preset(_ name: String) -> UIImage? {
         // Loose @3x files in the extension bundle, not an asset catalog.
-        if let name = state.presetResource { return UIImage(named: name + "@3x.png") }
-        return state.avatarPNG.flatMap { UIImage(data: $0, scale: 2) }
+        guard let path = Bundle.main.path(forResource: name + "@3x", ofType: "png"),
+              let image = UIImage(contentsOfFile: path) else {
+            NSLog("Could not load Live Activity preset")
+            return nil
+        }
+        return image
+    }
+
+    private var portrait: UIImage? {
+        guard let publicName = state.publicPresetResource else { return nil }
+        if let name = state.presetResource {
+            if name == publicName { return preset(name) }
+            if let image = preset(name) { return image }
+        } else if let data = state.avatarPNG {
+            if let image = UIImage(data: data, scale: 2) { return image }
+            NSLog("Could not decode Live Activity portrait")
+        }
+        return preset(publicName)
     }
 
     var body: some View {
         let phase = ActivityPhase(state)
         let visible = fresh && redaction.isEmpty
         Group {
-            if visible, !state.finished, let image = portrait {
+            if visible, let image = portrait {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
                 MakaMark().padding(2).foregroundStyle(.white.opacity(0.7))
