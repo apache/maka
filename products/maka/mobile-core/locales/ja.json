@@ -1498,7 +1498,6 @@
   "Discard changes": "変更を破棄",
   "Keep editing": "編集を続ける",
   "Note was updated on {hostName}.": "{hostName} 上でメモが更新されました。",
-  "Copy draft and load latest": "下書きをコピーして最新版を読み込む",
   "Overwrite with mine": "ローカルの内容で上書き",
   "Note was deleted on {hostName}.": "このメモは {hostName} 上で削除されました。",
   "Save as new note": "新規メモとして保存",

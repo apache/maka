@@ -1498,7 +1498,6 @@
   "Discard changes": "변경 사항 버리기",
   "Keep editing": "계속 편집",
   "Note was updated on {hostName}.": "{hostName}에서 메모가 업데이트되었습니다.",
-  "Copy draft and load latest": "초안 복사 후 최신 버전 불러오기",
   "Overwrite with mine": "내 내용으로 덮어쓰기",
   "Note was deleted on {hostName}.": "이 메모는 {hostName}에서 삭제되었습니다.",
   "Save as new note": "새 메모로 저장",

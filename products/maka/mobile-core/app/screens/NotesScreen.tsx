@@ -221,15 +221,10 @@ function NotesListPage(props: {
       });
     }
   };
-  cleanup(
-    keymap.bind(
-      'mod+n',
-      () => {
-        if (props.active() && props.connected().length && !composingNew()) startNewNote();
-      },
-      { when: 'always', title: tr('New note') },
-    ),
-  );
+  effect(() => {
+    if (!props.active() || composingNew() || !props.connected().length) return;
+    return keymap.bind('mod+n', startNewNote, { when: 'notEditing', title: tr('New note') });
+  });
 
   const menuActions = computed(() => {
     const list = folders();
@@ -1090,15 +1085,10 @@ function NoteReaderPage(props: {
       showToast(tr('Could not delete note.'));
     }
   };
-  cleanup(
-    keymap.bind(
-      'mod+e',
-      () => {
-        if (props.active() && !editingDraft() && canEdit()) startEdit();
-      },
-      { when: 'always', title: tr('Edit') },
-    ),
-  );
+  effect(() => {
+    if (!props.active() || editingDraft() || !canEdit()) return;
+    return keymap.bind('mod+e', startEdit, { when: 'notEditing', title: tr('Edit') });
+  });
 
   const copyNoteText = useNoteCopy();
   const hasOutline = () => localOutline().length >= 2 || remoteOutline().length >= 2;
@@ -2163,12 +2153,7 @@ function NoteEditorPage(props: {
       return true;
     }
     const conn = props.connection();
-    if (!conn) {
-      errorText.set(
-        tr('{hostName} is offline · Draft kept on this device', { hostName: hostName() }),
-      );
-      return false;
-    }
+    if (!conn) return false;
     inputRef?.commitComposition();
     saving.set(true);
     errorText.set(null);
@@ -2261,27 +2246,13 @@ function NoteEditorPage(props: {
     else if (action === 'save') await save();
   };
 
-  cleanup(
-    keymap.bind(
-      'mod+s',
-      () => {
-        if (props.active()) void save();
-      },
-      { when: 'always', title: tr('Save') },
-    ),
-  );
-  cleanup(
-    keymap.bind(
-      'escape',
-      () => {
-        if (props.active()) void leave();
-      },
-      { when: 'always' },
-    ),
-  );
+  effect(() => {
+    if (!props.active()) return;
+    cleanup(keymap.bind('mod+s', () => void save(), { when: 'always', title: tr('Save') }));
+    cleanup(keymap.bind('escape', () => void leave(), { when: 'always' }));
+  });
 
   const kbHeight = () => keyboardFrame().height;
-  const navTopPadding = () => 0;
 
   return (
     <NavPage
@@ -2334,7 +2305,7 @@ function NoteEditorPage(props: {
       style={{ flex: 1 }}
     >
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
-        <View style={{ paddingTop: navTopPadding() }}>
+        <View>
           <If when={!online()}>
             <View style={{ paddingHorizontal: spacing.pageX, paddingTop: 8 }}>
               <BannerNotice

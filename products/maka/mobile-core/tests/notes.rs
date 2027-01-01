@@ -634,10 +634,16 @@ fn notes_editor_preserves_frontmatter_revision_and_draft_across_generation_chang
     app.send_host_event("ios.hostState", offline).unwrap();
     app.wait_for("Studio is offline · Draft kept on this device")
         .unwrap();
+    app.press_key("mod+s").unwrap();
     let mut reconnected = snapshot(2);
     reconnected["revision"] = json!(3);
     app.send_host_event("ios.hostState", reconnected).unwrap();
     app.wait_for("role:button[Done]").unwrap();
+    app.wait_for_gone(
+        "Studio is offline · Draft kept on this device",
+        Duration::from_secs(2),
+    )
+    .unwrap();
     app.press("role:button[Done]").unwrap();
 
     let req = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -702,6 +708,17 @@ fn notes_list_creates_new_note_via_compose_button() {
     app.press("role:button[Computer: Studio]").unwrap();
     app.wait_for("role:button[Notes]").unwrap();
     app.press("role:button[Notes]").unwrap();
+    app.wait_for("role:button[New note]").unwrap();
+    app.open_with_url("maka://chats").unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press_key("mod+n").unwrap();
+    app.wait_for("Add Computer").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.open_with_url("maka://settings").unwrap();
+    app.wait_for("role:button[New note]").unwrap();
+    app.press_key("mod+n").unwrap();
+    app.wait_for("text:Start writing…").unwrap();
+    app.press_key("escape").unwrap();
     app.wait_for("role:button[New note]").unwrap();
     app.press("role:button[New note]").unwrap();
     app.wait_for("text:Start writing…").unwrap();

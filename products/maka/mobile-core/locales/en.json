@@ -1498,7 +1498,6 @@
   "Discard changes": "Discard changes",
   "Keep editing": "Keep editing",
   "Note was updated on {hostName}.": "Note was updated on {hostName}.",
-  "Copy draft and load latest": "Copy draft and load latest",
   "Overwrite with mine": "Overwrite with mine",
   "Note was deleted on {hostName}.": "Note was deleted on {hostName}.",
   "Save as new note": "Save as new note",

@@ -1498,7 +1498,6 @@
   "Discard changes": "Änderungen verwerfen",
   "Keep editing": "Weiter bearbeiten",
   "Note was updated on {hostName}.": "Die Notiz wurde auf {hostName} aktualisiert.",
-  "Copy draft and load latest": "Entwurf kopieren und neueste Version laden",
   "Overwrite with mine": "Mit meiner Version überschreiben",
   "Note was deleted on {hostName}.": "Die Notiz wurde auf {hostName} gelöscht.",
   "Save as new note": "Als neue Notiz speichern",

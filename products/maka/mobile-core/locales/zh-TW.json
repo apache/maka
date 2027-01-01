@@ -1498,7 +1498,6 @@
   "Discard changes": "捨棄變更",
   "Keep editing": "繼續編輯",
   "Note was updated on {hostName}.": "{hostName} 上的筆記已更新。",
-  "Copy draft and load latest": "複製草稿並載入最新版",
   "Overwrite with mine": "以本機內容覆寫",
   "Note was deleted on {hostName}.": "此筆記已在 {hostName} 上刪除。",
   "Save as new note": "另存為新筆記",

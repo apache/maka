@@ -1498,7 +1498,6 @@
   "Discard changes": "Descartar alterações",
   "Keep editing": "Continuar editando",
   "Note was updated on {hostName}.": "A nota foi atualizada em {hostName}.",
-  "Copy draft and load latest": "Copiar rascunho e carregar mais recente",
   "Overwrite with mine": "Sobrescrever com a minha",
   "Note was deleted on {hostName}.": "A nota foi excluída em {hostName}.",
   "Save as new note": "Salvar como nova nota",

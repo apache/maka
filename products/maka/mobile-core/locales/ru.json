@@ -1498,7 +1498,6 @@
   "Discard changes": "Отменить изменения",
   "Keep editing": "Продолжить правку",
   "Note was updated on {hostName}.": "Заметка обновлена на {hostName}.",
-  "Copy draft and load latest": "Скопировать черновик и загрузить последнюю",
   "Overwrite with mine": "Перезаписать моей версией",
   "Note was deleted on {hostName}.": "Заметка удалена на {hostName}.",
   "Save as new note": "Сохранить как новую заметку",
