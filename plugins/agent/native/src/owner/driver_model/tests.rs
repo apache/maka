@@ -3758,6 +3758,176 @@ async fn imported_results_without_an_open_call_are_context() {
 }
 
 #[tokio::test]
+async fn responses_flushes_completed_text_during_continuous_tool_input() {
+    use tokio::io::AsyncBufReadExt;
+
+    // Maka only recovers an open attempt once the process that started it is gone,
+    // so the first Host runs in a child process that gets killed.
+    if let Some(dir) = std::env::var_os("MAKA_INTERRUPTED_HOST_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        let ws_path = dir.join("workspace");
+        let (opened, deployment) = open_host(&dir, &ws_path, None).await;
+        let created = mutate(
+            &opened.services,
+            "create",
+            json!({
+                "title": "Recover interrupted text",
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+                "backend": {
+                    "kind": "model",
+                    "connectionId": std::env::var("MAKA_INTERRUPTED_HOST_CONNECTION").unwrap(),
+                    "modelId": "fixture-default"
+                }
+            }),
+        )
+        .await;
+        let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = mutate(
+            &opened.services,
+            "send",
+            json!({"sessionId": session_id, "message": "continue this"}),
+        )
+        .await;
+        let data = opened.store.data_writer().unwrap();
+        let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+        loop {
+            if let Some(run) = state.latest_run(session_id.clone()).await.unwrap()
+                && let Some(view) = state.find_run(run).await.unwrap()
+                && let Some((attempt, _)) = view
+                    .attempts
+                    .iter()
+                    .find(|(_, a)| a.observed == 1 && a.closed.is_none() && !a.has_tools)
+            {
+                println!(
+                    "DURABLE {}",
+                    json!({
+                        "deployment": deployment,
+                        "sessionId": session_id,
+                        "messageId": sent["messageId"],
+                        "run": run,
+                        "attempt": attempt,
+                    })
+                );
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let count = turns.clone();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+    let start_tx = StdMutex::new(Some(start_tx));
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesWs);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                start_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                TurnPlan::new()
+                    .push_text("accepted prefix")
+                    .push_flush()
+                    .push(
+                        maka_mock_ai::ToolCallSpec::new(
+                            "call_1",
+                            "lookup",
+                            json!({"query": "a".repeat(1024)}),
+                        )
+                        .with_chunk_chars(1),
+                    )
+                    .with_chunk_delay_ms(5)
+            } else {
+                TurnPlan::text("continued after restart")
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("workspace");
+    std::fs::create_dir(&ws_path).unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "openai-responses",
+            provider: "openai-responses-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": 128_000,
+                    "codeMode": false,
+                    "apiProtocol": "openai-responses",
+                }),
+            )],
+        }],
+    )
+    .await;
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "owner::driver_model::tests::responses_flushes_completed_text_during_continuous_tool_input",
+            "--nocapture",
+        ])
+        .env("MAKA_INTERRUPTED_HOST_DIR", dir.path())
+        .env("MAKA_INTERRUPTED_HOST_CONNECTION", &conn_ids[0])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(30), start_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Allow scheduler and SQLite overhead around the 25 ms deadline, but not the
+    // five seconds needed to deliver all of the tool input at 5 ms per character.
+    let saved: Value = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let line = output.next_line().await.unwrap().expect("child exited");
+            if let Some((_, saved)) = line.split_once("DURABLE ") {
+                return serde_json::from_str(saved).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("completed text must be durable while tool arguments are still arriving");
+    child.kill().await.unwrap();
+
+    let deployment = serde_json::from_value(saved["deployment"].clone()).unwrap();
+    let run: RunId = serde_json::from_value(saved["run"].clone()).unwrap();
+    let attempt: ModelAttemptId = serde_json::from_value(saved["attempt"].clone()).unwrap();
+    let (reopened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+    wait_run(
+        &reopened.services,
+        saved["sessionId"].as_str().unwrap(),
+        saved["messageId"].as_str().unwrap(),
+    )
+    .await;
+    let data = reopened.store.data_writer().unwrap();
+    let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let facts = state.history(run, 0, 128).await.unwrap();
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::ProjectPrefixSafe { .. },
+        } if *recovered == attempt
+    )));
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    drop(state);
+    close_opened_host(reopened).await;
+}
+
+#[tokio::test]
 async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     let turns = Arc::new(AtomicUsize::new(0));
     let count = turns.clone();
