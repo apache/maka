@@ -27,7 +27,6 @@ import {
   safeAreaInsets,
   screenReaderEnabled,
   Scroll,
-  Text,
   setAccessibilityFocus,
   signal,
   View,
@@ -74,7 +73,7 @@ import {
 } from '../../state/inbox';
 import { hapticSelection } from '../../state/preferences';
 import { pendingRows } from '../../state/pendingSummary';
-import { spacing, type } from '../../theme/tokens';
+import { spacing } from '../../theme/tokens';
 import {
   ActionButton,
   ApprovalCard,
@@ -165,15 +164,15 @@ export function InboxScreen(props: {
       else void connectSavedHost(rootId);
     }
   };
+  const syncing = ({ rootId }: { rootId: string }) =>
+    hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing';
   const initialLoading = () =>
     pendingSummary().kind === 'unknown' &&
     allInboxItems().length === 0 &&
     !pullRefreshing() &&
     network().online &&
     savedHosts().length > 0 &&
-    savedHosts().every(
-      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
-    );
+    savedHosts().every(syncing);
   const emptyTitle = () => {
     const summary = pendingSummary();
     if (!savedHosts().length || cachedItems().length > 0) return '';
@@ -322,21 +321,27 @@ export function InboxScreen(props: {
                   onAction={retry}
                 />
               </If>
-              <ActionButton
-                variant="quiet"
-                title={
-                  tr('Unsynced computers: {count}', { count: formatCount(unsynced().length) }) +
-                  ' · ' +
-                  (expandedHosts() ? tr('Hide') : tr('Show'))
-                }
-                onPress={() => expandedHosts.set(!expandedHosts())}
-              />
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Unsynced computers: {count}', {
+                    count: formatCount(unsynced().length),
+                  })}
+                  subtitle={
+                    !expandedHosts() && unsynced().every(syncing) ? tr('Syncing…') : undefined
+                  }
+                  value={expandedHosts() ? tr('Hide') : tr('Show')}
+                  multiline
+                  onPress={() => expandedHosts.set(!expandedHosts())}
+                />
+              </InsetGroup>
             </If>
             <If when={unsynced().length === 1 || (unsynced().length > 1 && expandedHosts())}>
               <HostListNotices
                 showOffline
                 hosts={savedHosts()}
-                sync={hostInboxSync}
+                sync={(id) =>
+                  pendingForHost(id).kind === 'ready' ? { kind: 'idle' } : hostInboxSync(id)
+                }
                 syncErrorTitle={tr('Could not sync Pending')}
                 onRetry={(rootId) => refreshHostInbox(rootId, true)}
                 showSyncProgress
@@ -387,15 +392,6 @@ export function InboxScreen(props: {
                   </If>
                 }
               >
-                <Text
-                  style={{
-                    ...type.footnote,
-                    color: token('muted-foreground'),
-                    marginHorizontal: spacing.pageX,
-                  }}
-                >
-                  {tr('Syncing…')}
-                </Text>
                 <ListSkeleton />
               </If>
             }
@@ -485,7 +481,7 @@ export function InboxScreen(props: {
             </InsetGroup>
           </If>
           <If when={cachedItems().length > 0}>
-            <InsetGroup header={tr('Last synced · Read-only')}>
+            <InsetGroup header={tr('Read-only')}>
               <Each of={cachedItems()} key={(item) => item.key}>
                 {(item, index) => (
                   <GroupRow

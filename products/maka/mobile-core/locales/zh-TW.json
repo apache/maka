@@ -500,7 +500,7 @@
   "Paste invitation link": "貼上邀請連結",
   "Paste relay token": "貼上中繼權杖",
   "Pause Goal": "暫停目標",
-  "Unsynced computers: {count}": "未同步的電腦 · {count}",
+  "Unsynced computers: {count}": "未同步的電腦：{count}",
   "Sync to see pending requests": "同步電腦後即可查看待處理請求",
   "No pending requests": "目前沒有待處理請求",
   "No pending requests on synced computers": "已同步的電腦沒有待處理請求",

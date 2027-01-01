@@ -500,7 +500,7 @@
   "Paste invitation link": "粘贴邀请链接",
   "Paste relay token": "粘贴中继令牌",
   "Pause Goal": "暂停目标",
-  "Unsynced computers: {count}": "未同步的电脑 · {count}",
+  "Unsynced computers: {count}": "未同步的电脑：{count}",
   "Sync to see pending requests": "同步电脑后查看待处理请求",
   "No pending requests": "暂无待处理请求",
   "No pending requests on synced computers": "已同步电脑暂无待处理",
