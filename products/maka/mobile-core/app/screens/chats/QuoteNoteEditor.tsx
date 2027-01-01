@@ -96,15 +96,17 @@ function fields(editor: Editor, tray?: TrayEditor) {
   let input: InputRef | undefined;
   let focused = false;
   const expanded = signal(false);
-  const long = signal(false);
+  const excerptLines = signal(1);
   const compact = () => compactEditor(tray);
   const summary = () => (editor.reference.label || tr('Quote')) + ' · ' + editor.reference.text;
   const collapsed = () => compact() && !expanded();
   const excerptHeight = () => {
     if (!tray) return;
-    if (expanded()) return 140;
-    if (compact()) return spacing.rowMinHeight;
-    return Math.ceil((type.caption.lineHeight + type.footnote.lineHeight * 2) * fontScale()) + 2;
+    if (collapsed()) return spacing.rowMinHeight;
+    const label = compact() ? 0 : Math.ceil(type.caption.lineHeight * fontScale()) + 2;
+    const lines = expanded() ? excerptLines() : 2;
+    const height = label + Math.ceil(type.footnote.lineHeight * lines * fontScale());
+    return expanded() ? Math.min(140, height) : height;
   };
   const step = (offset: number) => {
     if (tray?.move(offset)) {
@@ -141,7 +143,7 @@ function fields(editor: Editor, tray?: TrayEditor) {
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="interactive"
             >
-              <If when={!collapsed()}>
+              <If when={!compact()}>
                 <Text
                   style={{
                     ...type.caption,
@@ -156,7 +158,7 @@ function fields(editor: Editor, tray?: TrayEditor) {
               <Text
                 accessibilityLabel={collapsed() ? summary() : undefined}
                 maxFontSizeMultiplier={collapsed() ? 1.35 : undefined}
-                onTextLayout={tray ? ({ lines }) => long.set(lines.length > 2) : undefined}
+                onTextLayout={tray ? ({ lines }) => excerptLines.set(lines.length) : undefined}
                 style={{
                   ...type.footnote,
                   color: token('muted-foreground'),
@@ -164,12 +166,12 @@ function fields(editor: Editor, tray?: TrayEditor) {
                   textOverflow: 'ellipsis',
                 }}
               >
-                {collapsed() ? summary() : editor.reference.text}
+                {compact() ? summary() : editor.reference.text}
               </Text>
             </Scroll>
           )}
         </Each>
-        <If when={tray && (compact() || long())}>
+        <If when={tray && (compact() || excerptLines() > 2)}>
           <Button
             accessibilityLabel={expanded() ? tr('Collapse message') : tr('Expand message')}
             onPress={() => expanded.update((open) => !open)}
