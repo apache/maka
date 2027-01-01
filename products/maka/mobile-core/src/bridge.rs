@@ -2629,11 +2629,30 @@ fn contains_secret(value: &Value) -> bool {
     }
 }
 
+pub(crate) fn model_ticket(uri: &str) -> bool {
+    uri.len() <= 16 * 1024
+        && uri
+            .strip_prefix("maka://model/v1?payload=")
+            .is_some_and(|payload| {
+                !payload.is_empty()
+                    && payload
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+}
+
 fn read_only_rpc(data: Value) -> Result<Rpc, String> {
     if data.get("secret").is_some() || contains_secret(&data["input"]) {
         return Err("only credential mutations accept a secret attachment".into());
     }
     let rpc: Rpc = decode(data)?;
+    if rpc.endpoint == "settings"
+        && rpc.method == "previewModelShare"
+        && (rpc.input.as_object().is_none_or(|o| o.len() != 1)
+            || !rpc.input["uri"].as_str().is_some_and(model_ticket))
+    {
+        return Err("invalid model share ticket".into());
+    }
     if rpc.progress_id.is_some() {
         return Err("progress is only available for mutations".into());
     }

@@ -52,7 +52,7 @@ import {
 
 export function ModelsSettingsScreen(
   props: SettingsPageProps & {
-    openSettings: (name: 'decisions') => void;
+    openSettings: (name: 'decisions' | 'sharing') => void;
     revision: number;
     onChanged: () => void;
     openConnection: (row: SettingsConnectionSummary) => void;
@@ -104,6 +104,29 @@ export function ModelsSettingsScreen(
         cause: result.error,
       });
   };
+  const shareSummary = signal('');
+  effect(() => {
+    if (props.active?.() === false || generation() === undefined) return;
+    const current = work.fence();
+    shareSummary.set(tr('Loading…'));
+    void rpc.query('settings', 'listModelShares', {}).then(
+      ({ shares, sources }) => {
+        if (!current()) return;
+        const outgoing = shares.filter((g) => g.status !== 'revoked').length;
+        shareSummary.set(
+          outgoing || sources.length
+            ? tr('{count} shared · {sources} received', {
+                count: formatCount(outgoing),
+                sources: formatCount(sources.length),
+              })
+            : tr('Not configured'),
+        );
+      },
+      () => {
+        if (current()) shareSummary.set(tr('Unavailable'));
+      },
+    );
+  });
   const decisionSummary = () => {
     const snapshot = decision();
     if (!snapshot) return tr(snapshot === undefined ? 'Loading…' : 'Unavailable');
@@ -441,6 +464,19 @@ export function ModelsSettingsScreen(
           </If>
         </InsetGroup>
       </If>
+      <InsetGroup>
+        <GroupRow
+          title={tr('Model sharing')}
+          multiline
+          subtitle={shareSummary()}
+          disabled={work.busy()}
+          chevron
+          onPress={() => {
+            props.openSettings('sharing');
+            data.update((v) => ({ ...v!, preferences: undefined }));
+          }}
+        />
+      </InsetGroup>
       <InsetGroup header={tr('Connections')}>
         <Each of={data()?.catalog.rows ?? []} key={(row) => row.basis.connectionId}>
           {(row) => (

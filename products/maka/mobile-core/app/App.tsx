@@ -90,6 +90,8 @@ import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { DecisionScreen } from './screens/settings/DecisionScreen';
+import { GrantEditor } from './screens/settings/GrantEditor';
+import { SharingScreen } from './screens/settings/SharingScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
@@ -233,7 +235,8 @@ type SettingsRoute =
   | { name: 'memory'; rootId: string; target: MemoryTarget }
   | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
   | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
-  | { name: 'decisions'; rootId: string }
+  | { name: 'decisions' | 'sharing'; rootId: string }
+  | { name: 'grant'; rootId: string; shareId?: string }
   | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -1522,6 +1525,20 @@ function MainTabShell() {
           onBack={back}
           backLabel={tr('Models & Connections')}
         />
+      );
+    if (route.name === 'sharing')
+      return (
+        <SharingScreen
+          open={(shareId) => settingsNav.push({ name: 'grant', rootId: route.rootId, shareId })}
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          backLabel={tr('Models & Connections')}
+        />
+      );
+    if (route.name === 'grant')
+      return (
+        <GrantEditor rootId={route.rootId} active={active} onBack={back} shareId={route.shareId} />
       );
     if (route.name === 'role')
       return (

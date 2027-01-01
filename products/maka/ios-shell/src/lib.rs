@@ -324,6 +324,14 @@ mod ios_platform {
             })
         }
 
+        fn copy_model_invite(&self, uri: String) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(async move {
+                nsh_core::element::run_on_main_thread(move || crate::paste::copy_model_invite(&uri))
+                    .await
+                    .map_err(|err| JsError::Error(err.to_string()))
+            })
+        }
+
         fn copy_png_supported(&self) -> bool {
             true
         }

@@ -26,8 +26,15 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 unsafe extern "C" {
+    fn maka_copy_model_invite(uri: &NSString);
     fn maka_pairing_paste(reply: &DynBlock<dyn Fn(*const NSString)>) -> *mut UIView;
     fn maka_pairing_paste_disabled(view: &UIView, disabled: bool);
+}
+
+pub(crate) fn copy_model_invite(uri: &str) {
+    objc2::MainThreadMarker::new().unwrap();
+    // SAFETY: UIKit runs on the main thread and borrows this string for the call.
+    unsafe { maka_copy_model_invite(&NSString::from_str(uri)) }
 }
 
 struct PairingPaste(Retained<UIView>);

@@ -19,6 +19,12 @@
 
 #import <UIKit/UIKit.h>
 
+void maka_copy_model_invite(NSString *uri) {
+    [UIPasteboard.generalPasteboard setItems:@[@{@"public.utf8-plain-text": uri}]
+                                    options:@{UIPasteboardOptionLocalOnly: @YES,
+                                              UIPasteboardOptionExpirationDate: [NSDate dateWithTimeIntervalSinceNow:60]}];
+}
+
 typedef void (^MakaPasteReply)(NSString *);
 
 @interface MakaPairingPasteView : UIView
