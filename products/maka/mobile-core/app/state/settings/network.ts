@@ -21,41 +21,50 @@ import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
-import { tr } from '../../locale';
-import { credentialBasis, type SettingsRpc } from './rpc';
+import type { MessageKey } from '../../localeCatalog';
 
-export async function saveNetwork(
-  rpc: SettingsRpc,
+type NetworkChange = { networkProxy: NetworkProxy } & (
+  | { credential: 'keep' | 'delete' }
+  | { credential: 'replace'; secret: string }
+);
+
+export function networkChange(
   basis: SettingsNetworkSnapshot,
-  proxy: NetworkProxy,
-  password: string,
-) {
-  const credential = !proxy.authEnabled ? 'delete' : password ? 'replace' : 'keep';
+  draft: { proxy: NetworkProxy; port: string; bypass: string; password: string },
+  mode: 'collapsed' | 'expanded',
+): NetworkChange | MessageKey {
+  if (mode === 'collapsed') {
+    const authEnabled = basis.proxy.authEnabled && draft.proxy.authEnabled;
+    return {
+      networkProxy: { ...basis.proxy, enabled: false, authEnabled },
+      credential: authEnabled ? 'keep' : 'delete',
+    };
+  }
+  const { proxy, port, bypass, password } = draft;
+  const host = proxy.host.trim();
+  const value = Number(port);
   if (
-    credential === 'keep' &&
+    (proxy.enabled && (!host || value < 1)) ||
+    (port !== '' && (!/^\d+$/.test(port) || value > 65535))
+  )
+    return 'Enter a proxy host and a port from 1 to 65535.';
+  const networkProxy = {
+    ...proxy,
+    host,
+    port: value,
+    bypassList: bypass
+      .split('\n')
+      .map((item) => item.trim())
+      .filter(Boolean),
+  };
+  if (!proxy.authEnabled) return { networkProxy, credential: 'delete' };
+  if (password) return { networkProxy, credential: 'replace', secret: password };
+  if (!basis.credential.configured) return 'Enter a proxy password.';
+  if (
     (['protocol', 'host', 'port', 'username'] as const).some(
-      (key) => proxy[key] !== basis.proxy[key],
+      (key) => networkProxy[key] !== basis.proxy[key],
     )
   )
-    throw new Error(
-      tr(
-        'The proxy address or username changed. Enter the password again or turn off proxy authentication.',
-      ),
-    );
-  const result = await rpc.mutate(
-    'settings',
-    'updateNetwork',
-    {
-      expectedPolicyRevision: basis.revision,
-      expectedCredential: credentialBasis(basis.credential),
-      networkProxy: proxy,
-      credential,
-    },
-    credential === 'replace' ? { secret: password } : undefined,
-  );
-  if (result.kind !== 'applied' || result.result.kind !== 'committed') {
-    throw new Error(tr('Could not read or update settings.'), {
-      cause: result.kind === 'applied' ? result.result.kind : result.kind,
-    });
-  }
+    return 'The proxy address or username changed. Enter the password again or turn off proxy authentication.';
+  return { networkProxy, credential: 'keep' };
 }

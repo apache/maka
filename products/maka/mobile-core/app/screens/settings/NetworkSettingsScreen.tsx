@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal } from 'nsh';
+import { cleanup, effect, platform, signal } from 'nsh';
 import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
@@ -25,8 +25,13 @@ import type {
 import { tr } from '../../locale';
 import { InsetGroup } from '../../ui';
 import { isHostConnected } from '../../state/hostPool';
-import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
-import { saveNetwork } from '../../state/settings/network';
+import {
+  credentialBasis,
+  LocalizedSettingsError,
+  settingsRpc,
+  settingsWork,
+} from '../../state/settings/rpc';
+import { networkChange } from '../../state/settings/network';
 import {
   SettingChoice,
   SettingField,
@@ -75,34 +80,33 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
       Number(port()) !== basis()!.proxy.port ||
       bypass() !== basis()!.proxy.bypassList.join('\n') ||
       !!password());
-  const invalid = () => {
-    const p = Number(port());
-    return (
-      (proxy().enabled && (!proxy().host.trim() || p < 1)) ||
-      (port() !== '' && (!/^\d+$/.test(port()) || p > 65535))
-    );
-  };
+  const showFields = () => platform.os !== 'ios' || proxy().enabled;
   const save = () => {
-    if (invalid()) return work.error.set(tr('Enter a proxy host and a port from 1 to 65535.'));
-    if (proxy().authEnabled && !basis()!.credential.configured && !password())
-      return work.error.set(tr('Enter a proxy password.'));
-    const secret = password();
+    const original = basis()!;
+    const change = networkChange(
+      original,
+      { proxy: proxy(), port: port(), bypass: bypass(), password: password() },
+      showFields() ? 'expanded' : 'collapsed',
+    );
+    if (typeof change === 'string') return work.error.set(tr(change));
     void work.run(
       async () => {
-        await saveNetwork(
-          rpc,
-          basis()!,
+        const result = await rpc.mutate(
+          'settings',
+          'updateNetwork',
           {
-            ...proxy(),
-            host: proxy().host.trim(),
-            port: Number(port()),
-            bypassList: bypass()
-              .split('\n')
-              .map((item) => item.trim())
-              .filter(Boolean),
+            expectedPolicyRevision: original.revision,
+            expectedCredential: credentialBasis(original.credential),
+            networkProxy: change.networkProxy,
+            credential: change.credential,
           },
-          secret,
+          change.credential === 'replace' ? { secret: change.secret } : undefined,
         );
+        if (result.kind !== 'applied' || result.result.kind !== 'committed') {
+          throw new Error(tr('Could not read or update settings.'), {
+            cause: result.kind === 'applied' ? result.result.kind : result.kind,
+          });
+        }
         password.set('');
         basis.set(null);
         draft.set(null);
@@ -112,9 +116,13 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           throw new LocalizedSettingsError('Could not read or update settings.', { cause });
         }
       },
-      secret ? tr('Could not save the proxy password.') : undefined,
+      change.credential === 'replace' ? tr('Could not save the proxy password.') : undefined,
     );
   };
+  const passwordWarning = () =>
+    basis()?.credential.configured && !proxy().authEnabled
+      ? tr('Saving removes the stored password.')
+      : undefined;
   return (
     <SettingsForm
       rootId={props.rootId}
@@ -128,84 +136,81 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
       dirty={dirty()}
       save={save}
     >
-      <InsetGroup>
+      <InsetGroup footer={!showFields() ? passwordWarning() : undefined}>
         <SettingSwitch
           title={tr('Enable proxy')}
           checked={proxy().enabled}
           disabled={work.busy()}
-          divider
+          divider={showFields()}
           change={(enabled) => edit({ enabled })}
         />
-        <SettingChoice
-          title={tr('Protocol')}
-          divider
-          value={proxy().protocol}
-          disabled={work.busy()}
-          options={[
-            { id: 'http', label: 'HTTP' },
-            { id: 'https', label: 'HTTPS' },
-            { id: 'socks5', label: 'SOCKS5' },
-          ]}
-          change={(protocol) => edit({ protocol })}
-        />
-        <SettingField
-          label={tr('Host')}
-          value={proxy().host}
-          disabled={work.busy()}
-          edit={(host) => edit({ host })}
-          divider
-        />
-        <SettingField
-          label={tr('Port')}
-          value={port()}
-          disabled={work.busy()}
-          edit={port.set}
-          keyboard="number-pad"
-          divider
-        />
-        <SettingField
-          label={tr('Bypass list')}
-          value={bypass()}
-          disabled={work.busy()}
-          edit={bypass.set}
-          multiline
-        />
-      </InsetGroup>
-      <InsetGroup
-        header={tr('Authentication')}
-        footer={
-          basis()?.credential.configured && !proxy().authEnabled
-            ? tr('Saving removes the stored password.')
-            : undefined
-        }
-      >
-        <SettingSwitch
-          title={tr('Proxy authentication')}
-          checked={proxy().authEnabled}
-          disabled={work.busy()}
-          divider={proxy().authEnabled}
-          change={(authEnabled) => {
-            edit({ authEnabled });
-            if (!authEnabled) password.set('');
-          }}
-        />
-        <If when={proxy().authEnabled}>
-          <SettingField
-            label={tr('Username')}
-            value={proxy().username}
+        <If when={showFields()}>
+          <SettingChoice
+            title={tr('Protocol')}
+            divider
+            value={proxy().protocol}
             disabled={work.busy()}
-            edit={(username) => edit({ username })}
+            options={[
+              { id: 'http', label: 'HTTP' },
+              { id: 'https', label: 'HTTPS' },
+              { id: 'socks5', label: 'SOCKS5' },
+            ]}
+            change={(protocol) => edit({ protocol })}
+          />
+          <SettingField
+            label={tr('Host')}
+            value={proxy().host}
+            disabled={work.busy()}
+            edit={(host) => edit({ host })}
             divider
           />
           <SettingField
-            label={basis()?.credential.configured ? tr('Replace password') : tr('Password')}
-            value={password()}
+            label={tr('Port')}
+            value={port()}
             disabled={work.busy()}
-            edit={password.set}
-            secret
+            edit={port.set}
+            keyboard="number-pad"
+            divider
+          />
+          <SettingField
+            label={tr('Bypass list')}
+            value={bypass()}
+            disabled={work.busy()}
+            edit={bypass.set}
+            multiline
           />
         </If>
       </InsetGroup>
+      <If when={showFields()}>
+        <InsetGroup header={tr('Authentication')} footer={passwordWarning()}>
+          <SettingSwitch
+            title={tr('Proxy authentication')}
+            checked={proxy().authEnabled}
+            disabled={work.busy()}
+            divider={proxy().authEnabled}
+            change={(authEnabled) => {
+              edit({ authEnabled });
+              if (!authEnabled) password.set('');
+            }}
+          />
+          <If when={proxy().authEnabled}>
+            <SettingField
+              label={tr('Username')}
+              value={proxy().username}
+              disabled={work.busy()}
+              edit={(username) => edit({ username })}
+              divider
+            />
+            <SettingField
+              label={basis()?.credential.configured ? tr('Replace password') : tr('Password')}
+              value={password()}
+              disabled={work.busy()}
+              edit={password.set}
+              secret
+            />
+          </If>
+        </InsetGroup>
+      </If>
     </SettingsForm>
   );
 }
