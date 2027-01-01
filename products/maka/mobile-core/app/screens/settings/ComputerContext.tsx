@@ -30,11 +30,13 @@ import {
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice } from '../../ui';
 
-export function ComputerTitle(props: { rootId: string; title: string }) {
-  const name = () => hostById(props.rootId)?.hostName;
-  const twoLines = () =>
-    !!name() &&
-    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+export function fitsComputerSubtitle() {
+  return (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+}
+
+export function ComputerTitle(props: { rootId: string; title: string; computerInBody?: string }) {
+  const name = () => props.computerInBody ?? hostById(props.rootId)?.hostName;
+  const twoLines = () => !!name() && fitsComputerSubtitle();
   const label = () => [props.title, name()].filter(Boolean).join(' · ');
   return (
     <View
@@ -52,7 +54,7 @@ export function ComputerTitle(props: { rootId: string; title: string }) {
           textOverflow: 'ellipsis',
         }}
       >
-        {twoLines() ? props.title : label()}
+        {twoLines() || props.computerInBody ? props.title : label()}
       </Text>
       <If when={twoLines()}>
         <Text

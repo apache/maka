@@ -53,6 +53,7 @@ export interface SettingsPageProps {
 export function SettingsForm(
   props: SettingsPageProps & {
     title: string;
+    computerInBody?: string;
     work: SettingsWork;
     ready: boolean;
     initialList?: boolean;
@@ -95,7 +96,13 @@ export function SettingsForm(
   return (
     <NavPage
       title={props.title}
-      headerTitle={<ComputerTitle rootId={props.rootId} title={props.title} />}
+      headerTitle={
+        <ComputerTitle
+          rootId={props.rootId}
+          title={props.title}
+          computerInBody={props.computerInBody}
+        />
+      }
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
       popOnBack={!props.dirty}

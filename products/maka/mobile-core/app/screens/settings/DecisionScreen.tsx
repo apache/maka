@@ -22,8 +22,10 @@ import type {
   DecisionsSettings,
   DecisionsSnapshot,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
-import { activeHostInfo } from '../../state/hostPool';
+import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';
 import { tr } from '../../locale';
+import { fitsComputerSubtitle } from './ComputerContext';
+import { duplicateHostIds } from './hostDisplay';
 import { GroupRow, InsetGroup } from '../../ui';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { Presence } from 'nsh/base';
@@ -46,6 +48,12 @@ export function DecisionScreen(props: SettingsPageProps) {
     const host = activeHostInfo(props.rootId);
     return host?.endpoints.includes('decisions_api') ? host.generation : undefined;
   });
+  const computer = computed(() => {
+    const name = hostById(props.rootId)?.hostName || props.rootId;
+    const id = duplicateHostIds(savedHosts()).get(props.rootId);
+    return id ? name + ' · ' + id : name;
+  });
+  const computerLabel = () => tr('Computer: {name}', { name: computer() });
   const active = () => props.active?.() !== false && generation() !== undefined;
   const work = settingsWork(props.rootId, active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
@@ -133,7 +141,7 @@ export function DecisionScreen(props: SettingsPageProps) {
         tr('Save API key'),
         tr('Save'),
         false,
-        current.settings.url,
+        computerLabel() + '\n' + current.settings.url,
       );
       if (!work.canWrite()) return;
       if (!confirmed) {
@@ -166,7 +174,7 @@ export function DecisionScreen(props: SettingsPageProps) {
           tr('Delete API key'),
           tr('Delete'),
           true,
-          current.settings.url,
+          computerLabel() + '\n' + current.settings.url,
         )) ||
         !work.canWrite()
       )
@@ -188,6 +196,7 @@ export function DecisionScreen(props: SettingsPageProps) {
       backLabel={props.backLabel}
       onBack={props.onBack}
       title={tr('Decision model')}
+      computerInBody={fitsComputerSubtitle() ? undefined : computer()}
       work={work}
       ready={!!saved()}
       reload={reload}
@@ -204,6 +213,7 @@ export function DecisionScreen(props: SettingsPageProps) {
       }
     >
       <InsetGroup
+        header={fitsComputerSubtitle() ? undefined : computerLabel()}
         footer={
           needsEndpoint()
             ? tr(
