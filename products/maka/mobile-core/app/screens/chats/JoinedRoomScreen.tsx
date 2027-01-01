@@ -62,6 +62,7 @@ import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { OfflineComputer } from '../settings/ComputerContext';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
+import { SwipeReply } from './SwipeReply';
 import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 import {
   IosRoomSpaceStage,
@@ -457,25 +458,31 @@ export function JoinedRoomScreen(props: {
                     const expanded = signal(false);
                     const target = () => original(message().replyTo);
                     return (
-                      <RoomTranscriptItem
-                        rootId={rootId}
-                        sessionId={sessionId}
-                        avatarScope={props.computer.scope}
-                        avatarGeneration={generation}
-                        onLink={(url) => openChatLink(url)}
-                        membershipId={membershipId}
-                        hostName={hostName}
-                        message={message()}
-                        members={members()}
-                        pinned={!!message().pinned}
-                        disabled={work.busy()}
-                        reply={target() ? roomReply(target()!) : undefined}
-                        replyName={replyName}
-                        onJump={jump}
-                        onReply={(message) => reply.set(roomReply(message))}
-                        expanded={expanded()}
-                        onToggle={() => expanded.update((value) => !value)}
-                      />
+                      <SwipeReply
+                        at={message().at}
+                        canReply={!work.busy() && message().deletedAt == null}
+                        onReply={() => reply.set(roomReply(message()))}
+                      >
+                        <RoomTranscriptItem
+                          rootId={rootId}
+                          sessionId={sessionId}
+                          avatarScope={props.computer.scope}
+                          avatarGeneration={generation}
+                          onLink={(url) => openChatLink(url)}
+                          membershipId={membershipId}
+                          hostName={hostName}
+                          message={message()}
+                          members={members()}
+                          pinned={!!message().pinned}
+                          disabled={work.busy()}
+                          reply={target() ? roomReply(target()!) : undefined}
+                          replyName={replyName}
+                          onJump={jump}
+                          onReply={(message) => reply.set(roomReply(message))}
+                          expanded={expanded()}
+                          onToggle={() => expanded.update((value) => !value)}
+                        />
+                      </SwipeReply>
                     );
                   }}
                 </List>

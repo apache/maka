@@ -3264,12 +3264,33 @@ export function ChatScreen(
     }
     return result;
   });
+  const publicationAnchor = (turn: DisplayTurn) => {
+    const { position, order, turnId } = turn.first;
+    if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
+  };
+  const publicationText = (publication: BakaPublication) =>
+    publication.files?.body ?? publication.text;
+  const publicationQuote = (
+    turn: DisplayTurn,
+    publication: BakaPublication,
+    text = publicationText(publication),
+  ) => ({
+    sourceKey: publication.part,
+    anchor: publicationAnchor(turn),
+    reference: {
+      text: trimHostWhitespace(text),
+      label: assistantName(),
+      sourceMessageId: publication.part,
+      sourceTurnId: turn.first.turnId,
+      source: quoteOrigin(),
+    },
+  });
   const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
     const content = () => (
       <ReplyMarkdown
         sessions={specSessions}
         part={props.publication.part}
-        body={props.publication.files?.body ?? props.publication.text}
+        body={publicationText(props.publication)}
         selectable={platform.os === 'ios' ? undefined : true}
         passages={passages().get(props.publication.part)}
         options={{ preserveLineBreaks: true }}
@@ -3282,21 +3303,7 @@ export function ChatScreen(
       />
     );
     if (platform.os !== 'ios') return content();
-    const anchor = () => {
-      const { position, order, turnId } = props.turn.first;
-      if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
-    };
-    const quote = (text: string) => ({
-      sourceKey: props.publication.part,
-      anchor: anchor(),
-      reference: {
-        text: trimHostWhitespace(text),
-        label: assistantName(),
-        sourceMessageId: props.publication.part,
-        sourceTurnId: props.turn.first.turnId,
-        source: quoteOrigin(),
-      },
-    });
+    const quote = (text: string) => publicationQuote(props.turn, props.publication, text);
     return (
       <QuoteSelectionArea
         row={props.publication}
@@ -3306,7 +3313,7 @@ export function ChatScreen(
         onQuote={(text) => addQuote(quote(text))}
         onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
         onAskSide={
-          canBranch() && anchor()
+          canBranch() && publicationAnchor(props.turn)
             ? (text) => {
                 const selected = quote(text);
                 if (!selected.anchor) return false;
@@ -6081,7 +6088,18 @@ export function ChatScreen(
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
                               {(publication) => (
-                                <>
+                                <SwipeReply
+                                  disabled={selection.active() || !!strokeMode()}
+                                  at={publication().at}
+                                  canReply={
+                                    platform.os === 'ios' &&
+                                    canQuote() &&
+                                    !!trimHostWhitespace(publicationText(publication()))
+                                  }
+                                  onReply={() =>
+                                    addQuote(publicationQuote(turn(), publication()), false)
+                                  }
+                                >
                                   <If when={publication().workerTitle}>
                                     {(title) => (
                                       <If
@@ -6153,12 +6171,17 @@ export function ChatScreen(
                                       />
                                     )}
                                   </If>
-                                </>
+                                </SwipeReply>
                               )}
                             </If>
                           }
                         >
-                          <GoalContinuation objective={turn().goalObjective!} />
+                          <SwipeReply
+                            disabled={selection.active() || !!strokeMode()}
+                            at={turn().first.timestamp}
+                          >
+                            <GoalContinuation objective={turn().goalObjective!} />
+                          </SwipeReply>
                         </If>
                       )}
                     </If>

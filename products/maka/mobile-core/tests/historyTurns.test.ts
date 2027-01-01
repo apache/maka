@@ -106,6 +106,7 @@ test('Baka publications follow the last live segment once, without moving reply 
           {
             key: 'baka/7/3',
             part: 'baka/3',
+            at: 123456,
             text: 'Published',
             workerTitle: 'Build',
             replyToMessageId: 'request-1',
@@ -119,6 +120,7 @@ test('Baka publications follow the last live segment once, without moving reply 
     ['before', 'steer', 'after', 'baka/7/3', 'imported'],
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
+  assert.equal(messageDetails(turns[3]).timestamp, 123456);
   assert.equal(turns[3].baka?.text, 'Published');
   assert.equal(turns[3].baka?.replyToMessageId, 'request-1');
 });
@@ -219,7 +221,7 @@ test('Baka user input, published replies, assistant prose and failures fence qui
       row('error', 'h', 'failure'),
       wake('i', 7),
     ],
-    new Map([['d', [{ key: 'baka/1/1', part: 'baka/1', text: 'Reply' }]]]),
+    new Map([['d', [{ key: 'baka/1/1', part: 'baka/1', at: 100, text: 'Reply' }]]]),
   );
   const rows = groupBakaActivity(turns, new Set(), new Set());
   assert.deepEqual(
@@ -252,7 +254,7 @@ test('a silent history slice does not split wakes; a late publication does', () 
   const rows = [wake('a', 1), silent, wake('b', 2)];
   const [run] = groupBakaActivity(groupHistoryTurns(rows), new Set(), new Set());
   assert.equal(run.quiet?.updates, 2);
-  const reply = { key: 'baka/1/2', part: 'baka/2', text: 'A new reply' };
+  const reply = { key: 'baka/1/2', part: 'baka/2', at: 200, text: 'A new reply' };
   const updated = groupHistoryTurns(rows, new Map([['s', [reply]]]));
   const keys = new Set([run.key]);
   assert.deepEqual(
@@ -281,7 +283,7 @@ test('work updates anchor Baka replies without showing a user message or filteri
   const text = '<work_facts_delta>';
   const event = row('update', '1', 'user');
   const first = { ...event.first, origin: { kind: 'work_facts_delta' } as const };
-  const publication = { key: 'reply', part: 'baka/1', text: 'Ready' };
+  const publication = { key: 'reply', part: 'baka/1', at: 100, text: 'Ready' };
   const turns = groupHistoryTurns(
     [{ ...event, first, last: first }, row(text, '2', 'user')],
     new Map([['1', [publication]]]),
