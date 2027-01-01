@@ -29,12 +29,11 @@ import {
   token,
 } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
-import { pathLabel, type SavedHostItem } from '../../bridge';
+import type { SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
   directoryStatus,
-  hostPath,
   hostStatusKind,
   hostStatusText,
   joinedServer,
@@ -149,12 +148,7 @@ export function SettingsRootScreen(props: {
   const duplicateIds = computed(() => duplicateHostIds(savedHosts()));
   const hostDescription = (host: SavedHostItem) => {
     const info = activeHostInfo(host.rootId);
-    const model = info && defaultModels()[host.rootId];
-    const detail =
-      model ??
-      (info && platform.os !== 'android'
-        ? pathLabel(hostPath(host.rootId), info.transport)
-        : undefined);
+    const detail = info ? defaultModels()[host.rootId] : undefined;
     return [
       duplicateIds().get(host.rootId),
       hostStatusText(host.rootId),
