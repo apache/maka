@@ -19,14 +19,16 @@
 
 import { List, safeArea, Text, token, View } from 'nsh';
 import { ConversationSheet } from './ChatSheet';
-import { tr } from '../../locale';
+import { tr, formatCount } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button } from '../../ui';
 
 export function TurnTocSheet(props: {
   entries: { key: string; label: string }[];
+  current: number;
   hasEarlier: boolean;
   busy: boolean;
+  offline: boolean;
   failed: boolean;
   onEarlier: () => void;
   onClose: () => void;
@@ -34,6 +36,16 @@ export function TurnTocSheet(props: {
 }) {
   return (
     <ConversationSheet title={tr('Turns')} onClose={props.onClose}>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token('muted-foreground'),
+          paddingHorizontal: spacing.pageX,
+          paddingBottom: 8,
+        }}
+      >
+        {tr('Loaded questions: {count}', { count: formatCount(props.entries.length) })}
+      </Text>
       <List
         each={props.entries}
         keyExtractor={(entry) => entry.key}
@@ -49,11 +61,17 @@ export function TurnTocSheet(props: {
           <If when={props.hasEarlier}>
             <ActionButton
               title={
-                props.busy ? tr('Loading…') : props.failed ? tr('Retry') : tr('Earlier messages')
+                props.offline
+                  ? tr('Computer is offline')
+                  : props.busy
+                    ? tr('Loading…')
+                    : props.failed
+                      ? tr('Retry')
+                      : tr('Earlier messages')
               }
               variant="glassQuiet"
               onPress={props.onEarlier}
-              disabled={props.busy}
+              disabled={props.offline || props.busy}
             />
           </If>
         }
@@ -67,6 +85,8 @@ export function TurnTocSheet(props: {
       >
         {(entry, index) => (
           <Button
+            accessibilityState={{ selected: props.current === index() }}
+            accessibilityLabel={formatCount(index() + 1) + ' · ' + entry().label}
             style={{
               flexDirection: 'row',
               gap: 12,
@@ -75,12 +95,19 @@ export function TurnTocSheet(props: {
               padding: 12,
               backgroundColor: token('surface'),
               borderRadius: spacing.groupRadius,
+              borderWidth: 1,
+              borderColor: token(props.current === index() ? 'glass-accent' : 'surface'),
             }}
             onPress={() => props.onJump(entry().key)}
           >
             <View>
-              <Text style={{ ...type.subheadlineMedium, color: token('glass-muted') }}>
-                {index() + 1}
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token(props.current === index() ? 'glass-accent' : 'glass-muted'),
+                }}
+              >
+                {formatCount(index() + 1)}
               </Text>
             </View>
             <Text

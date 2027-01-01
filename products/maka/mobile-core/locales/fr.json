@@ -875,6 +875,7 @@
   "Trust project MCP servers?": "Faire confiance aux serveurs MCP du projet ?",
   "Turn off flashlight": "Éteindre la torche",
   "Turn on flashlight": "Allumer la torche",
+  "Loaded questions: {count}": "Questions chargées : {count}",
   "Turns": "Tours",
   "URL parameters": "Paramètres d’URL",
   "URL query": "Requête d’URL",

@@ -875,6 +875,7 @@
   "Trust project MCP servers?": "信任專案的 MCP 伺服器？",
   "Turn off flashlight": "關閉手電筒",
   "Turn on flashlight": "開啟手電筒",
+  "Loaded questions: {count}": "已載入 {count} 則提問",
   "Turns": "輪次",
   "URL parameters": "URL 參數",
   "URL query": "URL 查詢參數",

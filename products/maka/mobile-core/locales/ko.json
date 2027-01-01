@@ -875,6 +875,7 @@
   "Trust project MCP servers?": "프로젝트 MCP 서버를 신뢰할까요?",
   "Turn off flashlight": "손전등 끄기",
   "Turn on flashlight": "손전등 켜기",
+  "Loaded questions: {count}": "불러온 질문 {count}개",
   "Turns": "턴 수",
   "URL parameters": "URL 매개변수",
   "URL query": "URL 쿼리",

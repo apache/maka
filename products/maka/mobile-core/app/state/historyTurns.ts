@@ -50,6 +50,43 @@ export interface DisplayTurn {
   goalObjective?: string;
 }
 
+export function isHumanPrompt({ role, first }: DisplayTurn) {
+  return role === 'user' && !first.origin && first.offset === 0 && first.field === 'body';
+}
+
+export type PromptEntry = { key: string; label: string; index: number; at?: number | null };
+
+export function promptAt(entries: readonly PromptEntry[], row: number) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid].index <= row) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+export function promptEntries(turns: readonly DisplayTurn[], unnamed: string) {
+  const entries: PromptEntry[] = [];
+  for (const [index, turn] of turns.entries()) {
+    const { first, key } = turn;
+    if (!isHumanPrompt(turn)) continue;
+    const text =
+      turn.bodies[0]?.text.trim() ||
+      turn.attachments?.items[0]?.name ||
+      turn.quotes?.[0]?.text ||
+      unnamed;
+    entries.push({
+      key,
+      index,
+      at: first.timestamp,
+      label: text.slice(0, 240).replace(/\s+/g, ' '),
+    });
+  }
+  return entries;
+}
+
 export interface RoomTranscriptRow {
   kind: 'room';
   key: string;

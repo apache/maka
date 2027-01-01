@@ -875,6 +875,7 @@
   "Trust project MCP servers?": "Доверять серверам MCP проекта?",
   "Turn off flashlight": "Выключить фонарик",
   "Turn on flashlight": "Включить фонарик",
+  "Loaded questions: {count}": "Загружено вопросов: {count}",
   "Turns": "Циклы",
   "URL parameters": "Параметры URL",
   "URL query": "Параметры запроса URL",

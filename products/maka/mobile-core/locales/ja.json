@@ -875,6 +875,7 @@
   "Trust project MCP servers?": "プロジェクトの MCP サーバーを信頼しますか？",
   "Turn off flashlight": "ライトをオフ",
   "Turn on flashlight": "ライトをオン",
+  "Loaded questions: {count}": "読み込み済みの質問：{count} 件",
   "Turns": "ターン数",
   "URL parameters": "URL パラメータ",
   "URL query": "URL クエリ",

@@ -1456,6 +1456,7 @@ export function HistoryQuotes(props: {
 export function QuoteReturnButton(props: {
   latest: 'absent' | 'arrow' | 'unread';
   seeking: boolean;
+  expanded: boolean;
   onPress: () => void;
 }) {
   const offset = createAnimatedValue(0);
@@ -1474,7 +1475,11 @@ export function QuoteReturnButton(props: {
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
         transform: [{ translateX: offset }],
-        width: 44,
+        width: props.expanded ? undefined : 44,
+        maxWidth: props.expanded ? '70%' : undefined,
+        flexDirection: 'row',
+        paddingHorizontal: props.expanded ? 12 : 0,
+        gap: 6,
         height: 44,
         alignItems: 'center',
         justifyContent: 'center',
@@ -1485,6 +1490,19 @@ export function QuoteReturnButton(props: {
         color={token('glass-foreground')}
         size={18}
       />
+      <If when={props.expanded}>
+        <Text
+          style={{
+            ...type.subheadlineMedium,
+            flexShrink: 1,
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+            color: token('glass-foreground'),
+          }}
+        >
+          {tr('Back to reading position')}
+        </Text>
+      </If>
     </Button>
   );
 }
