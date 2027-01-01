@@ -119,6 +119,7 @@ export function nativeDesktop() {
     const quickToolsEnabled = actions?.quickToolsEnabled() ?? false;
     const launcherShortcut = actions?.launcherShortcut();
     const tools = actions ? actions.quickToolEntries() : [];
+    const floatingCapsule = actions?.floatingCapsule?.() ?? null;
 
     const runSystem = (id: TraySystemActionId) => {
       switch (id) {
@@ -178,6 +179,13 @@ export function nativeDesktop() {
       systemLabel: traySystemLabel,
       updateLabel: trayUpdateLabel,
       moreToolsLabel: tr('More quick tools'),
+      floatingCapsule: floatingCapsule
+        ? {
+            hidden: floatingCapsule.hidden,
+            label: floatingCapsule.hidden ? tr('Show floating Baka') : tr('Hide floating Baka'),
+            toggle: floatingCapsule.toggle,
+          }
+        : null,
       runSystem,
       runTool: (key) => {
         const current = untracked(trayActions);

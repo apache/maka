@@ -312,6 +312,9 @@ impl Owner {
                 let (entry, source) = targets.pop().expect("targeted update");
                 let mut source = source;
                 apply_queue_message_edit(&mut source.unprepared_content, message);
+                for quote in source.unprepared_content.quotes.iter_mut().flatten() {
+                    quote.source_snapshot = None;
+                }
                 if !source.unprepared_content.has_content() {
                     return rejected(QueueRejection::InvalidEdit);
                 }
@@ -385,6 +388,8 @@ impl Owner {
                     } => (*message, required_tools, available_skills),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
+                self.prepare_baka_quote_sources(&input.session_id, &mut message)
+                    .await?;
                 if let (Some(model), Some(decisions_policy)) =
                     (frozen_model.as_ref(), decisions_policy)
                 {

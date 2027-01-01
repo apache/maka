@@ -17,17 +17,8 @@
  * under the License.
  */
 
-import { type JSX, Text, View } from 'nsh';
-import {
-  Button,
-  FONT_WEIGHTS,
-  MakaUiProvider,
-  proportionalLineHeight,
-  resolveListRowDangerRecipe,
-  Surface,
-  UiIcon,
-  useResolvedTheme,
-} from '@maka-agent/ui';
+import type { JSX } from 'nsh';
+import { AgentActivityPattern, MakaUiProvider } from '@maka-agent/ui';
 import type {
   UiContext,
   UiHost,
@@ -36,16 +27,18 @@ import type {
 import { formatHostLabel, validateStrictHttpUrl } from '../urlSecurity';
 import type { BrowserTranslator } from './i18n';
 
-interface ParsedBrowserOpenPayload {
-  readonly ok: boolean;
+export type BrowserToolCardStatus = 'completed' | 'queued' | 'failed';
+
+export interface ParsedBrowserOpenPayload {
+  readonly status: BrowserToolCardStatus;
   readonly url: string | null;
   readonly title: string | null;
   readonly error: string | null;
 }
 
-function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
+export function parseBrowserOpenPayload(raw: unknown): ParsedBrowserOpenPayload {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, url: null, title: null, error: null };
+    return { status: 'failed', url: null, title: null, error: null };
   }
   const obj = raw as Record<string, unknown>;
   const rawUrl = typeof obj.url === 'string' ? obj.url : null;
@@ -54,8 +47,12 @@ function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
   const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : null;
   const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : null;
   const queued = obj.queued === true && url !== null;
-  const ok = obj.ok === false ? queued : url !== null;
-  return { ok, url, title, error };
+  const status: BrowserToolCardStatus = queued
+    ? 'queued'
+    : obj.ok === false || url === null
+      ? 'failed'
+      : 'completed';
+  return { status, url, title, error };
 }
 
 function BrowserToolCardBody(props: {
@@ -65,69 +62,40 @@ function BrowserToolCardBody(props: {
   readonly openInBrowser: (url: string, title: string | undefined, sessionId: string) => void;
 }) {
   const { payload, t, openInBrowser } = props;
-  const theme = () => useResolvedTheme();
-  const titleSize = () => theme().typography.fontSizes.secondary;
-  const detailSize = () => theme().typography.fontSizes.small;
+  const failed = payload.status === 'failed';
 
   return (
-    <Surface
-      level="sheet"
-      radius={10}
-      style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        gap: 10,
-      }}
-    >
-      <UiIcon
-        name="globe"
-        size={14}
-        color={() => (payload.ok ? theme().colors.accentText : theme().colors.warning)}
-      />
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text
-          style={{
-            fontSize: titleSize(),
-            lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
-            color: payload.ok
-              ? theme().colors.text
-              : resolveListRowDangerRecipe(theme()).foregroundColor,
-            fontWeight: FONT_WEIGHTS.medium,
-            numberOfLines: 1,
-          }}
-        >
-          {payload.ok
-            ? (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
-            : t('toolCardFailed')}
-        </Text>
-        <Text
-          style={{
-            fontSize: detailSize(),
-            lineHeight: proportionalLineHeight(detailSize(), theme().terminal),
-            color: theme().colors.muted,
-            numberOfLines: 1,
-          }}
-        >
-          {payload.ok ? (payload.url ?? '') : (payload.error ?? t('invalidUrlGeneric'))}
-        </Text>
-      </View>
-      <If when={payload.ok && payload.url !== null}>
-        <Button
-          emphasis="default"
-          tone="neutral"
-          size="sm"
-          label={t('toolCardOpenButton')}
-          accessibilityLabel={t('toolCardOpenButton')}
-          fill={theme().surfaces.panel.background}
-          onPress={() => {
-            if (!payload.url) return;
-            openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
-          }}
-        />
-      </If>
-    </Surface>
+    <AgentActivityPattern
+      compact
+      surface="sheet"
+      status={payload.status}
+      showStatusLabel={false}
+      icon="globe"
+      title={
+        failed
+          ? t('toolCardFailed')
+          : (payload.title ?? (payload.url ? formatHostLabel(payload.url) : t('toolCardTitle')))
+      }
+      detail={failed ? (payload.error ?? t('invalidUrlGeneric')) : (payload.url ?? '')}
+      actions={
+        !failed && payload.url !== null
+          ? [
+              {
+                id: 'open',
+                label: t('toolCardOpenButton'),
+                accessibilityLabel: t('toolCardOpenButton'),
+                emphasis: 'default',
+                tone: 'neutral',
+                size: 'sm',
+                onPress: () => {
+                  if (!payload.url) return;
+                  openInBrowser(payload.url, payload.title ?? undefined, props.sessionId);
+                },
+              },
+            ]
+          : undefined
+      }
+    />
   );
 }
 
@@ -141,7 +109,7 @@ export function BrowserToolCard(
   // Render only on the tool result so ToolCard does not display duplicate cards for arguments and result.
   if (props.field !== 'result') return null;
 
-  const payload = parsePayload(props.value);
+  const payload = parseBrowserOpenPayload(props.value);
   const ui = props.uiContext.ui;
 
   if (ui) {

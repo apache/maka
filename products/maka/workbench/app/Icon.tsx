@@ -2,6 +2,7 @@
 // Copyright 2026 Longbridge <https://longbridge.com>.
 // Material Symbols geometry is Apache-2.0 (Google LLC); Lucide geometry is ISC / Feather MIT; see LICENSE.
 
+import { bakaOutlinePath } from './BakaAvatarArt';
 import { Canvas, Path2D, Text, type CanvasRenderingContext2D } from 'nsh';
 import { platform } from 'nsh';
 import { lucide, type LucideElement } from './lucide';
@@ -83,6 +84,9 @@ const icons = {
   unread: { material: 'circle', glyph: '●' },
   app: { material: 'web_asset', glyph: '▢' },
   calculator: { material: 'calculate', glyph: '=' },
+  micOff: { material: 'mic', glyph: 'M' },
+  speaker: { material: 'mic', glyph: 'S' },
+  keyboard: { material: 'edit', glyph: '⌨' },
   mic: { material: 'mic', glyph: '🎙' },
   camera: { material: 'photo_camera', glyph: '◉' },
   clipboard: { material: 'assignment', glyph: '▤' },
@@ -139,9 +143,6 @@ const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
 /** Stroke width matching Material Symbols weight 500 (about 68/960) on Lucide's 24-point grid. */
 const lucideLineWidth = 1.7;
 
-/** Rounded three-nub alien head (24-point grid) for Baka, with CCW eye cutouts for nonzero fill. */
-export const bakaOutlinePath =
-  'M 12 2.55 C 13.75 2.55 14.95 3.75 14.95 5.25 C 14.95 6.20 14.60 6.95 14.70 7.50 C 17.35 7.80 18.95 9.15 19.25 10.90 C 20.95 10.80 22.05 11.95 22.05 13.55 C 22.05 15.15 20.85 16.30 19.05 16.15 C 18.25 19.25 15.50 21.10 12.00 21.10 C 8.50 21.10 5.75 19.25 4.95 16.15 C 3.15 16.30 1.95 15.15 1.95 13.55 C 1.95 11.95 3.05 10.80 4.75 10.90 C 5.05 9.15 6.65 7.80 9.30 7.50 C 9.40 6.95 9.05 6.20 9.05 5.25 C 9.05 3.75 10.25 2.55 12.00 2.55 Z';
 const bakaEyesPath =
   'M 9.05 12.83 C 9.69 12.83 10.20 13.51 10.20 14.35 C 10.20 15.19 9.69 15.87 9.05 15.87 C 8.41 15.87 7.90 15.19 7.90 14.35 C 7.90 13.51 8.41 12.83 9.05 12.83 Z M 14.95 12.83 C 15.59 12.83 16.10 13.51 16.10 14.35 C 16.10 15.19 15.59 15.87 14.95 15.87 C 14.31 15.87 13.80 15.19 13.80 14.35 C 13.80 13.51 14.31 12.83 14.95 12.83 Z';
 const bakaFilledPath =
@@ -273,6 +274,32 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.lineJoin = 'round';
           cx.stroke(path('M18 6 7 17l-5-5'));
           cx.stroke(path('m22 10-7.5 7.5L13 16'));
+          return;
+        }
+        if (props.name === 'keyboard') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              'M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M8 14h8',
+            ),
+          );
+          return;
+        }
+        if (props.name === 'micOff' || props.name === 'speaker') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              props.name === 'speaker'
+                ? 'M3 9h4l5-5v16l-5-5H3Z M16 9q3 3 0 6 M19 6q6 6 0 12'
+                : 'M3 3l18 18 M9 5a3 3 0 0 1 6 0v6 M9 9v2a3 3 0 0 0 4 3 M5 11a7 7 0 0 0 11 6 M19 11l-.5 2 M12 18v3 M9 21h6',
+            ),
+          );
           return;
         }
         if (props.name === 'mute') {

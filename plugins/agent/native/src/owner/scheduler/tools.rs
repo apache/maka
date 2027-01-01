@@ -1264,7 +1264,7 @@ mod tests {
             out[4]["content"]["sandbox"]
                 .as_str()
                 .unwrap()
-                .contains("network: Denied"),
+                .contains("network: Allowed"),
             "{out}"
         );
         assert_eq!(

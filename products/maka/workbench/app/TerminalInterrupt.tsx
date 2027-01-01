@@ -25,7 +25,7 @@ import type { RunId } from '../../../../packages/plugin-sdk/src/index.js';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { bodyTextStyle, C, lineWidth, radius } from './ui';
+import { FONT_SIZES, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 type InterruptSession = Pick<ComposerSession, 'draft' | 'run' | 'stopping' | 'stop'>;
 type StopRequest = { owner: InterruptSession; runId: RunId };
@@ -125,6 +125,7 @@ export function createTerminalInterrupt(options: {
 }
 
 export function TerminalInterrupt(props: { state: ReturnType<typeof createTerminalInterrupt> }) {
+  const theme = () => useResolvedTheme();
   return (
     <>
       <If when={props.state.prompt()}>
@@ -138,13 +139,19 @@ export function TerminalInterrupt(props: { state: ReturnType<typeof createTermin
             style={{
               paddingHorizontal: 16,
               paddingVertical: 12,
-              borderRadius: radius(12),
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+              backgroundColor: theme().surfaces.floating.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
             }}
           >
-            <Text style={{ ...bodyTextStyle, color: C.text }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: theme().terminal ? 16 : 24,
+                color: theme().surfaces.floating.foregrounds.text,
+              }}
+            >
               {tr('Press Ctrl+C again to exit.')}
             </Text>
           </View>

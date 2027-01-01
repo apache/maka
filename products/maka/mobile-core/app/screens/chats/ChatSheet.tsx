@@ -20,6 +20,7 @@
 import {
   fontScale,
   keyboardFrame,
+  platform,
   reduceMotion,
   safeArea,
   Scroll,
@@ -29,7 +30,7 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { Dialog, Sheet } from 'nsh/base';
+import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { SheetHeader } from '../../ui/SheetHeader';
@@ -39,7 +40,6 @@ export function ChatSheet(props: {
   title: string;
   scrollId: string;
   onClose: () => void;
-  editing?: boolean;
   ownHeader?: boolean;
   children: JSX.Element;
 }) {
@@ -52,9 +52,7 @@ export function ChatSheet(props: {
     <Sheet
       open
       accessibilityLabel={props.title}
-      closeOnSwipe={!props.editing}
-      closeOnBackdropPress={!props.editing}
-      closeOnEscape={!props.editing}
+      closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
@@ -68,7 +66,7 @@ export function ChatSheet(props: {
         maxHeight: availableHeight(),
       }}
     >
-      <If when={!props.ownHeader && !props.editing}>
+      <If when={!props.ownHeader}>
         <View style={{ alignItems: 'flex-end', flexShrink: 0 }}>
           <ActionButton
             title={tr('Done')}
@@ -96,6 +94,8 @@ export function ConversationSheet(props: {
   children: JSX.Element;
   busy?: boolean;
   open?: boolean;
+  dismissAction?: 'done' | 'cancel';
+  largeOnly?: boolean;
   formAction?: { title: string; testID?: string; onPress: () => void };
   formTrailing?: JSX.Element;
   confirm?: {
@@ -110,13 +110,65 @@ export function ConversationSheet(props: {
 }) {
   const stacked = () => fontScale() > 1.2;
   const dismissible = () => !props.busy && !props.preventDismiss;
+  if (platform.os === 'ios' && !props.formAction) {
+    const nav = createNavStack(['details']);
+    const action = props.dismissAction ?? 'done';
+    const items = () => [
+      {
+        key: action,
+        systemItem: action,
+        label: action === 'cancel' ? tr('Cancel') : tr('Done'),
+        disabled: props.busy,
+        onPress: props.onClose,
+      },
+    ];
+    return (
+      <Dialog
+        open={props.open ?? true}
+        presentation="pageSheet"
+        detents={props.largeOnly ? ['large'] : ['medium', 'large']}
+        grabber
+        animation={reduceMotion() ? 'none' : 'slide'}
+        accessibilityLabel={props.title}
+        closeOnSwipe={dismissible()}
+        closeOnEscape={dismissible()}
+        closeOnBackdropPress={dismissible()}
+        onCancel={props.onCancel}
+        onOpenChange={({ open }) => {
+          if (!open) props.onClose();
+        }}
+        style={{ flex: 1 }}
+      >
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {() => (
+            <NavPage
+              title={props.title}
+              style={{
+                paddingLeft: 'env(safe-area-inset-left)',
+                paddingRight: 'env(safe-area-inset-right)',
+                flex: 1,
+                backgroundColor: token('grouped-bg'),
+                paddingBottom: 'env(keyboard-inset-height)',
+              }}
+              ios={{
+                headerLeftItems: action === 'cancel' ? items() : [],
+                headerRightItems: action === 'done' ? items() : [],
+              }}
+            >
+              {props.children}
+            </NavPage>
+          )}
+        </NavStack>
+      </Dialog>
+    );
+  }
   return (
     <Dialog
       open={props.open ?? true}
       presentation="pageSheet"
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
-      detents={props.formAction ? ['large'] : ['medium', 'large']}
+      detents={props.formAction || props.largeOnly ? ['large'] : ['medium', 'large']}
       grabber
       closeOnSwipe={dismissible()}
       closeOnEscape={dismissible()}
@@ -140,7 +192,8 @@ export function ConversationSheet(props: {
         else={
           <SheetHeader
             title={props.title}
-            action={tr('Done')}
+            action={props.dismissAction === 'cancel' ? tr('Cancel') : tr('Done')}
+            leadingAction={props.dismissAction === 'cancel'}
             onPress={props.onClose}
             disabled={props.busy}
           />

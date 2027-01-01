@@ -36,6 +36,7 @@ mod migrate_v115;
 mod migrate_v118;
 mod migrate_v121;
 mod migrate_v124;
+mod migrate_v129;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -770,6 +771,22 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room unread count projection",
         include_str!("../migrations/0126_room_unread_count.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        127,
+        "realtime calls",
+        include_str!("../migrations/0127_realtime_calls.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        128,
+        "give a scheduled plan one seat in a Room",
+        include_str!("../migrations/0128_room_plan_members.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        129,
+        "retain explicitly detached Baka chats",
+        include_str!("../migrations/0129_detached_baka_chats.sql"),
+    )
+    .with_data(migrate_v129::migrate),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

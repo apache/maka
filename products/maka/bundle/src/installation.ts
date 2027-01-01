@@ -311,8 +311,8 @@ export function installation(
       rules: [],
       denyGlobs: [],
     },
-    // Installation ceilings allow approval requests. The session preset still
-    // limits writes to workspace/temp and denies networking until approved.
+    // Installation ceilings allow approval requests. Session presets still
+    // limit file writes and read-only network access until approved.
     network: 'allowed',
     helper: options.helper,
   };

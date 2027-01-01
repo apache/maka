@@ -692,6 +692,14 @@ fn choice_blocked_reason(
 fn connection_endpoint_metadata(
     row: &ConnectionCatalogEntry,
 ) -> (Option<DictationAudioDestination>, Option<String>) {
+    if row.provider.package_id == maka_providers::builtin_local::ID
+        && row.provider.name == maka_providers::builtin_local::NAME
+    {
+        return (
+            Some(DictationAudioDestination::HostLoopback),
+            Some("local".to_owned()),
+        );
+    }
     let Some(base_url) = row.configuration.get("baseUrl").and_then(Value::as_str) else {
         return (None, None);
     };
@@ -810,12 +818,16 @@ fn resolve_polish_target_summary(
             && item.enabled_model_ids.iter().any(|id| id == model_id)
     })?;
     let (audio_destination, endpoint_host) = connection_endpoint_metadata(row);
+    let is_builtin_local = row.provider.package_id == maka_providers::builtin_local::ID
+        && row.provider.name == maka_providers::builtin_local::NAME;
     Some(DictationPolishTargetSummary {
         connection_id: row.connection_id.clone(),
         connection_name: row.name.clone(),
         provider_name: row.provider.name.clone(),
         model_id: model_id.to_owned(),
-        is_loopback: audio_destination == Some(DictationAudioDestination::HostLoopback),
+        is_loopback: is_builtin_local
+            || audio_destination == Some(DictationAudioDestination::HostLoopback),
+        is_builtin_local,
         endpoint_host,
     })
 }

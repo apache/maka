@@ -22,6 +22,11 @@ import { cleanup, computed, effect, platform, signal, Text, untracked, View } fr
 import type { TextViewHeadingsEvent, TextViewRef, TextViewVisibleBlocksEvent } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
+import {
+  EMPTY_FIND_RANGES,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
@@ -40,19 +45,79 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
 import { appearance } from './appearance';
 import {
-  C,
-  highContrast,
-  ink,
-  isDark,
-  letterSpacing,
-  lineWidth,
-  radius,
-  readingTextStyle,
-  secondaryTextStyle,
-  sideMarkStyles,
-  fontWeights,
-  fontSizes,
-} from './ui';
+  FONT_SIZES,
+  sideMarkPalette,
+  FONT_WEIGHTS,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+
+type SideMarkPartStyles = {
+  mark: {
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'dashed';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+  activeMark: {
+    color: string;
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'solid';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+};
+
+let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
+function resolveSideMarkStyles(theme: ResolvedTheme): SideMarkPartStyles {
+  const background = theme.colors.background;
+  const foreground = theme.colors.text;
+  const primary = theme.colors.accent;
+  const markRadius = theme.terminal ? 0 : resolveThemeNominalRadius(theme, 3);
+  const key = [
+    theme.terminal ? 1 : 0,
+    background,
+    foreground,
+    primary,
+    theme.highContrast ? 1 : 0,
+    markRadius,
+  ].join('|');
+  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
+  const palette = sideMarkPalette({ background, foreground, primary }, theme.look);
+  const value: SideMarkPartStyles = theme.terminal
+    ? {
+        mark: { textDecorationColor: palette.activeUnderline },
+        activeMark: {
+          color: palette.activeUnderline,
+          textDecorationColor: palette.activeUnderline,
+        },
+      }
+    : {
+        mark: {
+          backgroundColor: palette.tint,
+          borderRadius: markRadius,
+          textDecorationStyle: 'dashed' as const,
+          textDecorationColor: palette.underline,
+          textDecorationThickness: 1.5,
+        },
+        activeMark: {
+          color: foreground,
+          backgroundColor: palette.activeTint,
+          borderRadius: markRadius,
+          textDecorationStyle: 'solid' as const,
+          textDecorationColor: palette.activeUnderline,
+          textDecorationThickness: 2,
+        },
+      };
+  sideMarkStylesCache = { key, value };
+  return value;
+}
 
 /** Shared block gap for chat Markdown replies (regular conversations and Baka). */
 export const chatMarkdownBlockGap = (compact = false) => (compact ? 6 : 10);
@@ -68,7 +133,14 @@ export function chatMarkdownStyles(options: {
   compact?: boolean;
 }) {
   const { reading, color, compact = false } = options;
-  const terminal = platform.idiom === 'terminal';
+  const theme = useResolvedTheme();
+  const terminal = theme.terminal;
+  const r = (nominal: number) => (terminal ? 0 : resolveThemeNominalRadius(theme, nominal));
+  const linkColor = resolveReadableToneAcross(
+    theme.colors.accentText,
+    [theme.surfaces.panel.background, theme.surfaces.group.background],
+    { dark: theme.dark, highContrast: theme.highContrast },
+  );
   const headingStyle = (
     fontSize: number,
     standardLineHeight: number,
@@ -77,11 +149,11 @@ export function chatMarkdownStyles(options: {
     paddingBottom: number,
   ) => {
     if (terminal) {
-      return { fontSize: compact ? secondaryTextStyle.fontSize : fontSize, lineHeight: 16 };
+      return { fontSize: compact ? FONT_SIZES.secondary : fontSize, lineHeight: 16 };
     }
     if (compact) {
       return {
-        fontSize: secondaryTextStyle.fontSize,
+        fontSize: FONT_SIZES.secondary,
         lineHeight: 19,
         letterSpacing: -0.08,
       };
@@ -90,13 +162,13 @@ export function chatMarkdownStyles(options: {
     return {
       fontSize,
       lineHeight: compactLeading ? compactLineHeight : standardLineHeight,
-      letterSpacing: Math.max(-0.5, letterSpacing() + tracking),
+      letterSpacing: Math.max(-0.5, theme.typography.letterSpacing + tracking),
       paddingBottom,
     };
   };
   const tableText = compact
-    ? { fontSize: fontSizes.small, lineHeight: 18 }
-    : { fontSize: fontSizes.secondary, lineHeight: 20 };
+    ? { fontSize: FONT_SIZES.small, lineHeight: 18 }
+    : { fontSize: FONT_SIZES.secondary, lineHeight: 20 };
   const desktopReply =
     (platform.idiom === 'desktop' || platform.idiom === 'mac') && platform.os !== 'web' && !compact;
   const proseStyles = desktopReply
@@ -104,18 +176,18 @@ export function chatMarkdownStyles(options: {
         paragraph: reading,
         headingAfterRule: { marginTop: 0 },
         footnotes: {
-          fontSize: fontSizes.secondary,
+          fontSize: FONT_SIZES.secondary,
           lineHeight: 20,
-          color: C.muted,
+          color: theme.colors.muted,
           marginTop: 4,
           gap: 3,
         },
-        footnoteLabel: { fontSize: fontSizes.secondary, lineHeight: 20 },
-        rule: { marginVertical: 6, borderColor: C.line },
+        footnoteLabel: { fontSize: FONT_SIZES.secondary, lineHeight: 20 },
+        rule: { marginVertical: 6, borderColor: theme.colors.line },
       }
     : {
         paragraph: reading,
-        rule: { backgroundColor: C.lineSoft },
+        rule: { backgroundColor: theme.colors.lineSoft },
       };
 
   return {
@@ -123,49 +195,50 @@ export function chatMarkdownStyles(options: {
     ...proseStyles,
     heading: {
       ...(desktopReply
-        ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
-        : headingStyle(fontSizes.title, 24, 22, -0.2, 2)),
-      fontWeight: fontWeights.semibold,
+        ? headingStyle(FONT_SIZES.section, 26, 24, -0.25, 0)
+        : headingStyle(FONT_SIZES.title, 24, 22, -0.2, 2)),
+      fontWeight: FONT_WEIGHTS.semibold,
       color,
     },
-    heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
+    heading1: headingStyle(FONT_SIZES.heading, 28, 26, -0.35, 2),
     heading2: desktopReply
-      ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
-      : headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+      ? headingStyle(FONT_SIZES.section, 26, 24, -0.25, 0)
+      : headingStyle(FONT_SIZES.title, 24, 22, -0.2, 2),
     heading3: desktopReply
-      ? headingStyle(fontSizes.title, 23, 21, -0.18, 1)
-      : headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
+      ? headingStyle(FONT_SIZES.title, 23, 21, -0.18, 1)
+      : headingStyle(FONT_SIZES.subtitle, 23, 21, -0.15, 2),
     heading4: desktopReply
-      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
-      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+      ? headingStyle(FONT_SIZES.body, 21, 19, -0.1, 1)
+      : headingStyle(FONT_SIZES.body, 22, 20, -0.1, 1),
     heading5: desktopReply
-      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
-      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+      ? headingStyle(FONT_SIZES.body, 21, 19, -0.1, 1)
+      : headingStyle(FONT_SIZES.body, 22, 20, -0.1, 1),
     heading6: desktopReply
-      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
-      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+      ? headingStyle(FONT_SIZES.body, 21, 19, -0.1, 1)
+      : headingStyle(FONT_SIZES.body, 22, 20, -0.1, 1),
     ...(terminal
       ? {}
       : {
           list: { gap: compact ? 2 : 4, paddingLeft: compact ? 0 : 4 },
           listItemContent: { gap: compact ? 3 : 6 },
-          listMarker: { color: C.secondary },
+          listMarker: { color: theme.colors.secondary },
         }),
-    blockquote: { borderLeftColor: C.line, color: C.secondary },
-    link: { color: C.accentText, textDecorationColor: C.accentText },
-    ...sideMarkStyles(),
+    blockquote: { borderLeftColor: theme.colors.line, color: theme.colors.secondary },
+    link: { color: linkColor, textDecorationColor: linkColor },
+    ...resolveSideMarkStyles(theme),
     code: {
       color,
       ...(terminal
-        ? { backgroundColor: C.card }
+        ? { backgroundColor: theme.surfaces.group.background }
         : {
             fontSize: compact
-              ? fontSizes.small
-              : Math.max(fontSizes.small, Math.round(reading.fontSize * 0.875)),
-            backgroundColor: ink(
-              isDark() ? (highContrast() ? 0.16 : 0.1) : highContrast() ? 0.1 : 0.065,
+              ? FONT_SIZES.small
+              : Math.max(FONT_SIZES.small, Math.round(reading.fontSize * 0.875)),
+            backgroundColor: withAlpha(
+              theme.colors.text,
+              theme.dark ? (theme.highContrast ? 0.16 : 0.1) : theme.highContrast ? 0.1 : 0.065,
             ),
-            borderRadius: radius(5),
+            borderRadius: r(5),
             paddingHorizontal: compact ? 4 : 5,
             paddingVertical: compact ? 1 : 1.5,
           }),
@@ -175,30 +248,30 @@ export function chatMarkdownStyles(options: {
       ? {}
       : {
           tableGrid: {
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
-            borderRadius: compact ? radius(8) : radius(10),
+            borderWidth: theme.geometry.lineWidth,
+            borderColor: theme.colors.lineSoft,
+            borderRadius: compact ? r(8) : r(10),
           },
         }),
     tableCell: {
       ...(terminal ? reading : tableText),
-      ...(terminal ? {} : tableRule(1, compact)),
+      ...(terminal ? {} : tableRule(theme, 1, compact)),
       color,
     },
     tableHeaderCell: {
       ...(terminal ? reading : tableText),
-      ...(terminal ? {} : tableRule(0, compact)),
+      ...(terminal ? {} : tableRule(theme, 0, compact)),
       ...(terminal || compact ? {} : { paddingVertical: 7 }),
-      color: terminal || !compact ? color : C.secondary,
-      fontWeight: fontWeights.semibold,
+      color: terminal || !compact ? color : theme.colors.secondary,
+      fontWeight: FONT_WEIGHTS.semibold,
     },
     tableHead: {
-      backgroundColor: C.card,
+      backgroundColor: theme.surfaces.group.background,
       ...(terminal
         ? {}
         : {
-            borderTopLeftRadius: compact ? radius(7) : radius(9),
-            borderTopRightRadius: compact ? radius(7) : radius(9),
+            borderTopLeftRadius: compact ? r(7) : r(9),
+            borderTopRightRadius: compact ? r(7) : r(9),
           }),
     },
   };
@@ -209,6 +282,7 @@ export function MarkdownBody(props: {
   retrySpec?: SpecRetryControl;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
   sourceId: string;
   sessionId: string;
   compact?: boolean;
@@ -344,10 +418,20 @@ export function MarkdownBody(props: {
     });
   });
 
+  const theme = () => useResolvedTheme();
   // A look's letter spacing reaches a conversation's text, not its compact notes.
-  const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
-  const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
+  const readingStyle = () =>
+    props.compact
+      ? { fontSize: FONT_SIZES.secondary, lineHeight: theme().terminal ? 16 : 20 }
+      : resolveReadingTextStyle(theme(), { chatLineSpacing: appearance.chatLineSpacing() });
+  const color = () =>
+    props.compact && !props.fullColor ? theme().colors.muted : theme().colors.text;
   const blockGap = chatMarkdownBlockGap(props.compact);
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
 
   const deferPrefixlessSource = () => {
     if (props.text !== undefined || !props.fillingPrefix?.()) return false;
@@ -394,7 +478,11 @@ export function MarkdownBody(props: {
             when={deferPrefixlessSource() && !prefixFallbackExpired()}
             else={
               <Text style={{ ...readingStyle(), color: color() }}>
-                <SourceText row={props.row} sourceId={props.sourceId} />
+                <SourceText
+                  row={props.row}
+                  sourceId={props.sourceId}
+                  highlight={() => plainSearch()?.highlight() ?? null}
+                />
               </Text>
             }
           >
@@ -433,6 +521,7 @@ export function MarkdownBody(props: {
               }
               const textViewNode = signal<TextViewRef | null>(null);
               const currentBindToc = computed(() => props.bindToc);
+              const currentBindSearch = computed(() => props.bindSearch);
               const segKind = computed(() => seg().kind);
               const segStart = computed(() => {
                 const current = seg();
@@ -445,6 +534,14 @@ export function MarkdownBody(props: {
                 const bind = currentBindToc();
                 if (!bind) return undefined;
                 const bound = bind(segKey, segStart());
+                cleanup(() => bound.dispose());
+                return bound;
+              });
+              const searchPart = computed(() => {
+                if (segKind() !== 'markdown') return undefined;
+                const bind = currentBindSearch();
+                if (!bind) return undefined;
+                const bound = bind(segKey);
                 cleanup(() => bound.dispose());
                 return bound;
               });
@@ -462,6 +559,14 @@ export function MarkdownBody(props: {
                   if (lastVisibleBlocksEvent !== null) {
                     bound.onVisibleBlocksChange(lastVisibleBlocksEvent);
                   }
+                });
+              });
+              effect(() => {
+                const bound = searchPart();
+                const node = textViewNode();
+                if (!bound) return;
+                untracked(() => {
+                  bound.onRef(node);
                 });
               });
               const extensions = () => {
@@ -491,6 +596,11 @@ export function MarkdownBody(props: {
                             }
                           : undefined
                       }
+                      searchMatches={
+                        (searchPart()?.ranges() ?? EMPTY_FIND_RANGES) as FindTextRange[]
+                      }
+                      searchMatchesVersion={searchPart()?.version() ?? null}
+                      currentSearchMatch={searchPart()?.current() ?? null}
                       markdown={(() => {
                         const s = seg();
                         return s.kind === 'markdown' ? s.text : '';
@@ -654,11 +764,11 @@ export function MarkdownBody(props: {
 }
 
 /** A desktop table cell's lines: a rule `top` wide above it, none beside or below. */
-const tableRule = (top: number, compact = false) => ({
+const tableRule = (theme: ResolvedTheme, top: number, compact = false) => ({
   paddingHorizontal: compact ? 10 : 12,
   paddingVertical: top === 0 ? (compact ? 6 : 8) : compact ? 6 : 7,
   borderTopWidth: top,
   borderRightWidth: 0,
   borderBottomWidth: 0,
-  borderColor: C.lineSoft,
+  borderColor: theme.colors.lineSoft,
 });

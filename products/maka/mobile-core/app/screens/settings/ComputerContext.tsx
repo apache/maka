@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { fontScale, signal, Text, token, View } from 'nsh';
+import { fontScale, Text, token, View } from 'nsh';
 import { tr } from '../../locale';
 import {
   connectSavedHost,
@@ -26,8 +26,6 @@ import {
   hostConnectionState,
   hostConnectionErrorDetail,
   hostStatusText,
-  manualHostConnection,
-  retryDisconnectedHosts,
 } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice } from '../../ui';
@@ -75,9 +73,7 @@ export function ComputerTitle(props: { rootId: string; title: string }) {
 
 export function OfflineComputer(props: { rootId: string; source?: string }) {
   const host = () => hostById(props.rootId);
-  const pending = signal(false);
   const progress = () => {
-    if (pending()) return tr('Connecting…');
     if (hostConnectionProgress(props.rootId)) return hostStatusText(props.rootId);
   };
   const retryable = () => {
@@ -93,21 +89,15 @@ export function OfflineComputer(props: { rootId: string; source?: string }) {
   const reconnect = async () => {
     const computer = retryable();
     if (!computer) return;
-    if (computer.mirrored && !manualHostConnection(computer.rootId))
-      return retryDisconnectedHosts(computer.rootId);
-    pending.set(true);
-    try {
-      await connectSavedHost(computer.rootId);
-    } finally {
-      pending.set(false);
-    }
+    await connectSavedHost(computer.rootId);
   };
   return (
     <BannerNotice
       source={props.source}
       title={tr('Connection is unavailable')}
       detail={progress() ?? detail()}
-      actionLabel={retryable() ? tr('Reconnect') : undefined}
+      actionLabel={retryable() ? tr('Reconnect') : progress() ? tr('Reconnecting…') : undefined}
+      actionDisabled={!retryable()}
       onAction={() => void reconnect()}
     />
   );

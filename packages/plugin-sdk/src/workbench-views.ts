@@ -26,6 +26,7 @@ import type {
   ModelSelection,
   QuoteRef,
 } from './generated/runtime.js';
+import type { AgentWatchDesktopOverlayOutput_DesktopTarget } from './generated/methods.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
 import type { SelectionConversation } from './workspace-view.js';
@@ -69,6 +70,8 @@ export interface RecallAnchor {
   messageId: string;
   position: HistoryRowAddress;
   through: number;
+  query?: string;
+  terms?: readonly string[];
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -469,7 +472,15 @@ export const composerViewContract = defineUiViewContract<ComposerViewInput>('mak
 export const conversationNavigationView = defineUiViewContract<ConversationNavigationInput>(
   'maka.conversations.navigation',
 );
-export const conversationSessionView = defineUiViewContract<ConversationSessionInput>(
+export interface FloatingSessionInput {
+  chrome: 'floating';
+  target: AgentWatchDesktopOverlayOutput_DesktopTarget;
+  open(): boolean;
+  editNote(note: string): Promise<string | null>;
+  engage(): void;
+}
+export type SessionViewInput = ConversationSessionInput | FloatingSessionInput;
+export const conversationSessionView = defineUiViewContract<SessionViewInput>(
   'maka.conversations.session',
 );
 export const conversationPreviewView = defineUiViewContract<ConversationPreviewInput>(
@@ -489,7 +500,6 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   navigation(layout?: RoomNavigationLayout): Element;
   navigationExpanded?(): boolean;
   navigationContentHeight?(): number;
-  navigationUnfolded?(): boolean;
   sides(): readonly { render(): Element }[];
   closeSide(): void;
   preferredSide(): number;
@@ -626,8 +636,24 @@ export interface SettingsPageNavigation<Element = unknown> {
   secondaryAction?(): SettingsPageAction | null;
 }
 
+export type RealtimeBackendId = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
+
+export interface OpenConnectionsOptions {
+  readonly mode?: 'list' | 'new';
+  readonly realtimeBackend?: RealtimeBackendId;
+  readonly onConnectionSaved?: (connectionId: string) => void;
+}
+
+export interface ConnectionsIntent extends OpenConnectionsOptions {
+  readonly returnToKey: string;
+}
+
 export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
     attach(navigation: SettingsPageNavigation<Element>): () => void;
+    openConnections?(options?: OpenConnectionsOptions): void;
+    connectionsIntent?(): ConnectionsIntent | null;
+    completeConnectionsIntent?(connectionId?: string): void;
+    clearConnectionsIntent?(): void;
   };
 }

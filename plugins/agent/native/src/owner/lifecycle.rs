@@ -902,6 +902,7 @@ impl Statement for SessionLifecycle {
     type Value = (
         Arc<Owner>,
         String,
+        Option<Vec<String>>,
         Option<tokio::runtime::Handle>,
         Option<String>,
         Vec<(
@@ -1068,6 +1069,12 @@ impl Statement for SessionLifecycle {
             value: (
                 self.owner.clone(),
                 self.guard.session().to_owned(),
+                (!matches!(self.action, SessionAction::Restore)).then(|| {
+                    self.additional_guards
+                        .iter()
+                        .map(|g| g.session().to_owned())
+                        .collect()
+                }),
                 self.cleanup.clone(),
                 leaving,
                 guest_bindings,
@@ -1077,8 +1084,10 @@ impl Statement for SessionLifecycle {
             notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
-    fn committed((owner, session, cleanup, leaving, guest_bindings, schedule_sync): Self::Value) {
-        owner.baka.session_changed(&session);
+    fn committed(
+        (owner, session, retired, cleanup, leaving, guest_bindings, schedule_sync): Self::Value,
+    ) {
+        owner.baka.sessions_changed(&session, retired.as_deref());
         if let Some(sync) = schedule_sync {
             sync.commit();
         }

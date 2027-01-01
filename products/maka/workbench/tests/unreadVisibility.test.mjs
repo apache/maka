@@ -23,12 +23,12 @@ import {
   browserOrder,
   desktopSidebarGroups,
   mergeUnreadSessions,
-  projectSessionLimit,
+  selectBubbledChildren,
   projectUnreadSessions,
-  withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
+import { indexWorkMembers } from '../app/bakaWorkbenchCore.ts';
 
 function makeProject(id, name = id) {
   return { reference: { id }, archived: false, name };
@@ -71,6 +71,73 @@ test('room agents stay reachable in Needs you without adding chats or unread bad
   const unread = collectUnread(sessions, null);
   assert.equal(unread.count, 3);
   assert.deepEqual(ids(unread.sessions), ['pinned', 'existing', 'revoked']);
+});
+
+test('only waiting room members notify while hidden chats stay out of badges and projects', () => {
+  const baka = { isBaka: true, sessionId: 'baka', through: 1, readThrough: 1 };
+  const workers = indexWorkMembers({
+    items: [
+      {
+        mode: 'delegated',
+        members: [{ rootId: 'local', sessionId: 'remote-worker', adopted: false, archived: false }],
+      },
+    ],
+  }).native.get('local');
+  const chat = makeSession('chat');
+  const room = makeSession('room', { kind: 'room', unreadCount: 2 });
+  const member = makeSession('member', {
+    homeRoom: { kind: 'local', roomSessionId: 'room' },
+    activity: 'idle',
+  });
+  const worker = makeSession('remote-worker', { activity: 'idle' });
+  const incoming = [member, worker, room, chat].map((session) => ({
+    ...session,
+    hasUnread: true,
+    tailMessageId: 'new',
+  }));
+  for (const activity of ['idle', 'working', 'waiting']) {
+    const hidden = incoming.slice(0, 2).map((row) => ({ ...row, activity }));
+    assert.equal(collectUnread(hidden, baka, workers).count, 0);
+    assert.deepEqual(
+      filterNotificationSessions(hidden, 'baka', workers).map((s) => s.id),
+      activity === 'waiting' ? ['member'] : [],
+    );
+  }
+  const summary = collectUnread(incoming, baka, workers);
+  assert.equal(summary.count, 2);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['room', 'chat'],
+  );
+  assert.equal(summary.sessions[0].unreadCount, 2);
+  assert.deepEqual(
+    filterNotificationSessions(incoming, 'baka', workers).map((s) => s.id),
+    ['room', 'chat'],
+  );
+  const bubbles = selectBubbledChildren(
+    [{ ...incoming[1], parentSessionId: 'chat', activity: 'waiting' }],
+    [chat],
+    'baka',
+    null,
+    workers,
+  );
+  const rows = workspaceSessions(
+    mergeUnreadSessions([chat], summary.sessions, bubbles),
+    'baka',
+    'all',
+    true,
+    workers,
+  );
+  const [project] = desktopSidebarGroups(rows, [makeProject('proj-1')], bubbles, {
+    mode: 'project',
+    withEmpty: false,
+    attachBubbles: true,
+  });
+  assert.deepEqual(project.sessions, ['chat']);
+  assert.deepEqual(
+    projectUnreadSessions(project, rows).map((s) => s.id),
+    ['chat'],
+  );
 });
 
 test('collectUnread aligns badge count with non-archived sessions and Baka outbox', () => {
@@ -148,55 +215,11 @@ test('mergeUnreadSessions keeps Rooms out of the conversation list', () => {
   );
 });
 
-test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 10 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index === 7 || index === 9 }),
-  );
-  const bubbles = [
-    {
-      id: 'child-8',
-      parentSessionId: 's-8',
-      pinned: false,
-      archived: false,
-    },
-  ];
-  const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: true,
-  });
-  const keep = new Set(['s-8', 's-10']);
-
-  const shown = withinLimit(group, group.sessions, projectSessionLimit(group), keep);
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8', 's-10']);
-  assert.equal(group.sessions.length - shown.length, 3);
-});
-
-test('withinLimit leaves zero hidden rows when all overflow rows are unread', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 8 }, (_, index) =>
-    makeSession(`s-${index + 1}`, { hasUnread: index >= 5 }),
-  );
-  const [group] = desktopSidebarGroups(sessions, projects, [], {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: false,
-  });
-
-  const shown = withinLimit(
-    group,
-    group.sessions,
-    projectSessionLimit(group),
-    new Set(['s-6', 's-7', 's-8']),
-  );
-  assert.equal(shown.length, group.sessions.length);
-});
-
-test('browserOrder steps through unread rows above the fold but still skips collapsed groups', () => {
+test('browserOrder steps through every row of an open project and skips collapsed ones', () => {
   const projects = [makeProject('proj-1', 'Maka'), makeProject('proj-2', 'Other')];
+  const rows = Array.from({ length: 9 }, (_, index) => `a-${index + 1}`);
   const sessions = [
-    ...Array.from({ length: 8 }, (_, index) => makeSession(`a-${index + 1}`)),
+    ...rows.map((id) => makeSession(id)),
     makeSession('b-1', { workspace: { projectId: 'proj-2', path: '/work/proj-2' } }),
   ];
   const groups = desktopSidebarGroups(sessions, projects, [], {
@@ -204,20 +227,9 @@ test('browserOrder steps through unread rows above the fold but still skips coll
     withEmpty: false,
     attachBubbles: false,
   });
-  const unread = new Set(['a-8', 'b-1']);
 
-  assert.deepEqual(browserOrder(groups, new Set(), 'a-1', new Set(), unread), [
-    'a-1',
-    'a-2',
-    'a-3',
-    'a-4',
-    'a-5',
-    'a-8',
-    'b-1',
-  ]);
-  assert.deepEqual(browserOrder(groups, new Set(['project:proj-1']), 'b-1', new Set(), unread), [
-    'b-1',
-  ]);
+  assert.deepEqual(browserOrder(groups, new Set(), 'a-1'), [...rows, 'b-1']);
+  assert.deepEqual(browserOrder(groups, new Set(['project:proj-1']), 'b-1'), ['b-1']);
 });
 
 test('mergeUnreadSessions appends off-page unread sessions without duplicating loaded rows', () => {
@@ -233,33 +245,6 @@ test('mergeUnreadSessions appends off-page unread sessions without duplicating l
     ['s-1', 's-2', 's-old-unread'],
   );
   assert.equal(mergeUnreadSessions(loaded, [makeSession('s-2')]), loaded);
-});
-
-test('withinLimit surfaces an older parent when its nested waiting child is unread without unnesting it', () => {
-  const projects = [makeProject('proj-1', 'Maka')];
-  const sessions = Array.from({ length: 8 }, (_, index) => makeSession(`s-${index + 1}`));
-  const bubbles = [
-    {
-      id: 'child-8',
-      parentSessionId: 's-8',
-      pinned: false,
-      archived: false,
-    },
-  ];
-  const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    mode: 'project',
-    withEmpty: false,
-    attachBubbles: true,
-  });
-
-  assert.equal(group.nested.has('child-8'), true);
-  const shown = withinLimit(
-    group,
-    group.sessions,
-    projectSessionLimit(group),
-    new Set(['child-8']),
-  );
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-8', 'child-8']);
 });
 
 test('projectUnreadSessions includes pinned unread sessions owned by the project and respects path groups', () => {
@@ -345,6 +330,13 @@ test('collectUnread excludes Baka session using fallback identity while Baka out
 test('filterNotificationSessions and collectUnread silence Baka descendants and ordinary unpinned children', () => {
   const sessions = [
     makeSession('s-baka', { activity: 'idle', hasUnread: true }),
+    makeSession('taken', { parentSessionId: 's-baka', bakaChat: true, hasUnread: true }),
+    makeSession('former-worker', {
+      parentSessionId: 'old',
+      bakaChat: false,
+      pinned: true,
+      hasUnread: true,
+    }),
     makeSession('baka-worker', { parentSessionId: 's-baka', activity: 'waiting', hasUnread: true }),
     makeSession('baka-grandchild', {
       parentSessionId: 'baka-worker',
@@ -375,7 +367,7 @@ test('filterNotificationSessions and collectUnread silence Baka descendants and 
 
   assert.deepEqual(
     filterNotificationSessions(sessions, 's-baka').map((s) => s.id),
-    ['s-root', 'child-waiting', 'child-pinned'],
+    ['taken', 's-root', 'child-waiting', 'child-pinned'],
   );
   const summary = collectUnread(sessions, {
     isBaka: true,
@@ -385,7 +377,7 @@ test('filterNotificationSessions and collectUnread silence Baka descendants and 
   });
   assert.deepEqual(
     summary.sessions.map((s) => s.id),
-    ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
+    ['taken', 's-root', 'child-waiting', 'child-grouped', 'child-pinned'],
   );
   assert.deepEqual(summary.baka, { sessionId: 's-baka', through: 4 });
 });
@@ -570,4 +562,63 @@ test('mergeUnreadSessions never drops a waiting child when bubble snapshot is st
       `expected child-unpinned-waiting exactly once in ${mode} mode`,
     );
   }
+});
+
+test('mergeUnreadSessions ignores same-revision and lower-revision stale unread snapshots over read rows', () => {
+  const loaded = [
+    // Real markRead keeps revision=5 while setting lastReadMessageId === tailMessageId.
+    makeSession('s-read-same-rev', {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-2',
+    }),
+    makeSession('s-read-higher-rev', {
+      revision: 6,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-2',
+    }),
+    makeSession('s-new-reply-same-rev', {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-1',
+      lastReadMessageId: 'm-1',
+    }),
+  ];
+  const unread = [
+    // Stale activeOrUnread snapshot from before markRead at the exact same revision 5.
+    makeSession('s-read-same-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+    // Lower revision stale snapshot.
+    makeSession('s-read-higher-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+    // New assistant reply m-2 arrived at the same revision 5 before browsing caught up.
+    makeSession('s-new-reply-same-rev', {
+      revision: 5,
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+  ];
+
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.equal(merged[0].id, 's-read-same-rev');
+  assert.equal(merged[0].revision, 5);
+  assert.equal(merged[0].hasUnread, false);
+  assert.equal(merged[0].lastReadMessageId, 'm-2');
+  assert.equal(merged[1].id, 's-read-higher-rev');
+  assert.equal(merged[1].revision, 6);
+  assert.equal(merged[1].hasUnread, false);
+  assert.equal(merged[2].id, 's-new-reply-same-rev');
+  assert.equal(merged[2].hasUnread, true);
+  assert.equal(merged[2].tailMessageId, 'm-2');
 });

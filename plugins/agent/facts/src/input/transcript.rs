@@ -66,7 +66,12 @@ pub fn validate_quotes(quotes: &[QuoteRef]) -> Result<(), &'static str> {
     let mut retained_bytes = 0;
     let mut reply_count = 0usize;
     for (index, quote) in quotes.iter().enumerate() {
-        if quote.text.trim().is_empty() {
+        if quote.text.trim().is_empty()
+            || quote
+                .source_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.trim().is_empty())
+        {
             return Err("invalid draft quotes");
         }
         if quote.is_reply {
@@ -87,6 +92,7 @@ pub fn validate_quotes(quotes: &[QuoteRef]) -> Result<(), &'static str> {
             || quote.source.is_some()
             || quote.source_message_id.is_some()
             || quote.source_turn_id.is_some()
+            || quote.source_snapshot.is_some()
             || card.source.session_id.trim().is_empty()
             || card.source.session_name.trim().is_empty()
             || card.id.is_nil()

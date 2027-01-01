@@ -28,7 +28,7 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { restoreArchivedProject } from './projectRegistration';
 import { SettingsButton } from './SettingsPage';
 import { errorText, renderText, type UiText } from './text';
-import { C } from './ui';
+import { resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 export function ProjectRestoreDialog(props: {
   project: AgentProject;
@@ -39,6 +39,7 @@ export function ProjectRestoreDialog(props: {
   onSettled?(): void;
 }) {
   const host = useHost();
+  const theme = () => useResolvedTheme();
   const restoring = signal(false);
   const error = signal<UiText>('');
   let alive = true;
@@ -75,10 +76,19 @@ export function ProjectRestoreDialog(props: {
         )}
       />
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            { color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger') },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <If when={restoring()}>
-        <Text style={{ color: C.muted }}>{tr('Restoring project…')}</Text>
+        <Text style={{ color: theme().surfaces.modal.foregrounds.muted }}>
+          {tr('Restoring project…')}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton

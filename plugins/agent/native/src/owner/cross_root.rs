@@ -29,8 +29,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_api::contract::cross_root::{
     Action, CompletionDestination, CompletionStatus, CrossRootAttachment, DELIVER, DeliveryRequest,
-    ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput, WorkBinding, WorkSnapshot, WorkUpdate,
-    WorkerAnswer, WorkerDelivery, WorkerOutcome,
+    ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput, WorkBinding, WorkInteraction, WorkSnapshot,
+    WorkUpdate, WorkerAnswer, WorkerDelivery, WorkerOutcome,
 };
 use maka_agent_facts::{
     artifact::{
@@ -923,6 +923,7 @@ impl Owner {
         }
         let hop = operation.hop_count;
         match operation.action {
+            Action::WorkInteractionSupport => Ok(NativeMutation::Returned(Value::Bool(true))),
             Action::WorkBinding {
                 manager_session_id,
                 worker_session_id,
@@ -934,6 +935,7 @@ impl Owner {
             Action::WorkUpdate { update } => {
                 validate_id(&update.manager_session_id)?;
                 validate_id(&update.snapshot.member.session_id)?;
+                workers::validate_interactions(&update.snapshot)?;
                 if update.snapshot.member.root_id != inbox.source_root
                     || update.binding_id.is_nil()
                     || update.version == 0
@@ -1683,17 +1685,13 @@ impl Owner {
             .request
             .pointer("/operation/action/kind")
             .and_then(Value::as_str);
-        let next_update = if action == Some("work_update") {
-            let update = WorkUpdate::deserialize(&entry.request["operation"]["action"]["update"])
-                .map_err(|e| e.to_string())?;
-            Some(workers::update_id(
-                update.binding_id,
-                &target_root,
-                update.version + 1,
-            ))
-        } else {
-            None
-        };
+        let update = (action == Some("work_update"))
+            .then(|| WorkUpdate::deserialize(&entry.request["operation"]["action"]["update"]))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let next_update = update
+            .as_ref()
+            .map(|update| workers::update_id(update.binding_id, &target_root, update.version + 1));
         let attachments = if action == Some("wake") {
             self.wake_outbox_attachments(&entry.request).await
         } else {
@@ -1702,14 +1700,20 @@ impl Owner {
         let call = tokio::select! {
             biased;
             () = stop.cancelled() => return Ok((target_root, false)),
-            result = router.call(
-                &target_root,
-                ENDPOINT,
-                DELIVER,
-                entry.request,
-                attachments,
-                Some(Uuid::new_v4()),
-            ) => result,
+            result = async {
+                let request = match update {
+                    Some(update) => self.work_update_payload(&target_root, entry.request, update).await?,
+                    None => entry.request,
+                };
+                router.call(
+                    &target_root,
+                    ENDPOINT,
+                    DELIVER,
+                    request,
+                    attachments,
+                    Some(Uuid::new_v4()),
+                ).await
+            } => result,
         };
         let dispatch = match call {
             Ok(value) => match next_update {

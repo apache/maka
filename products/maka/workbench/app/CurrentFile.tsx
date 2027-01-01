@@ -19,6 +19,7 @@
 
 import { createHash } from 'crypto';
 import {
+  batch,
   type Bounds,
   untracked,
   Clipboard,
@@ -55,11 +56,27 @@ import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { host as nativeHost, MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
-import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentFileChange,
+  QuoteRef,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
 import { chatMarkdownStyles } from './MarkdownBody';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
+import { NativeFileTree } from './NativeFileTree';
+import {
+  MAX_DIRECTORY_PREVIEW_DEPTH,
+  buildChildFileTarget,
+  buildDirectoryPreviewTree,
+  createDirectoryRecoveryState,
+  previewPathKey,
+  type DirectorySnapshot,
+  type PreviewDirectoryEntry,
+  type PreviewFileReadPath,
+} from './directoryPreviewCore';
+import { readPreviewDirectory, type PreviewDirectoryReader } from './workspaceDirectory';
 import { Icon } from './Icon';
 import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
@@ -72,6 +89,7 @@ import { formatCount } from './numberFormat';
 import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
 import {
   basenameLabel,
+  parentPathOf,
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
   type ReviewNote,
@@ -91,31 +109,33 @@ import {
 import {
   AnimatedOverlay,
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  cardFocusStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  dropdownMotionProps,
-  controlStyle,
-  floatingStyle,
-  ink,
-  layered,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
+  FONT_SIZES,
+  SegmentedControl,
+  Tooltip,
+  dropdownMotionConfig,
+  resolveButtonRecipe,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuRowStyle,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+
+function resolveCodeTextStyle(theme: ResolvedTheme) {
+  return {
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
 import { CsvTableView } from './viewers/CsvTableView';
 import {
   DocxDocumentView,
@@ -210,6 +230,9 @@ export type CurrentFileModel = FileActions & {
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
+  browseDirectory?: (path: PreviewFileReadPath) => PreviewDirectoryReader;
+  directorySupported?: () => boolean | null;
+  pathLabel?: (path: WorkspacePath) => string;
   refresh(): void;
   dispose(): void;
 };
@@ -291,6 +314,30 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     return b !== null && b.original !== b.text;
   };
   const stale = signal(false);
+  const hasMethodProbe = typeof host.hasMethod === 'function';
+  const directorySupported = signal<boolean | null>(
+    isAttachment ? false : hasMethodProbe ? null : typeof host.query === 'function',
+  );
+  let directoryProbe: Promise<void> | undefined;
+  function probeDirectorySupport(force = false) {
+    if (isAttachment || !hasMethodProbe) return;
+    if (!force && (directorySupported() !== null || directoryProbe)) return;
+    const run = host
+      .hasMethod('agent', 'listDirectory')
+      .then(
+        (supported) => {
+          if (alive) directorySupported.set(supported);
+        },
+        () => {
+          // Do not mask transport failures behind legacy fallback; let listDirectory surface errors.
+          if (alive) directorySupported.set(true);
+        },
+      )
+      .finally(() => {
+        if (directoryProbe === run) directoryProbe = undefined;
+      });
+    directoryProbe = run;
+  }
   const anchor = signal<WorkspaceFileAnchor | undefined>(target.anchor);
   let alive = true;
   let active = false;
@@ -760,6 +807,15 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       : undefined,
     pdfViewerUrl: host.pdfViewerUrl,
     pdfViewerOrigin: host.pdfViewerOrigin,
+    browseDirectory:
+      typeof host.query === 'function' && !isAttachmentFilePath(target.path)
+        ? (path) => readPreviewDirectory(host, target.sessionId, path)
+        : undefined,
+    directorySupported: () => {
+      if (directorySupported() === null) probeDirectorySupport();
+      return directorySupported();
+    },
+    pathLabel: typeof host.pathLabel === 'function' ? (path) => host.pathLabel(path) : undefined,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -830,7 +886,9 @@ export function CurrentFile(props: {
   navigation?: FileCodeNavigation;
   canAsk?: () => boolean;
   onAsk?(quote: QuoteRef): boolean;
+  openFile?: (target: WorkspaceFileTarget) => void;
 }) {
+  const theme = () => useResolvedTheme();
   const model = props.model;
   const question = model.selectionQuestion;
   const selection: SelectionAsk | undefined = question && {
@@ -912,6 +970,19 @@ export function CurrentFile(props: {
       ? receipt
       : null;
   };
+  const isDirectoryCapability = () => {
+    if (!model.browseDirectory) return false;
+    return model.directorySupported ? model.directorySupported() : true;
+  };
+  const isDirectoryPreview = () => {
+    const value = view();
+    return (
+      value?.kind === 'unsupported' &&
+      value.fileKind === 'directory' &&
+      !isMacOsAppBundlePath(model.externalPath ?? model.target.title, platform.os) &&
+      isDirectoryCapability() === true
+    );
+  };
   const readable = () => {
     const value = view();
     return (
@@ -920,7 +991,8 @@ export function CurrentFile(props: {
       value?.kind === 'docx' ||
       value?.kind === 'spreadsheet' ||
       value?.kind === 'pdf' ||
-      value?.kind === 'media'
+      value?.kind === 'media' ||
+      isDirectoryPreview()
     );
   };
   const emptyHeight = signal(0);
@@ -972,6 +1044,13 @@ export function CurrentFile(props: {
             return tr('This spreadsheet could not be parsed. It may be corrupted or incomplete.');
         }
       case 'unsupported':
+        if (
+          value.fileKind === 'directory' &&
+          !isMacOsAppBundlePath(model.externalPath ?? model.target.title, platform.os) &&
+          isDirectoryCapability() === null
+        ) {
+          return tr('Loading files…');
+        }
         return tr('This {kind} cannot be previewed.', {
           kind:
             value.fileKind === 'symlink'
@@ -1092,22 +1171,22 @@ export function CurrentFile(props: {
                     {
                       width: 32,
                       height: 32,
-                      borderRadius: radius(8),
-                      backgroundColor: C.card,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: theme().surfaces.group.background,
                       alignItems: 'center',
                       justifyContent: 'center',
                     },
                     { pointerEvents: 'none' },
                   ]}
                 >
-                  <Icon name="file" color={C.muted} />
+                  <Icon name="file" color={theme().colors.muted} />
                 </View>
                 <Text
                   style={[
                     {
-                      ...bodyTextStyle,
+                      ...resolveReadingTextStyle(theme()),
                       width: '100%',
-                      color: C.secondary,
+                      color: theme().colors.secondary,
                       textAlign: 'center',
                     },
                     { userSelect: 'none' },
@@ -1118,9 +1197,9 @@ export function CurrentFile(props: {
                 <If when={Boolean(model.externalPath)}>
                   <Text
                     style={{
-                      ...codeTextStyle,
-                      fontSize: fontSizes.caption,
-                      color: C.muted,
+                      ...resolveCodeTextStyle(theme()),
+                      fontSize: FONT_SIZES.caption,
+                      color: theme().colors.muted,
                       textAlign: 'center',
                     }}
                   >
@@ -1160,8 +1239,11 @@ export function CurrentFile(props: {
           </If>
         </Scroll>
       </If>
+      <If when={isDirectoryPreview()}>
+        <DirectoryPreview model={model} openFile={props.openFile} />
+      </If>
       <Each
-        of={readable() && view() ? [view()!] : []}
+        of={!isDirectoryPreview() && readable() && view() ? [view()!] : []}
         key={(value) =>
           value.kind === 'text'
             ? 'editor'
@@ -1347,45 +1429,55 @@ function FileAction(props: {
   disabled?: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const actionText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), props.iconInMenu ? 'floating' : 'panel');
   return (
     <Button
+      emphasis="quiet"
+      surface={props.iconInMenu ? 'floating' : 'panel'}
       accessibilityLabel={props.label}
-      tooltip={props.icon ? textTooltip(() => props.label) : undefined}
+      tooltip={props.icon ? props.label : undefined}
       onPress={props.onPress}
       disabled={props.disabled}
       style={
         props.iconInMenu
-          ? { ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }
+          ? { ...resolveMenuRowStyle(theme()), flexDirection: 'row', alignItems: 'center', gap: 8 }
           : {
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               minHeight: 28,
+              height: 28,
               paddingHorizontal: 7,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
             }
       }
-      focusStyle={controlFocusStyle()}
+      focusStyle={resolveControlFocusStyle(theme())}
     >
       <If when={props.icon || props.iconInMenu}>
-        <Icon name={(props.icon ?? props.iconInMenu)!} size={14} color={C.secondary} />
+        <Icon name={(props.icon ?? props.iconInMenu)!} size={14} color={actionText().secondary} />
       </If>
       <If when={!props.icon}>
-        <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: actionText().text }}>
+          {props.label}
+        </Text>
       </If>
     </Button>
   );
 }
 
 function ExternalPathLabel(props: { path?: string }) {
+  const theme = () => useResolvedTheme();
   if (!props.path) return null;
   const fullPath = props.path;
   return (
     <Text
-      tooltip={textTooltip(() => fullPath)}
+      tooltip={<Tooltip content={fullPath} />}
       style={{
-        ...codeTextStyle,
-        fontSize: fontSizes.caption,
-        color: C.muted,
+        ...resolveCodeTextStyle(theme()),
+        fontSize: FONT_SIZES.caption,
+        color: theme().colors.muted,
         flex: 1,
         minWidth: 0,
         numberOfLines: 1,
@@ -1410,26 +1502,31 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
 }
 
 function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPress(): void }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), 'panel');
   const tooltipText = () =>
     props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
   return (
     <Button
+      emphasis="quiet"
+      surface="panel"
       accessibilityLabel={tooltipText()}
-      tooltip={textTooltip(tooltipText)}
+      tooltip={tooltipText()}
       onPress={inputAction(props.onPress, null)}
       style={{
-        ...controlStyle(),
+        ...resolveControlStyle(theme()),
         minHeight: 28,
+        height: theme().terminal ? undefined : 28,
         paddingHorizontal: 8,
-        paddingVertical: platform.idiom === 'terminal' ? controlStyle().paddingVertical : 4,
+        paddingVertical: theme().terminal ? resolveControlStyle(theme()).paddingVertical : 0,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
       }}
-      focusStyle={controlFocusStyle()}
+      focusStyle={resolveControlFocusStyle(theme())}
     >
-      <Icon name="snippet" size={14} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text }}>
+      <Icon name="snippet" size={14} color={panelText().secondary} />
+      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelText().text }}>
         {props.fileLabel ? tr('Ask about this file') : tr('Ask')}
       </Text>
     </Button>
@@ -1449,6 +1546,7 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
 }
 
 function SvgPreview(props: { source: () => string; title: string; onOpenSource: () => void }) {
+  const theme = () => useResolvedTheme();
   const uri = resource(props.source, (svg) => nativeHost.diagramImage(svg, true));
   const fail = (reason: string) => {
     props.onOpenSource();
@@ -1467,15 +1565,19 @@ function SvgPreview(props: { source: () => string; title: string; onOpenSource: 
   return (
     <If
       when={uri.state() === 'ready'}
-      else={<Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering diagram…')}</Text>}
+      else={
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
+          {tr('Rendering diagram…')}
+        </Text>
+      }
     >
       <View
         style={{
           flex: 1,
           minHeight: 0,
           padding: 16,
-          borderRadius: radius(8),
-          backgroundColor: ink(0.45),
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
+          backgroundColor: withAlpha(theme().colors.text, 0.45),
         }}
       >
         <Image
@@ -1490,6 +1592,242 @@ function SvgPreview(props: { source: () => string; title: string; onOpenSource: 
   );
 }
 
+function DirectoryPreview(props: {
+  model: CurrentFileModel;
+  openFile?: (target: WorkspaceFileTarget) => void;
+}) {
+  const theme = () => useResolvedTheme();
+  const model = props.model;
+  if (isAttachmentFilePath(model.target.path)) return null;
+  const rootPath: PreviewFileReadPath = model.target.path;
+  const rootKey = previewPathKey(rootPath);
+  const expanded = signal<string[]>([]);
+  const readers = signal(new Map<string, PreviewDirectoryReader>());
+  const readerEpoch = signal(0);
+  const recovery = createDirectoryRecoveryState();
+
+  const isAppBundleEntry = (entry: PreviewDirectoryEntry) =>
+    entry.kind === 'directory' &&
+    isMacOsAppBundlePath('absolute' in entry.path ? entry.path.absolute : entry.name, platform.os);
+
+  function closeAll() {
+    for (const reader of readers().values()) reader.close();
+    readers.set(new Map());
+  }
+
+  effect(() => {
+    readerEpoch();
+    const browse = model.browseDirectory;
+    if (!browse) return;
+    const opened = new Set(expanded());
+    const previous = untracked(readers);
+    const keep = new Map<string, PreviewDirectoryReader>();
+    const visited = new Set<string>();
+    function visit(
+      path: PreviewFileReadPath,
+      ancestorKeys: ReadonlySet<string>,
+      ancestorIdentities: ReadonlySet<string>,
+      depth: number,
+    ) {
+      const key = previewPathKey(path);
+      if (ancestorKeys.has(key) || visited.has(key)) return;
+      visited.add(key);
+      const reader = previous.get(key) ?? untracked(() => browse!(path));
+      keep.set(key, reader);
+      if (depth >= MAX_DIRECTORY_PREVIEW_DEPTH) return;
+      const identity = reader.identity();
+      if (identity && ancestorIdentities.has(identity)) return;
+      const nextAncestorKeys = new Set(ancestorKeys);
+      nextAncestorKeys.add(key);
+      const nextAncestorIdentities = new Set(ancestorIdentities);
+      if (identity) nextAncestorIdentities.add(identity);
+      for (const entry of reader.entries()) {
+        if (entry.kind === 'directory' && !isAppBundleEntry(entry)) {
+          const childKey = previewPathKey(entry.path);
+          if (opened.has(childKey)) {
+            visit(entry.path, nextAncestorKeys, nextAncestorIdentities, depth + 1);
+          }
+        }
+      }
+    }
+    visit(rootPath, new Set(), new Set(), 0);
+    for (const [key, reader] of previous) {
+      if (!keep.has(key)) reader.close();
+    }
+    if (previous.size !== keep.size || [...keep.keys()].some((key) => !previous.has(key))) {
+      readers.set(keep);
+    }
+  });
+
+  cleanup(() => untracked(closeAll));
+
+  const rootReader = () => readers().get(rootKey);
+  effect(() => {
+    const reader = rootReader();
+    if (!reader) return;
+    const code = reader.errorCode();
+    const loading = reader.loading();
+    if (recovery.onRootState(code, loading) === 'recover') {
+      untracked(() => {
+        closeAll();
+        readerEpoch.set(readerEpoch() + 1);
+        model.refresh();
+      });
+    }
+  });
+
+  const tree = computed(() => {
+    const snapshots = new Map<string, DirectorySnapshot>();
+    for (const [key, reader] of readers()) {
+      snapshots.set(key, {
+        directoryIdentity: reader.identity(),
+        entries: reader.entries(),
+        loading: reader.loading(),
+        error: reader.error(),
+        next: reader.next(),
+        hasOmittedEntries: reader.hasOmittedEntries(),
+      });
+    }
+    return buildDirectoryPreviewTree({
+      rootKey,
+      snapshots,
+      expanded: new Set(expanded()),
+      isAppBundle: isAppBundleEntry,
+      labels: {
+        loading: tr('Loading files…'),
+        empty: tr('This directory is empty.'),
+        omitted: tr('Some items in this directory cannot be displayed.'),
+        link: tr('Link'),
+        unsupported: tr('Unsupported'),
+        appBundle: tr('Application'),
+        cycle: tr('Circular folder reference'),
+        depthLimit: tr('Maximum folder depth reached'),
+      },
+    });
+  });
+
+  const rootError = () => rootReader()?.error() ?? '';
+  const rootLoading = () => rootReader()?.loading() ?? false;
+  const emptyStatus = () =>
+    rootError() ||
+    (tree().items.length
+      ? ''
+      : rootLoading()
+        ? tr('Loading files…')
+        : rootReader()?.hasOmittedEntries()
+          ? tr('Some items in this directory cannot be displayed.')
+          : tr('This directory is empty.'));
+
+  const refresh = () => {
+    recovery.reset();
+    model.refresh();
+    const active = readers();
+    if (!active.has(rootKey)) {
+      readerEpoch.set(readerEpoch() + 1);
+      return;
+    }
+    batch(() => {
+      for (const reader of active.values()) reader.refresh();
+    });
+  };
+
+  const open = (id: string) => {
+    const entry = tree().files.get(id);
+    if (!entry || !props.openFile) return;
+    props.openFile(
+      buildChildFileTarget({
+        sessionId: model.target.sessionId,
+        entry,
+        parentPathOf,
+        pathLabel: (path) => model.pathLabel?.(path) ?? entry.name,
+      }),
+    );
+  };
+
+  const demand = (id: string) => {
+    const dirKey = tree().moreTargets.get(id);
+    if (dirKey) readers().get(dirKey)?.more();
+  };
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <View
+        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
+      >
+        <ExternalPathLabel path={model.externalPath ?? model.target.title} />
+        <FileAction label={tr('Refresh')} icon="refresh" onPress={refresh} />
+        <RevealFile model={model} />
+      </View>
+      <If
+        when={Boolean(rootError()) && tree().items.length === 0}
+        else={
+          <>
+            <If when={Boolean(rootError() || tree().childError)}>
+              <InlineCallout
+                tone="danger"
+                message={rootError() || tree().childError}
+                action={{ label: tr('Refresh'), onPress: refresh }}
+              />
+            </If>
+            <If when={!rootError() && Boolean(emptyStatus())}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  padding: 6,
+                  color: theme().colors.muted,
+                }}
+              >
+                {emptyStatus()}
+              </Text>
+            </If>
+            <NativeFileTree
+              label={model.target.title}
+              items={tree().items}
+              expanded={expanded()}
+              setExpanded={(ids) => expanded.set(ids)}
+              open={open}
+              demand={demand}
+              detail={(id) => (
+                <If when={Boolean(tree().notes.get(id))}>
+                  <Text
+                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                  >
+                    {tree().notes.get(id)}
+                  </Text>
+                </If>
+              )}
+            />
+          </>
+        }
+      >
+        <RegionEmptyError
+          tone="danger"
+          icon="folder"
+          title={rootError()}
+          action={
+            model.reveal
+              ? {
+                  label: revealLabel(),
+                  onPress: inputAction(() => runFileAction('reveal', model.reveal!), null),
+                }
+              : undefined
+          }
+          secondaryAction={
+            model.reveal
+              ? {
+                  label: tr('Retry'),
+                  onPress: inputAction(refresh, null),
+                }
+              : undefined
+          }
+          retry={model.reveal ? undefined : inputAction(refresh, null)}
+          style={{ flex: 1 }}
+        />
+      </If>
+    </View>
+  );
+}
+
 function SourceEditorView(props: {
   tableAsk?: SelectionAsk;
   model: CurrentFileModel;
@@ -1500,6 +1838,13 @@ function SourceEditorView(props: {
   canAsk?: () => boolean;
   onAsk?(quote: QuoteRef): boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const floatingBtnFg = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'default', surface: 'floating' }).foregroundColor;
   const model = props.model;
   const fileMenu = signal(false);
   const tabular = isCsvFileName(model.target.title);
@@ -1605,8 +1950,8 @@ function SourceEditorView(props: {
     if (flash) {
       out.push({
         range: flash,
-        lineStyle: { backgroundColor: C.raised },
-        gutter: { style: { backgroundColor: C.accent } },
+        lineStyle: { backgroundColor: theme().colors.raised },
+        gutter: { style: { backgroundColor: theme().colors.accent } },
       });
     }
     for (const note of fileNotes()) {
@@ -1615,8 +1960,8 @@ function SourceEditorView(props: {
           start: { line: note.startLine, column: 0 },
           end: { line: note.endLine, column: 0 },
         },
-        lineStyle: { backgroundColor: C.panel },
-        gutter: { style: { backgroundColor: C.accent } },
+        lineStyle: { backgroundColor: theme().surfaces.panel.background },
+        gutter: { style: { backgroundColor: theme().colors.accent } },
       });
     }
     return out;
@@ -1812,18 +2157,15 @@ function SourceEditorView(props: {
       >
         <If when={tabular || svg}>
           <View style={{ flexGrow: model.externalPath ? 0 : 1, flexDirection: 'row' }}>
-            <ViewSegmentGroup>
-              <ViewSegment
-                label={tabular ? tr('Table') : tr('Preview')}
-                selected={preview()}
-                onPress={() => showPreview(true)}
-              />
-              <ViewSegment
-                label={tr('fileViewer.source')}
-                selected={!preview()}
-                onPress={() => showPreview(false)}
-              />
-            </ViewSegmentGroup>
+            <SegmentedControl
+              size="sm"
+              options={[
+                { value: 'preview', label: tabular ? tr('Table') : tr('Preview') },
+                { value: 'source', label: tr('fileViewer.source') },
+              ]}
+              value={preview() ? 'preview' : 'source'}
+              onChange={(mode) => showPreview(mode === 'preview')}
+            />
           </View>
         </If>
         <ExternalPathLabel path={model.externalPath} />
@@ -1856,18 +2198,29 @@ function SourceEditorView(props: {
           align="end"
           offset={4}
           margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
+          {...dropdownMotionConfig(theme(), 'bottom', 'end')}
           open={fileMenu()}
           onOpenChange={({ open }) => fileMenu.set(open)}
-          popupStyle={{ ...floatingStyle(), minWidth: 166 }}
+          popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 166 }}
           trigger={
             <Button
+              emphasis="quiet"
+              surface="panel"
+              pressScale="icon"
               accessibilityLabel={tr('File actions')}
-              tooltip={textTooltip(() => tr('File actions'))}
-              style={{ width: 28, height: 28, alignItems: 'center', justifyContent: 'center' }}
-              focusStyle={quietFocusStyle()}
+              tooltip={tr('File actions')}
+              style={{
+                width: 28,
+                minHeight: 28,
+                height: 28,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="more" size={15} color={C.secondary} />
+              <Icon name="more" size={15} color={panelText().secondary} />
             </Button>
           }
         >
@@ -1937,8 +2290,8 @@ function SourceEditorView(props: {
             alignItems: 'center',
             gap: 4,
             padding: 4,
-            borderRadius: radius(8),
-            backgroundColor: C.card,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            backgroundColor: theme().surfaces.group.background,
           }}
         >
           <Input
@@ -1957,94 +2310,135 @@ function SourceEditorView(props: {
             autoCapitalize="none"
             autoCorrect={false}
             style={{
-              ...bodyTextStyle,
+              ...resolveReadingTextStyle(theme()),
               flex: 1,
               minWidth: 80,
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.panel,
-              color: C.text,
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
+              backgroundColor: theme().surfaces.panel.background,
+              color: theme().colors.text,
             }}
           />
-          <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 4 }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: theme().colors.muted,
+              paddingHorizontal: 4,
+            }}
+          >
             {findQuery().length > 0 ? formatCount(searchResult().count) : ''}
           </Text>
           <Button
+            emphasis="quiet"
+            surface="panel"
             accessibilityLabel={tr('Match case')}
             selected={caseSensitive()}
             onPress={() => caseSensitive.set(!caseSensitive())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: caseSensitive() ? stateLayer('selected') : 'transparent',
+              paddingVertical: 0,
+              backgroundColor: caseSensitive()
+                ? theme().surfaces.panel.states.selected
+                : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+            <Text
+              style={{
+                ...resolveCodeTextStyle(theme()),
+                fontSize: FONT_SIZES.caption,
+                color: panelText().secondary,
+              }}
+            >
               Aa
             </Text>
           </Button>
           <Button
+            emphasis="quiet"
+            surface="panel"
             accessibilityLabel={tr('Whole word')}
             selected={wholeWord()}
             onPress={() => wholeWord.set(!wholeWord())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: wholeWord() ? stateLayer('selected') : 'transparent',
+              paddingVertical: 0,
+              backgroundColor: wholeWord() ? theme().surfaces.panel.states.selected : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+            <Text
+              style={{
+                ...resolveCodeTextStyle(theme()),
+                fontSize: FONT_SIZES.caption,
+                color: panelText().secondary,
+              }}
+            >
               W
             </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Previous match')}
             onPress={() => editorRef?.run('findPrevious')}
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 24,
               minHeight: 24,
-              paddingHorizontal: 4,
+              height: 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="up" size={13} color={C.secondary} />
+            <Icon name="up" size={13} color={panelText().secondary} />
           </Button>
           <Button
             accessibilityLabel={tr('Next match')}
             onPress={() => editorRef?.run('findNext')}
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 24,
               minHeight: 24,
-              paddingHorizontal: 4,
+              height: 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="down" size={13} color={C.secondary} />
+            <Icon name="down" size={13} color={panelText().secondary} />
           </Button>
           <Button
             accessibilityLabel={tr('Close find')}
             onPress={closeFind}
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 24,
               minHeight: 24,
-              paddingHorizontal: 4,
+              height: 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" size={13} color={C.muted} />
+            <Icon name="close" size={13} color={panelText().muted} />
           </Button>
         </View>
       </If>
@@ -2126,9 +2520,9 @@ function SourceEditorView(props: {
                     contextMenu={textViewLinkContextMenu({ canOpen: false })}
                     onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                     styles={{
-                      root: { ...bodyTextStyle, color: C.text },
-                      paragraph: bodyTextStyle,
-                      link: { color: C.accentText },
+                      root: { ...resolveReadingTextStyle(theme()), color: theme().colors.text },
+                      paragraph: resolveReadingTextStyle(theme()),
+                      link: { color: theme().colors.accentText },
                     }}
                   />
                 </View>
@@ -2140,15 +2534,18 @@ function SourceEditorView(props: {
               initialValue={fullText()}
               initialScrollY={previewPlace.start()?.y ?? 0}
               onScroll={({ y }) => previewPlace.keep({ x: 0, y })}
-              linkColor={C.accentText}
+              linkColor={theme().colors.accentText}
               accessibilityLabel={tr('Markdown document')}
               styles={{
-                root: { ...bodyTextStyle, color: C.text },
+                root: { ...resolveReadingTextStyle(theme()), color: theme().colors.text },
                 content: { padding: 12 },
-                caret: { backgroundColor: C.text },
-                nodes: { paragraph: bodyTextStyle },
+                caret: { backgroundColor: theme().colors.text },
+                nodes: { paragraph: resolveReadingTextStyle(theme()) },
               }}
-              previewStyles={chatMarkdownStyles({ reading: bodyTextStyle, color: C.text })}
+              previewStyles={chatMarkdownStyles({
+                reading: resolveReadingTextStyle(theme()),
+                color: theme().colors.text,
+              })}
               style={{ flex: 1, minHeight: 0 }}
               onChange={({ value }) => model.edit(value)}
               onSave={() => void model.save()}
@@ -2182,17 +2579,17 @@ function SourceEditorView(props: {
         <ContextMenu
           offset={4}
           margin={8}
-          {...dropdownMotionProps()}
+          {...dropdownMotionConfig(theme())}
           style={{ flex: 1, minHeight: 0 }}
-          popupStyle={{ ...floatingStyle(), minWidth: 188 }}
+          popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 188 }}
           trigger={
             <View
               style={{
                 flex: 1,
                 minHeight: 0,
-                borderRadius: radius(8),
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 overflow: 'hidden',
-                backgroundColor: C.card,
+                backgroundColor: theme().surfaces.group.background,
               }}
             >
               <Editor
@@ -2223,8 +2620,8 @@ function SourceEditorView(props: {
                 folding
                 softWrap={softWrap()}
                 scrollBeyondLastLine={false}
-                fontSize={codeTextStyle.fontSize}
-                lineHeight={codeTextStyle.lineHeight}
+                fontSize={resolveCodeTextStyle(theme()).fontSize}
+                lineHeight={resolveCodeTextStyle(theme()).lineHeight}
                 decorations={decorations()}
                 search={{
                   query: finding() ? findQuery() : '',
@@ -2286,38 +2683,73 @@ function SourceEditorView(props: {
           <If when={props.navigation !== undefined && !model.dirty()}>
             <MenuItem
               onSelect={() => void props.navigation!.goToDefinition(primaryPosition())}
-              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
+              style={{
+                ...resolveMenuRowStyle(theme()),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+              focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="arrow" size={14} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
+              <Icon name="arrow" size={14} color={floatingText().accent} />
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  flex: 1,
+                  color: floatingText().text,
+                }}
+              >
                 {tr('Go to definition')}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>F12</Text>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().muted }}>
+                F12
+              </Text>
             </MenuItem>
             <MenuItem
               onSelect={() => void props.navigation!.findReferences(primaryPosition())}
-              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
+              style={{
+                ...resolveMenuRowStyle(theme()),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+              focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="symbol" size={14} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
+              <Icon name="symbol" size={14} color={floatingText().secondary} />
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  flex: 1,
+                  color: floatingText().text,
+                }}
+              >
                 {tr('Find references')}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().muted }}>
                 {keymap.label('shift+f12')}
               </Text>
             </MenuItem>
             <MenuItem
               onSelect={() => startCommentSelection()}
-              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
+              style={{
+                ...resolveMenuRowStyle(theme()),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+              focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <Icon name="plus" size={14} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
+              <Icon name="plus" size={14} color={floatingText().accent} />
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  flex: 1,
+                  color: floatingText().text,
+                }}
+              >
                 {tr('Add review note')}
               </Text>
             </MenuItem>
@@ -2329,12 +2761,19 @@ function SourceEditorView(props: {
                 await Clipboard.writeText(selected || fullText());
               })();
             }}
-            style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
+            style={{
+              ...resolveMenuRowStyle(theme()),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+            }}
+            hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+            focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
           >
-            <Icon name="copy" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
+            <Icon name="copy" size={14} color={floatingText().secondary} />
+            <Text
+              style={{ ...resolveSecondaryTextStyle(theme()), flex: 1, color: floatingText().text }}
+            >
               {tr('Copy captured file')}
             </Text>
           </MenuItem>
@@ -2365,11 +2804,11 @@ function SourceEditorView(props: {
               scheduleCloseHover();
             }}
             style={{
-              ...floatingStyle(),
+              ...resolveFloatingSurfaceStyle(theme()),
               maxWidth: 420,
               padding: 8,
               gap: 6,
-              backgroundColor: C.card,
+              backgroundColor: theme().surfaces.group.background,
             }}
           >
             <Scroll style={{ maxHeight: 180 }}>
@@ -2378,10 +2817,14 @@ function SourceEditorView(props: {
                 contextMenu={textViewLinkContextMenu({ canOpen: false })}
                 onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                 styles={{
-                  root: { ...captionTextStyle, color: C.text },
-                  paragraph: captionTextStyle,
-                  link: { color: C.accentText },
-                  code: { color: C.text, backgroundColor: C.raised, borderRadius: radius(4) },
+                  root: { ...resolveSecondaryTextStyle(theme()), color: theme().colors.text },
+                  paragraph: resolveSecondaryTextStyle(theme()),
+                  link: { color: theme().colors.accentText },
+                  code: {
+                    color: theme().colors.text,
+                    backgroundColor: theme().colors.raised,
+                    borderRadius: resolveThemeNominalRadius(theme(), 4),
+                  },
                 }}
               />
             </Scroll>
@@ -2391,11 +2834,17 @@ function SourceEditorView(props: {
                 alignItems: 'center',
                 gap: 6,
                 borderTopWidth: 1,
-                borderTopColor: C.lineSoft,
+                borderTopColor: theme().colors.lineSoft,
                 paddingTop: 6,
               }}
             >
-              <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  flex: 1,
+                  color: theme().colors.muted,
+                }}
+              >
                 {shownHover()!.backendLabel}
               </Text>
               <Button
@@ -2404,20 +2853,20 @@ function SourceEditorView(props: {
                   hoverCard.set(null);
                   void props.navigation!.goToDefinition(pos);
                 }}
+                emphasis="default"
+                surface="floating"
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme()),
                   minHeight: 24,
                   height: 24,
                   paddingHorizontal: 8,
-                  backgroundColor: C.cardRaised,
+                  paddingVertical: 0,
                 }}
-                surface="filled"
-                focusStyle={{
-                  backgroundColor: layered(C.cardRaised, 'hover'),
-                  borderColor: C.accent,
-                }}
+                focusStyle={resolveControlFocusStyle(theme())}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Definition')}</Text>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingBtnFg() }}>
+                  {tr('Definition')}
+                </Text>
               </Button>
               <Button
                 onPress={() => {
@@ -2425,20 +2874,20 @@ function SourceEditorView(props: {
                   hoverCard.set(null);
                   void props.navigation!.findReferences(pos);
                 }}
+                emphasis="default"
+                surface="floating"
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme()),
                   minHeight: 24,
                   height: 24,
                   paddingHorizontal: 8,
-                  backgroundColor: C.cardRaised,
+                  paddingVertical: 0,
                 }}
-                surface="filled"
-                focusStyle={{
-                  backgroundColor: layered(C.cardRaised, 'hover'),
-                  borderColor: C.accent,
-                }}
+                focusStyle={resolveControlFocusStyle(theme())}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('References')}</Text>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: floatingBtnFg() }}>
+                  {tr('References')}
+                </Text>
               </Button>
             </View>
           </View>
@@ -2449,30 +2898,36 @@ function SourceEditorView(props: {
 }
 
 function RetryCurrentFile(props: { model: CurrentFileModel }) {
+  const theme = () => useResolvedTheme();
+  const groupText = () => resolveInteractiveSurfaceTextColors(theme(), 'group');
   return (
     <Button
       accessibilityLabel={tr('Retry current file')}
       disabled={props.model.state().kind === 'loading'}
       onPress={inputAction(props.model.refresh, null)}
+      emphasis="default"
+      surface="panel"
+      fill={theme().surfaces.group.background}
       style={{
-        ...controlStyle(),
+        ...resolveControlStyle(theme()),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        backgroundColor: C.card,
+        backgroundColor: theme().surfaces.group.background,
       }}
-      surface="filled"
-      fill={C.card}
-      focusStyle={cardFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusStyle={resolveControlFocusStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Icon name="refresh" color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Retry')}</Text>
+      <Icon name="refresh" color={groupText().secondary} />
+      <Text style={{ ...resolveSecondaryTextStyle(theme()), color: groupText().secondary }}>
+        {tr('Retry')}
+      </Text>
     </Button>
   );
 }
 
 function CapturedFileStatus(props: { model: CurrentFileModel }) {
+  const theme = () => useResolvedTheme();
   const model = props.model;
   const readError = () => {
     const state = model.state();
@@ -2518,6 +2973,7 @@ function FileImage(props: {
   view: Extract<FileView, { kind: 'image' }>;
   openImageViewer: OpenImageViewer;
 }) {
+  const theme = () => useResolvedTheme();
   const error = createText();
   const dimensions = signal<{ width: number; height: number } | null>(null);
   const viewportHeight = signal(0);
@@ -2567,7 +3023,13 @@ function FileImage(props: {
         >
           <If when={dimensions()}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  flex: 1,
+                  color: theme().colors.muted,
+                }}
+              >
                 {tr('{width} × {height} · Captured image', {
                   width: String(dimensions()!.width),
                   height: String(dimensions()!.height),

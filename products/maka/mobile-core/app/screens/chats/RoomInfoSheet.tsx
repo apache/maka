@@ -25,12 +25,14 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   roomMemberId,
+  roomSeatId,
   roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
-import { tr } from '../../locale';
+import { currentLocale, tr } from '../../locale';
+import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import type { createConversationController } from '../../state/chat';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { archivableGuestAgent } from '../../state/roomInvite';
@@ -330,6 +332,7 @@ export function RoomInfoSheet(props: {
         <Scroll
           contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
           keyboardShouldPersistTaps="handled"
         >
           <Text
@@ -347,7 +350,7 @@ export function RoomInfoSheet(props: {
             sessionId={session().id}
             disabled={disabled()}
             work={invitations}
-            initiallyExpanded
+            standalone
           />
         </Scroll>
       </ConversationSheet>
@@ -358,6 +361,7 @@ export function RoomInfoSheet(props: {
       <Scroll
         contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
         style={{ flex: 1 }}
+        keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
         <Text
@@ -509,7 +513,7 @@ export function RoomInfoSheet(props: {
                     </MenuButton>
                   }
                 />
-                <Each of={activeMembers()} key={roomMemberId}>
+                <Each of={activeMembers()} key={roomSeatId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
                     const canRemove = () => removable(member());
@@ -545,7 +549,7 @@ export function RoomInfoSheet(props: {
                         accessible={false}
                         leading={
                           <RoomAvatar
-                            id={roomMemberId(member())}
+                            id={roomSeatId(member())}
                             name={label()}
                             rootId={rootId}
                             sessionId={session().id}
@@ -560,6 +564,13 @@ export function RoomInfoSheet(props: {
                         }
                         subtitle={[
                           activity(member()),
+                          member().plan
+                            ? tr('Last check {time}', {
+                                time: formatMessageTime(member().plan!.checkedAt, Date.now(), {
+                                  locale: currentLocale(),
+                                }),
+                              })
+                            : null,
                           (member().sharedRooms?.length ?? 0) > 0
                             ? tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
                                 count: member().sharedRooms!.length,
@@ -658,10 +669,10 @@ function RoomInvites(props: {
   sessionId: string;
   disabled: boolean;
   work: ReturnType<typeof settingsWork>;
-  initiallyExpanded?: boolean;
+  standalone?: boolean;
 }) {
   const { rootId, sessionId, work } = props;
-  const expanded = signal(props.initiallyExpanded ?? false);
+  const expanded = signal(props.standalone ?? false);
   const mode = signal<'collaborate' | 'chat_only'>('collaborate');
   const usesPreset = signal<'1' | '10' | 'custom'>('1');
   const customUses = signal('');
@@ -752,16 +763,26 @@ function RoomInvites(props: {
       variant="glass"
       footer={expanded() && links()?.directOnly ? tr('Private network only') : undefined}
     >
-      <GroupRow
-        title={tr('Invite other computers')}
-        variant="glass"
-        chevron={!expanded()}
-        disabled={props.disabled}
-        onPress={() => expanded.update((open) => !open)}
-      />
+      <If when={!props.standalone}>
+        <GroupRow
+          title={tr('Invite other computers')}
+          variant="glass"
+          chevron={!expanded()}
+          disabled={props.disabled}
+          onPress={() => expanded.update((open) => !open)}
+        />
+      </If>
       <If when={expanded()}>
-        <If when={work.error() || links.error()}>
-          <BannerNotice tone="destructive" title={work.error() || String(links.error())} />
+        <If when={work.error()}>
+          <BannerNotice tone="destructive" title={work.error()} />
+        </If>
+        <If when={links.error()}>
+          <BannerNotice
+            tone="destructive"
+            title={String(links.error())}
+            actionLabel={props.disabled || links.loading() ? undefined : tr('Retry')}
+            onAction={() => links.refetch()}
+          />
         </If>
         <MenuButton
           items={modeItems()}
@@ -1095,7 +1116,7 @@ export function JoinedRoomInfoSheet(props: {
         <If when={state()}>
           {() => (
             <InsetGroup elevated header={tr('Room members')}>
-              <Each of={activeMembers()} key={roomMemberId}>
+              <Each of={activeMembers()} key={roomSeatId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
                   const displayTitle = () =>
@@ -1123,7 +1144,7 @@ export function JoinedRoomInfoSheet(props: {
                       accessible={!canEditOwn()}
                       leading={
                         <RoomAvatar
-                          id={roomMemberId(member())}
+                          id={roomSeatId(member())}
                           name={displayTitle()}
                           rootId={rootId}
                           sessionId={sessionId}

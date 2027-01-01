@@ -42,6 +42,17 @@ impl QuotaScope {
     }
 }
 
+/// Tells the model why the provider didn't return its response.
+pub(super) fn withheld(raw_reason: &str, refused: bool) -> String {
+    if refused {
+        format!("the model provider refused to return this response ({raw_reason})")
+    } else {
+        format!(
+            "the model provider ended this response with an unrecognized finish reason ({raw_reason})"
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub quota_scope: QuotaScope,
@@ -142,7 +153,11 @@ impl Evidence {
             || error.status == Some(429)
             || identifiers.iter().any(|code| {
                 code.contains("rate_limit")
-                    || matches!(code.as_str(), "too_many_requests" | "throttlingexception")
+                    || matches!(
+                        code.as_str(),
+                        // A stream reports OpenAI's code for HTTP 429 without a status.
+                        "too_many_requests" | "throttlingexception" | "slow_down"
+                    )
             });
         let unavailable = matches!(error.status, Some(408 | 500..=599))
             || has(&[
@@ -150,6 +165,8 @@ impl Evidence {
                 "server_error",
                 "overloaded_error",
                 "service_unavailable",
+                // The same for HTTP 503.
+                "server_is_overloaded",
             ]);
         if !permanent && !positive_quota && !rate_limited && !unavailable {
             if let Some(rejection) = image_rejection(&error, &identifiers, !self.unsafe_replay) {

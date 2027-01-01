@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { isInternalControlOrigin } from '../../../../workbench/app/history.ts';
 import { thinkingSummary } from '../../../../workbench/app/thinkingSummary.ts';
 import type { AgentObservation } from '../../bridge';
 import type { MessageKey } from '../../locale';
@@ -190,7 +191,12 @@ export function bakaHistorySteps(rows: readonly HistoryRow[], tr: (key: MessageK
   for (const row of rows) {
     const tool = row.first.tool;
     if (!tool) {
-      if (row.first.field === 'body' && row.first.role === 'user' && row.first.origin) {
+      if (
+        row.first.field === 'body' &&
+        row.first.role === 'user' &&
+        row.first.origin &&
+        !isInternalControlOrigin(row.first.origin)
+      ) {
         const key = 'body:' + row.key;
         steps.set(key, { kind: 'body', key, row, projected: false });
       }

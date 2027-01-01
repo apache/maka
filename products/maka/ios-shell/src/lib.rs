@@ -82,9 +82,76 @@ mod ios_platform {
         fn maka_activity_control(clear: bool);
     }
 
+    type JsonBlock<'a> = block2::DynBlock<dyn Fn(*const objc2_foundation::NSString) + 'a>;
+    unsafe extern "C" {
+        fn maka_log_environment(report: &JsonBlock<'_>);
+        fn maka_log_monitor(report: &JsonBlock<'static>) -> *mut std::ffi::c_void;
+        fn maka_log_cancel(retained: *mut std::ffi::c_void);
+    }
+
+    struct NetworkMonitor(*mut std::ffi::c_void);
+    impl Drop for NetworkMonitor {
+        fn drop(&mut self) {
+            // SAFETY: The monitor transfers one retain to this unique owner.
+            unsafe { maka_log_cancel(self.0) }
+        }
+    }
+
+    fn diagnostic_json(raw: *const objc2_foundation::NSString) -> serde_json::Value {
+        // SAFETY: Both native callbacks borrow a non-null NSString until return.
+        let text = unsafe { &*raw }.to_string();
+        serde_json::from_str(&text).expect("native diagnostic JSON")
+    }
+
     pub(crate) struct IosPlatform;
 
     impl MobilePlatform for IosPlatform {
+        fn diagnostic_environment(&self) -> serde_json::Value {
+            let result = std::cell::OnceCell::new();
+            let callback = block2::StackBlock::new(|raw| {
+                result.set(diagnostic_json(raw)).unwrap();
+            });
+            // SAFETY: Native code invokes the block synchronously without retaining it.
+            unsafe { maka_log_environment(&callback) }
+            result.into_inner().expect("bundle environment")
+        }
+
+        fn monitor_network(
+            &self,
+            report: Box<dyn Fn(serde_json::Value) + Send + Sync>,
+        ) -> Box<dyn std::any::Any> {
+            let callback = block2::RcBlock::new(move |raw| report(diagnostic_json(raw)));
+            // SAFETY: Network.framework copies the block; captured sender is thread safe.
+            Box::new(NetworkMonitor(unsafe { maka_log_monitor(&callback) }))
+        }
+
+        fn protect_diagnostics(&self, directory: &Path) -> Result<(), String> {
+            use objc2_foundation::{
+                NSDictionary, NSFileManager, NSFileProtectionCompleteUntilFirstUserAuthentication,
+                NSFileProtectionKey, NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey,
+            };
+            let path =
+                NSString::from_str(directory.to_str().ok_or("Invalid diagnostics directory")?);
+            // SAFETY: Foundation declares the protection attribute as NSString and
+            // the URL exclusion flag as NSNumber. New files inherit directory protection.
+            unsafe {
+                let attributes = NSDictionary::from_slices(
+                    &[NSFileProtectionKey],
+                    &[NSFileProtectionCompleteUntilFirstUserAuthentication.as_ref()],
+                );
+                NSFileManager::defaultManager()
+                    .setAttributes_ofItemAtPath_error(&attributes, &path)
+                    .map_err(|e| e.to_string())?;
+                NSURL::fileURLWithPath_isDirectory(&path, true)
+                    .setResourceValue_forKey_error(
+                        Some(&NSNumber::numberWithBool(true)),
+                        NSURLIsExcludedFromBackupKey,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+
         fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
             identity::load(support_dir)
         }

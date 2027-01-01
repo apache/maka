@@ -18,17 +18,20 @@
  */
 
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import { descendsFrom, hiddenInConversations } from './sessionNesting.ts';
+import {
+  type ChatLineage,
+  descendsFrom,
+  hiddenBakaWorker,
+  hiddenInConversations,
+} from './sessionNesting.ts';
 
-export type UnreadSessionLike = {
+export type UnreadSessionLike = ChatLineage & {
   id: string;
   archived?: boolean;
   hasUnread?: boolean;
   unreadCount?: number;
   muted?: boolean;
   tailMessageId?: string | null;
-  parentSessionId?: string | null;
-  ancestorIds?: readonly string[];
   pinned?: boolean;
   homeRoom?: AgentSession['homeRoom'];
   groupId?: string | null;
@@ -51,47 +54,40 @@ export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
   count: number;
 };
 
-type SessionLineageLike = {
-  id: string;
-  parentSessionId?: string | null;
-  ancestorIds?: readonly string[];
-};
+type SessionLineageLike = ChatLineage & { id: string };
 
 export function isBakaFamilySession(
   session: SessionLineageLike,
   bakaSessionId: string | null | undefined,
   parents?: ReadonlyMap<string, string | null>,
 ): boolean {
-  if (!bakaSessionId) return false;
-  if (session.id === bakaSessionId || session.parentSessionId === bakaSessionId) return true;
-  if (session.ancestorIds?.includes(bakaSessionId)) return true;
-  if (!parents || !session.parentSessionId) return false;
+  if (session.id === bakaSessionId || hiddenBakaWorker(session, bakaSessionId)) return true;
+  if (!bakaSessionId || !parents || !session.parentSessionId || session.bakaChat) return false;
   return descendsFrom(session.id, bakaSessionId, parents, session.ancestorIds);
 }
 
 /**
  * Filter app-wide active/unread rows to notification-eligible conversations:
- * root or pinned conversations plus waiting non-Baka children. Baka itself alerts
+ * visible roots and pins plus waiting children and Room members. Baka itself alerts
  * exclusively through its outbox, and Baka workers report back to Baka. Muted rows
  * stay in the result so notification watchers keep their seen baseline; delivery
  * gates on `muted` separately.
  */
-export function filterNotificationSessions<
-  T extends SessionLineageLike & {
-    archived?: boolean;
-    pinned?: boolean;
-    muted?: boolean;
-    activity?: 'idle' | 'working' | 'waiting';
-  },
->(sessions: readonly T[], bakaSessionId: string | null | undefined): T[] {
+export function filterNotificationSessions<T extends UnreadSessionLike>(
+  sessions: readonly T[],
+  bakaSessionId: string | null | undefined,
+  nativeWorkers?: ReadonlySet<string>,
+): T[] {
   const parents = bakaSessionId
     ? new Map(sessions.map((session) => [session.id, session.parentSessionId ?? null]))
     : undefined;
   return sessions.filter((session) => {
-    if (session.archived) return false;
+    if (session.archived || nativeWorkers?.has(session.id)) return false;
     if (isBakaFamilySession(session, bakaSessionId, parents)) return false;
+    if (session.activity === 'waiting') return true;
     return (
-      session.parentSessionId == null || session.pinned === true || session.activity === 'waiting'
+      !hiddenInConversations(session) &&
+      (session.parentSessionId == null || session.bakaChat === true || session.pinned === true)
     );
   });
 }
@@ -103,6 +99,7 @@ export function filterNotificationSessions<
 export function collectUnread<T extends UnreadSessionLike>(
   sessions: readonly T[] | null | undefined,
   baka: UnreadBakaLike | null | undefined,
+  nativeWorkers?: ReadonlySet<string>,
 ): UnreadSummary<T> {
   const bakaSessionId = baka?.sessionId ?? null;
   const list = sessions ?? [];
@@ -111,10 +108,11 @@ export function collectUnread<T extends UnreadSessionLike>(
     : undefined;
   const unreadSessions: T[] = [];
   for (const session of list) {
-    if (session.archived || hiddenInConversations(session)) continue;
+    if (session.archived || hiddenInConversations(session, nativeWorkers)) continue;
     if (isBakaFamilySession(session, bakaSessionId, parents)) continue;
     if (
       session.parentSessionId != null &&
+      !session.bakaChat &&
       session.pinned !== true &&
       session.activity !== 'waiting' &&
       session.groupId == null

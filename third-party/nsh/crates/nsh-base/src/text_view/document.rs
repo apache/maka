@@ -377,6 +377,12 @@ pub enum Inline {
         /// The code.
         code: String,
     },
+    /// Inline code with overlaid search-match spans (`TextViewProps::search_matches`).
+    #[serde(skip)]
+    CodeMarked {
+        /// Segments of the code text, with matched parts wrapped in `Inline::SearchMatch`.
+        content: Vec<Inline>,
+    },
     /// A key or a key combination (`<kbd>`).
     Keyboard {
         /// The keys.
@@ -439,6 +445,16 @@ impl Inline {
     }
 }
 
+/// Whether `code.content` is non-empty and its plain text exactly spells `code.code`.
+pub(super) fn has_annotated_content(code: &CodeBlock) -> bool {
+    if code.content.is_empty() {
+        return false;
+    }
+    let mut plain = String::new();
+    inline_text(&code.content, &mut plain);
+    plain == code.code
+}
+
 /// Writes the text of `inlines` into `out`.
 pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
     for inline in inlines {
@@ -452,6 +468,7 @@ pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Strikethrough { content }
             | Inline::Underline { content }
             | Inline::Highlight { content, .. }
+            | Inline::CodeMarked { content }
             | Inline::SearchMatch { content, .. }
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
@@ -500,6 +517,18 @@ pub struct CodeBlock {
     /// Wraps long lines in the available width instead of scrolling them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrap: bool,
+    /// Search match byte ranges within `code`, overlaid by `TextViewProps::search_matches`.
+    #[serde(skip)]
+    pub(crate) search_matches: Vec<CodeSearchMatch>,
+}
+
+/// A search match within a `CodeBlock`'s `code`, in UTF-8 byte offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodeSearchMatch {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) index: u32,
+    pub(crate) current: bool,
 }
 
 impl CodeBlock {

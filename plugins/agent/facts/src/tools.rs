@@ -45,6 +45,8 @@ pub use preparation::{
 };
 pub use provider::{ModelToolContext, ProviderTool, ProviderToolProtocol};
 
+pub const GOAL_TOOL_NAMES: &[&str] = &["CreateGoal", "GetGoal", "GoalStatus"];
+
 impl From<maka_plugin_core::work::resources::ResourceError> for ToolError {
     fn from(error: maka_plugin_core::work::resources::ResourceError) -> Self {
         match error {

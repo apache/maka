@@ -182,6 +182,48 @@ fn preview_text(raw: &str) -> Option<String> {
     Some(out)
 }
 
+fn covers_complete_final_entry_for_turn(entries: &[AgentTranscriptEntry], turn_id: &str) -> bool {
+    let Some(last) = entries.last() else {
+        return false;
+    };
+    if last.turn_id.as_deref() != Some(turn_id) {
+        return false;
+    }
+    let Some(last_offset) = last.offset else {
+        return true;
+    };
+    let Some(total_bytes) = last.total_bytes else {
+        return last_offset == 0;
+    };
+    if last_offset.saturating_add(last.text.len() as u64) != total_bytes {
+        return false;
+    }
+    let mut expected_offset = last_offset;
+    let mut idx = entries.len().saturating_sub(1);
+    while expected_offset > 0 {
+        let Some(prev_idx) = idx.checked_sub(1) else {
+            return false;
+        };
+        let prev = &entries[prev_idx];
+        if prev.role != last.role
+            || prev.turn_id != last.turn_id
+            || prev.message_id != last.message_id
+            || prev.total_bytes != Some(total_bytes)
+        {
+            return false;
+        }
+        let Some(prev_offset) = prev.offset else {
+            return false;
+        };
+        if prev_offset.saturating_add(prev.text.len() as u64) != expected_offset {
+            return false;
+        }
+        expected_offset = prev_offset;
+        idx = prev_idx;
+    }
+    true
+}
+
 fn chunk_to_entry(
     session_id: &str,
     chunk: HistoryChunk,
@@ -601,17 +643,13 @@ impl Owner {
     async fn session_run_overview_with_terminal(
         &self,
         session_id: &str,
-        observed: Option<&crate::contract::Run>,
+        observed_run: Option<&crate::contract::Run>,
+        observed_latest_run_id: Option<RunId>,
         scope: &Scope,
     ) -> Result<Option<(SessionRunOverview, Option<(RunId, String)>)>, String> {
-        let latest = match observed {
+        let latest = match observed_run {
             Some(active) => Some(active.run_id),
-            None => self
-                .durable
-                .latest_run(session_id.to_owned())
-                .await
-                .ok()
-                .flatten(),
+            None => observed_latest_run_id,
         };
         let view = if let Some(id) = latest {
             self.session_run(session_id, id).await.ok().flatten()
@@ -620,7 +658,7 @@ impl Owner {
         };
         // The Run can finish between the observation and the detail read.
         if let Some(active) =
-            observed.filter(|_| view.as_ref().is_none_or(|v| v.terminal.is_none()))
+            observed_run.filter(|_| view.as_ref().is_none_or(|v| v.terminal.is_none()))
         {
             let blockers = view
                 .iter()
@@ -647,10 +685,14 @@ impl Owner {
         };
 
         let latest_id = view.run;
-        let terminal_run = view
-            .terminal
-            .as_ref()
-            .map(|_| (latest_id, view.spec.turn_id.clone()));
+        // Never treat a run that was still active in the original observation as claimable.
+        let terminal_run = (observed_run.is_none() && observed_latest_run_id == Some(latest_id))
+            .then(|| {
+                view.terminal
+                    .as_ref()
+                    .map(|_| (latest_id, view.spec.turn_id.clone()))
+            })
+            .flatten();
         let state = match &view.terminal {
             Some(term) => enum_snake(term),
             None if view.stopped => "stopped".into(),
@@ -997,6 +1039,7 @@ impl Owner {
             if let Some((overview, terminal)) = Box::pin(self.session_run_overview_with_terminal(
                 &session_id,
                 observed.run.as_ref(),
+                observed.latest_run_id,
                 scope,
             ))
             .await?
@@ -1068,8 +1111,8 @@ impl Owner {
         } else if is_room {
             let rooms = self.rooms()?;
             if let Some(query) = search_query {
-                let matches = rooms
-                    .search(&session_id, query, 32)
+                let page = rooms
+                    .search(&session_id, query, 32, None)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
                 let names = participant_name_map(
@@ -1081,7 +1124,8 @@ impl Owner {
                         .as_ref()
                         .and_then(|s| s.owner_display_name.as_deref()),
                 );
-                let items = matches
+                let items = page
+                    .items
                     .into_iter()
                     .map(|m| fact_to_room_post_entry(m.message, &names))
                     .collect();
@@ -1143,10 +1187,7 @@ impl Owner {
                     items,
                     after_cursor: None,
                     ..
-                }) if items.last().is_some_and(|entry| {
-                    entry.turn_id.as_deref() == Some(turn_id.as_str())
-                        && entry.offset.is_none_or(|offset| offset == 0)
-                })
+                }) if covers_complete_final_entry_for_turn(items, &turn_id)
             )
         {
             self.claim_completion_on_session_read(&session_id, caller, run)
@@ -1186,6 +1227,31 @@ impl Owner {
         qualify_root: Option<&str>,
         scope: &Scope,
     ) -> Result<(String, Option<u64>), String> {
+        let rendered = self
+            .render_session_markdown_inner(session_id, through, before, qualify_root, scope)
+            .await?;
+        Ok((rendered.markdown, rendered.through))
+    }
+
+    pub async fn render_session_resource_snapshot(
+        self: &Arc<Self>,
+        session_id: &str,
+        through: Option<u64>,
+        before: Option<&str>,
+        scope: &Scope,
+    ) -> Result<maka_agent_authority::computer::RenderedSessionResource, String> {
+        self.render_session_markdown_inner(session_id, through, before, None, scope)
+            .await
+    }
+
+    async fn render_session_markdown_inner(
+        self: &Arc<Self>,
+        session_id: &str,
+        through: Option<u64>,
+        before: Option<&str>,
+        qualify_root: Option<&str>,
+        scope: &Scope,
+    ) -> Result<maka_agent_authority::computer::RenderedSessionResource, String> {
         let observed = service::history_observation_for_tool(
             self,
             scope,
@@ -1195,9 +1261,29 @@ impl Owner {
         )
         .await
         .map_err(humanize_agent_error)?;
+        self.render_session_markdown_for_observation(
+            session_id,
+            observed,
+            through,
+            before,
+            qualify_root,
+            scope,
+        )
+        .await
+    }
 
+    pub(super) async fn render_session_markdown_for_observation(
+        self: &Arc<Self>,
+        session_id: &str,
+        observed: crate::contract::Observation,
+        through: Option<u64>,
+        before: Option<&str>,
+        qualify_root: Option<&str>,
+        scope: &Scope,
+    ) -> Result<maka_agent_authority::computer::RenderedSessionResource, String> {
         let pinned_through = through.unwrap_or(observed.through);
         let summary = SessionSummary::from(observed.session);
+        let mut terminal_run = None;
         let mut out = String::new();
         let session_uri =
             qualify_resource_uri(&format!("maka://session/{}", summary.id), qualify_root);
@@ -1425,6 +1511,25 @@ impl Owner {
                         ));
                     }
                 }
+                if qualify_root.is_none()
+                    && before.is_none()
+                    && pinned_through >= observed.through
+                    && scope
+                        .identity
+                        .agent()
+                        .is_some_and(|caller| caller.session_id != session_id)
+                    && let Some((_, Some((run, turn_id)))) =
+                        Box::pin(self.session_run_overview_with_terminal(
+                            session_id,
+                            observed.run.as_ref(),
+                            observed.latest_run_id,
+                            scope,
+                        ))
+                        .await?
+                    && covers_complete_final_entry_for_turn(&all_entries, &turn_id)
+                {
+                    terminal_run = Some(run);
+                }
                 if all_entries.is_empty() {
                     out.push_str("(No messages in this Conversation yet.)\n");
                 } else {
@@ -1488,7 +1593,28 @@ impl Owner {
                 }
             }
         }
-        Ok((out, Some(pinned_through)))
+        Ok(maka_agent_authority::computer::RenderedSessionResource {
+            markdown: out,
+            through: Some(pinned_through),
+            terminal_run,
+        })
+    }
+
+    pub async fn claim_completion_on_resource_read(
+        self: &Arc<Self>,
+        session_id: &str,
+        run: RunId,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let Some(caller) = scope.identity.agent() else {
+            return Ok(());
+        };
+        if caller.session_id == session_id {
+            return Ok(());
+        }
+        self.claim_completion_on_session_read(session_id, caller, run)
+            .await
+            .map_err(humanize_agent_error)
     }
 
     pub async fn session_create_tool(

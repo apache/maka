@@ -22,14 +22,7 @@ import { Editor, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import { SpecView } from '../../../../../products/maka/workbench/app/SpecView';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  lineWidth,
-  radius,
-  textTooltip,
-} from '../../../../../products/maka/workbench/app/ui';
+import { Button, FONT_SIZES, Tooltip, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 export interface SpecBlockCallbacks {
   quoteSpec?: (source: string) => void;
@@ -70,13 +63,20 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
       };
     });
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(12),
-          borderWidth: props.selected ? lineWidth() : 0,
-          borderColor: props.selected ? C.accent : 'transparent',
+          borderRadius: r(12),
+          borderWidth: props.selected ? theme().geometry.lineWidth : 0,
+          borderColor: props.selected ? theme().colors.accent : 'transparent',
           position: 'relative',
         }}
       >
@@ -94,46 +94,68 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
               >
                 <If when={Boolean(callbacks?.quoteSpec)}>
                   <Button
+                    emphasis="quiet"
+                    surface="panel"
+                    size="sm"
                     accessibilityLabel={tr('Quote to Session')}
-                    tooltip={textTooltip(() => tr('Quote'))}
+                    tooltip={<Tooltip content={tr('Quote')} />}
                     onPress={() => callbacks?.quoteSpec?.(source())}
                     style={{
+                      minHeight: 0,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
                       width: 22,
                       height: 22,
-                      borderRadius: radius(6),
+                      borderRadius: r(6),
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon name="ask" size={12} color={C.accentText} />
+                    <Icon
+                      name="ask"
+                      size={12}
+                      color={theme().surfaces.panel.foregrounds.accentText}
+                    />
                   </Button>
                 </If>
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
+                  size="sm"
                   accessibilityLabel={tr('Edit spec JSON')}
-                  tooltip={textTooltip(() => tr('Edit spec JSON'))}
+                  tooltip={<Tooltip content={tr('Edit spec JSON')} />}
                   onPress={toggleEdit}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 22,
                     height: 22,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="edit" size={12} color={C.muted} />
+                  <Icon name="edit" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
+                  size="sm"
                   accessibilityLabel={tr('Remove spec block')}
                   onPress={() => props.deleteNode()}
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 22,
                     height: 22,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="trash" size={12} color={C.muted} />
+                  <Icon name="trash" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
               </View>
               <SpecView source={source} />
@@ -142,42 +164,60 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
         >
           <View
             style={{
-              borderRadius: radius(12),
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              backgroundColor: C.card,
+              borderRadius: r(12),
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
+              backgroundColor: theme().surfaces.group.background,
               padding: 10,
               gap: 8,
             }}
           >
             <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6 }}>
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Apply spec JSON')}
                 onPress={toggleEdit}
                 style={{
+                  minHeight: 0,
                   height: 26,
                   paddingHorizontal: 10,
-                  borderRadius: radius(6),
-                  backgroundColor: C.raised,
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'center',
                   gap: 4,
                 }}
               >
-                <Icon name="check" size={13} color={C.accentText} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Apply')}</Text>
+                <Icon
+                  name="check"
+                  size={13}
+                  color={theme().surfaces.group.foregrounds.accentText}
+                />
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+                  {tr('Apply')}
+                </Text>
               </Button>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Cancel spec edit')}
                 onPress={() => editing.set(false)}
                 style={{
+                  minHeight: 0,
                   height: 26,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
+                <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
+                  {tr('Cancel')}
+                </Text>
               </Button>
             </View>
             <Editor
@@ -189,10 +229,10 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
               onBlur={() => focused.set(false)}
               style={{
                 height: 180,
-                backgroundColor: C.panel,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                backgroundColor: theme().surfaces.panel.background,
+                borderRadius: r(8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
                 overflow: 'hidden',
               }}
             />

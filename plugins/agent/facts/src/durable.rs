@@ -141,6 +141,7 @@ pub enum RunOrigin {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
+    Realtime,
     Message { message_id: String },
     Schedule { schedule_id: String },
     Goal { goal_id: Uuid },
@@ -152,6 +153,10 @@ pub enum Trigger {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BackendSpec {
+    Realtime {
+        provider: String,
+        model: String,
+    },
     Historical {},
     Model {
         binding: ModelBinding,
@@ -161,6 +166,12 @@ pub enum BackendSpec {
         selection: executor::Selection,
         descriptor: ContentRef,
     },
+}
+
+impl BackendSpec {
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::Executor { selection, .. } if selection.is_external())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -268,6 +279,9 @@ pub struct ToolKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthorizationObligation {
+    Call {
+        operation_id: String,
+    },
     External {
         task: ExternalTaskId,
         operation: Uuid,
@@ -279,6 +293,17 @@ pub enum AuthorizationObligation {
         cell: crate::cells::CellId,
         operation: Uuid,
     },
+}
+impl AuthorizationObligation {
+    pub fn permission_tool_use_id(&self, run: RunId) -> Option<String> {
+        let operation = match self {
+            Self::Tool { tool } => format!("{}:{}", tool.attempt, tool.call),
+            Self::External { operation, .. } => operation.to_string(),
+            Self::Call { operation_id } => operation_id.clone(),
+            Self::Cell { .. } => return None,
+        };
+        Some(crate::tool_call::tool_use_id(run, &operation))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -462,9 +487,47 @@ pub enum StopRequester {
     Internal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CallSpeaker {
+    User,
+    Baka,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSummary {
+    pub call_id: RunId,
+    pub started_at: UnixMillis,
+    pub ended_at: Option<UnixMillis>,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallUtterance {
+    pub call_id: RunId,
+    pub sequence: u64,
+    pub occurred_at: UnixMillis,
+    pub speaker: CallSpeaker,
+    pub text: String,
+    pub interrupted: bool,
+    pub outbox_ref: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fact {
+    CallUtterance(CallUtterance),
+    CallToolAdmitted {
+        name: String,
+        input_digest: String,
+    },
+    CallToolSettled {
+        operation: FactId,
+        settlement: crate::tool_call::ToolSettlement,
+        output: Value,
+    },
     SessionTitleFailed {
         cause: crate::diagnostics::TitleFailureCause,
     },
@@ -690,6 +753,9 @@ impl Fact {
     /// Canonical snake_case serde `kind` discriminator for this fact.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::CallUtterance(_) => "call_utterance",
+            Self::CallToolAdmitted { .. } => "call_tool_admitted",
+            Self::CallToolSettled { .. } => "call_tool_settled",
             Self::SessionTitleFailed { .. } => "session_title_failed",
             Self::StopAssessed { .. } => "stop_assessed",
             Self::BlockerResolved { .. } => "blocker_resolved",
@@ -759,7 +825,9 @@ impl Fact {
         }
         matches!(
             self,
-            Self::ExternalTaskPrepared { .. }
+            Self::CallToolAdmitted { .. }
+                | Self::CallUtterance(_)
+                | Self::ExternalTaskPrepared { .. }
                 | Self::ExternalTaskAdmitted { .. }
                 | Self::StepPrepared { .. }
                 | Self::ModelAttemptPrepared { .. }
@@ -931,7 +999,7 @@ impl RunSpec {
             BackendSpec::Model { descriptor, .. } | BackendSpec::Executor { descriptor, .. } => {
                 refs.push(descriptor)
             }
-            BackendSpec::Historical {} => {}
+            BackendSpec::Historical {} | BackendSpec::Realtime { .. } => {}
         }
         refs.extend(self.memory_projection.iter());
         refs.extend(self.work_facts_delta.iter());

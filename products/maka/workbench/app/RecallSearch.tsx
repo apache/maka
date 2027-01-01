@@ -69,29 +69,29 @@ import {
 } from './SettingsPage';
 import {
   Button,
-  C,
-  captionTextStyle,
-  compact,
-  dropdownMotionProps,
-  floatingStyle,
-  isDark,
-  menuRowStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
   SearchClearButton,
-  ViewSegment,
-  ViewSegmentGroup,
-  stateLayer,
-  lineWidth,
-  radius,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  SegmentedControl,
+  dropdownMotionConfig,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 
-export type { SearchScope };
-export type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-export type RecallTarget = ReturnType<typeof searchDestination>;
+import type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+
+export type { RecallAnchor, SearchScope };
+export type RecallTarget = Omit<ReturnType<typeof searchDestination>, 'anchor'> & {
+  anchor?: RecallAnchor;
+};
 type Request = {
   rootId: string;
   id: number;
@@ -152,12 +152,28 @@ export function RecallSearch(props: {
   fleet?: WorkspaceBrowserFleet;
   initialRootId?: string;
   initialScope?: SearchScope;
+  initialQuery?: string;
   origin: string | null;
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
   onImport?(): void;
   close(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const compact = () => windowSize().height < 480;
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const groupText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
+  const highlightText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', {
+      backdrop: resolveOpaqueLayer(
+        withAlpha(theme().colors.accent, 0.2),
+        theme().surfaces.floating.background,
+      ),
+    });
+  const captionTextStyle = () => resolveSecondaryTextStyle(theme());
+
   const host = useHost();
   const origin = props.origin;
   const fleet = props.fleet;
@@ -176,7 +192,8 @@ export function RecallSearch(props: {
           title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
         })) ?? [],
   );
-  const query = signal('');
+  const initialQuery = props.initialQuery?.trim() ?? '';
+  const query = signal(initialQuery);
   const scope = signal<Scope>(
     props.within && origin !== null && rootId() === host.rootId
       ? 'within'
@@ -412,7 +429,7 @@ export function RecallSearch(props: {
         if (alive && currentRequest() === request) void read(request);
       }, SEARCH_PAUSE_MS);
   };
-  untracked(() => search(''));
+  untracked(() => search(initialQuery, Boolean(initialQuery)));
   const failure = () => {
     const current = state();
     return current.kind === 'failed' ? current : null;
@@ -441,7 +458,20 @@ export function RecallSearch(props: {
     const current = answer();
     const row = rows()[rowIndex];
     if (!current || row?.kind !== 'result' || row.id !== id || offline(row.result)) return;
-    const target = searchDestination(current.request.rootId, row.result);
+    const baseTarget = searchDestination(current.request.rootId, row.result);
+    const trimmedQuery = query().trim();
+    const terms = current.request.terms;
+    const target: RecallTarget =
+      baseTarget.anchor && (trimmedQuery || (terms && terms.length > 0))
+        ? {
+            ...baseTarget,
+            anchor: {
+              ...baseTarget.anchor,
+              query: trimmedQuery || (terms ? terms.join(' ') : undefined),
+              terms: terms ? [...terms] : undefined,
+            },
+          }
+        : baseTarget;
     if (row.within) delete target.homeRoomSessionId;
     batch(() => {
       selected.set(rowIndex);
@@ -534,10 +564,10 @@ export function RecallSearch(props: {
   const keycapStyle = () => ({
     paddingHorizontal: 5,
     paddingVertical: 1,
-    borderRadius: radius(4),
-    backgroundColor: C.background,
-    borderWidth: lineWidth(),
-    borderColor: C.lineSoft,
+    borderRadius: resolveThemeNominalRadius(theme(), 4),
+    backgroundColor: theme().colors.background,
+    borderWidth: theme().geometry.lineWidth,
+    borderColor: theme().colors.lineSoft,
   });
   const scopeSelect = () => (
     <Select
@@ -545,8 +575,8 @@ export function RecallSearch(props: {
       value={scope()}
       items={scopes()}
       offset={6}
-      {...dropdownMotionProps('bottom', 'start')}
-      popupStyle={{ ...floatingStyle(), minWidth: 184, padding: 4 }}
+      {...dropdownMotionConfig(theme(), 'bottom', 'start')}
+      popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 184, padding: 4 }}
       trigger={
         <View
           style={{
@@ -555,32 +585,34 @@ export function RecallSearch(props: {
             gap: 5,
             height: touch ? 32 : 28,
             paddingHorizontal: 10,
-            borderRadius: radius(PILL),
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
             ...settingsControlSurfaceStyle(),
           }}
           hoverStyle={settingsControlHoverStyle()}
           activeStyle={settingsControlActiveStyle()}
-          focusVisibleStyle={quietFocusStyle()}
+          focusVisibleStyle={resolveFocusRingStyle(theme())}
         >
           <Text
             style={{
-              fontSize: fontSizes.secondary,
+              fontSize: FONT_SIZES.secondary,
               lineHeight: 18,
-              fontWeight: fontWeights.medium,
-              color: C.text,
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().colors.text,
             }}
           >
             {scopes().find((item) => item.value === scope())!.title}
           </Text>
-          <Icon name="down" size={12} color={C.muted} />
+          <Icon name="down" size={12} color={theme().colors.muted} />
         </View>
       }
-      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      itemClass={`rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`}
       renderItem={(item) => (
-        <View style={menuRowStyle()}>
-          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+        <View style={resolveMenuRowStyle(theme())}>
+          <Text style={{ ...captionTextStyle(), color: theme().colors.text, flex: 1 }}>
+            {item.title}
+          </Text>
           <If when={scope() === item.value}>
-            <Icon name="check" color={C.accentText} size={14} />
+            <Icon name="check" color={theme().colors.accentText} size={14} />
           </If>
         </View>
       )}
@@ -601,9 +633,9 @@ export function RecallSearch(props: {
       items={computers()}
       style={{ flexShrink: 0 }}
       offset={6}
-      {...dropdownMotionProps('bottom', narrowBar() ? 'start' : 'end')}
+      {...dropdownMotionConfig(theme(), 'bottom', narrowBar() ? 'start' : 'end')}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         minWidth: 200,
         maxHeight: 280,
         padding: 4,
@@ -616,22 +648,22 @@ export function RecallSearch(props: {
             gap: 5,
             height: touch ? 32 : 28,
             paddingHorizontal: 8,
-            borderRadius: radius(PILL),
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
             ...settingsControlSurfaceStyle(),
           }}
           hoverStyle={settingsControlHoverStyle()}
           activeStyle={settingsControlActiveStyle()}
-          focusVisibleStyle={quietFocusStyle()}
+          focusVisibleStyle={resolveFocusRingStyle(theme())}
         >
           <Icon
             name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
-            color={C.muted}
+            color={theme().colors.muted}
             size={13}
           />
           <Text
             style={{
-              ...captionTextStyle,
-              color: C.text,
+              ...captionTextStyle(),
+              color: theme().colors.text,
               maxWidth: 110,
               numberOfLines: 1,
               textOverflow: 'ellipsis',
@@ -639,15 +671,17 @@ export function RecallSearch(props: {
           >
             {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
           </Text>
-          <Icon name="down" color={C.muted} size={12} />
+          <Icon name="down" color={theme().colors.muted} size={12} />
         </View>
       }
-      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      itemClass={`rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`}
       renderItem={(item) => (
-        <View style={menuRowStyle()}>
-          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+        <View style={resolveMenuRowStyle(theme())}>
+          <Text style={{ ...captionTextStyle(), color: theme().colors.text, flex: 1 }}>
+            {item.title}
+          </Text>
           <If when={item.value === rootId()}>
-            <Icon name="check" color={C.accentText} size={14} />
+            <Icon name="check" color={theme().colors.accentText} size={14} />
           </If>
         </View>
       )}
@@ -684,7 +718,9 @@ export function RecallSearch(props: {
         flexShrink: 1,
         padding: 0,
         gap: 0,
-        ...(terminal ? {} : { borderRadius: radius(16), overflow: 'hidden' }),
+        ...(terminal
+          ? {}
+          : { borderRadius: resolveThemeNominalRadius(theme(), 16), overflow: 'hidden' }),
       }}
     >
       <View
@@ -696,7 +732,11 @@ export function RecallSearch(props: {
           height: terminal ? 24 : compact() ? 44 : 48,
         }}
       >
-        <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
+        <Icon
+          name="search"
+          size={15}
+          color={searchFocused() ? theme().colors.text : theme().colors.muted}
+        />
         <Input
           ref={(node) => {
             input = node;
@@ -722,17 +762,17 @@ export function RecallSearch(props: {
             flex: 1,
             minWidth: 0,
             height: '100%',
-            color: C.text,
-            placeholderColor: C.muted,
+            color: theme().colors.text,
+            placeholderColor: theme().colors.muted,
             backgroundColor: 'transparent',
             borderWidth: 0,
             paddingHorizontal: 0,
             paddingVertical: 0,
-            fontSize: touch ? 16 : fontSizes.body,
+            fontSize: touch ? 16 : FONT_SIZES.body,
           }}
         />
         <If when={state().kind === 'loading'}>
-          <LoadingIndicator size={14} color={C.muted} />
+          <LoadingIndicator size={14} color={theme().colors.muted} />
         </If>
         <SearchClearButton
           compact
@@ -758,32 +798,37 @@ export function RecallSearch(props: {
         <If
           when={narrowBar()}
           else={
-            <ViewSegmentGroup accessibilityLabel={tr('Scope')}>
-              <Each of={scopes()} key={(option) => option.value}>
-                {(option) => (
-                  <ViewSegment
-                    testID={`recall-scope-${option().value}`}
-                    label={option().title}
-                    selected={scope() === option().value}
-                    disabled={opening()}
-                    onPress={() => changeScope(option().value)}
-                    style={{ height: touch ? 32 : 26, paddingHorizontal: 10 }}
-                    textStyle={{
-                      fontSize: fontSizes.small,
-                      lineHeight: 16,
-                      fontWeight: fontWeights.medium,
-                    }}
-                  />
-                )}
-              </Each>
-            </ViewSegmentGroup>
+            <SegmentedControl
+              size="sm"
+              accessibilityLabel={tr('Scope')}
+              options={scopes().map((option) => ({
+                value: option.value,
+                label: option.title,
+                testID: `recall-scope-${option.value}`,
+              }))}
+              value={scope()}
+              disabled={opening()}
+              onChange={(next) => changeScope(next)}
+              segmentStyle={{
+                height: touch ? 32 : 26,
+                minHeight: touch ? 32 : 26,
+                paddingHorizontal: 10,
+              }}
+              textStyle={{
+                fontSize: FONT_SIZES.small,
+                lineHeight: 16,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            />
           }
         >
           {scopeSelect()}
           <If when={showComputerSelect()}>{computerSelect()}</If>
         </If>
       </View>
-      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
+      <View
+        style={{ height: theme().geometry.lineWidth, backgroundColor: theme().colors.lineSoft }}
+      />
       <If when={state().kind === 'empty'}>
         <View
           style={{
@@ -794,7 +839,7 @@ export function RecallSearch(props: {
             gap: 8,
           }}
         >
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          <Text style={{ ...captionTextStyle(), color: theme().colors.secondary }}>
             {tr('Type words to search conversation history.')}
           </Text>
         </View>
@@ -807,7 +852,7 @@ export function RecallSearch(props: {
             justifyContent: 'center',
           }}
         >
-          <LoadingIndicator size={16} color={C.muted} />
+          <LoadingIndicator size={16} color={theme().colors.muted} />
         </View>
       </If>
       <If
@@ -838,7 +883,7 @@ export function RecallSearch(props: {
                         justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text style={{ ...captionTextStyle(), color: theme().colors.muted }}>
                         {within()
                           ? tr('No matching messages.')
                           : query().trim()
@@ -936,7 +981,10 @@ export function RecallSearch(props: {
                                   opening() || state().kind !== 'ready' || offline(result())
                                 }
                                 selected={isSelected()}
+                                emphasis="quiet"
+                                surface="floating"
                                 style={{
+                                  minHeight: rowHeight(row()),
                                   height: rowHeight(row()),
                                   minWidth: 0,
                                   flexDirection: 'column',
@@ -945,13 +993,19 @@ export function RecallSearch(props: {
                                   paddingHorizontal: 10,
                                   paddingVertical: 6,
                                   gap: 2,
-                                  borderRadius: terminal ? 0 : radius(10),
+                                  borderRadius: theme().terminal
+                                    ? 0
+                                    : resolveThemeNominalRadius(theme(), 10),
                                   backgroundColor: isSelected()
-                                    ? stateLayer('selected')
+                                    ? theme().surfaces.floating.states.selected
                                     : 'transparent',
                                 }}
-                                hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                                activeStyle={quietActiveStyle()}
+                                hoverStyle={{
+                                  backgroundColor: theme().surfaces.floating.states.hover,
+                                }}
+                                activeStyle={{
+                                  backgroundColor: theme().surfaces.floating.states.press,
+                                }}
                               >
                                 <If when={!row().within}>
                                   <View
@@ -973,17 +1027,23 @@ export function RecallSearch(props: {
                                             : 'conversation'
                                       }
                                       size={14}
-                                      color={active() ? C.accent : isSelected() ? C.text : C.muted}
+                                      color={
+                                        active()
+                                          ? floatingText().accent
+                                          : isSelected()
+                                            ? floatingText().text
+                                            : floatingText().muted
+                                      }
                                     />
                                     <Text
                                       style={[
                                         {
-                                          fontSize: fontSizes.secondary,
+                                          fontSize: FONT_SIZES.secondary,
                                           lineHeight: 18,
                                           flex: 1,
                                           minWidth: 0,
-                                          color: C.text,
-                                          fontWeight: fontWeights.medium,
+                                          color: floatingText().text,
+                                          fontWeight: FONT_WEIGHTS.medium,
                                         },
                                         {
                                           numberOfLines: 1,
@@ -998,17 +1058,17 @@ export function RecallSearch(props: {
                                         style={{
                                           paddingHorizontal: 6,
                                           paddingVertical: 1,
-                                          borderRadius: radius(PILL),
-                                          backgroundColor: C.card,
-                                          borderWidth: lineWidth(),
-                                          borderColor: C.lineSoft,
+                                          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                                          backgroundColor: theme().surfaces.group.background,
+                                          borderWidth: theme().geometry.lineWidth,
+                                          borderColor: theme().colors.lineSoft,
                                         }}
                                       >
                                         <Text
                                           style={{
-                                            fontSize: fontSizes.caption,
+                                            fontSize: FONT_SIZES.caption,
                                             lineHeight: 14,
-                                            color: C.muted,
+                                            color: floatingText().muted,
                                           }}
                                         >
                                           {tr('Archived')}
@@ -1020,9 +1080,9 @@ export function RecallSearch(props: {
                                       <Text
                                         style={[
                                           {
-                                            fontSize: fontSizes.small,
+                                            fontSize: FONT_SIZES.small,
                                             lineHeight: 16,
-                                            color: C.muted,
+                                            color: floatingText().muted,
                                             maxWidth: 120,
                                             flexShrink: 0,
                                           },
@@ -1038,9 +1098,9 @@ export function RecallSearch(props: {
                                     <If when={row().recent && Boolean(age())}>
                                       <Text
                                         style={{
-                                          fontSize: fontSizes.small,
+                                          fontSize: FONT_SIZES.small,
                                           lineHeight: 16,
-                                          color: C.muted,
+                                          color: floatingText().muted,
                                           minWidth: 28,
                                           textAlign: 'right',
                                           flexShrink: 0,
@@ -1055,9 +1115,9 @@ export function RecallSearch(props: {
                                   <Text
                                     style={[
                                       {
-                                        fontSize: fontSizes.small,
+                                        fontSize: FONT_SIZES.small,
                                         lineHeight: 17,
-                                        color: C.secondary,
+                                        color: floatingText().secondary,
                                         paddingLeft: row().within ? 0 : 22,
                                       },
                                       {
@@ -1073,9 +1133,12 @@ export function RecallSearch(props: {
                                           style={
                                             run().matched
                                               ? {
-                                                  backgroundColor: `${C.accent}33`,
-                                                  color: C.text,
-                                                  fontWeight: fontWeights.medium,
+                                                  backgroundColor: withAlpha(
+                                                    theme().colors.accent,
+                                                    0.2,
+                                                  ),
+                                                  color: highlightText().text,
+                                                  fontWeight: FONT_WEIGHTS.medium,
                                                 }
                                               : {}
                                           }
@@ -1099,7 +1162,7 @@ export function RecallSearch(props: {
                             paddingVertical: 8,
                           }}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.warning }}>
+                          <Text style={{ ...captionTextStyle(), color: theme().colors.warning }}>
                             {gap().reason}
                           </Text>
                         </View>
@@ -1138,9 +1201,13 @@ export function RecallSearch(props: {
       <If when={showFooter()}>
         <View
           style={{
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
-            backgroundColor: terminal ? 'transparent' : isDark() ? C.panel : C.surface,
+            borderTopWidth: theme().geometry.lineWidth,
+            borderTopColor: theme().colors.lineSoft,
+            backgroundColor: terminal
+              ? 'transparent'
+              : theme().dark
+                ? theme().surfaces.panel.background
+                : theme().colors.surface,
             paddingHorizontal: terminal ? 8 : 12,
             paddingVertical: terminal ? 4 : 8,
             flexDirection: 'row',
@@ -1164,9 +1231,9 @@ export function RecallSearch(props: {
                   <Text
                     style={[
                       {
-                        fontSize: fontSizes.small,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 16,
-                        color: C.muted,
+                        color: theme().colors.muted,
                       },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
@@ -1178,16 +1245,19 @@ export function RecallSearch(props: {
             >
               <Button
                 testID="recall-import-conversation"
-                surface="subtle"
+                emphasis="subtle"
+                surface="floating"
                 accessibilityLabel={tr(
                   'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
                 )}
                 disabled={opening()}
                 onPress={() => props.onImport?.()}
                 style={{
+                  minHeight: 26,
                   height: 26,
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
@@ -1195,13 +1265,13 @@ export function RecallSearch(props: {
                   minWidth: 0,
                 }}
               >
-                <Icon name="download" size={13} color={C.muted} />
+                <Icon name="download" size={13} color={floatingText().muted} />
                 <Text
                   style={[
                     {
-                      fontSize: fontSizes.small,
+                      fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      color: C.secondary,
+                      color: floatingText().secondary,
                     },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
@@ -1225,9 +1295,9 @@ export function RecallSearch(props: {
               <View style={keycapStyle()}>
                 <Text
                   style={{
-                    fontSize: fontSizes.micro,
+                    fontSize: FONT_SIZES.micro,
                     lineHeight: 14,
-                    color: C.muted,
+                    color: theme().colors.muted,
                   }}
                 >
                   ↑↓
@@ -1236,9 +1306,9 @@ export function RecallSearch(props: {
               <View style={keycapStyle()}>
                 <Text
                   style={{
-                    fontSize: fontSizes.micro,
+                    fontSize: FONT_SIZES.micro,
                     lineHeight: 14,
-                    color: C.muted,
+                    color: theme().colors.muted,
                   }}
                 >
                   ↵
@@ -1247,9 +1317,9 @@ export function RecallSearch(props: {
               <View style={keycapStyle()}>
                 <Text
                   style={{
-                    fontSize: fontSizes.micro,
+                    fontSize: FONT_SIZES.micro,
                     lineHeight: 14,
-                    color: C.muted,
+                    color: theme().colors.muted,
                   }}
                 >
                   Esc

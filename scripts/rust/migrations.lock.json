@@ -501,6 +501,18 @@
       "plugins/agent/state/migrations/0126_room_unread_count.sql": {
         "version": 126,
         "sha384": "b7566a6f6a5fd68861df140c8a9bea3f470ab50ace2987ae3dbba73e640bf83417a49a46e20727e3805db6f12cd4c9a7"
+      },
+      "plugins/agent/state/migrations/0127_realtime_calls.sql": {
+        "version": 127,
+        "sha384": "32cd6694287c82b069e2459d13cda109823c0fb2dfcc9b08852d4242c7f2b46842ed1e3694bee67b0d8fa2a3a4c94492"
+      },
+      "plugins/agent/state/migrations/0128_room_plan_members.sql": {
+        "version": 128,
+        "sha384": "e33a05dcc8a2ebb7e6b277adeed08e0dc59b0ab27ae0a1bd4b329c167e4e8eac0b97ed5812ba2314f963754f8f9836de"
+      },
+      "plugins/agent/state/migrations/0129_detached_baka_chats.sql": {
+        "version": 129,
+        "sha384": "e9e6e4f1775d54d6e8c0d26081198922af263017ed99cf7e963192b1d900e9c23eaa3ea46cf2a7dda6e93ca9ebd8b27b"
       }
     },
     "checkpoint-repository": {

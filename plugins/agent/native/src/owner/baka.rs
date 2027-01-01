@@ -42,7 +42,13 @@ pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 pub(super) const SLEEP: &str = "sleep";
 pub(super) const GET_RUNTIME_SNAPSHOT: &str = super::runtime_snapshot::NAME;
 const SLEEP_RECEIPT: &str = "Turn ended. You will be woken by a user message, a background task result or a scheduled event.";
-pub(super) const TOOLS: [&str; 5] = [
+pub(super) const SHOW_ON_DESKTOP: &str = "ShowOnDesktop";
+pub(super) const HIDE_FROM_DESKTOP: &str = "HideFromDesktop";
+pub(super) const MOVE_ON_DESKTOP: &str = "MoveOnDesktop";
+pub(super) const TOOLS: [&str; 8] = [
+    SHOW_ON_DESKTOP,
+    MOVE_ON_DESKTOP,
+    HIDE_FROM_DESKTOP,
     SEND_USER,
     DISMISS_CHOICE,
     GROUP_WORK,
@@ -91,6 +97,116 @@ const COMMITMENT_NUDGE_PREFIX: &str = "Commitment check:";
 struct BakaTurnCommitmentSnapshot {
     user_message: String,
     sandbox_floor: maka_sandbox::Sandbox,
+    async_dispatched: bool,
+    scheduled_task_changed: bool,
+    scheduled_trigger: bool,
+}
+
+fn has_periodic_schedule_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    for (index, word) in words.iter().enumerate() {
+        if matches!(
+            *word,
+            "daily" | "hourly" | "weekly" | "monthly" | "recurring" | "periodic" | "cron"
+        ) {
+            return true;
+        }
+        if *word == "every"
+            && words[index + 1..].iter().take(3).any(|word| {
+                matches!(
+                    *word,
+                    "second"
+                        | "seconds"
+                        | "minute"
+                        | "minutes"
+                        | "hour"
+                        | "hours"
+                        | "day"
+                        | "days"
+                        | "weekday"
+                        | "weekdays"
+                        | "weekend"
+                        | "weekends"
+                        | "week"
+                        | "weeks"
+                        | "month"
+                        | "months"
+                        | "sunday"
+                        | "monday"
+                        | "tuesday"
+                        | "wednesday"
+                        | "thursday"
+                        | "friday"
+                        | "saturday"
+                        | "morning"
+                        | "evening"
+                        | "night"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for (index, &char) in chars.iter().enumerate() {
+        if char != '每' {
+            continue;
+        }
+        if chars.get(index + 1) == Some(&'隔') {
+            return true;
+        }
+        let mut cursor = index + 1;
+        let mut allowed = 0;
+        while cursor < chars.len() && allowed < 6 {
+            if chars[cursor].is_whitespace() {
+                cursor += 1;
+                continue;
+            }
+            let rest: String = chars[cursor..(cursor + 2).min(chars.len())]
+                .iter()
+                .collect();
+            if ["小时", "分钟", "秒钟", "星期"]
+                .iter()
+                .any(|unit| rest == *unit)
+                || matches!(
+                    chars[cursor],
+                    '秒' | '天' | '日' | '晚' | '周' | '月' | '年'
+                )
+            {
+                return true;
+            }
+            if chars[cursor].is_ascii_digit()
+                || matches!(
+                    chars[cursor],
+                    '一' | '二'
+                        | '两'
+                        | '三'
+                        | '四'
+                        | '五'
+                        | '六'
+                        | '七'
+                        | '八'
+                        | '九'
+                        | '十'
+                        | '百'
+                        | '千'
+                        | '万'
+                        | '半'
+                        | '个'
+                )
+            {
+                cursor += 1;
+                allowed += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    false
 }
 
 fn is_async_dispatch_call(name: &str, input: Option<&Value>) -> bool {
@@ -569,7 +685,12 @@ pub(super) struct Baka {
     #[cfg(test)]
     commitment_history_scans: std::sync::atomic::AtomicUsize,
     creation: Arc<Mutex<()>>,
+    moves: tokio::sync::watch::Sender<(u64, DesktopMove)>,
+    desktop: tokio::sync::watch::Sender<DesktopOverlayState>,
     changed: tokio::sync::watch::Sender<()>,
+    pub(super) realtime: std::sync::Mutex<Option<realtime::stream::Link>>,
+    pub(super) live_digest: std::sync::Mutex<realtime::Digests>,
+    pub(super) call_revision: std::sync::atomic::AtomicU64,
     choice_locks: choices::BakaChoiceLocks,
 }
 impl Baka {
@@ -589,7 +710,18 @@ impl Baka {
             #[cfg(test)]
             commitment_history_scans: std::sync::atomic::AtomicUsize::new(0),
             creation: Arc::new(Mutex::new(())),
+            moves: tokio::sync::watch::channel((
+                0,
+                DesktopMove::Named {
+                    position: DesktopPosition::Auto,
+                },
+            ))
+            .0,
+            desktop: tokio::sync::watch::channel(DesktopOverlayState::Hidden).0,
             changed: tokio::sync::watch::channel(()).0,
+            realtime: Default::default(),
+            live_digest: Default::default(),
+            call_revision: Default::default(),
             choice_locks: choices::BakaChoiceLocks::default(),
         }
     }
@@ -657,6 +789,9 @@ impl Baka {
             return;
         }
         let changed = current.session != registration.session;
+        if changed {
+            self.desktop.send_replace(DesktopOverlayState::Hidden);
+        }
         *current = registration;
         drop(current);
         if changed {
@@ -664,8 +799,25 @@ impl Baka {
             self.changed.send_replace(());
         }
     }
-    pub(super) fn session_changed(&self, session: &str) {
-        if self.is(session) {
+    pub(super) fn sessions_changed(&self, session: &str, retired: Option<&[String]>) {
+        let current = self.current.read().expect("baka identity");
+        let baka = current.session.as_deref() == Some(session);
+        if let Some(additional) = retired {
+            self.desktop.send_if_modified(|state| {
+                let DesktopOverlayState::Shown { target, .. } = state else {
+                    return false;
+                };
+                if !baka
+                    && !matches!(target, DesktopTarget::Session { session_id }
+                    if session_id == session || additional.contains(session_id))
+                {
+                    return false;
+                }
+                *state = DesktopOverlayState::Hidden;
+                true
+            });
+        }
+        if baka {
             self.changed.send_replace(());
         }
     }
@@ -721,7 +873,23 @@ impl Baka {
             .and_then(|message| message.discovery))
     }
     pub fn tools(self: &Arc<Self>) -> Vec<ToolRegistration> {
+        let desktop = |name: &str, description: &str, schema| ToolRegistration {
+            definition: ToolDefinition {
+                provider: None,
+                name: name.into(),
+                description: description.into(),
+                input_schema: serde_json::to_value(schema).expect("desktop tool schema"),
+                output_schema: None,
+                freeform: None,
+            },
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::ExclusiveStep,
+            handler: ToolHandler::Prepared(self.clone()),
+        };
         vec![
+            desktop(SHOW_ON_DESKTOP, "Point the desktop capsule at an existing SendUser message, a stage (the spec block in that message), or a local Agent session. Use the SendUser messageId and zero-based index. Prefer glance. Expand only when the user needs the panel now. Never expose private content unprompted.", schemars::schema_for!(ShowOnDesktop)),
+            desktop(MOVE_ON_DESKTOP, r#"Move the desktop capsule without opening or changing its panel. For "come here", "move to my cursor" or "你到这来", use position "cursor". For a corner or edge use its named position. For an exact point supply only x and y from 0 to 1 across the active display's visible area, measured from the top left. Use position "auto" to get out of the way and resume automatic placement."#, schemars::schema_for!(MoveOnDesktop)),
+            desktop(HIDE_FROM_DESKTOP, "Hide the desktop capsule and its panel without changing the conversation.", schemars::schema_for!(DesktopOverlayRead)),
             ToolRegistration {
                 definition: ToolDefinition {
                     provider: None,
@@ -787,7 +955,7 @@ impl Baka {
             },
         ]
     }
-    async fn read<T: serde::de::DeserializeOwned>(
+    pub(super) async fn read<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
     ) -> Result<(Option<u64>, Option<T>), StoreError> {
@@ -802,7 +970,7 @@ impl Baka {
         };
         Ok((revision, value))
     }
-    fn mutation<T: Serialize>(
+    pub(super) fn mutation<T: Serialize>(
         key: String,
         expected: Option<u64>,
         value: &T,
@@ -1256,6 +1424,47 @@ impl Baka {
         Ok(labels)
     }
 
+    pub(super) async fn messages_after(
+        &self,
+        session: &str,
+        after: u64,
+        since_at: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<BakaMessage>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = (after > 0).then(|| message_key(session, after));
+        let mut messages = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                if let Some(value) = entry.record.data.value() {
+                    let msg = serde_json::from_value::<BakaMessage>(value.clone())
+                        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                    if since_at.is_none_or(|floor| msg.at >= floor) {
+                        messages.push(msg);
+                        if messages.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if messages.len() >= limit || page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        Ok(messages)
+    }
+
     pub(super) async fn recent_messages(
         &self,
         session: &str,
@@ -1345,6 +1554,66 @@ impl WorkGroup {
             }
         })
     }
+}
+
+enum DesktopCommand<T> {
+    Content(T),
+    Move(DesktopMove),
+}
+
+// Realtime providers require a flat object schema at the tool root.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveOnDesktop {
+    position: Option<DesktopPosition>,
+    #[schemars(range(min = 0.0, max = 1.0))]
+    x: Option<f64>,
+    #[schemars(range(min = 0.0, max = 1.0))]
+    y: Option<f64>,
+}
+
+fn desktop_move(input: Value) -> Result<DesktopMove, ToolRejection> {
+    let MoveOnDesktop { position, x, y } = serde_json::from_value(input).map_err(invalid)?;
+    match (position, x, y) {
+        (Some(position), None, None) => Ok(DesktopMove::Named { position }),
+        (None, Some(x), Some(y)) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+            Ok(DesktopMove::Point { x, y })
+        }
+        _ => Err(invalid(
+            "Provide either position or both x and y between 0 and 1",
+        )),
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ShowOnDesktop {
+    target: ShowTarget,
+    attention: DesktopAttention,
+    placement: Option<DesktopPlacement>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum ShowTarget {
+    Message {
+        message_id: String,
+        #[serde(default)]
+        index: u32,
+    },
+    Stage {
+        message_id: String,
+        #[serde(default)]
+        index: u32,
+    },
+    Session {
+        session_id: String,
+    },
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1575,6 +1844,75 @@ impl ToolPreparer for Baka {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if matches!(
+                name.as_str(),
+                SHOW_ON_DESKTOP | HIDE_FROM_DESKTOP | MOVE_ON_DESKTOP
+            ) {
+                let request = match name.as_str() {
+                    SHOW_ON_DESKTOP => DesktopCommand::Content(Some(
+                        serde_json::from_value(input).map_err(invalid)?,
+                    )),
+                    MOVE_ON_DESKTOP => DesktopCommand::Move(desktop_move(input)?),
+                    _ => {
+                        let _: DesktopOverlayRead =
+                            serde_json::from_value(input).map_err(invalid)?;
+                        DesktopCommand::Content(None)
+                    }
+                };
+                owner
+                    .check_baka_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                let presentation = format!("maka.agent.Builtin@1/{name}");
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        let session = &context.execution.session_id;
+                        let _target = match &request {
+                            DesktopCommand::Content(Some(ShowOnDesktop {
+                                target: ShowTarget::Session { session_id },
+                                ..
+                            })) => Some(owner.runs.ordered(session_id).await),
+                            _ => None,
+                        };
+                        let update = match request {
+                            DesktopCommand::Content(Some(request)) => DesktopCommand::Content(
+                                owner
+                                    .desktop_overlay(session, request)
+                                    .await
+                                    .map_err(ToolError::Failed)?,
+                            ),
+                            DesktopCommand::Content(None) => {
+                                DesktopCommand::Content(DesktopOverlayState::Hidden)
+                            }
+                            DesktopCommand::Move(destination) => DesktopCommand::Move(destination),
+                        };
+                        owner
+                            .check_baka_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed(format!("{name} call cancelled")));
+                        }
+                        let current = owner.baka.current.read().expect("baka identity");
+                        if current.session.as_deref() != Some(session.as_str()) {
+                            return Err(ToolError::Failed("baka_unavailable".into()));
+                        }
+                        match update {
+                            DesktopCommand::Move(destination) => {
+                                owner.baka.moves.send_modify(|(seq, target)| {
+                                    *seq += 1;
+                                    *target = destination;
+                                })
+                            }
+                            DesktopCommand::Content(state) => {
+                                owner.baka.desktop.send_replace(state);
+                            }
+                        }
+                        Ok(ToolOutput::Json(serde_json::json!({"updated":true})).into())
+                    })
+                })
+                .presented(presentation));
+            }
             if name == GET_RUNTIME_SNAPSHOT {
                 let _: super::runtime_snapshot::RuntimeSnapshotInput =
                     serde_json::from_value(input).map_err(invalid)?;
@@ -2122,7 +2460,9 @@ impl Owner {
                 return Ok(false);
             };
             let ancestor = match &view.spec.trigger {
-                Trigger::ContextCompact | Trigger::HistorySource => return Ok(false),
+                Trigger::Realtime | Trigger::ContextCompact | Trigger::HistorySource => {
+                    return Ok(false);
+                }
                 Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
                     Some(*source)
                 }
@@ -2293,9 +2633,8 @@ impl Owner {
                 }
             }
         }
-        if reply_parts.is_empty() {
-            return Ok(());
-        }
+        let pending_reply_unsent = pending_reply
+            .is_some_and(|reply| reply.messages.iter().any(|msg| !msg.text.trim().is_empty()));
 
         let Some(snapshot) = (match self
             .baka_turn_commitment_snapshot(context.execution.run_id, turn_id)
@@ -2316,6 +2655,61 @@ impl Owner {
             truncate_tail_chars(&snapshot.user_message, 1_200)
         };
         let assistant_reply = truncate_tail_chars(&reply_parts.join("\n\n"), 1_500);
+        if snapshot.scheduled_task_changed || snapshot.scheduled_trigger {
+            return Ok(());
+        }
+        if has_periodic_schedule_cue(&snapshot.user_message) {
+            let evidence = serde_json::json!({
+                "userMessage": user_text.clone(),
+                "assistantReply": assistant_reply.clone(),
+                "turnFacts": "No ScheduledTask create, update, or resume succeeded in this turn.",
+            });
+            let instructions = concat!(
+                "Did the user explicitly request recurring or periodic scheduled work for the assistant to perform in the future?\n",
+                "Answer YES only for an explicit request to schedule recurring future work (for example every N minutes/hours, daily, weekly, or ongoing monitoring).\n",
+                "Answer NO for questions, one-time tasks, general statements, completed work, requests that only concern the current turn, or turns where the assistant reply asks the user to confirm or clarify the schedule instead of promising it will happen.\n",
+                "Examples (中/EN):\n",
+                "- \"帮我每半小时检查下 maka 的代码提交\" + reply \"我会每半小时核对一次\" -> YES\n",
+                "- \"Check the deployment every 30 minutes and report changes.\" -> YES\n",
+                "- \"帮我每半小时检查下\" + reply \"你希望从几点开始？\" -> NO\n",
+                "- \"每天北京天气怎么样？\" -> NO\n",
+                "- \"帮我查一下这次构建失败的原因。\" -> NO\n",
+                "- \"上次我是每小时检查的。\" -> NO"
+            );
+            let when_true = "The user explicitly requested recurring or periodic future work, no ScheduledTask was created, updated, or resumed in this turn, and the assistant has not asked the user to confirm or clarify the schedule.";
+            let when_false = "The user did not explicitly request recurring scheduled work, or the assistant is waiting for the user to confirm or clarify the schedule.";
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let verdict = self
+                .judge_yes_no_ready_for_tool(
+                    context,
+                    &snapshot.sandbox_floor,
+                    decisions::YesNoPrompt {
+                        input: evidence,
+                        instructions,
+                        when_true,
+                        when_false,
+                    },
+                    remaining,
+                    cancel,
+                )
+                .await;
+            if verdict.is_some_and(|decision| decision.yes) {
+                let message = if already_sent_to_user && !pending_reply_unsent {
+                    "Commitment check: The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or ask the user to confirm) instead of ending with a manual watch, then call sleep."
+                } else {
+                    "Commitment check: Your reply was not sent. The user requested recurring or periodic work, but no ScheduledTask was created, updated, or resumed in this turn. Create the ScheduledTask now (or revise your reply to ask the user to confirm), then call sleep."
+                };
+                return Err(ToolError::Failed(message.into()));
+            }
+        }
+        if snapshot.async_dispatched || reply_parts.is_empty() {
+            return Ok(());
+        }
+
         let evidence = serde_json::json!({
             "userMessage": user_text,
             "assistantReply": assistant_reply,
@@ -2355,7 +2749,7 @@ impl Owner {
             )
             .await;
         if verdict.is_some_and(|decision| decision.yes) {
-            let message = if already_sent_to_user {
+            let message = if already_sent_to_user && !pending_reply_unsent {
                 "Commitment check: your reply to the user promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or send a clarifying update, then call sleep."
             } else {
                 "Commitment check: Your reply was not sent. It promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or revise your reply so it does not promise unstarted work, then call sleep."
@@ -2500,12 +2894,16 @@ impl Owner {
         use maka_agent_facts::{
             cells::CellEvent,
             durable::{AcceptedResult, Fact, RequestSpec, Trigger},
+            external_effects::{
+                ExternalEffectEvent, ExternalEffectKey, StoredExternalEffectDescriptor,
+            },
             input::RunInput,
             message::RootSourceMessage,
             model::ModelPart,
             operation::recorded_settlement,
             tool_call::ToolSettlement,
         };
+        use maka_agent_state::external_steering::ExternalSteeringSpec;
         use std::collections::{BTreeSet, HashMap, HashSet};
 
         #[cfg(test)]
@@ -2561,7 +2959,14 @@ impl Owner {
             HashSet::new();
         let mut cell_dispatch_calls: HashMap<(maka_agent_facts::cells::CellId, Uuid), String> =
             HashMap::new();
+        let mut async_dispatched = false;
+        let mut scheduled_task_changed = false;
+        let mut scheduled_trigger = false;
+        let mut external_sleep_effects: HashSet<ExternalEffectKey> = HashSet::new();
         for view in &runs {
+            if matches!(&view.spec.trigger, Trigger::Schedule { .. }) {
+                scheduled_trigger = true;
+            }
             let mut after = 0u64;
             loop {
                 let page = self
@@ -2611,7 +3016,8 @@ impl Owner {
                                     .dispatch_succeeded_from_ref(view.run, tool_name, result)
                                     .await
                             {
-                                return Ok(None);
+                                async_dispatched = true;
+                                scheduled_task_changed |= tool_name == "ScheduledTask";
                             }
                         }
                         Fact::OperationObserved { tool, reply }
@@ -2623,7 +3029,8 @@ impl Owner {
                                     .dispatch_succeeded_from_reply(view.run, tool_name, reply)
                                     .await
                             {
-                                return Ok(None);
+                                async_dispatched = true;
+                                scheduled_task_changed |= tool_name == "ScheduledTask";
                             }
                         }
                         Fact::LocalToolReturned {
@@ -2638,6 +3045,28 @@ impl Owner {
                             result,
                         } if sleep_calls.contains(&(tool.attempt, tool.call.clone())) => {
                             if let Ok(bytes) = self.durable.content(view.run, result.clone()).await
+                                && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared { key, descriptor },
+                        } => {
+                            if let Ok(stored) = self
+                                .run_content::<StoredExternalEffectDescriptor>(view.run, descriptor)
+                                .await
+                                && stored.name == SLEEP
+                            {
+                                external_sleep_effects.insert(*key);
+                            }
+                        }
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Returned { key, output, .. },
+                        } => {
+                            if external_sleep_effects.contains(key)
+                                && let Ok(bytes) =
+                                    self.durable.content(view.run, output.clone()).await
                                 && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
                             {
                                 return Ok(None);
@@ -2686,7 +3115,8 @@ impl Owner {
                                     .dispatch_succeeded_from_ref(view.run, tool_name, result)
                                     .await
                             {
-                                return Ok(None);
+                                async_dispatched = true;
+                                scheduled_task_changed |= tool_name == "ScheduledTask";
                             }
                         }
                         Fact::Cell {
@@ -2702,7 +3132,8 @@ impl Owner {
                                     .dispatch_succeeded_from_reply(view.run, tool_name, reply)
                                     .await
                             {
-                                return Ok(None);
+                                async_dispatched = true;
+                                scheduled_task_changed |= tool_name == "ScheduledTask";
                             }
                         }
                         _ => {}
@@ -2750,11 +3181,33 @@ impl Owner {
                     }
                 }
             }
+            if let Ok(descriptors) = self.durable.external_steering_descriptors(view.run).await {
+                for descriptor in descriptors {
+                    if let Ok(spec) = self
+                        .run_content::<ExternalSteeringSpec>(view.run, &descriptor)
+                        .await
+                    {
+                        for entry in &spec.sources {
+                            if let Ok(source) = self
+                                .run_content::<RootSourceMessage>(view.run, &entry.source)
+                                .await
+                                && let Some(text) =
+                                    decisions::turn_input_text(&source.message.content)
+                            {
+                                user_parts.push(text);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(Some(BakaTurnCommitmentSnapshot {
             user_message: user_parts.join("\n\n"),
             sandbox_floor,
+            async_dispatched,
+            scheduled_task_changed,
+            scheduled_trigger,
         }))
     }
 
@@ -2861,7 +3314,7 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
             .map(|record| record.revision);
-        let mutations = vec![
+        let mut mutations = vec![
             Baka::mutation(RECORD_KEY.into(), revision, &Record { session_id: mine })
                 .map_err(|error| error.to_string())?,
             Mutation {
@@ -2870,6 +3323,18 @@ impl Owner {
                 data: Data::Present(serde_json::json!({})),
             },
         ];
+        if let Some(previous) = registered {
+            let key = former_key(&previous);
+            let (rev, _) = self
+                .baka
+                .read::<serde::de::IgnoredAny>(&key)
+                .await
+                .map_err(|e| e.to_string())?;
+            mutations.push(
+                Baka::mutation(key, rev, &serde_json::json!({"replacedAt":now()}))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         let create = Create {
             baka_work_mode: None,
             home_room: None,
@@ -2998,6 +3463,61 @@ impl Owner {
         Ok(false)
     }
 
+    async fn desktop_overlay(
+        &self,
+        session: &str,
+        request: ShowOnDesktop,
+    ) -> Result<DesktopOverlayState, String> {
+        let stage = matches!(request.target, ShowTarget::Stage { .. });
+        let target = match request.target {
+            ShowTarget::Session { session_id } => {
+                self.canonical_catalog()?
+                    .record(&session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .filter(|record| !record.is_room && !record.metadata.archived)
+                    .ok_or("agent_session_unavailable")?;
+                DesktopTarget::Session { session_id }
+            }
+            ShowTarget::Message { message_id, index } | ShowTarget::Stage { message_id, index } => {
+                let call = self
+                    .baka
+                    .read::<Call>(&call_key(session, message_id.trim()))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .1
+                    .filter(|call| u64::from(index) < call.count)
+                    .ok_or("baka_message_unavailable")?;
+                let sequence = call.first + u64::from(index);
+                let session_id = session.to_owned();
+                if stage {
+                    DesktopTarget::Stage {
+                        session_id,
+                        sequence,
+                    }
+                } else {
+                    DesktopTarget::Message {
+                        session_id,
+                        sequence,
+                    }
+                }
+            }
+        };
+        Ok(DesktopOverlayState::Shown {
+            target,
+            attention: request.attention,
+            placement: request.placement,
+        })
+    }
+
+    pub fn desktop_moves(&self) -> tokio::sync::watch::Receiver<(u64, DesktopMove)> {
+        self.baka.moves.subscribe()
+    }
+
+    pub fn desktop_overlay_changes(&self) -> tokio::sync::watch::Receiver<DesktopOverlayState> {
+        self.baka.desktop.subscribe()
+    }
+
     pub fn baka_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.baka.changed.subscribe()
     }
@@ -3021,6 +3541,7 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?;
         self.baka_outbox(&BakaOutboxRead {
+            call_id: None,
             session_id: Some(input.session_id),
             after: 0,
             before: None,
@@ -3045,7 +3566,7 @@ impl Owner {
         &self,
         session: &str,
         stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<Option<Arc<[String]>>, String> {
+    ) -> Result<Option<maka_agent_state::session_history::source_tree::SortedTurnIds>, String> {
         self.baka.load().await.map_err(|error| error.to_string())?;
         if !self.baka.is(session) {
             if !self.baka.is_or_was(session).await? {
@@ -3056,9 +3577,11 @@ impl Owner {
             }
         }
         let labels = self.baka.landmark_labels(session, stop).await?;
-        let mut turns: Vec<String> = labels.into_keys().collect();
-        turns.sort();
-        Ok(Some(turns.into()))
+        Ok(Some(
+            maka_agent_state::session_history::source_tree::SortedTurnIds::from_vec(
+                labels.into_keys().collect(),
+            ),
+        ))
     }
 
     /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
@@ -3101,6 +3624,14 @@ impl Owner {
         }
         let limit = (input.limit as usize).min(PAGE);
         let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_baka) {
+            Some(session) if input.call_id.is_some() => {
+                let (head, _, _) = self
+                    .baka
+                    .page(session, 0, 0)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (head, Vec::new(), None, None)
+            }
             Some(session) if input.tail || input.before.is_some() => {
                 let (head, messages, next_before) = self
                     .baka
@@ -3184,7 +3715,37 @@ impl Owner {
         } else {
             None
         };
+        let call_revision = self
+            .baka
+            .call_revision
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (calls, utterances) = match (target.filter(|_| is_baka && limit > 0), input.call_id) {
+            (Some(session), Some(run)) => (
+                Vec::new(),
+                self.durable
+                    .call_page(
+                        self.run_owner(),
+                        session,
+                        run,
+                        input.after,
+                        input.limit.min(100),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?,
+            ),
+            (Some(session), None) if input.tail => (
+                self.durable
+                    .call_summaries(self.run_owner(), session)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Vec::new(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
         Ok(BakaOutbox {
+            calls,
+            utterances,
+            call_revision,
             enabled: self.settings.baka,
             session_id,
             active_session_id,
@@ -3502,14 +4063,49 @@ pub(super) fn prompt_settings() -> Configuration {
 
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+pub(in crate::owner) mod realtime_desktop;
 
 #[cfg(test)]
-mod prompt_tests {
+pub(super) mod prompt_tests {
     use super::*;
     use maka_agent_facts::i18n::baka as baka_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn periodic_schedule_cue_requires_explicit_cadence() {
+        for text in [
+            "帮我每半小时检查下 maka 的代码提交",
+            "每30分钟检查一次",
+            "帮我每 30 分钟检查一次提交",
+            "每 2 小时同步一下",
+            "每隔两小时同步一下",
+            "Check the deployment every 30 minutes",
+            "Check every 30 seconds",
+            "Check the repository every Monday",
+            "Run the report every weekday",
+            "Send a daily report",
+            "Please keep this periodic",
+        ] {
+            assert!(has_periodic_schedule_cue(text), "expected cue in {text:?}");
+        }
+        for text in [
+            "fix every warning",
+            "ScheduledTask bug",
+            "cancel ScheduledTask",
+            "pause ScheduledTask",
+            "今天看下每个 PR",
+            "帮我查一下这次构建失败的原因",
+            "Everyone should check this PR",
+        ] {
+            assert!(
+                !has_periodic_schedule_cue(text),
+                "unexpected cue in {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -5184,6 +5780,7 @@ mod prompt_tests {
             }],
             allow_other: false,
             resolution: resolved.then(|| BakaChoiceResolution {
+                utterance_id: None,
                 selected_option_ids: vec!["ok".into()],
                 selected_labels: vec!["OK".into()],
                 note: None,
@@ -6230,7 +6827,9 @@ mod prompt_tests {
         }
     }
 
-    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(in crate::owner) async fn open_baka_on(
+        fx: &super::settings_test_support::Boundary,
+    ) -> String {
         let opened = fx
             .mutate(
                 "openBaka",
@@ -6251,6 +6850,796 @@ mod prompt_tests {
             serde_json::json!({ "message": message, "backend": fx.backend() }),
         )
         .await
+    }
+
+    #[test]
+    fn desktop_move_requires_one_destination() {
+        use serde_json::json;
+        for input in [
+            json!({}),
+            json!({"position":"elsewhere"}),
+            json!({"x":0}),
+            json!({"x":0,"y":1.1}),
+            json!({"x":-0.01,"y":0}),
+            json!({"position":"auto","x":0,"y":1}),
+            json!({"position":"cursor","target":null}),
+        ] {
+            assert!(desktop_move(input.clone()).is_err(), "{input}");
+        }
+        assert_eq!(
+            desktop_move(json!({"x":0,"y":1})).unwrap(),
+            DesktopMove::Point { x: 0., y: 1. }
+        );
+        for position in [
+            "cursor",
+            "auto",
+            "top_left",
+            "top_center",
+            "top_right",
+            "left",
+            "center",
+            "right",
+            "bottom_left",
+            "bottom_center",
+            "bottom_right",
+        ] {
+            let input = json!({"position":position});
+            assert_eq!(
+                serde_json::to_value(desktop_move(input.clone()).unwrap()).unwrap(),
+                input
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_tracks_an_exact_publication_and_hides_without_changing_it() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        use serde_json::json;
+
+        let (script, _, _) = Script::new();
+        let mock = mock_ai(script, |_, _, n| async move {
+            let (tool, input) = match n {
+                0 => (SEND_USER, json!({"messageId":"report","messages":[{"text":"first"},{"text":"second"}]})),
+                1 => (SHOW_ON_DESKTOP, json!({"attention":"expand","target":{"kind":"message","messageId":" report ","index":1}})),
+                3 | 5 => (MOVE_ON_DESKTOP, json!({"position":"cursor"})),
+                7 => (HIDE_FROM_DESKTOP, json!({})),
+                _ => (SLEEP, json!({})),
+            };
+            tool_call(format!("call-{n}"), tool, input)
+        }).await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let request = fx.request();
+        let watch = || {
+            request
+                .subscribe(
+                    "agent",
+                    0,
+                    "watchDesktopOverlay".into(),
+                    json!({}),
+                    Default::default(),
+                )
+                .unwrap()
+        };
+        let mut stream = watch().await.unwrap();
+        let hidden = json!({"kind":"hidden"});
+        assert_eq!(stream.recv().await.unwrap(), hidden);
+        let sent = send_baka(&fx, &baka, "show report").await;
+        fx.wait_done(&baka, &sent).await;
+        let shown = json!({"kind":"shown","attention":"expand","target":{"kind":"message","sessionId":baka,"sequence":2}});
+        assert_eq!(watch().await.unwrap().recv().await.unwrap(), shown);
+        assert_eq!(stream.recv().await.unwrap(), shown);
+        let page = fx.query("bakaOutbox", json!({})).await;
+        for seq in 1..=2 {
+            let sent = send_baka(&fx, &baka, "come here").await;
+            fx.wait_done(&baka, &sent).await;
+            assert_eq!(
+                stream.recv().await.unwrap(),
+                json!({"kind":"moved","seq":seq,"destination":{"position":"cursor"}})
+            );
+            assert_eq!(watch().await.unwrap().recv().await.unwrap(), shown);
+        }
+        let sent = send_baka(&fx, &baka, "hide report").await;
+        fx.wait_done(&baka, &sent).await;
+        assert_eq!(watch().await.unwrap().recv().await.unwrap(), hidden);
+        assert_eq!(stream.recv().await.unwrap(), hidden);
+        assert_eq!(fx.query("bakaOutbox", json!({})).await, page);
+    }
+
+    #[tokio::test]
+    async fn desktop_retires_only_after_a_relevant_lifecycle_commit() {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        use serde_json::json;
+        let mock = mock_ai(Arc::new(Script::default()), |_, req, n| async move {
+            if last_tool(&req).is_some() {
+                return tool_call(format!("sleep-{n}"), SLEEP, json!({}));
+            }
+            let session = last_user(&req).lines().last().unwrap();
+            tool_call(
+                format!("show-{n}"),
+                SHOW_ON_DESKTOP,
+                json!({"target":{"kind":"session","sessionId":session},"attention":"glance"}),
+            )
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let peer = fx.create_session_with_tools("peer", &[]).await;
+        let room = fx
+            .mutate(
+                "create",
+                json!({"kind":"room","labels":[],"title":"room",
+            "workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let show = async |id: &str| {
+            let sent = send_baka(&fx, &baka, id).await;
+            fx.wait_done(&baka, &sent).await;
+        };
+        let change = async |id: &str, action: &str| {
+            let revision = fx.owner.session(id).await.unwrap().revision;
+            fx.mutate(
+                "changeSession",
+                json!({"sessionId":id,"expectedRevision":revision,"action":action}),
+            )
+            .await
+        };
+        let state = fx.owner.desktop_overlay_changes();
+        let hidden = || matches!(*state.borrow(), DesktopOverlayState::Hidden);
+        show(room["session"]["id"].as_str().unwrap()).await;
+        assert!(hidden());
+        show(&peer).await;
+        assert!(!hidden());
+        assert_eq!(change(&peer, "archive").await["kind"], "changed");
+        assert!(hidden());
+        assert_eq!(change(&peer, "restore").await["kind"], "changed");
+        show(&peer).await;
+        assert!(!hidden());
+        assert_eq!(change(&peer, "remove").await["kind"], "removed");
+        assert!(hidden());
+        show(&baka).await;
+        assert!(!hidden());
+        assert_eq!(change(&baka, "archive").await["kind"], "changed");
+        assert!(hidden());
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_delegation_includes_the_late_half_of_the_same_utterance() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, mock_ai, strip_user_message_id_header, tool_call,
+        };
+        use crate::owner::realtime::driver;
+        use maka_model::duplex::{
+            Context, Event, RealtimeModelAdapter, TranscriptEvent, openai_live::OpenAiLive,
+        };
+        use serde_json::json;
+        use tokio::sync::{mpsc, watch};
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            script
+                .outputs
+                .lock()
+                .await
+                .push(last_baka_user(&req).to_owned());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let request = fx.request();
+        let (call, setup) = driver::open(
+            &fx.owner,
+            &request,
+            maka_model::duplex::RealtimeProtocol::OpenaiLive,
+            "live".into(),
+            false,
+            true,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let mut live = OpenAiLive::default();
+        live.open(setup).unwrap();
+        live.receive(json!({"type":"session.started"})).unwrap();
+        let (tx, events) = mpsc::channel(8);
+        for batch in [
+            live.receive(json!({"type":"session.input_transcript.delta","delta":"帮我查一下","start_ms":0,"end_ms":300})).unwrap(),
+            live.append_context(Context::UserEndpoint { through_ms: 800 }).unwrap(),
+            live.receive(json!({"type":"session.input_transcript.delta","delta":"明天的天气","start_ms":300,"end_ms":640})).unwrap(),
+            live.receive(json!({"type":"session.delegation.created","offset_ms":800,"delegation":{"id":"weather","target":"client"}})).unwrap(),
+        ] {
+            for event in batch.events {
+                if !matches!(event, Event::Transcript(TranscriptEvent::Updated { .. })) {
+                    tx.send(event).await.unwrap();
+                }
+            }
+        }
+        drop(tx);
+        let (input, _output) = mpsc::channel(8);
+        let started = maka_agent_facts::durable::UnixMillis(now() as i64 - 800);
+        let (_continuity_tx, continuity_rx) = mpsc::channel(1);
+        driver::drive(
+            call,
+            &request,
+            events,
+            continuity_rx,
+            None,
+            input,
+            watch::channel(0).1,
+            started,
+            live.capabilities().context,
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            script.wait_for("帮我查一下").await;
+            fx.wait_idle(&session).await;
+        })
+        .await
+        .unwrap();
+        let messages = script.all().await;
+        fx.shutdown().await;
+        assert_eq!(
+            strip_user_message_id_header(messages.last().unwrap()),
+            "帮我查一下明天的天气"
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_delegation_serializes_in_baka_without_changing_outbox_cursor() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, mock_ai, returned_result, tool_call,
+        };
+        use crate::owner::realtime::{FinalSpeech, Host, Played};
+        use maka_agent_facts::durable::{FactId, UnixMillis};
+        use serde_json::json;
+        let (script, started, release) = Script::new();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let mock = mock_ai(script.clone(), move |script, req, n| {
+            let seen = seen.clone();
+            async move {
+                if req
+                    .system_text
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Summarize the call history"))
+                {
+                    return super::settings_test_support::reply("The user chose to continue.");
+                }
+                let user = last_baka_user(&req).to_owned();
+                seen.lock().await.push((
+                    req.system_text.clone(),
+                    req.messages
+                        .iter()
+                        .map(|m| m.text.clone())
+                        .collect::<Vec<_>>(),
+                ));
+                script.outputs.lock().await.push(user.clone());
+                if user.contains("delegate one") {
+                    script.pause().await;
+                }
+                tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut call = Host(Arc::downgrade(&fx.owner))
+            .open(&scope, "minicpm".into(), "o5".into())
+            .await
+            .unwrap();
+        assert_eq!(call.execution().session_id, session);
+        let before = fx.query("bakaOutbox", json!({"tail":true})).await;
+        let occurred = UnixMillis(now() as i64);
+        let unheard = FinalSpeech::Baka {
+            text: "不要猜".into(),
+            played: Played::Interrupted {
+                aligned_prefix: None,
+            },
+            outbox_ref: None,
+        };
+        assert_eq!(
+            call.finalize(FactId::new(), occurred, unheard, false)
+                .await
+                .unwrap(),
+            None
+        );
+        let line = FinalSpeech::Baka {
+            text: "先提交然后发布".into(),
+            played: Played::Interrupted {
+                aligned_prefix: Some("先提交".into()),
+            },
+            outbox_ref: None,
+        };
+        call.finalize(FactId::new(), occurred, line, false)
+            .await
+            .unwrap();
+        let after = fx.query("bakaOutbox", json!({"tail":true})).await;
+        assert!(after.get("utterances").is_none());
+        assert_eq!(after["calls"][0]["count"], 1);
+        let body = fx
+            .query(
+                "bakaOutbox",
+                json!({"callId":call.execution().run_id,"sessionId":session}),
+            )
+            .await;
+        assert_eq!(body["utterances"][0]["text"], "先提交");
+        assert_eq!(after["through"], before["through"]);
+        assert_eq!(after["readThrough"], before["readThrough"]);
+        let result = call
+            .tool("op", GET_RUNTIME_SNAPSHOT.into(), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.0,
+            maka_agent_facts::tool_call::ToolSettlement::Returned,
+            "{result:?}"
+        );
+        assert_eq!(
+            result,
+            call.tool("op", GET_RUNTIME_SNAPSHOT.into(), json!({}))
+                .await
+                .unwrap()
+        );
+        let one = call
+            .delegate_to_main_model("one", "delegate one".into(), &fx.request())
+            .await
+            .unwrap();
+        assert_eq!(returned_result(&one).unwrap()["kind"], "queued");
+        tokio::time::timeout(Duration::from_secs(20), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let two = call
+            .delegate_to_main_model("two", "delegate two".into(), &fx.request())
+            .await
+            .unwrap();
+        assert_eq!(returned_result(&two).unwrap()["kind"], "queued");
+        assert_eq!(script.count("delegate two").await, 0);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), script.wait_for("delegate two"))
+            .await
+            .unwrap();
+        fx.wait_idle(&session).await;
+        assert_eq!(script.count("delegate one").await, 1);
+        assert_eq!(script.count("delegate two").await, 1);
+        let captured = requests.lock().await;
+        assert_eq!(captured.len(), 3);
+        for pair in captured.windows(2) {
+            assert_eq!(pair[0].0, pair[1].0);
+            assert!(pair[1].1.starts_with(&pair[0].1));
+        }
+        assert_eq!(captured[2].1.join("").matches("先提交").count(), 1);
+        assert!(!captured[2].1.join("").contains("然后发布"));
+        drop(captured);
+        let filler = || FinalSpeech::User {
+            text: "嗯".into(),
+            backchannel: true,
+        };
+        assert_eq!(
+            call.finalize(FactId::new(), occurred, filler(), false)
+                .await
+                .unwrap(),
+            None
+        );
+        let (status,output)=call.tool("confirm",SEND_USER.into(),json!({
+            "messageId":"confirm","messages":[{"choices":{"id":"ship","prompt":"继续吗？","options":[{"id":"go","label":"继续"}]}}]
+        })).await.unwrap();
+        assert_eq!(
+            status,
+            maka_agent_facts::tool_call::ToolSettlement::Returned,
+            "{output}"
+        );
+        let evidence = FactId::new();
+        let page = fx.query("bakaOutbox", json!({"tail":true})).await;
+        let shown = page["openChoices"][0]["at"].as_i64().unwrap();
+        while (now() as i64) <= shown {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            call.finalize(evidence, UnixMillis(now() as i64), filler(), false)
+                .await
+                .unwrap(),
+            Some(evidence)
+        );
+        let voice = crate::owner::realtime::VoiceChoice {
+            sequence: page["openChoices"][0]["sequence"].as_u64().unwrap(),
+            choice_id: "ship".into(),
+            selected_option_ids: vec!["go".into()],
+            note: None,
+            utterance_id: evidence,
+        };
+        let resolved = returned_result(
+            &call
+                .respond_baka_choice(voice, &fx.request())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved["resolution"]["utteranceId"], evidence.to_string());
+        assert_eq!(resolved["kind"], "resolved", "{resolved}");
+        fx.wait_idle(&session).await;
+        use crate::owner::realtime::Boundary as Window;
+        for i in 0..8u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(now() as i64),
+                FinalSpeech::User {
+                    text: format!("轮次{i}: {}", "测试长上下文".repeat(150)),
+                    backchannel: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let before = script.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let rebuild = call
+            .project(
+                "doc",
+                Window::Rebuild {
+                    budget: maka_model::duplex::RollBudget {
+                        effective_limit_tokens: Some(16_384),
+                        tighten: false,
+                    },
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(rebuild.refresh.is_none());
+        let (full, duplicate) = tokio::try_join!(
+            call.project(
+                "doc",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            ),
+            call.project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+        )
+        .unwrap();
+        assert_ne!(full.refresh.is_some(), duplicate.refresh.is_some());
+        let digest = full
+            .refresh
+            .or(duplicate.refresh)
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest.digest_text, "The user chose to continue.");
+        let cached = call
+            .project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(cached.refresh.is_none());
+        assert!(
+            cached
+                .bootstrap
+                .digest
+                .contains("The user chose to continue.")
+        );
+        assert!(
+            cached
+                .bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("轮次7")),
+            "verbatim tail must keep latest turns intact: {:?}",
+            cached.bootstrap.recent
+        );
+        assert_eq!(
+            script.calls.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        call.close().await.unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_live_digest_covers_over_256_backlog_without_skipping_oldest() {
+        use super::settings_test_support::{Boundary, Script, mock_ai};
+        use crate::owner::realtime::{Boundary as Window, FinalSpeech, Host};
+        use maka_agent_facts::durable::{FactId, UnixMillis};
+
+        let (script, _, _) = Script::new();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        let mock = mock_ai(script, move |_script, req, _n| {
+            let seen = seen.clone();
+            async move {
+                if req
+                    .system_text
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Summarize the call history"))
+                {
+                    let body = req
+                        .messages
+                        .iter()
+                        .map(|m| m.text.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    seen.lock().await.push(body);
+                    return super::settings_test_support::reply("Covered oldest prefix.");
+                }
+                super::settings_test_support::reply("ok")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut call = Host(Arc::downgrade(&fx.owner))
+            .open(&scope, "minicpm".into(), "o5".into())
+            .await
+            .unwrap();
+        // Record 270 utterances (> 256 single-page window) in monotonic order.
+        let base_ts = now() as i64 - 500_000;
+        let mut seqs = Vec::with_capacity(270);
+        for i in 1..=270u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(base_ts + i as i64),
+                FinalSpeech::User {
+                    text: format!("backlog-turn-{i:03} alpha"),
+                    backchannel: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let all_forward = fx
+            .owner
+            .durable
+            .utterances_after(fx.owner.run_owner(), session.clone(), 0, 300)
+            .await
+            .unwrap();
+        assert_eq!(all_forward.len(), 270);
+        seqs.extend(all_forward.iter().map(|(seq, _)| *seq));
+        let seq_256 = seqs[255];
+
+        let proj = call
+            .project(
+                "voice call",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        // Verbatim Tail still preserves the very latest turns (270) from the tail page.
+        assert!(
+            proj.bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("backlog-turn-270")),
+            "verbatim tail must keep newest turns: {:?}",
+            proj.bootstrap.recent
+        );
+        // Background digest must start from backlog-turn-001 (oldest) and stop at <= seq_256.
+        let digest = proj.refresh.unwrap().await.unwrap().unwrap();
+        assert!(
+            digest.up_to_sequence <= seq_256,
+            "watermark {} must not advance past forward prefix page ceiling {}",
+            digest.up_to_sequence,
+            seq_256
+        );
+        let prompts = captured.lock().await;
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("backlog-turn-001"),
+            "digest input must start from the oldest unsummarized utterance, not skip 1..=14"
+        );
+        assert!(
+            !prompts[0].contains("backlog-turn-270"),
+            "digest input must never swallow the Verbatim Sliding Tail"
+        );
+        call.close().await.unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_outbox_messages_after_skips_over_100_pre_compaction_entries() {
+        let (_dir, _root, baka) = temp_baka_store("baka-compaction-outbox-").await;
+        let storage = baka.storage.clone();
+        let session = "s_outbox_compaction";
+        let baseline_at: i64 = 50_000;
+
+        // 105 pre-compaction outbox messages (at < baseline_at) + 10 post-compaction messages (at >= baseline_at).
+        let mut mutations = Vec::with_capacity(116);
+        for seq in 1..=115u64 {
+            let at = if seq <= 105 {
+                10_000 + seq as i64
+            } else {
+                baseline_at + (seq - 105) as i64 * 100
+            };
+            let msg = BakaMessage {
+                worker_result: None,
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Outbox #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+                handoff: None,
+                reply_to_message_id: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 115,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        storage.batch(mutations).await.unwrap();
+
+        // After compaction, outbox_floor starts at 0 with since_at = Some(baseline_at).
+        // Must skip all 105 pre-compaction entries and return the 10 post-compaction entries (106..=115).
+        let post = baka
+            .messages_after(session, 0, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(post.len(), 10);
+        assert_eq!(post.first().unwrap().sequence, 106);
+        assert_eq!(post.last().unwrap().sequence, 115);
+
+        // Next incremental call from outbox_through = 110 returns only 111..=115.
+        let delta = baka
+            .messages_after(session, 110, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            delta.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![111, 112, 113, 114, 115]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_direct_handoff_keeps_the_result_and_only_wakes_for_the_next_run() {
+        check_local_handoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_direct_handoff_does_not_replay_a_result_read_during_takeover() {
+        check_local_handoff(true).await;
+    }
+
+    async fn check_local_handoff(read_during_takeover: bool) {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, last_user, mock_ai, reply, tool_call,
+        };
+        use serde_json::json;
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            let user = last_baka_user(&req);
+            let input = match user {
+                "check release" => return reply("release ready"),
+                "check build" => return reply("next build passed"),
+                wake if wake.contains(r#""kind":"baka_worker""#) => wake,
+                _ => last_user(&req),
+            };
+            script.outputs.lock().await.push(input.to_owned());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        let run = async |session: &str, message: &str| {
+            let sent = fx
+                .send(session, json!({"message":message,"backend":fx.backend()}))
+                .await;
+            fx.wait_done(session, &sent).await;
+            fx.wait_idle(session).await;
+        };
+        run(&baka, "start").await;
+        let worker = fx.create_session_with_tools("release", &[]).await;
+        let change = "changeBakaWorkItem";
+        let mode = if read_during_takeover {
+            "delegated"
+        } else {
+            "direct"
+        };
+        fx.mutate(
+            change,
+            json!({"kind":"adopt","sessionId":worker,"mode":mode}),
+        )
+        .await;
+        run(&worker, "check release").await;
+        if read_during_takeover {
+            fx.mutate(
+                change,
+                json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+            )
+            .await;
+            run(&baka, "status").await;
+            assert_eq!(script.count("release ready").await, 1);
+        }
+        let queue = fx.owner.durable.queue();
+        let before = queue.revision(baka.clone()).await.unwrap();
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+        )
+        .await;
+        assert_eq!(
+            fx.query("bakaWorkItems", json!({})).await["items"][0]["bucket"],
+            "done"
+        );
+        fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
+
+        run(&baka, "status").await;
+        assert_eq!(
+            script.count("release ready").await,
+            1,
+            "{:?}",
+            script.all().await
+        );
+        run(&worker, "check build").await;
+        for _ in 0..2 {
+            fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+            fx.wait_idle(&baka).await;
+        }
+        let inputs = script.all().await;
+        assert_eq!(
+            script.count(r#""kind":"baka_worker""#).await,
+            1,
+            "{inputs:?}"
+        );
+        assert_eq!(script.count("next build passed").await, 1, "{inputs:?}");
+        assert_eq!(script.count("release ready").await, 1, "{inputs:?}");
+        fx.shutdown().await;
     }
 
     #[tokio::test]
@@ -6773,6 +8162,15 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn work_items_detach_before_worker_finishes_only_suppresses_the_managed_send() {
+        check_delayed_notify_caller(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_direct_handoff_suppresses_delayed_notify_caller() {
+        check_delayed_notify_caller(true).await;
+    }
+
+    async fn check_delayed_notify_caller(hand_back: bool) {
         use super::settings_test_support::Script;
         use crate::owner::completions::finished_run_identity;
         use maka_agent_state::queue::RequestId;
@@ -6818,14 +8216,23 @@ mod prompt_tests {
             .await
             .unwrap()
             .unwrap();
-        fx.mutate(
-            "changeBakaWorkItem",
-            json!({"kind":"detach","sessionId":worker}),
-        )
-        .await;
+        let change = "changeBakaWorkItem";
+        let takeover = if hand_back {
+            json!({"kind":"set_mode","id":worker,"mode":"direct"})
+        } else {
+            json!({"kind":"detach","sessionId":worker})
+        };
+        fx.mutate(change, takeover).await;
         let before = queue.revision(baka.clone()).await.unwrap();
         release.send(()).unwrap();
         fx.wait_done(&worker, &sent).await;
+        if hand_back {
+            fx.mutate(
+                change,
+                json!({"kind":"set_mode","id":worker,"mode":"delegated"}),
+            )
+            .await;
+        }
         fx.owner.deliver_completions_at(now()).await.unwrap();
         assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
         assert!(
@@ -7422,7 +8829,7 @@ mod prompt_tests {
                 assert_eq!(member["rootId"], root);
                 assert_eq!(i["id"], format!("maka://root/{root}/session/{session}"));
                 assert_eq!(member["adopted"], false);
-                assert_eq!(i["bucket"], "in_progress");
+                assert_eq!(i["bucket"], "done");
                 member["sessionId"].clone()
             })
             .collect();
@@ -7485,7 +8892,7 @@ mod prompt_tests {
         .await;
         assert_eq!(
             fx.query(read, json!({})).await["items"][0]["bucket"],
-            "in_progress"
+            "done"
         );
         fx.mutate(
             change,
@@ -7509,7 +8916,7 @@ mod prompt_tests {
         .await;
         assert_eq!(
             fx.query(read, json!({})).await["items"][0]["bucket"],
-            "in_progress"
+            "done"
         );
         for member in &members {
             let session = member.as_str().unwrap();
@@ -8087,6 +9494,155 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn send_user_quotes_deduplicate_sources_and_strip_caller_snapshots() {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        const ORIGINAL: &str =
+            "Release palette: amber.\nVerification: keep the existing checklist.";
+        let seen_quote_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt_capture = seen_quote_prompts.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let prompt_capture = prompt_capture.clone();
+            async move {
+                if last_tool(&req).is_none() {
+                    let prompt = last_user(&req).to_owned();
+                    if prompt.contains("Start the synthetic exchange") {
+                        tool_call(
+                            format!("call-send-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "synthetic-publication",
+                                "messages": [{"text": ORIGINAL}]
+                            }),
+                        )
+                    } else {
+                        prompt_capture.lock().unwrap().push(prompt);
+                        tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                    }
+                } else {
+                    tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let baka_id = open_baka_on(&fx).await;
+        let first = send_baka(&fx, &baka_id, "Start the synthetic exchange").await;
+        fx.wait_done(&baka_id, &first).await;
+        let outbox = fx
+            .query(
+                "bakaOutbox",
+                serde_json::json!({"sessionId": baka_id, "tail": true}),
+            )
+            .await;
+        assert_eq!(outbox["messages"][0]["text"], ORIGINAL);
+        let source_turn_id = outbox["messages"][0]["turnId"].clone();
+
+        let provenance = serde_json::json!({
+            "sessionId": baka_id,
+            "sessionName": "Synthetic chat",
+            "capturedAt": 1,
+            "truncated": false
+        });
+        let legacy = serde_json::json!({
+            "text": "legacy excerpt",
+            "label": "Baka",
+            "sourceMessageId": "baka/1",
+            "source": provenance
+        });
+        let selected = serde_json::json!({
+            "text": "amber",
+            "label": "Baka",
+            "sourceMessageId": "baka/1",
+            "sourceTurnId": source_turn_id,
+            "source": provenance
+        });
+        let mut annotated = selected.clone();
+        annotated["text"] = serde_json::json!("Verification");
+        annotated["note"] = serde_json::json!("Explain the colour");
+        annotated["sourceSnapshot"] = serde_json::json!("caller-supplied snapshot");
+        let unrelated = serde_json::json!({
+            "text": "ordinary excerpt",
+            "sourceMessageId": "assistant/1",
+            "sourceSnapshot": "untrusted ordinary snapshot"
+        });
+        let sent = fx
+            .send(
+                &baka_id,
+                serde_json::json!({
+                    "message": "Follow up on the marked phrases",
+                    "backend": fx.backend(),
+                    "quotes": [legacy, selected, annotated, unrelated]
+                }),
+            )
+            .await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let entry = fx
+            .owner
+            .durable
+            .queue()
+            .message_entry(
+                baka_id.clone(),
+                sent["messageId"].as_str().unwrap().to_owned(),
+            )
+            .await
+            .unwrap()
+            .expect("delivered quoted message");
+        let bytes = fx
+            .owner
+            .durable
+            .queue()
+            .content(baka_id.clone(), entry.request.id, entry.request.source)
+            .await
+            .unwrap();
+        let source: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes).unwrap();
+        let persisted = serde_json::to_value(source).unwrap();
+        let quotes = persisted["content"]["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 4);
+        assert_eq!(
+            quotes
+                .iter()
+                .filter(|quote| quote.get("sourceSnapshot").is_some())
+                .count(),
+            1
+        );
+        assert!(quotes[0].get("sourceSnapshot").is_none());
+        assert_eq!(quotes[1]["sourceSnapshot"], ORIGINAL);
+        assert!(quotes[2].get("sourceSnapshot").is_none());
+        assert!(quotes[3].get("sourceSnapshot").is_none());
+        let persisted_text = persisted.to_string();
+        assert!(!persisted_text.contains("caller-supplied snapshot"));
+        assert!(!persisted_text.contains("untrusted ordinary snapshot"));
+
+        let prompts = seen_quote_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(prompt.contains("<quoted_excerpt"));
+        assert!(prompt.contains("<annotated_excerpt"));
+        assert!(prompt.contains("<user_comment>\nExplain the colour\n</user_comment>"));
+        assert!(prompt.contains("<excerpt>\namber\n</excerpt>"));
+        assert!(prompt.contains("<excerpt>\nVerification\n</excerpt>"));
+        assert!(prompt.contains("legacy excerpt"));
+        assert!(prompt.contains("ordinary excerpt"));
+        assert!(!prompt.contains("caller-supplied snapshot"));
+        assert!(!prompt.contains("untrusted ordinary snapshot"));
+        assert_eq!(prompt.matches("<source_message").count(), 1);
+        assert_eq!(prompt.matches(ORIGINAL).count(), 1);
+        assert!(
+            prompt.contains(&format!(
+                "<source_message message_id=\"baka/1\" turn_id=\"{}\">\n{ORIGINAL}\n</source_message>",
+                source_turn_id.as_str().unwrap()
+            )),
+            "quoted prompt must contain the complete original publication once: {prompt:?}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn send_user_reply_to_message_id_projects_cleanly_accepts_delivered_and_rejects_undelivered()
      {
         use super::settings_test_support::{
@@ -8583,6 +10139,333 @@ mod prompt_tests {
             "tail truncation must preserve final sleep.reply commitment, got tail: {:?}",
             assistant_reply.chars().rev().take(60).collect::<String>()
         );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_requires_scheduled_task_for_periodic_request_even_after_dispatch_without_reply()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let nudged = Arc::new(std::sync::Mutex::new(None::<String>));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                match step {
+                    0 => tool_call(
+                        format!("call-periodic-worker-{n}"),
+                        "SessionCreate",
+                        serde_json::json!({ "title": "periodic-check-worker" }),
+                    ),
+                    1 => tool_call(
+                        format!("call-periodic-sleep-1-{n}"),
+                        SLEEP,
+                        serde_json::json!({}),
+                    ),
+                    2 => {
+                        if let Some(output) = last_tool(&req) {
+                            *nudged_for_plan.lock().unwrap() = Some(output.to_owned());
+                        }
+                        tool_call(
+                            format!("call-periodic-schedule-{n}"),
+                            "ScheduledTask",
+                            serde_json::json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Check Maka commits every 30 minutes",
+                                    "intentBody": "Check Maka commits and report changes",
+                                    "schedule": {
+                                        "kind": "interval",
+                                        "everySeconds": 1800,
+                                        "startAt": 4_102_444_800_000i64
+                                    }
+                                }
+                            }),
+                        )
+                    }
+                    _ => tool_call(
+                        format!("call-periodic-sleep-2-{n}"),
+                        SLEEP,
+                        serde_json::json!({}),
+                    ),
+                }
+            }
+        })
+        .await;
+        let fx =
+            Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let nudged = nudged
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("periodic sleep without ScheduledTask must be nudged");
+        assert!(nudged.contains("Commitment check:"), "got: {nudged}");
+        assert!(nudged.contains("ScheduledTask"), "got: {nudged}");
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "periodic guard must evaluate the user request once before ScheduledTask is created"
+        );
+        let page = fx
+            .query(
+                "schedules",
+                serde_json::json!({"kind": "list", "sessionId": baka_id}),
+            )
+            .await;
+        assert!(
+            page["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|task| {
+                    task["title"] == "Check Maka commits every 30 minutes"
+                        && task["status"] == "active"
+                        && task["schedule"]["kind"] == "interval"
+                        && task["schedule"]["everySeconds"] == 1800
+                })),
+            "periodic ScheduledTask must actually be created: {page}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_periodic_nudge_marks_reply_unsent_after_send_user_progress() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let nudged = Arc::new(std::sync::Mutex::new(None::<String>));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                match step {
+                    0 => tool_call(
+                        format!("call-progress-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-progress",
+                            "messages": [{ "text": "我先确认一下定时检查的配置。" }]
+                        }),
+                    ),
+                    1 => tool_call(
+                        format!("call-progress-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-progress-final",
+                                "messages": [{ "text": "好的，我会每半小时检查并汇报。" }]
+                            }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(output) = last_tool(&req) {
+                            *nudged_for_plan.lock().unwrap() = Some(output.to_owned());
+                        }
+                        tool_call(
+                            format!("call-progress-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({}),
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let nudged = nudged
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("periodic sleep(reply) after SendUser progress must be nudged");
+        assert!(
+            nudged.contains("Commitment check: Your reply was not sent."),
+            "pending sleep(reply) must retain the unsent warning after earlier SendUser progress: {nudged}"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let messages = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "only the earlier progress update was sent"
+        );
+        assert_eq!(messages[0].text, "我先确认一下定时检查的配置。");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_periodic_nudge_marks_reply_unsent_after_dispatch() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let nudged = Arc::new(std::sync::Mutex::new(None::<String>));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                match step {
+                    0 => tool_call(
+                        format!("call-unsent-worker-{n}"),
+                        "SessionCreate",
+                        serde_json::json!({ "title": "unsent-reply-worker" }),
+                    ),
+                    1 => tool_call(
+                        format!("call-unsent-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-unsent",
+                                "messages": [{ "text": "好的，我会每半小时检查并汇报。" }]
+                            }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(output) = last_tool(&req) {
+                            *nudged_for_plan.lock().unwrap() = Some(output.to_owned());
+                        }
+                        tool_call(
+                            format!("call-unsent-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({}),
+                        )
+                    }
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let nudged = nudged
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("periodic sleep with pending reply must be nudged");
+        assert!(
+            nudged.contains("Commitment check: Your reply was not sent."),
+            "pending sleep(reply) must retain the unsent warning: {nudged}"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            fx.owner
+                .baka
+                .recent_messages(&baka_id, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rejected sleep(reply) must not deliver the pending reply"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_allows_periodic_request_when_scheduled_task_created_first() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            let step = super::settings_test_support::tools_after_last_user(&req);
+            if step == 0 {
+                return tool_call(
+                    format!("call-periodic-first-{n}"),
+                    "ScheduledTask",
+                    serde_json::json!({
+                        "request": {
+                            "mode": "create",
+                            "title": "Periodic commit check",
+                            "intentBody": "Check Maka commits and report changes",
+                            "schedule": {
+                                "kind": "interval",
+                                "everySeconds": 1800,
+                                "startAt": 4_102_444_800_000i64
+                            }
+                        }
+                    }),
+                );
+            }
+            assert!(
+                last_tool(&req).is_some_and(|output| {
+                    serde_json::from_str::<Value>(output)
+                        .ok()
+                        .and_then(|value| value["taskId"].as_str().map(str::to_owned))
+                        .is_some()
+                }),
+                "ScheduledTask create must succeed before sleep"
+            );
+            tool_call(
+                format!("call-periodic-first-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-periodic-created",
+                        "messages": [{ "text": "好的，已经建好每半小时检查的定时任务。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx =
+            Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我每半小时检查下 maka 的代码提交").await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "successful ScheduledTask creation must bypass the periodic commitment judge"
+        );
+        let page = fx
+            .query(
+                "schedules",
+                serde_json::json!({"kind": "list", "sessionId": baka_id}),
+            )
+            .await;
+        assert!(
+            page["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|task| {
+                    task["title"] == "Periodic commit check"
+                        && task["status"] == "active"
+                        && task["schedule"]["kind"] == "interval"
+                })),
+            "periodic ScheduledTask must exist: {page}"
+        );
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "好的，已经建好每半小时检查的定时任务。");
         fx.shutdown().await;
     }
 

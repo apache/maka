@@ -33,8 +33,35 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Popover, Tab } from 'nsh/base';
-import { StatusDot as MakaStatusDot, type StatusDotTone } from '@maka-agent/ui';
+import { Popover } from 'nsh/base';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  SearchClearButton,
+  SegmentedControl,
+  StatusDot as MakaStatusDot,
+  darkBackground,
+  dropdownMotionConfig,
+  layeredColor,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveHeaderControlStyle,
+  resolveInputBorderRadius,
+  resolveInteractiveSurfaceTextColors,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveSectionHeaderStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+  type StatusDotTone,
+} from '@maka-agent/ui';
+import { Header, type BrowserHeader } from './WorkbenchHeader';
 import { RoomHomeLabel } from './RoomAgentLabels';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
@@ -65,15 +92,19 @@ import {
   deriveAutomationTitle,
   filterAutomations,
   formatDateValue,
+  formatDateTimeLocalized,
+  formatIntervalTextLocalized,
+  formatScheduleCaptionLocalized,
   formatTimeValue,
   hasActiveAutomationSearch,
-  intervalToUnit,
   isAutomationTargetSession,
   isDraftDirty,
   isFinishedStatus,
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  scheduleOutcomeLabelKey,
+  scheduleStatusLabelKey,
   shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
@@ -105,41 +136,75 @@ import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, isObservationCancelled, message, renderText } from './text';
 import { toast } from './toastStore';
-import {
-  ActionButton,
-  bodyTextStyle,
-  Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  Header,
-  inputBorderRadius,
-  inputTextStyle,
-  layered,
-  lineWidth,
-  PILL,
-  quietFocusStyle,
-  radius,
-  SearchClearButton,
-  sectionHeaderTextStyle,
-  selectedRowStyle,
-  stateLayer,
-  textTooltip,
-  headerControlStyle,
-  type BrowserHeader,
-  ViewSegmentGroup,
-  quietHoverStyle,
-  quietActiveStyle,
-  interactiveTransition,
-} from './ui';
+function resolveCodeTextStyle(theme: ResolvedTheme) {
+  return {
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
 
-const terminal = platform.idiom === 'terminal';
+function resolveInputTextStyle(theme: ResolvedTheme) {
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  return {
+    fontSize: touch ? 16 : FONT_SIZES.body,
+    lineHeight: theme.terminal ? 16 : touch ? 22 : 20,
+  };
+}
+
+function ActionButton(props: {
+  label: string;
+  accessibilityLabel?: string;
+  onPress(): void;
+  disabled?: boolean;
+  loading?: boolean;
+  tone?: 'primary' | 'default' | 'quiet' | 'danger';
+  primaryDanger?: boolean;
+  icon?: IconName;
+  iconOnly?: boolean;
+  tooltip?: string;
+  style?: ViewStyle;
+}) {
+  const theme = () => useResolvedTheme();
+  const emphasis = () => {
+    if (props.primaryDanger) return 'primary' as const;
+    if (props.tone === 'primary') return 'primary' as const;
+    if (props.tone === 'quiet') return 'quiet' as const;
+    return 'default' as const;
+  };
+  const buttonTone = () => (props.tone === 'danger' ? ('danger' as const) : ('neutral' as const));
+  return (
+    <Button
+      emphasis={emphasis()}
+      tone={buttonTone()}
+      size="sm"
+      surface="panel"
+      icon={props.icon}
+      label={props.iconOnly ? undefined : props.label}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      pressScale={props.iconOnly ? 'icon' : 'default'}
+      tooltip={props.tooltip ?? (props.iconOnly ? props.label : undefined)}
+      disabled={props.disabled}
+      loading={props.loading}
+      onPress={props.onPress}
+      style={[
+        props.iconOnly
+          ? {
+              minWidth: theme().terminal ? 28 : 28,
+              minHeight: 28,
+              height: 28,
+              paddingHorizontal: 6,
+              paddingVertical: 0,
+            }
+          : {
+              minHeight: 28,
+              paddingVertical: 0,
+            },
+        props.style,
+      ]}
+    />
+  );
+}
 
 export type AutomationsProps = {
   selected(): string | null;
@@ -198,13 +263,6 @@ const WEEKDAY_KEYS: readonly MessageKey[] = [
   'Weekday Sun short',
 ];
 
-const INTERVAL_UNIT_KEYS: Record<IntervalUnit, MessageKey> = {
-  seconds: 'Unit seconds',
-  minutes: 'Unit minutes',
-  hours: 'Unit hours',
-  days: 'Unit days',
-};
-
 const CRON_PRESETS: readonly (readonly [string, MessageKey])[] = [
   ['0 9 * * 1-5', 'Cron preset weekdays 9am'],
   ['0 * * * *', 'Cron preset hourly'],
@@ -212,28 +270,11 @@ const CRON_PRESETS: readonly (readonly [string, MessageKey])[] = [
 ];
 
 export function formatDateTime(at: number, timeZone?: string) {
-  const effectiveTz = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
-  try {
-    return new Date(at).toLocaleString(currentLocale(), {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-      ...(effectiveTz ? { timeZone: effectiveTz } : {}),
-    });
-  } catch {
-    return new Date(at).toLocaleString(currentLocale(), {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    });
-  }
+  return formatDateTimeLocalized(at, currentLocale(), timeZone);
 }
 
 function formatIntervalText(everySeconds: number): string {
-  const { amount, unit } = intervalToUnit(everySeconds);
-  const unitLabel = tr(INTERVAL_UNIT_KEYS[unit]);
-  return tr('Every {amount} {unit}', { amount, unit: unitLabel });
+  return formatIntervalTextLocalized(everySeconds, (key, values) => tr(key as MessageKey, values));
 }
 
 export function formatScheduleCaption(
@@ -241,91 +282,26 @@ export function formatScheduleCaption(
   timeZone: string,
   localTz: string,
 ): string {
-  const tzSupported = isValidTimeZone(timeZone);
-  let base: string;
-  let showZoneTag = Boolean(timeZone && timeZone !== localTz);
-  switch (schedule.kind) {
-    case 'once':
-      if (tzSupported) {
-        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt, timeZone) });
-      } else {
-        // Never stamp a foreign timezone label onto a locally formatted timestamp.
-        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt) });
-        showZoneTag = false;
-      }
-      break;
-    case 'interval':
-      base =
-        schedule.cadence === 'after_completion'
-          ? `${formatIntervalText(schedule.everySeconds)} · ${tr('After completion')}`
-          : formatIntervalText(schedule.everySeconds);
-      break;
-    case 'calendar': {
-      const clock = msToWallClock(schedule.anchorAt, timeZone);
-      if (!clock) {
-        base =
-          schedule.recurrence === 'daily'
-            ? tr('Daily schedule')
-            : schedule.recurrence === 'weekly'
-              ? tr('Weekly schedule')
-              : tr('Monthly schedule');
-        break;
-      }
-      const time = formatTimeValue(clock);
-      if (schedule.recurrence === 'daily') {
-        base = tr('Daily at {time}', { time });
-      } else if (schedule.recurrence === 'weekly') {
-        const day = tr(WEEKDAY_KEYS[Math.max(0, Math.min(6, clock.weekday - 1))]);
-        base = tr('Weekly on {day} at {time}', { day, time });
-      } else {
-        base = tr('Monthly on day {day} at {time}', { day: clock.day, time });
-      }
-      break;
-    }
-    case 'cron':
-      base = `Cron · ${schedule.expression}`;
-      break;
-    case 'script':
-      base = tr('Script · {interval}', {
-        interval: formatIntervalText(schedule.everySeconds ?? 60),
-      });
-      break;
-  }
-  return showZoneTag ? `${base} (${timeZone})` : base;
+  return formatScheduleCaptionLocalized(
+    schedule,
+    timeZone,
+    localTz,
+    currentLocale(),
+    (key, values) => tr(key as MessageKey, values),
+  );
 }
 
-export function statusLabelKey(status: AgentScheduledSummary['status']): MessageKey {
-  switch (status) {
-    case 'paused':
-      return 'Schedule paused';
-    case 'expired':
-      return 'Schedule expired';
-    case 'completed':
-      return 'Completed';
-    default:
-      return 'Schedule active';
-  }
-}
+export const statusLabelKey = scheduleStatusLabelKey;
+export const outcomeLabelKey = scheduleOutcomeLabelKey;
 
-export function outcomeLabelKey(outcome: Outcome): MessageKey {
+function outcomeIcon(theme: ResolvedTheme, outcome: Outcome): { name: IconName; color: string } {
   switch (outcome) {
     case 'failed':
-      return 'Run failed';
+      return { name: 'statusError', color: theme.colors.danger };
     case 'blocked':
-      return 'Run blocked';
+      return { name: 'statusStopped', color: theme.colors.muted };
     default:
-      return 'Run succeeded';
-  }
-}
-
-function outcomeIcon(outcome: Outcome): { name: IconName; color: string } {
-  switch (outcome) {
-    case 'failed':
-      return { name: 'statusError', color: C.danger };
-    case 'blocked':
-      return { name: 'statusStopped', color: C.muted };
-    default:
-      return { name: 'statusSuccess', color: C.accentText };
+      return { name: 'statusSuccess', color: theme.colors.accentText };
   }
 }
 
@@ -352,60 +328,14 @@ function SegmentedBar<T extends string>(props: {
   change(value: T): void;
 }) {
   return (
-    <ViewSegmentGroup
-      style={{
-        ...(terminal
-          ? { backgroundColor: C.surface, borderWidth: lineWidth(), borderColor: C.line }
-          : {}),
-        ...(props.fullWidth ? { width: '100%' } : { alignSelf: 'flex-start' }),
-      }}
-    >
-      <Each of={props.options} key={(opt) => opt.value}>
-        {(opt) => {
-          const active = () => opt().value === props.value;
-          return (
-            <Tab
-              accessibilityLabel={opt().label}
-              selected={active()}
-              disabled={props.disabled}
-              onPress={() => props.change(opt().value)}
-              style={{
-                ...(props.fullWidth ? { flex: 1 } : {}),
-                minHeight: terminal ? 18 : 26,
-                paddingHorizontal: 10,
-                paddingVertical: 3,
-                borderRadius: terminal ? radius(6) : radius(PILL),
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-                backgroundColor: terminal && active() ? C.card : 'transparent',
-                ...interactiveTransition(),
-              }}
-              hoverStyle={active() ? undefined : quietHoverStyle()}
-              activeStyle={active() ? undefined : quietActiveStyle()}
-              focusVisibleStyle={
-                terminal ? { backgroundColor: active() ? C.card : C.pressed } : quietFocusStyle()
-              }
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: active() ? C.text : C.secondary,
-                  fontWeight: active() ? fontWeights.medium : undefined,
-                }}
-              >
-                {opt().label}
-              </Text>
-              <If when={opt().count !== undefined && opt().count! > 0}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{String(opt().count)}</Text>
-              </If>
-            </Tab>
-          );
-        }}
-      </Each>
-    </ViewSegmentGroup>
+    <SegmentedControl
+      size="sm"
+      fullWidth={props.fullWidth}
+      options={props.options}
+      value={props.value}
+      disabled={props.disabled}
+      onChange={props.change}
+    />
   );
 }
 
@@ -415,34 +345,40 @@ function FieldLabel(props: {
   error?: string;
   children: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ gap: 6 }}>
       <Text
         style={{
-          color: C.secondary,
-          fontSize: fontSizes.secondary,
-          fontWeight: fontWeights.medium,
+          color: theme().colors.secondary,
+          fontSize: FONT_SIZES.secondary,
+          fontWeight: FONT_WEIGHTS.medium,
         }}
       >
         {props.label}
       </Text>
       {props.children}
       <If when={props.error}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{props.error}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}>
+          {props.error}
+        </Text>
       </If>
       <If when={!props.error && props.hint}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{props.hint}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
+          {props.hint}
+        </Text>
       </If>
     </View>
   );
 }
 
 function fieldBoxStyle(error?: boolean): ViewStyle {
+  const theme = () => useResolvedTheme();
   return {
-    borderWidth: lineWidth(),
-    borderColor: error ? C.danger : C.line,
-    borderRadius: inputBorderRadius(),
-    backgroundColor: C.background,
+    borderWidth: theme().geometry.lineWidth,
+    borderColor: error ? theme().colors.danger : theme().colors.line,
+    borderRadius: resolveInputBorderRadius(theme()),
+    backgroundColor: theme().colors.background,
     paddingHorizontal: 10,
     paddingVertical: 5,
     height: 32,
@@ -450,11 +386,12 @@ function fieldBoxStyle(error?: boolean): ViewStyle {
 }
 
 function fieldInputStyle(error?: boolean, monospace?: boolean) {
+  const theme = () => useResolvedTheme();
   return {
     ...fieldBoxStyle(error),
-    color: C.text,
-    ...(monospace ? codeTextStyle : inputTextStyle),
-    placeholderColor: C.muted,
+    color: theme().colors.text,
+    ...(monospace ? resolveCodeTextStyle(theme()) : resolveInputTextStyle(theme())),
+    placeholderColor: theme().colors.muted,
   };
 }
 
@@ -464,30 +401,46 @@ function QuickChip(props: {
   disabled?: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const chipText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      includeSelected: true,
+      backdrop: theme().colors.background,
+    });
   return (
     <Button
+      emphasis="default"
+      surface="panel"
+      fill={theme().colors.background}
       accessibilityLabel={props.label}
       selected={props.active}
       disabled={props.disabled}
       onPress={props.onPress}
       style={{
+        minHeight: 28,
         paddingHorizontal: 9,
         paddingVertical: 4,
-        borderRadius: radius(PILL),
-        borderWidth: lineWidth(),
-        borderColor: props.active ? C.accent : C.line,
-        backgroundColor: props.active ? layered(C.background, 'selected') : C.background,
+        borderRadius: resolveThemeNominalRadius(theme(), PILL),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: props.active ? theme().colors.accent : theme().colors.line,
+        backgroundColor: props.active
+          ? layeredColor(
+              theme().colors.background,
+              theme().colors.text,
+              'selected',
+              theme().dark,
+              theme().highContrast,
+            )
+          : theme().colors.background,
       }}
-      surface="filled"
-      fill={C.background}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
       <Text
         style={{
-          ...captionTextStyle,
-          color: props.active ? C.text : C.secondary,
-          fontWeight: props.active ? fontWeights.medium : undefined,
+          ...resolveSecondaryTextStyle(theme()),
+          color: props.active ? chipText().text : chipText().secondary,
+          fontWeight: props.active ? FONT_WEIGHTS.medium : undefined,
         }}
       >
         {props.label}
@@ -510,6 +463,13 @@ function SessionPicker(props: {
   disabled?: boolean;
   change(sessionId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const fieldText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      backdrop: theme().colors.background,
+    });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const open = signal(false);
   const query = signal('');
   const choices = computed(() => props.sessions().filter(isAutomationTargetSession));
@@ -544,7 +504,7 @@ function SessionPicker(props: {
     <FieldLabel label={tr('Target conversation')} error={props.error}>
       <Popover
         open={open()}
-        {...dropdownMotionProps()}
+        {...dropdownMotionConfig(theme())}
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
@@ -564,7 +524,13 @@ function SessionPicker(props: {
         align="start"
         offset={4}
         margin={8}
-        popupStyle={{ ...floatingStyle(), width: 380, maxHeight: 340, padding: 8, gap: 8 }}
+        popupStyle={{
+          ...resolveFloatingSurfaceStyle(theme()),
+          width: 380,
+          maxHeight: 340,
+          padding: 8,
+          gap: 8,
+        }}
         trigger={
           <Button
             accessibilityLabel={tr('Target conversation')}
@@ -577,10 +543,11 @@ function SessionPicker(props: {
               gap: 8,
               height: 34,
             }}
-            surface="filled"
-            fill={C.background}
-            focusStyle={{ borderColor: C.accent }}
-            disabledStyle={controlDisabledStyle}
+            emphasis="default"
+            surface="panel"
+            fill={theme().colors.background}
+            focusStyle={{ borderColor: theme().colors.accent }}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
             <View
               style={[
@@ -591,8 +558,8 @@ function SessionPicker(props: {
               <Text
                 style={[
                   {
-                    ...bodyTextStyle,
-                    color: current() ? C.text : C.muted,
+                    ...resolveReadingTextStyle(theme()),
+                    color: current() ? fieldText().text : fieldText().muted,
                     flexShrink: 1,
                     minWidth: 0,
                   },
@@ -605,7 +572,11 @@ function SessionPicker(props: {
               <If when={current()?.workspace.path && !current()?.homeRoomTitle}>
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.muted, flexShrink: 0 },
+                    {
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: fieldText().muted,
+                      flexShrink: 0,
+                    },
                     { numberOfLines: 1 },
                   ]}
                 >
@@ -613,7 +584,7 @@ function SessionPicker(props: {
                 </Text>
               </If>
             </View>
-            <Icon name="down" color={C.muted} size={14} />
+            <Icon name="down" color={fieldText().muted} size={14} />
           </Button>
         }
       >
@@ -627,12 +598,18 @@ function SessionPicker(props: {
             autoCapitalize="none"
             autoCorrect={false}
             style={{ ...fieldInputStyle(), flex: 1, height: 30 }}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: theme().colors.accent }}
           />
         </View>
         <Scroll style={{ maxHeight: 260, minHeight: 0 }} contentStyle={{ gap: 2 }}>
           <If when={filtered().length === 0}>
-            <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.muted,
+                padding: 10,
+              }}
+            >
               {props.loadingMore() ? tr('Loading…') : tr('No matching conversations')}
             </Text>
           </If>
@@ -648,25 +625,30 @@ function SessionPicker(props: {
                     open.set(false);
                     query.set('');
                   }}
+                  emphasis="quiet"
+                  surface="floating"
                   style={{
+                    minHeight: 32,
                     paddingHorizontal: 8,
                     paddingVertical: 6,
-                    borderRadius: radius(6),
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: 8,
-                    backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                    backgroundColor: selected()
+                      ? theme().surfaces.floating.states.selected
+                      : 'transparent',
                   }}
-                  focusStyle={{ backgroundColor: stateLayer('hover') }}
+                  focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
                   <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
                     <Text
                       style={[
                         {
-                          ...bodyTextStyle,
-                          color: C.text,
-                          fontWeight: selected() ? fontWeights.medium : undefined,
+                          ...resolveReadingTextStyle(theme()),
+                          color: floatingText().text,
+                          fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
                         },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
@@ -675,7 +657,7 @@ function SessionPicker(props: {
                     </Text>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.muted },
+                        { ...resolveSecondaryTextStyle(theme()), color: floatingText().muted },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -684,7 +666,7 @@ function SessionPicker(props: {
                   </View>
                   <RoomHomeLabel title={() => item().homeRoomTitle} />
                   <If when={selected()}>
-                    <Icon name="check" color={C.accentText} size={14} />
+                    <Icon name="check" color={floatingText().accent} size={14} />
                   </If>
                 </Button>
               );
@@ -700,7 +682,13 @@ function SessionPicker(props: {
                 padding: 8,
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: theme().colors.danger,
+                  flex: 1,
+                }}
+              >
                 {props.loadError()}
               </Text>
               <ActionButton
@@ -724,6 +712,13 @@ function TimeZonePicker(props: {
   disabled?: boolean;
   change(tz: string): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const fieldText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      backdrop: theme().colors.background,
+    });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const open = signal(false);
   const query = signal('');
   const allZones = supportedTimeZones();
@@ -746,8 +741,14 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
-          {...dropdownMotionProps('bottom', 'start')}
-          popupStyle={{ ...floatingStyle(), width: 300, maxHeight: 300, padding: 8, gap: 6 }}
+          {...dropdownMotionConfig(theme(), 'bottom', 'start')}
+          popupStyle={{
+            ...resolveFloatingSurfaceStyle(theme()),
+            width: 300,
+            maxHeight: 300,
+            padding: 8,
+            gap: 6,
+          }}
           trigger={
             <Button
               accessibilityLabel={tr('Automation time zone')}
@@ -761,20 +762,26 @@ function TimeZonePicker(props: {
                 gap: 8,
                 height: 32,
               }}
-              surface="filled"
-              fill={C.background}
-              focusStyle={{ borderColor: C.accent }}
-              disabledStyle={controlDisabledStyle}
+              emphasis="default"
+              surface="panel"
+              fill={theme().colors.background}
+              focusStyle={{ borderColor: theme().colors.accent }}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
               <Text
                 style={[
-                  { ...bodyTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                  {
+                    ...resolveReadingTextStyle(theme()),
+                    color: fieldText().text,
+                    flex: 1,
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                 ]}
               >
                 {props.value}
               </Text>
-              <Icon name="down" color={C.muted} size={14} />
+              <Icon name="down" color={fieldText().muted} size={14} />
             </Button>
           }
         >
@@ -786,7 +793,7 @@ function TimeZonePicker(props: {
             autoCapitalize="none"
             autoCorrect={false}
             style={{ ...fieldInputStyle(), height: 30 }}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: theme().colors.accent }}
           />
           <Scroll style={{ maxHeight: 230, minHeight: 0 }} contentStyle={{ gap: 2 }}>
             <Each of={filtered()} key={(zone) => zone}>
@@ -801,20 +808,29 @@ function TimeZonePicker(props: {
                       open.set(false);
                       query.set('');
                     }}
+                    emphasis="quiet"
+                    surface="floating"
                     style={{
+                      minHeight: 28,
                       paddingHorizontal: 8,
                       paddingVertical: 5,
-                      borderRadius: radius(6),
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                      backgroundColor: active()
+                        ? theme().surfaces.floating.states.selected
+                        : 'transparent',
                     }}
-                    focusStyle={{ backgroundColor: stateLayer('hover') }}
+                    focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{zone()}</Text>
+                    <Text
+                      style={{ ...resolveSecondaryTextStyle(theme()), color: floatingText().text }}
+                    >
+                      {zone()}
+                    </Text>
                     <If when={active()}>
-                      <Icon name="check" color={C.accentText} size={13} />
+                      <Icon name="check" color={floatingText().accent} size={13} />
                     </If>
                   </Button>
                 );
@@ -836,6 +852,7 @@ function TimeZonePicker(props: {
 }
 
 function ScriptTestOutput(props: { state(): ScriptTestState }) {
+  const theme = () => useResolvedTheme();
   const failedState = () => {
     const s = props.state();
     return s.kind === 'failed' ? s : null;
@@ -847,21 +864,27 @@ function ScriptTestOutput(props: { state(): ScriptTestState }) {
   return (
     <>
       <If when={props.state().kind === 'running'}>
-        <LoadingIndicator label={tr('Testing script…')} color={C.muted} />
+        <LoadingIndicator label={tr('Testing script…')} color={theme().colors.muted} />
       </If>
       <If when={failedState()}>
         {(s) => (
           <View
             style={{
               padding: 10,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
               gap: 4,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger, userSelect: 'text' }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.danger,
+                userSelect: 'text',
+              }}
+            >
               {s().message}
             </Text>
           </View>
@@ -872,38 +895,46 @@ function ScriptTestOutput(props: { state(): ScriptTestState }) {
           <View
             style={{
               padding: 10,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: s().ok ? C.lineSoft : C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: s().ok ? theme().colors.lineSoft : theme().colors.danger,
               gap: 6,
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Icon
                 name={s().ok ? (s().triggered ? 'statusSuccess' : 'statusPending') : 'statusError'}
-                color={s().ok ? (s().triggered ? C.accentText : C.secondary) : C.danger}
+                color={
+                  s().ok
+                    ? s().triggered
+                      ? theme().colors.accentText
+                      : theme().colors.secondary
+                    : theme().colors.danger
+                }
                 size={14}
               />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: s().ok ? C.text : C.danger,
-                  fontWeight: fontWeights.medium,
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: s().ok ? theme().colors.text : theme().colors.danger,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {s().ok
                   ? tr(s().triggered ? 'Script test matched' : 'Script test not matched')
                   : tr('Script reported an error')}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{s().durationMs} ms</Text>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
+                {s().durationMs} ms
+              </Text>
             </View>
             <If when={s().error}>
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.caption,
-                  color: C.danger,
+                  ...resolveCodeTextStyle(theme()),
+                  fontSize: FONT_SIZES.caption,
+                  color: theme().colors.danger,
                   userSelect: 'text',
                 }}
               >
@@ -913,9 +944,9 @@ function ScriptTestOutput(props: { state(): ScriptTestState }) {
             <If when={s().stdout.trim()}>
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.caption,
-                  color: C.secondary,
+                  ...resolveCodeTextStyle(theme()),
+                  fontSize: FONT_SIZES.caption,
+                  color: theme().colors.secondary,
                   userSelect: 'text',
                 }}
               >
@@ -925,9 +956,9 @@ function ScriptTestOutput(props: { state(): ScriptTestState }) {
             <If when={s().stderr.trim()}>
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.caption,
-                  color: C.danger,
+                  ...resolveCodeTextStyle(theme()),
+                  fontSize: FONT_SIZES.caption,
+                  color: theme().colors.danger,
                   userSelect: 'text',
                 }}
               >
@@ -963,6 +994,9 @@ export function AutomationEditor(props: {
   scriptTest(): ScriptTestState;
   room?: RoomScheduleEditorTarget;
 }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
   const host = useHost();
   const localTz = localTimeZone();
   const focused = signal(false);
@@ -1212,15 +1246,15 @@ export function AutomationEditor(props: {
           gap: 12,
           paddingHorizontal: 20,
           paddingVertical: 14,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
         }}
       >
         <Text
           style={{
-            fontSize: fontSizes.title,
-            fontWeight: fontWeights.semibold,
-            color: C.text,
+            fontSize: FONT_SIZES.title,
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: theme().colors.text,
           }}
         >
           {tr(
@@ -1262,17 +1296,23 @@ export function AutomationEditor(props: {
           <View
             style={{
               padding: 12,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 10,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.danger,
+                flex: 1,
+              }}
+            >
               {tr('Automation changed. Reopen it to edit the latest version.')}
             </Text>
             <ActionButton
@@ -1287,13 +1327,19 @@ export function AutomationEditor(props: {
           <View
             style={{
               padding: 10,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger, userSelect: 'text' }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.danger,
+                userSelect: 'text',
+              }}
+            >
               {props.saveError()}
             </Text>
           </View>
@@ -1324,11 +1370,11 @@ export function AutomationEditor(props: {
               style={{
                 ...fieldInputStyle(Boolean(errText('intentBody'))),
                 height: undefined,
-                minHeight: terminal ? 64 : 104,
+                minHeight: theme().terminal ? 64 : 104,
                 maxHeight: 240,
                 paddingVertical: 8,
               }}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </FieldLabel>
 
@@ -1341,7 +1387,9 @@ export function AutomationEditor(props: {
                 <If
                   when={roomMentionOptions().length > 0}
                   else={
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                    >
                       {tr('No members to mention')}
                     </Text>
                   }
@@ -1386,7 +1434,7 @@ export function AutomationEditor(props: {
               autoCapitalize="none"
               autoCorrect={false}
               style={fieldInputStyle()}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
           </FieldLabel>
         </View>
@@ -1397,8 +1445,8 @@ export function AutomationEditor(props: {
             style={{
               gap: 14,
               paddingTop: 16,
-              borderTopWidth: lineWidth(),
-              borderTopColor: C.lineSoft,
+              borderTopWidth: theme().geometry.lineWidth,
+              borderTopColor: theme().colors.lineSoft,
             }}
           >
             <SessionPicker
@@ -1460,8 +1508,8 @@ export function AutomationEditor(props: {
           style={{
             gap: 14,
             paddingTop: 16,
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
+            borderTopWidth: theme().geometry.lineWidth,
+            borderTopColor: theme().colors.lineSoft,
           }}
         >
           <FieldLabel label={tr('Trigger type')}>
@@ -1494,7 +1542,7 @@ export function AutomationEditor(props: {
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={fieldInputStyle(Boolean(errText('onceDate')), true)}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                   </FieldLabel>
                 </View>
@@ -1511,7 +1559,7 @@ export function AutomationEditor(props: {
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={fieldInputStyle(Boolean(errText('onceTime')), true)}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                   </FieldLabel>
                 </View>
@@ -1596,7 +1644,7 @@ export function AutomationEditor(props: {
                         ...fieldInputStyle(Boolean(errText('repeatDayOfMonth')), true),
                         width: 84,
                       }}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                     <QuickChip
                       label={tr('Day 1')}
@@ -1639,7 +1687,7 @@ export function AutomationEditor(props: {
                         ...fieldInputStyle(Boolean(errText('repeatTime')), true),
                         width: 110,
                       }}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                     <QuickChip
                       label="09:00"
@@ -1684,7 +1732,7 @@ export function AutomationEditor(props: {
                           ...fieldInputStyle(Boolean(errText('intervalAmount')), true),
                           width: 96,
                         }}
-                        focusStyle={{ borderColor: C.accent }}
+                        focusStyle={{ borderColor: theme().colors.accent }}
                       />
                       <SegmentedBar<IntervalUnit>
                         value={draft().intervalUnit}
@@ -1732,7 +1780,7 @@ export function AutomationEditor(props: {
                     Boolean(errText('cronExpression') || previewError()),
                     true,
                   )}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                   <Each of={CRON_PRESETS} key={(preset) => preset[0]}>
@@ -1751,22 +1799,26 @@ export function AutomationEditor(props: {
 
           <If when={draft().triggerKind !== 'script'}>
             <If when={previewError()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{previewError()}</Text>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}>
+                {previewError()}
+              </Text>
             </If>
             <If when={!previewError() && previewRuns().length > 0}>
               <View
                 style={{
                   paddingHorizontal: 10,
                   paddingVertical: 8,
-                  borderRadius: radius(8),
-                  backgroundColor: C.surface,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                  backgroundColor: theme().colors.surface,
                   gap: 3,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text
+                  style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                >
                   {tr(previewRuns().length === 1 ? 'Upcoming run' : 'Upcoming runs')}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.text }}>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
                   {previewRuns()
                     .map((at) => formatDateTime(at, draft().timezone))
                     .join(' · ')}
@@ -1774,7 +1826,7 @@ export function AutomationEditor(props: {
               </View>
             </If>
             <If when={previewLoading() && previewRuns().length === 0 && !previewError()}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
                 {tr('Checking schedule…')}
               </Text>
             </If>
@@ -1799,11 +1851,11 @@ export function AutomationEditor(props: {
                   style={{
                     ...fieldInputStyle(Boolean(errText('scriptSource')), true),
                     height: undefined,
-                    minHeight: terminal ? 84 : 136,
+                    minHeight: theme().terminal ? 84 : 136,
                     maxHeight: 280,
                     paddingVertical: 8,
                   }}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
               </FieldLabel>
 
@@ -1821,7 +1873,7 @@ export function AutomationEditor(props: {
                       ...fieldInputStyle(Boolean(errText('scriptIntervalAmount')), true),
                       width: 96,
                     }}
-                    focusStyle={{ borderColor: C.accent }}
+                    focusStyle={{ borderColor: theme().colors.accent }}
                   />
                   <SegmentedBar<IntervalUnit>
                     value={draft().scriptIntervalUnit}
@@ -1868,24 +1920,37 @@ export function AutomationEditor(props: {
           style={{
             gap: 12,
             paddingTop: 12,
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
+            borderTopWidth: theme().geometry.lineWidth,
+            borderTopColor: theme().colors.lineSoft,
           }}
         >
           <Button
+            emphasis="quiet"
+            surface="panel"
             accessibilityLabel={tr('Advanced settings')}
             onPress={() => advancedOpen.set(!advancedOpen())}
             style={{
+              minHeight: 24,
               flexDirection: 'row',
               alignItems: 'center',
+              justifyContent: 'flex-start',
               gap: 6,
               alignSelf: 'flex-start',
+              paddingHorizontal: 4,
               paddingVertical: 4,
             }}
           >
-            <Icon name={advancedOpen() ? 'down' : 'right'} color={C.secondary} size={14} />
+            <Icon
+              name={advancedOpen() ? 'down' : 'right'}
+              color={panelText().secondary}
+              size={14}
+            />
             <Text
-              style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: panelText().secondary,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
             >
               {tr('Advanced settings')}
             </Text>
@@ -1937,7 +2002,7 @@ export function AutomationEditor(props: {
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={fieldInputStyle(Boolean(errText('maxFires')), true)}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusStyle={{ borderColor: theme().colors.accent }}
                     />
                   </FieldLabel>
                 </View>
@@ -1957,7 +2022,7 @@ export function AutomationEditor(props: {
                           ...fieldInputStyle(Boolean(errText('expiresDate')), true),
                           flex: 1,
                         }}
-                        focusStyle={{ borderColor: C.accent }}
+                        focusStyle={{ borderColor: theme().colors.accent }}
                       />
                       <If when={draft().expiresDate.trim()}>
                         <Input
@@ -1973,7 +2038,7 @@ export function AutomationEditor(props: {
                             ...fieldInputStyle(Boolean(errText('expiresDate')), true),
                             width: 88,
                           }}
-                          focusStyle={{ borderColor: C.accent }}
+                          focusStyle={{ borderColor: theme().colors.accent }}
                         />
                       </If>
                     </View>
@@ -1989,6 +2054,7 @@ export function AutomationEditor(props: {
 }
 
 function MetaRow(props: { label: string; value: JSX.Element }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
@@ -1999,8 +2065,8 @@ function MetaRow(props: { label: string; value: JSX.Element }) {
     >
       <Text
         style={{
-          ...captionTextStyle,
-          color: C.muted,
+          ...resolveSecondaryTextStyle(theme()),
+          color: theme().colors.muted,
           width: 84,
           flexShrink: 0,
           paddingTop: 1,
@@ -2029,6 +2095,7 @@ function AutomationDetailPane(props: {
   onOpenConversation(sessionId: string): void;
   onTestScript(sessionId: string, source: string, taskId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const localTz = localTimeZone();
   const confirmDelete = signal(false);
   const summary = props.summary;
@@ -2073,8 +2140,8 @@ function AutomationDetailPane(props: {
         style={{
           paddingHorizontal: 20,
           paddingVertical: 14,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
           gap: 10,
         }}
       >
@@ -2097,9 +2164,9 @@ function AutomationDetailPane(props: {
             <Text
               style={[
                 {
-                  fontSize: fontSizes.title,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
+                  fontSize: FONT_SIZES.title,
+                  fontWeight: FONT_WEIGHTS.semibold,
+                  color: theme().colors.text,
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -2108,7 +2175,13 @@ function AutomationDetailPane(props: {
             >
               {summary().title}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.muted,
+                flexShrink: 0,
+              }}
+            >
               {summary().pendingFire
                 ? tr('Automation is delivering a message')
                 : tr(statusLabelKey(summary().status))}
@@ -2182,13 +2255,15 @@ function AutomationDetailPane(props: {
               justifyContent: 'space-between',
               gap: 10,
               padding: 8,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+            <Text
+              style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text, flex: 1 }}
+            >
               {tr('Delete “{title}”?', { title: summary().title })}
             </Text>
             <View style={{ flexDirection: 'row', gap: 6 }}>
@@ -2201,6 +2276,7 @@ function AutomationDetailPane(props: {
               <ActionButton
                 label={tr('Delete')}
                 tone="danger"
+                primaryDanger
                 disabled={props.pending()}
                 onPress={() => {
                   confirmDelete.set(false);
@@ -2220,13 +2296,19 @@ function AutomationDetailPane(props: {
           <View
             style={{
               padding: 10,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger, userSelect: 'text' }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.danger,
+                userSelect: 'text',
+              }}
+            >
               {props.actionError()}
             </Text>
           </View>
@@ -2236,17 +2318,24 @@ function AutomationDetailPane(props: {
           <View
             style={{
               padding: 12,
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.danger,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.danger,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 10,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger, flex: 1, userSelect: 'text' }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.danger,
+                flex: 1,
+                userSelect: 'text',
+              }}
+            >
               {translatedError()}
             </Text>
             <If when={!finished()}>
@@ -2264,10 +2353,10 @@ function AutomationDetailPane(props: {
         <View
           style={{
             padding: 14,
-            borderRadius: radius(10),
-            backgroundColor: C.surface,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
+            borderRadius: resolveThemeNominalRadius(theme(), 10),
+            backgroundColor: theme().colors.surface,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.lineSoft,
             gap: 10,
           }}
         >
@@ -2275,11 +2364,13 @@ function AutomationDetailPane(props: {
             label={tr('Trigger type')}
             value={
               <View style={{ gap: 2 }}>
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
                   {formatScheduleCaption(summary().schedule, summary().timezone, localTz)}
                 </Text>
                 <If when={summary().status === 'active' && summary().nextFireAt != null}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text
+                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                  >
                     {tr(
                       summary().script
                         ? 'Automation next check: {time}'
@@ -2297,12 +2388,14 @@ function AutomationDetailPane(props: {
               <View
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
               >
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
                   {summary().sessionTitle || summary().sessionId}
                 </Text>
                 <RoomHomeLabel title={() => summary().homeRoomTitle} />
                 <If when={summary().workspacePath}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text
+                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                  >
                     · {workspaceLabel(summary().workspacePath)}
                   </Text>
                 </If>
@@ -2311,16 +2404,20 @@ function AutomationDetailPane(props: {
           />
           <MetaRow
             label={tr('Automation delivery')}
-            value={<Text style={{ ...bodyTextStyle, color: C.text }}>{deliveryCaption()}</Text>}
+            value={
+              <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
+                {deliveryCaption()}
+              </Text>
+            }
           />
           <If when={summary().fireCount > 0 || task()?.maxFires != null}>
             <MetaRow
               label={tr('Runs')}
               value={
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
                   {task()?.maxFires != null
                     ? `${summary().fireCount} / ${task()!.maxFires}`
-                    : String(summary().fireCount)}
+                    : String(summary().fireCount)}{' '}
                 </Text>
               }
             />
@@ -2329,7 +2426,7 @@ function AutomationDetailPane(props: {
             <MetaRow
               label={tr('Expires on')}
               value={
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
                   {formatDateTime(task()!.expiresAt!, summary().timezone)}
                 </Text>
               }
@@ -2339,14 +2436,16 @@ function AutomationDetailPane(props: {
             <MetaRow
               label={tr('When a run is missed')}
               value={
-                <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Run latest once')}</Text>
+                <Text style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.text }}>
+                  {tr('Run latest once')}
+                </Text>
               }
             />
           </If>
         </View>
 
         <If when={props.loadingDetail() && !task()}>
-          <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+          <LoadingIndicator label={tr('Loading…')} color={theme().colors.muted} />
         </If>
 
         <If when={task()}>
@@ -2356,9 +2455,9 @@ function AutomationDetailPane(props: {
               <View style={{ gap: 6 }}>
                 <Text
                   style={{
-                    fontSize: fontSizes.secondary,
-                    fontWeight: fontWeights.medium,
-                    color: C.secondary,
+                    fontSize: FONT_SIZES.secondary,
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: theme().colors.secondary,
                   }}
                 >
                   {tr('Automation message')}
@@ -2366,13 +2465,19 @@ function AutomationDetailPane(props: {
                 <View
                   style={{
                     padding: 12,
-                    borderRadius: radius(8),
-                    backgroundColor: C.surface,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    backgroundColor: theme().colors.surface,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                   }}
                 >
-                  <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>
+                  <Text
+                    style={{
+                      ...resolveReadingTextStyle(theme()),
+                      color: theme().colors.text,
+                      userSelect: 'text',
+                    }}
+                  >
                     {current().intent.body}
                   </Text>
                 </View>
@@ -2391,9 +2496,9 @@ function AutomationDetailPane(props: {
                   >
                     <Text
                       style={{
-                        fontSize: fontSizes.secondary,
-                        fontWeight: fontWeights.medium,
-                        color: C.secondary,
+                        fontSize: FONT_SIZES.secondary,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: theme().colors.secondary,
                       }}
                     >
                       {tr('Script condition')}
@@ -2425,17 +2530,17 @@ function AutomationDetailPane(props: {
                   <View
                     style={{
                       padding: 12,
-                      borderRadius: radius(8),
-                      backgroundColor: C.surface,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: theme().colors.surface,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
                     }}
                   >
                     <Text
                       style={{
-                        ...codeTextStyle,
-                        fontSize: fontSizes.caption,
-                        color: C.text,
+                        ...resolveCodeTextStyle(theme()),
+                        fontSize: FONT_SIZES.caption,
+                        color: theme().colors.text,
                         userSelect: 'text',
                       }}
                     >
@@ -2471,9 +2576,9 @@ function AutomationDetailPane(props: {
                 >
                   <Text
                     style={{
-                      fontSize: fontSizes.secondary,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
+                      fontSize: FONT_SIZES.secondary,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: theme().colors.secondary,
                     }}
                   >
                     {runs().length > 0
@@ -2493,31 +2598,33 @@ function AutomationDetailPane(props: {
                 <If
                   when={runs().length > 0}
                   else={
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                    >
                       {tr('No runs recorded yet')}
                     </Text>
                   }
                 >
                   <View
                     style={{
-                      borderRadius: radius(8),
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
-                      backgroundColor: C.surface,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
+                      backgroundColor: theme().colors.surface,
                       overflow: 'hidden',
                     }}
                   >
                     <Each of={runs()} key={(run) => run.id}>
                       {(run, index) => {
-                        const icon = () => outcomeIcon(run().outcome);
+                        const icon = () => outcomeIcon(theme(), run().outcome);
                         return (
                           <View
                             style={{
                               paddingHorizontal: 12,
                               paddingVertical: 10,
                               gap: 4,
-                              borderTopWidth: index() > 0 ? lineWidth() : 0,
-                              borderTopColor: C.lineSoft,
+                              borderTopWidth: index() > 0 ? theme().geometry.lineWidth : 0,
+                              borderTopColor: theme().colors.lineSoft,
                             }}
                           >
                             <View
@@ -2532,14 +2639,22 @@ function AutomationDetailPane(props: {
                                 <Icon name={icon().name} color={icon().color} size={14} />
                                 <Text
                                   style={{
-                                    ...captionTextStyle,
-                                    color: run().outcome === 'failed' ? C.danger : C.text,
-                                    fontWeight: fontWeights.medium,
+                                    ...resolveSecondaryTextStyle(theme()),
+                                    color:
+                                      run().outcome === 'failed'
+                                        ? theme().colors.danger
+                                        : theme().colors.text,
+                                    fontWeight: FONT_WEIGHTS.medium,
                                   }}
                                 >
                                   {tr(outcomeLabelKey(run().outcome))}
                                 </Text>
-                                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                <Text
+                                  style={{
+                                    ...resolveSecondaryTextStyle(theme()),
+                                    color: theme().colors.muted,
+                                  }}
+                                >
                                   {formatDateTime(run().at)}
                                 </Text>
                               </View>
@@ -2555,8 +2670,11 @@ function AutomationDetailPane(props: {
                             <If when={run().message.trim()}>
                               <Text
                                 style={{
-                                  ...captionTextStyle,
-                                  color: run().outcome === 'failed' ? C.danger : C.secondary,
+                                  ...resolveSecondaryTextStyle(theme()),
+                                  color:
+                                    run().outcome === 'failed'
+                                      ? theme().colors.danger
+                                      : theme().colors.secondary,
                                   userSelect: 'text',
                                 }}
                               >
@@ -2580,6 +2698,9 @@ function AutomationDetailPane(props: {
 
 /** Quiet conversation-header badge: shown only when this conversation owns active/paused automations. */
 export function SessionAutomationsBadge(props: { sessionId: string; open(): void }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
   const host = useHost();
   const activeCount = signal(0);
   const hasError = signal(false);
@@ -2642,24 +2763,32 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
   return (
     <If when={activeCount() > 0}>
       <Button
+        emphasis="quiet"
+        surface="panel"
         accessibilityLabel={tr('Automations ({count})', { count: activeCount() })}
-        tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }), 'bottom')}
+        tooltip={tr('Automations ({count})', { count: activeCount() })}
+        tooltipPlacement="bottom"
         onPress={props.open}
         style={{
-          ...headerControlStyle(),
+          ...resolveHeaderControlStyle(theme()),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 4,
           paddingHorizontal: 7,
         }}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="activity" color={hasError() ? C.danger : C.secondary} size={14} />
+        <Icon
+          name="activity"
+          color={hasError() ? panelText().danger : panelText().secondary}
+          size={14}
+        />
         <Text
           style={{
-            ...captionTextStyle,
-            color: hasError() ? C.danger : C.secondary,
-            fontWeight: fontWeights.medium,
+            ...resolveSecondaryTextStyle(theme()),
+            color: hasError() ? panelText().danger : panelText().secondary,
+            fontWeight: FONT_WEIGHTS.medium,
+            fontVariant: ['tabular-nums'],
           }}
         >
           {String(activeCount())}
@@ -2670,6 +2799,16 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
 }
 
 export function Automations(props: AutomationsProps) {
+  const theme = () => useResolvedTheme();
+  const leftColumnBg = () =>
+    darkBackground(theme().surfaces.canvas.background) !== theme().dark
+      ? theme().surfaces.group.background
+      : theme().surfaces.canvas.background;
+  const leftColumnText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      includeSelected: true,
+      backdrop: leftColumnBg(),
+    });
   const host = useHost();
   const localTz = localTimeZone();
   const tasks = signal<AgentScheduledSummary[]>([]);
@@ -2707,7 +2846,7 @@ export function Automations(props: AutomationsProps) {
   const sessionAutoLoadPaused = signal(false);
   const sessionLoadError = createText();
   const paneWidth = signal(windowSize().width);
-  const split = () => !terminal && paneWidth() >= 760;
+  const split = () => !theme().terminal && paneWidth() >= 760;
 
   let alive = true;
   let detailRequest = 0;
@@ -3359,7 +3498,7 @@ export function Automations(props: AutomationsProps) {
           paneWidth.set(bounds.size.width);
         }
       }}
-      style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme().colors.background }}
     >
       <Header
         title={tr('Automations')}
@@ -3387,9 +3526,9 @@ export function Automations(props: AutomationsProps) {
               width: split() ? 330 : '100%',
               flexShrink: 0,
               minHeight: 0,
-              borderRightWidth: split() ? lineWidth() : 0,
-              borderRightColor: C.lineSoft,
-              backgroundColor: C.chrome,
+              borderRightWidth: split() ? theme().geometry.lineWidth : 0,
+              borderRightColor: theme().colors.lineSoft,
+              backgroundColor: leftColumnBg(),
             }}
           >
             <View style={{ padding: 12, gap: 10 }}>
@@ -3402,13 +3541,18 @@ export function Automations(props: AutomationsProps) {
                     gap: 6,
                     paddingHorizontal: 10,
                     paddingVertical: 6,
-                    borderRadius: radius(8),
-                    backgroundColor: C.raised,
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    backgroundColor: theme().colors.raised,
                   }}
                 >
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                      {
+                        ...resolveSecondaryTextStyle(theme()),
+                        color: theme().colors.text,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -3445,7 +3589,7 @@ export function Automations(props: AutomationsProps) {
                     autoCapitalize="none"
                     autoCorrect={false}
                     style={{ ...fieldInputStyle(), flex: 1, height: 30 }}
-                    focusStyle={{ borderColor: C.accent }}
+                    focusStyle={{ borderColor: theme().colors.accent }}
                   />
                   <SearchClearButton
                     visible={Boolean(search().trim())}
@@ -3470,13 +3614,19 @@ export function Automations(props: AutomationsProps) {
                         gap: 8,
                         paddingHorizontal: 8,
                         paddingVertical: 6,
-                        borderRadius: radius(8),
-                        backgroundColor: C.surface,
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
+                        backgroundColor: theme().colors.surface,
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.lineSoft,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: theme().colors.secondary,
+                          flex: 1,
+                        }}
+                      >
                         {searchActive()
                           ? tr('Clear search to clear finished automations')
                           : counts().exact
@@ -3490,7 +3640,7 @@ export function Automations(props: AutomationsProps) {
                         disabled={pending() || loading() || searchActive()}
                         tooltip={
                           searchActive()
-                            ? textTooltip(() => tr('Clear search to clear finished automations'))
+                            ? tr('Clear search to clear finished automations')
                             : undefined
                         }
                         onPress={() => {
@@ -3505,14 +3655,16 @@ export function Automations(props: AutomationsProps) {
                   <View
                     style={{
                       padding: 8,
-                      borderRadius: radius(8),
-                      backgroundColor: C.surface,
-                      borderWidth: lineWidth(),
-                      borderColor: C.danger,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: theme().colors.surface,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.danger,
                       gap: 8,
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                    <Text
+                      style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}
+                    >
                       {counts().exact
                         ? tr('Delete {count} finished automations?', {
                             count: counts().clearableFinished,
@@ -3529,6 +3681,7 @@ export function Automations(props: AutomationsProps) {
                       <ActionButton
                         label={tr('Clear finished')}
                         tone="danger"
+                        primaryDanger
                         disabled={pending() || loading()}
                         onPress={() => void handleClearFinished()}
                       />
@@ -3541,8 +3694,8 @@ export function Automations(props: AutomationsProps) {
             <If when={!appUpdater.isInstalling() && Boolean(listError())}>
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.danger,
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: leftColumnText().danger,
                   paddingHorizontal: 12,
                   paddingBottom: 8,
                 }}
@@ -3562,7 +3715,13 @@ export function Automations(props: AutomationsProps) {
                   paddingBottom: 8,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: leftColumnText().danger,
+                    flex: 1,
+                  }}
+                >
                   {listLoadMoreError()}
                 </Text>
                 <ActionButton
@@ -3580,7 +3739,7 @@ export function Automations(props: AutomationsProps) {
             >
               <If when={loading()}>
                 <View style={{ padding: 16 }}>
-                  <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+                  <LoadingIndicator label={tr('Loading…')} color={theme().colors.muted} />
                 </View>
               </If>
 
@@ -3593,7 +3752,13 @@ export function Automations(props: AutomationsProps) {
                 }
               >
                 <View style={{ padding: 24, alignItems: 'center', gap: 8 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: theme().colors.muted,
+                      textAlign: 'center',
+                    }}
+                  >
                     {search().trim()
                       ? tr('No matching automations')
                       : tab() === 'finished'
@@ -3659,8 +3824,10 @@ export function Automations(props: AutomationsProps) {
                   return (
                     <View
                       style={{
-                        borderRadius: radius(8),
-                        ...(active() ? selectedRowStyle() : { backgroundColor: 'transparent' }),
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
+                        ...(active()
+                          ? resolveSelectedRowStyle(theme())
+                          : { backgroundColor: 'transparent' }),
                         flexDirection: 'row',
                         alignItems: 'flex-start',
                         paddingRight: 8,
@@ -3677,16 +3844,21 @@ export function Automations(props: AutomationsProps) {
                             selectedId.set(item().id);
                           })
                         }
+                        emphasis={active() ? 'bare' : 'subtle'}
+                        surface="panel"
+                        backdrop={leftColumnBg()}
                         style={{
                           flex: 1,
                           minWidth: 0,
+                          minHeight: 0,
+                          flexDirection: 'column',
+                          alignItems: 'stretch',
                           paddingHorizontal: 10,
                           paddingVertical: 9,
-                          borderRadius: radius(8),
+                          borderRadius: resolveThemeNominalRadius(theme(), 8),
                           gap: 3,
                         }}
-                        surface={active() ? 'bare' : 'subtle'}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <View
                           style={[
@@ -3702,9 +3874,11 @@ export function Automations(props: AutomationsProps) {
                           <Text
                             style={[
                               {
-                                ...bodyTextStyle,
-                                color: finished() ? C.secondary : C.text,
-                                fontWeight: active() ? fontWeights.medium : undefined,
+                                ...resolveReadingTextStyle(theme()),
+                                color: finished()
+                                  ? leftColumnText().secondary
+                                  : leftColumnText().text,
+                                fontWeight: active() ? FONT_WEIGHTS.medium : undefined,
                                 flex: 1,
                                 minWidth: 0,
                               },
@@ -3717,7 +3891,11 @@ export function Automations(props: AutomationsProps) {
                         </View>
                         <Text
                           style={[
-                            { ...captionTextStyle, color: C.secondary, paddingLeft: 15 },
+                            {
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: leftColumnText().secondary,
+                              paddingLeft: 15,
+                            },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
@@ -3726,14 +3904,14 @@ export function Automations(props: AutomationsProps) {
                         <Text
                           style={[
                             {
-                              ...captionTextStyle,
+                              ...resolveSecondaryTextStyle(theme()),
                               paddingLeft: 15,
                               color:
                                 statusLine().tone === 'danger'
-                                  ? C.danger
+                                  ? leftColumnText().danger
                                   : statusLine().tone === 'accent'
-                                    ? C.accentText
-                                    : C.muted,
+                                    ? leftColumnText().accent
+                                    : leftColumnText().muted,
                             },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
@@ -3765,13 +3943,13 @@ export function Automations(props: AutomationsProps) {
                     marginTop: 12,
                     paddingTop: 10,
                     gap: 4,
-                    borderTopWidth: lineWidth(),
-                    borderTopColor: C.lineSoft,
+                    borderTopWidth: theme().geometry.lineWidth,
+                    borderTopColor: theme().colors.lineSoft,
                   }}
                 >
                   <Text
                     style={{
-                      ...sectionHeaderTextStyle(),
+                      ...resolveSectionHeaderStyle(theme()),
                       paddingHorizontal: 10,
                       paddingVertical: 4,
                     }}
@@ -3780,7 +3958,7 @@ export function Automations(props: AutomationsProps) {
                   </Text>
                   <If when={roomLoading() && roomTasks().length === 0}>
                     <View style={{ paddingHorizontal: 10, paddingVertical: 6 }}>
-                      <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+                      <LoadingIndicator label={tr('Loading…')} color={theme().colors.muted} />
                     </View>
                   </If>
                   <If
@@ -3793,8 +3971,8 @@ export function Automations(props: AutomationsProps) {
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        color: C.muted,
+                        ...resolveSecondaryTextStyle(theme()),
+                        color: theme().colors.muted,
                         paddingHorizontal: 10,
                         paddingVertical: 8,
                       }}
@@ -3862,16 +4040,20 @@ export function Automations(props: AutomationsProps) {
                         <Button
                           accessibilityLabel={task().title}
                           onPress={() => guardDirty(() => props.openConversation(task().sessionId))}
+                          emphasis="subtle"
+                          surface="panel"
+                          backdrop={leftColumnBg()}
                           style={{
+                            minHeight: 0,
                             flexDirection: 'row',
                             alignItems: 'flex-start',
+                            justifyContent: 'flex-start',
                             gap: 7,
                             paddingHorizontal: 10,
                             paddingVertical: 8,
-                            borderRadius: radius(8),
+                            borderRadius: resolveThemeNominalRadius(theme(), 8),
                           }}
-                          surface="subtle"
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={resolveFocusRingStyle(theme())}
                         >
                           <View style={{ paddingTop: 4 }}>
                             <StatusDot
@@ -3884,8 +4066,10 @@ export function Automations(props: AutomationsProps) {
                             <Text
                               style={[
                                 {
-                                  ...bodyTextStyle,
-                                  color: isFinishedStatus(task().status) ? C.secondary : C.text,
+                                  ...resolveReadingTextStyle(theme()),
+                                  color: isFinishedStatus(task().status)
+                                    ? leftColumnText().secondary
+                                    : leftColumnText().text,
                                   flex: 1,
                                   minWidth: 0,
                                 },
@@ -3896,7 +4080,10 @@ export function Automations(props: AutomationsProps) {
                             </Text>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.secondary },
+                                {
+                                  ...resolveSecondaryTextStyle(theme()),
+                                  color: leftColumnText().secondary,
+                                },
                                 { numberOfLines: 1, textOverflow: 'ellipsis' },
                               ]}
                             >
@@ -3905,13 +4092,13 @@ export function Automations(props: AutomationsProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
+                                  ...resolveSecondaryTextStyle(theme()),
                                   color:
                                     statusLine().tone === 'danger'
-                                      ? C.danger
+                                      ? leftColumnText().danger
                                       : statusLine().tone === 'accent'
-                                        ? C.accentText
-                                        : C.muted,
+                                        ? leftColumnText().accent
+                                        : leftColumnText().muted,
                                 },
                                 { numberOfLines: 2, textOverflow: 'ellipsis' },
                               ]}
@@ -3934,7 +4121,13 @@ export function Automations(props: AutomationsProps) {
                         paddingBottom: 4,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: leftColumnText().danger,
+                          flex: 1,
+                        }}
+                      >
                         {roomListError()}
                       </Text>
                       <ActionButton
@@ -3952,14 +4145,21 @@ export function Automations(props: AutomationsProps) {
 
         {/* Right detail / editor column */}
         <If when={showDetailColumn()}>
-          <View style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: C.background }}>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              backgroundColor: theme().colors.background,
+            }}
+          >
             <If when={!split() && showRightPane()}>
               <View
                 style={{
                   paddingHorizontal: 14,
                   paddingVertical: 8,
-                  borderBottomWidth: lineWidth(),
-                  borderBottomColor: C.lineSoft,
+                  borderBottomWidth: theme().geometry.lineWidth,
+                  borderBottomColor: theme().colors.lineSoft,
                 }}
               >
                 <ActionButton
@@ -4059,8 +4259,10 @@ export function Automations(props: AutomationsProps) {
                   gap: 12,
                 }}
               >
-                <Icon name="activity" color={C.muted} size={28} />
-                <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                <Icon name="activity" color={theme().colors.muted} size={28} />
+                <Text
+                  style={{ ...resolveReadingTextStyle(theme()), color: theme().colors.secondary }}
+                >
                   {tr(
                     counts().all === 0 && !roomSectionVisible()
                       ? 'No automations yet'

@@ -17,8 +17,23 @@
  * under the License.
  */
 
-import { computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Tooltip } from 'nsh/base';
+import { computed, effect, platform, Scroll, signal, Text, untracked, View } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  layeredColor,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
   visibleWorkerPills,
@@ -28,28 +43,8 @@ import {
 import { tr } from './locale';
 import { CARD_GAP } from './sideCardLayout';
 import { SidebarStatusMark } from './SidebarStatusMark';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  filledActiveStyle,
-  filledHoverStyle,
-  fontWeights,
-  isTouchIdiom,
-  lineWidth,
-  PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  richTooltipStyle,
-  singleLineText,
-  textTooltip,
-  tooltipMotionProps,
-  tooltipTextStyle,
-} from './ui';
 
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const PILL_MARKS = { waiting: 'blocked', failed: 'failed', working: 'working' } as const;
 
 function pillStatusLabel(state: BakaWorkerPillState): string {
@@ -63,23 +58,14 @@ function pillStatusLabel(state: BakaWorkerPillState): string {
   }
 }
 
-function pillStatusColor(state: BakaWorkerPillState): string {
-  switch (state) {
-    case 'waiting':
-      return C.warning;
-    case 'failed':
-      return C.danger;
-    case 'working':
-      return C.secondary;
-  }
-}
-
 export function BakaWorkerPills(props: {
   pills: () => readonly BakaWorkerPillItem[];
   scopeKey?: () => string | null;
   visible?: () => boolean;
   onOpen(pill: BakaWorkerPillItem, modifiers: { alt: boolean }): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   const expanded = signal(false);
 
   effect(() => {
@@ -94,9 +80,57 @@ export function BakaWorkerPills(props: {
   });
 
   const sliced = computed(() => visibleWorkerPills(props.pills(), expanded()));
-  const pillHeight = () => (isTouchIdiom() ? 36 : 28);
-  const workerPillRadius = () => radius(isTouchIdiom() ? PILL : 12);
-  const expandedMaxHeight = () => (isTouchIdiom() ? 124 : 98);
+  const pillHeight = () => (isTouch() ? 36 : 28);
+  const workerPillRadius = () =>
+    theme().terminal ? 0 : lookRadius(theme().look, isTouch() ? PILL : 12);
+  const expandedMaxHeight = () => (isTouch() ? 124 : 98);
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const cardBackdrops = () => {
+    const t = theme();
+    const fill = t.surfaces.group.background;
+    const hover = layeredColor(fill, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(fill, t.colors.text, 'press', t.dark, t.highContrast);
+    return { fill, hover, press, all: [fill, hover, press] as const };
+  };
+  const pillStatusColor = (state: BakaWorkerPillState) => {
+    const t = theme();
+    const base =
+      state === 'waiting'
+        ? t.colors.warning
+        : state === 'failed'
+          ? t.colors.danger
+          : t.colors.secondary;
+    return resolveReadableToneAcross(base, cardBackdrops().all, t);
+  };
+  const pillTitleColor = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.text, cardBackdrops().all, t);
+  };
+  const toggleTextColor = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const tooltipSecondaryColor = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.secondary,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
   const toggleLabel = () =>
     expanded()
       ? tr('Collapse tasks')
@@ -133,27 +167,38 @@ export function BakaWorkerPills(props: {
             disabled={!pill().canOpen}
             tooltip={
               <Tooltip
+                rich
+                placement="top"
                 offset={6}
                 margin={8}
-                {...tooltipMotionProps('top')}
-                style={richTooltipStyle()}
-              >
-                <View style={{ gap: 2, maxWidth: 260 }}>
-                  <If when={tooltipTitle().length > 0}>
+                content={
+                  <View style={{ gap: 2, maxWidth: 260 }}>
+                    <If when={tooltipTitle().length > 0}>
+                      <Text
+                        style={{
+                          fontSize: FONT_SIZES.small,
+                          lineHeight: 16,
+                          color: theme().surfaces.floating.foregrounds.text,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          numberOfLines: 2,
+                        }}
+                      >
+                        {tooltipTitle()}
+                      </Text>
+                    </If>
                     <Text
-                      style={[
-                        tooltipTextStyle(),
-                        { fontWeight: fontWeights.medium, numberOfLines: 2 },
-                      ]}
+                      style={{
+                        fontSize: FONT_SIZES.small,
+                        lineHeight: 16,
+                        color: tooltipSecondaryColor(),
+                        numberOfLines: 3,
+                      }}
                     >
-                      {tooltipTitle()}
+                      {tooltipMeta()}
                     </Text>
-                  </If>
-                  <Text style={[tooltipTextStyle(), { color: C.secondary, numberOfLines: 3 }]}>
-                    {tooltipMeta()}
-                  </Text>
-                </View>
-              </Tooltip>
+                  </View>
+                }
+              />
             }
             onPress={({ modifiers }) => {
               if (!pill().canOpen) return;
@@ -164,9 +209,9 @@ export function BakaWorkerPills(props: {
               paddingHorizontal: 10,
               paddingVertical: 0,
               borderRadius: workerPillRadius(),
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              backgroundColor: cardBackdrops().fill,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
@@ -175,27 +220,28 @@ export function BakaWorkerPills(props: {
               flexShrink: allowShrink ? 1 : 0,
               cursor: pill().canOpen ? 'pointer' : 'default',
             }}
-            hoverStyle={filledHoverStyle(C.card)}
-            activeStyle={filledActiveStyle(C.card)}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            hoverStyle={{ backgroundColor: cardBackdrops().hover }}
+            activeStyle={{ backgroundColor: cardBackdrops().press }}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
             <SidebarStatusMark
               kind={() => PILL_MARKS[pill().state]}
               size={12}
+              surface="group"
               visible={props.visible}
             />
             <If when={hasDistinctTitle()}>
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    fontWeight: fontWeights.medium,
-                    color: C.text,
+                    ...captionStyle(),
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: pillTitleColor(),
                     flexShrink: 1,
                     minWidth: 0,
                   },
-                  singleLineText,
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {label()}
@@ -204,12 +250,12 @@ export function BakaWorkerPills(props: {
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  fontWeight: hasDistinctTitle() ? fontWeights.regular : fontWeights.medium,
-                  color: hasDistinctTitle() ? pillStatusColor(pill().state) : C.text,
+                  ...captionStyle(),
+                  fontWeight: hasDistinctTitle() ? FONT_WEIGHTS.regular : FONT_WEIGHTS.medium,
+                  color: hasDistinctTitle() ? pillStatusColor(pill().state) : pillTitleColor(),
                   flexShrink: 0,
                 },
-                singleLineText,
+                SINGLE_LINE_TEXT,
               ]}
             >
               {status()}
@@ -223,27 +269,34 @@ export function BakaWorkerPills(props: {
   const renderToggle = () => (
     <If when={sliced().canToggle}>
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="panel"
         testID="baka-worker-pills-toggle"
         accessibilityLabel={toggleLabel()}
-        tooltip={textTooltip(toggleLabel)}
+        tooltip={<Tooltip content={toggleLabel()} />}
         onPress={() => expanded.set(!expanded())}
         style={{
           height: pillHeight(),
+          minHeight: pillHeight(),
           paddingHorizontal: 10,
           paddingVertical: 0,
           borderRadius: workerPillRadius(),
           backgroundColor: 'transparent',
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
           justifyContent: 'center',
           alignItems: 'center',
           flexShrink: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text
+          style={{
+            ...captionStyle(),
+            color: toggleTextColor(),
+            fontVariant: ['tabular-nums'],
+          }}
+        >
           {expanded() ? tr('Collapse tasks') : `+${sliced().hiddenCount}`}
         </Text>
       </Button>

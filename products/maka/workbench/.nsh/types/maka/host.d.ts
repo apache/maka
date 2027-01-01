@@ -630,6 +630,15 @@ export declare class ApplicationHost {
   dictationMicrophoneStatus(): string;
   authorizeDictationMicrophone(): Promise<void>;
   dictationMicrophones(): (unknown)[];
+  realtimeCapabilities(): unknown;
+  realtimeCascadeSupported(): boolean;
+  realtimeTtsVoices(): (unknown)[];
+  resolveRealtimeEndpoint(input: unknown): string;
+  startRealtime(input: unknown): Promise<void>;
+  stopRealtime(): Promise<void>;
+  muteRealtime(muted: boolean): void;
+  sendRealtimeText(text: string): Promise<void>;
+  nextRealtime(): Promise<unknown>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;
   openLocalPath(path: string): Promise<void>;
@@ -685,7 +694,7 @@ export declare class ApplicationHost {
   /** The optional WSL distribution initially requested by the launcher. */
   get initialWslDistro(): string | null;
   /** Capture a session without rebinding another view's editor or sends. */
-  session(sessionId: string): ScopedHost;
+  session(sessionId: string, draftSlot?: string | null): ScopedHost;
   refresh(): Promise<void>;
   /** Whether this Host published the service in its captured catalogue. */
   hasService(endpoint: string): Promise<boolean>;

@@ -17,12 +17,27 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, split, Text, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  cleanup,
+  effect,
+  Overlay,
+  platform,
+  signal,
+  split,
+  Text,
+  untracked,
+  View,
+  windowSize,
+  type JSX,
+  type OverlayProps,
+  type ViewStyle,
+} from 'nsh';
 import {
   Menu as BaseMenu,
   MenuItem as BaseMenuItem,
   MenuSeparator as BaseMenuSeparator,
   Popover as BasePopover,
+  Presence,
   type Align,
   type MenuItemProps as BaseMenuItemProps,
   type MenuProps as BaseMenuProps,
@@ -33,7 +48,7 @@ import {
 import { proportionalLineHeight, type ResolvedTheme } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
-import { resolveMenuItemRecipe } from './recipes.ts';
+import { resolveFloatingSurfaceStyle, resolveMenuItemRecipe } from './recipes.ts';
 
 function dropdownTransformOrigin(placement: Placement = 'bottom', align: Align = 'start'): string {
   if (placement === 'bottom') {
@@ -90,6 +105,47 @@ export function dropdownMotionConfig(
       transition: `opacity ${m.overlayExit}ms ${m.easeExit}, transform ${m.overlayExit}ms ${m.easeExit}`,
     },
   };
+}
+
+/**
+ * Shared enter/exit transition and transformOrigin styles for standalone `Overlay` popups.
+ * Derived directly from `dropdownMotionConfig` so popovers, menus, and anchored overlays
+ * share one motion contract and omit animations cleanly in terminal or reduced-motion modes.
+ */
+export function overlayMotionConfig(
+  theme: ResolvedTheme,
+  placement: Placement = 'bottom',
+  align: Align = 'start',
+): {
+  style: ViewStyle;
+  startingStyle?: ViewStyle;
+  endingStyle?: ViewStyle;
+} {
+  const m = dropdownMotionConfig(theme, placement, align);
+  return {
+    style: m.popupTransitionStyle,
+    ...(m.popupStartingStyle ? { startingStyle: m.popupStartingStyle } : {}),
+    ...(m.popupEndingStyle ? { endingStyle: m.popupEndingStyle } : {}),
+  };
+}
+
+/**
+ * Shared floating surface container style for custom Select/Popover/Menu popups,
+ * clamping width to the viewport on compact/web idioms and using `100%` on native desktop.
+ */
+export function floatingSurfaceStyle(
+  theme?: ResolvedTheme,
+  options?: { readonly padding?: number },
+): ViewStyle {
+  const resolved = theme ?? useResolvedTheme();
+  const maxWidth =
+    platform.idiom === 'desktop' && platform.os !== 'web'
+      ? ('100%' as const)
+      : Math.max(0, windowSize().width - 16);
+  return resolveFloatingSurfaceStyle(resolved, {
+    padding: options?.padding,
+    maxWidth,
+  });
 }
 
 export type PopoverProps = BasePopoverProps;
@@ -340,5 +396,106 @@ export function MenuSeparator(props: MenuSeparatorProps): JSX.Element {
         own.style,
       ]}
     />
+  );
+}
+
+export type AnimatedOverlayProps = {
+  open: boolean;
+  anchor: OverlayProps['anchor'] | null | undefined;
+  placement?: Placement;
+  align?: Align;
+  offset?: number;
+  margin?: number;
+  onPosition?: OverlayProps['onPosition'];
+  onPressOutside?: OverlayProps['onPressOutside'];
+  onCancel?: OverlayProps['onCancel'];
+  onClosed?: () => void;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+};
+
+/**
+ * Keeps an anchored `Overlay` mounted on its last valid anchor through exit,
+ * freezing pointer input while closing and degrading cleanly in terminal mode.
+ */
+export function AnimatedOverlay(props: AnimatedOverlayProps): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
+
+  effect(() => {
+    const t = theme();
+    if (props.open && props.anchor != null) {
+      lastAnchor.set(props.anchor);
+      phase.set('open');
+    } else if (untracked(phase) === 'open') {
+      if (t.terminal || t.reducedMotion) {
+        phase.set('closed');
+        lastAnchor.set(null);
+        props.onClosed?.();
+      } else {
+        phase.set('closing');
+      }
+    }
+  });
+
+  const motionCfg = () =>
+    overlayMotionConfig(theme(), props.placement ?? 'bottom', props.align ?? 'start');
+
+  return (
+    <If when={phase() !== 'closed' && lastAnchor() != null}>
+      <Overlay
+        anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
+        placement={props.placement}
+        align={props.align}
+        offset={props.offset}
+        margin={props.margin}
+        onPosition={props.onPosition}
+        onPressOutside={
+          props.onPressOutside
+            ? (event) => {
+                if (untracked(phase) === 'open') props.onPressOutside?.(event);
+              }
+            : undefined
+        }
+        onCancel={
+          props.onCancel
+            ? () => {
+                if (untracked(phase) === 'open') props.onCancel?.();
+              }
+            : undefined
+        }
+        accessibilityLabel={props.accessibilityLabel}
+        style={
+          theme().terminal
+            ? props.style
+            : { backgroundColor: 'transparent', pointerEvents: 'box-none' }
+        }
+      >
+        <If when={!theme().terminal} else={props.children}>
+          <Presence
+            when={phase() === 'open'}
+            style={[
+              motionCfg().style,
+              props.style,
+              phase() === 'open' ? undefined : { pointerEvents: 'none' },
+            ]}
+            startingStyle={motionCfg().startingStyle}
+            endingStyle={motionCfg().endingStyle}
+            onClose={() => {
+              if (untracked(phase) === 'closing') {
+                phase.set('closed');
+                lastAnchor.set(null);
+                props.onClosed?.();
+              }
+            }}
+          >
+            {props.children}
+          </Presence>
+        </If>
+      </Overlay>
+    </If>
   );
 }

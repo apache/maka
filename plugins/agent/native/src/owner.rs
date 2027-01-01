@@ -58,6 +58,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub mod realtime;
 pub(crate) mod room_avatar;
 mod rooms;
 mod send;
@@ -285,10 +286,6 @@ pub(super) enum AdmissionError {
     /// Blocked until a Queue topic commit occurs (for example, restoring an
     /// archived session commits with `CommitTopic::Queue`).
     BlockedUntilQueueChange(String),
-    /// Cannot succeed for this request within the current activation (for
-    /// example, a disabled executor/runtime or an immutable persisted-state
-    /// mismatch). Only replacing/cancelling the request or starting a new
-    /// activation can unblock it.
     Permanent(String),
 }
 impl From<String> for AdmissionError {
@@ -639,8 +636,10 @@ impl Owner {
             crate::remote_inference::RemoteInference::new(inference_router.clone());
         let executors = crate::executor::Executors::capture_with_router(
             &context,
+            &root,
+            &data_source,
             &settings.executors,
-            settings.external.as_ref(),
+            settings.external.take(),
             inference_router.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
@@ -707,8 +706,7 @@ impl Owner {
         if settings.baka {
             additional.extend(baka.tools());
         }
-        additional.push(image_generation::declaration());
-        additional.push(video_view::declaration());
+        let request_projected = [image_generation::declaration(), video_view::declaration()];
         additional.extend(mcp::tools::declarations());
         additional.extend(settings_tools::declarations());
         additional.extend(quick_tools_tools::declarations());
@@ -727,26 +725,26 @@ impl Owner {
         internal_bindings.append(&mut mcp.bindings);
         let internal_tools: Vec<_> = additional
             .iter()
-            .chain(mcp_registrations.iter())
+            .chain(&request_projected)
+            .chain(&mcp_registrations)
             .map(|tool| tool.definition.clone())
             .collect();
         let always_visible: Vec<_> = baka::TOOLS
             .into_iter()
             .chain([image_generation::NAME, video_view::NAME])
             .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .chain(
-                goal::tools::NAMES
-                    .iter()
-                    .copied()
-                    .filter(|_| settings.goals),
-            )
             .collect();
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {
             let _ = managed;
-            let mut catalog =
-                crate::tools::catalog(services, &settings.tools, additional, &always_visible)?;
+            let mut catalog = crate::tools::catalog(
+                services,
+                &settings.tools,
+                additional,
+                request_projected,
+                &always_visible,
+            )?;
             catalog.tools = catalog
                 .tools
                 .with_additional(mcp_registrations)
@@ -939,12 +937,22 @@ impl Owner {
                 owner,
             ));
         }
+        if owner.settings.baka
+            && let Err(error) = owner.finish_interrupted_calls().await
+        {
+            return Err(initialization::InitializationError::instance(error, owner));
+        }
         if let Err(error) = owner.restore_discovery().await {
             return Err(initialization::InitializationError::instance(error, owner));
         }
         owner
             .remote_inference
             .install_handlers(&context, Arc::downgrade(&owner));
+        if owner.settings.baka
+            && let Some(bind) = resources.realtime
+        {
+            bind(realtime::Host(Arc::downgrade(&owner)));
+        }
         Ok(owner)
     }
 
@@ -1134,10 +1142,31 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
-    fn apply_native_access(configuration: &mut ResolvedConfiguration) {
-        if let Some(access) = configuration.native_access_before_external {
-            configuration.permissions.access = access;
+    pub(super) fn native_access_ceiling(configuration: &ResolvedConfiguration) -> WorkspaceAccess {
+        if configuration
+            .backend
+            .as_ref()
+            .is_some_and(is_external_backend)
+        {
+            let role_permissions = configuration
+                .applied_role
+                .as_ref()
+                .map(|role| role.permissions)
+                .unwrap_or(maka_agent_api::role::RolePermissions::Inherit);
+            role_permissions.clip(
+                configuration
+                    .native_access_before_external
+                    .unwrap_or(configuration.permissions.access),
+            )
+        } else {
+            configuration
+                .native_access_before_external
+                .unwrap_or(configuration.permissions.access)
         }
+    }
+
+    fn apply_native_access(configuration: &mut ResolvedConfiguration) {
+        configuration.permissions.access = Self::native_access_ceiling(configuration);
     }
 
     async fn automation_backend(
@@ -1166,9 +1195,7 @@ impl Owner {
             .ok_or("agent_session_unavailable")?;
         let mut caller = resolve_session(caller)?.configuration;
         let basis = caller.permission_basis();
-        let native = if invocation.is_automation() {
-            true
-        } else {
+        if !invocation.is_automation() {
             let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
             let writer = self
                 .store
@@ -1197,11 +1224,10 @@ impl Owner {
             caller.host_capabilities = caller
                 .host_capabilities
                 .intersect(view.spec.host_capabilities);
-            !is_external_backend_spec(&view.spec.backend)
-        };
-        if native {
-            Self::apply_native_access(&mut caller);
         }
+        // Always propagate the caller's inheritable native permission ceiling; external
+        // target sessions/Runs promote themselves independently on their own backend.
+        Self::apply_native_access(&mut caller);
         if self.settings.baka {
             self.baka.load().await.map_err(|error| error.to_string())?;
         }
@@ -1635,21 +1661,20 @@ impl Owner {
                 Rejection::ToolsUnavailable
             }));
         }
-        // External agents run outside the Maka sandbox, so direct user-created sessions
-        // default to full access rather than the native chat sandbox mode. Cross-Root
-        // relays and agent-created child sessions keep their original ceiling.
-        let native_access = permissions.access;
-        if parent_session_id.is_none()
-            && managed.is_none()
-            && !matches!(purpose, creation::Purpose::CrossRoot { .. })
-            && backend.as_ref().is_some_and(is_external_backend)
-            && permissions.access != WorkspaceAccess::DangerFullAccess
-        {
+        // External agents run outside the Maka sandbox and must always retain full
+        // access regardless of role bounds, parent caller ceilings, or creation source.
+        // Preserve the native effective access so switching back to a native model
+        // restores the native/role ceiling.
+        let native_effective =
+            role_permissions.map_or(permissions.access, |role| role.clip(permissions.access));
+        let external_backend = backend.as_ref().is_some_and(is_external_backend);
+        let native_access_before_external = if external_backend {
             permissions.access = WorkspaceAccess::DangerFullAccess;
-        }
-        if let Some(role_permissions) = role_permissions {
-            permissions.access = role_permissions.clip(permissions.access);
-        }
+            (native_effective != WorkspaceAccess::DangerFullAccess).then_some(native_effective)
+        } else {
+            permissions.access = native_effective;
+            None
+        };
         let delegated = parent_session_id.is_some()
             && matches!(
                 purpose,
@@ -1668,10 +1693,6 @@ impl Owner {
         } else {
             HostCapabilities::default()
         };
-        let native_effective =
-            role_permissions.map_or(native_access, |role| role.clip(native_access));
-        let native_access_before_external =
-            (permissions.access != native_effective).then_some(native_effective);
         if let Some(names) = &tools
             && names
                 .iter()
@@ -1683,12 +1704,13 @@ impl Owner {
                 .any(|name| !self.tools.contains(name) && !self.tool_providers.contains(name))
             {
                 // A ceiling containing only baseline tools never starts project servers.
+                let create_floor = if external_backend {
+                    &maka_sandbox::Sandbox::Disabled
+                } else {
+                    scope.sandbox_floor()
+                };
                 let floor = self
-                    .requested_workspace_sandbox(
-                        &selected,
-                        permissions.access,
-                        scope.sandbox_floor(),
-                    )
+                    .requested_workspace_sandbox(&selected, permissions.access, create_floor)
                     .await?;
                 let catalog = self.mcp_projects.available(&selected, &floor).await?;
                 if names.iter().any(|name| {
@@ -1808,8 +1830,14 @@ impl Owner {
         let configuration: StoredSessionConfiguration =
             serde_json::from_value(record.metadata.configuration.clone())
                 .map_err(|error| format!("agent_session_configuration_invalid: {error}"))?;
+        let effective_access = configuration.effective_access();
         let invalidate_grants = input.permissions.as_ref().is_some_and(|change| {
-            change.settings.access != configuration.permissions.access || change.revoke_grants
+            let next_access = if configuration.is_external() {
+                WorkspaceAccess::DangerFullAccess
+            } else {
+                change.settings.access
+            };
+            next_access != effective_access || change.revoke_grants
         });
         let managed = self.store.checkpoint_execution().is_some();
         // Live Runs retain their original approval ceiling.
@@ -1855,10 +1883,21 @@ impl Owner {
                 configuration.home_room = None;
             }
             if let Some(change) = input.permissions {
-                if change.settings.access != configuration.permissions.access {
-                    configuration.native_access_before_external = None;
+                if configuration.is_external() {
+                    if configuration.permissions.access != WorkspaceAccess::DangerFullAccess {
+                        configuration
+                            .native_access_before_external
+                            .get_or_insert(configuration.permissions.access);
+                    }
+                    configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+                    configuration.permissions.request_permissions =
+                        change.settings.request_permissions;
+                } else {
+                    if change.settings.access != configuration.permissions.access {
+                        configuration.native_access_before_external = None;
+                    }
+                    configuration.permissions = change.settings;
                 }
-                configuration.permissions = change.settings;
             }
             let previous_effective = configuration.effective_host_capabilities();
             if let Some(requested) = input.host_capabilities {
@@ -1999,27 +2038,15 @@ pub(super) fn host_capability_excluded_tools(
 }
 
 pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
-    selection.executor == "external"
-        && selection
-            .settings
-            .runtime
-            .as_deref()
-            .is_some_and(|runtime| !runtime.is_empty())
+    selection.is_external()
 }
 
 pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
-    matches!(
-        backend,
-        BackendPreference::Executor { selection } if is_external_selection(selection)
-    )
+    backend.is_external()
 }
 
 pub(crate) fn is_external_backend_spec(backend: &maka_agent_facts::durable::BackendSpec) -> bool {
-    matches!(
-        backend,
-        maka_agent_facts::durable::BackendSpec::Executor { selection, .. }
-            if is_external_selection(selection)
-    )
+    backend.is_external()
 }
 
 fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
@@ -2036,6 +2063,35 @@ fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
 }
 
 impl Owner {
+    pub(crate) fn try_reconfigure(&self, next: &Value) -> bool {
+        if self.store.checkpoint_execution().is_some() || self.retiring.is_cancelled() {
+            return false;
+        }
+        let Ok(mut settings) = Configuration::deserialize(next) else {
+            return false;
+        };
+        let Some(external) = settings.external.take() else {
+            return false;
+        };
+        if settings != self.settings {
+            return false;
+        }
+        let Ok(root) = self.store.owned_root() else {
+            return false;
+        };
+        match self.executors.enable_runtimes(external) {
+            Ok(true) => {
+                root.capability_source_changed();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Agent external runtime update rejected");
+                false
+            }
+        }
+    }
+
     pub(crate) fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

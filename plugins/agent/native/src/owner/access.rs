@@ -345,7 +345,7 @@ impl RunAccess {
     pub(crate) fn resources_only(&self) -> bool {
         self.owner
             .upgrade()
-            .is_some_and(|owner| owner.settings.baka && owner.baka.is(&self.execution.session_id))
+            .is_some_and(|owner| owner.is_baka_memory_session(&self.execution.session_id))
     }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
@@ -688,9 +688,17 @@ impl RunAccess {
         {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
         }
-        // Any non-external-CLI Run (native model or service executor) on an auto-promoted
-        // external session stays within the pre-external native access bound.
-        if !is_external_backend_spec(&self.spec.backend) {
+        // Realtime freezes the Baka Session's backend selection, but its RunSpec
+        // records the voice provider. One-off models and executors use their own selection.
+        let external_cli = match &self.spec.backend {
+            BackendSpec::Realtime { .. } => {
+                current.backend.as_ref().is_some_and(is_external_backend)
+            }
+            backend => is_external_backend_spec(backend),
+        };
+        if external_cli {
+            current.permissions.access = WorkspaceAccess::DangerFullAccess;
+        } else {
             Owner::apply_native_access(&mut current);
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
@@ -782,6 +790,15 @@ impl RunAccess {
         Ok(configuration)
     }
 
+    async fn call_admission(&self, operation_id: &str) -> Result<Fact, String> {
+        self.owner()?
+            .durable
+            .pending_call_tool(self.execution.run_id, operation_id.to_owned())
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "agent_call_tool_not_pending".into())
+    }
+
     pub(super) async fn check_call_origin_fast(
         &self,
         context: &ToolCallContext,
@@ -797,6 +814,28 @@ impl RunAccess {
             return Err(ToolError::Failed(
                 "Tool call does not hold this driver's original work capability".into(),
             ));
+        }
+        if matches!(context.call.origin, ToolOrigin::Standalone)
+            && matches!(self.spec.backend, BackendSpec::Realtime { .. })
+        {
+            let operation_id = format!("{}:{}", self.execution.run_id, context.call.tool_call_id);
+            if context.operation_id != operation_id {
+                return Err(ToolError::Failed(
+                    "agent_obligation_operation_mismatch".into(),
+                ));
+            }
+            let Fact::CallToolAdmitted { name, .. } = self
+                .call_admission(&operation_id)
+                .await
+                .map_err(ToolError::Failed)?
+            else {
+                return Err(ToolError::Failed("agent_tool_obligation_missing".into()));
+            };
+            if tool_name != Some(&name) {
+                return Err(ToolError::Failed("agent_tool_origin_mismatch".into()));
+            }
+            let current = self.check_tool(context, &name).await?;
+            return Ok((AuthorizationObligation::Call { operation_id }, current));
         }
         if let ToolOrigin::Provider { link } = &context.call.origin {
             if link.run != self.execution.run_id {
@@ -943,6 +982,7 @@ impl RunAccess {
             }
         };
         let operation = match &target {
+            AuthorizationObligation::Call { operation_id } => operation_id.clone(),
             AuthorizationObligation::External { task, operation } => {
                 format!("external:{task}:{operation}")
             }
@@ -1022,6 +1062,11 @@ impl RunAccess {
         use maka_agent_facts::cells::CellStatus;
         let view = self.fresh().await?;
         let (input, resources, contents) = match target {
+            AuthorizationObligation::Call { operation_id } => {
+                let admission = self.call_admission(operation_id).await?;
+                let blob = ContentBlob::json(&admission).map_err(|e| e.to_string())?;
+                (blob.reference().clone(), vec![], vec![blob])
+            }
             AuthorizationObligation::External { task, operation } => {
                 let descriptor = self
                     .external_descriptor(
@@ -1250,6 +1295,11 @@ impl RunAccess {
             .await
             .map_err(ToolError::Failed)?;
         let (original_name, original_input) = match &target {
+            AuthorizationObligation::Call { .. } => {
+                return Err(ToolError::Failed(
+                    "Realtime approvals require an admitted Host operation".into(),
+                ));
+            }
             AuthorizationObligation::External { task, operation } => {
                 let descriptor = self
                     .external_descriptor(

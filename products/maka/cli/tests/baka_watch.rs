@@ -2034,6 +2034,18 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
     .await;
     assert_eq!(restored_a["kind"], "changed", "{restored_a}");
     let restored_child = spawn_under(baka_a.clone(), "restored-former-baka-child").await;
+    for (id, ownership) in [(&worker_a1, json!(false)), (&restored_child, Value::Null)] {
+        let obs = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(obs["session"]["parentSessionId"], baka_a);
+        assert_eq!(obs["session"]["bakaChat"], ownership, "{id}");
+    }
     let baka_a_restored_obs = call(
         &client,
         "agent",
@@ -2066,6 +2078,23 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
     assert_eq!(
         restored_child_obs["session"]["archived"], false,
         "re-archiving a restored former Baka must not cascade-archive its children: {restored_child_obs}"
+    );
+
+    let roots = call(
+        &client,
+        "agent",
+        "list",
+        json!({"kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}}),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        roots["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == restored_child && s.get("bakaChat").is_none()),
+        "{restored_child}"
     );
 
     server.assert_no_panics();

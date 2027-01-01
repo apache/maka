@@ -19,11 +19,11 @@
 
 import { platform, Text } from 'nsh';
 import { MenuItem } from 'nsh/base';
+import { resolveMenuRowStyle, resolveSecondaryTextStyle, useResolvedTheme } from '@maka-agent/ui';
 import type { FileActions } from './fileActions';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
-import { C, captionTextStyle, menuRowHoverStyle, menuRowStyle } from './ui';
 
 export function revealLabel() {
   return platform.os === 'macos'
@@ -72,17 +72,26 @@ export function fileActionItems(actions?: FileActions) {
 }
 
 export function FileMenuItems(props: { actions: FileActions }) {
+  const theme = () => useResolvedTheme();
+  const hoverStyle = () => ({ backgroundColor: theme().surfaces.floating.states.hover });
   return (
     <Each of={fileActionItems(props.actions)} key={(item) => item.id}>
       {(item) => (
         <MenuItem
           accessibilityLabel={item().label}
           onSelect={() => item().onSelect()}
-          style={{ ...menuRowStyle(), minWidth: 160 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{item().label}</Text>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: theme().surfaces.floating.foregrounds.text,
+            }}
+          >
+            {item().label}
+          </Text>
         </MenuItem>
       )}
     </Each>

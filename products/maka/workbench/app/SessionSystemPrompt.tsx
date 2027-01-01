@@ -30,7 +30,12 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { createText, errorText } from './text';
-import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
+import {
+  FONT_SIZES,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type Form = {
   revision: number;
@@ -139,12 +144,23 @@ export function SessionSystemPrompt(props: {
       });
     }
   };
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   void load();
   return (
     <ModalDialog size="editor" height={800} onCancel={close}>
       <View style={{ gap: 8 }}>
         <DialogHeader title={tr('Session prompt')} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+        <Text
+          style={[
+            {
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().surfaces.modal.foregrounds.muted,
+            },
+            { numberOfLines: 1 },
+          ]}
+        >
           {target.title || tr('Untitled conversation')}
         </Text>
       </View>
@@ -159,13 +175,22 @@ export function SessionSystemPrompt(props: {
             change={edit}
             composing={composing.set}
             disabled={pending()}
-            autoFocus={!isTouchIdiom()}
+            autoFocus={!shared.isTouchIdiom()}
             selectedRange={{ start: 0 }}
           />
         )}
       </Each>
       <If when={error()}>
-        <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {error()}
         </Text>
       </If>

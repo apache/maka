@@ -17,14 +17,19 @@
  * under the License.
  */
 
-import { host, mount, signal, Text, View } from 'nsh';
+import { computed, effect, host, mount, signal, Text, untracked, View } from 'nsh';
 import { Input } from 'nsh/base';
 import { Window } from 'nsh/desktop';
 import { nativeDesktop } from '../../app/nativeDesktop';
 import { applicationMenu } from '../../app/chrome';
 import { appearance } from '../../app/appearance';
+import {
+  resolveFloatingCapsuleVisibility,
+  type FloatingCapsuleInput,
+} from '../../app/floating/FloatingOverlayController';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+import { registerTrayActions } from '../../app/trayMenuPreferences';
 
 function Residency() {
   nativeDesktop();
@@ -48,6 +53,46 @@ mount(() => {
     Window.open(() => <Text>Other window</Text>, { id: 'other', title: 'Other' }),
   );
   const noop = () => {};
+  const capsuleInput = signal<FloatingCapsuleInput | null>(null);
+  const capsuleHidden = signal(false);
+  const capsuleVisibility = computed(() => {
+    const input = capsuleInput();
+    return input ? resolveFloatingCapsuleVisibility(input, capsuleHidden()) : null;
+  });
+  effect(() => {
+    if (capsuleVisibility()?.shouldClearHidden) capsuleHidden.set(false);
+  });
+  let trayRegistered = false;
+  host.on('capsule', (value: FloatingCapsuleInput) => {
+    capsuleInput.set(value);
+    if (!trayRegistered) {
+      trayRegistered = true;
+      registerTrayActions({
+        newConversation: noop,
+        toggleLauncher: noop,
+        openMakaBaka: noop,
+        openSettings: noop,
+        checkForUpdates: noop,
+        openUpdates: noop,
+        quickToolsEnabled: () => false,
+        launcherShortcut: () => undefined,
+        quickToolEntries: () => [],
+        launchQuickTool: noop,
+        floatingCapsule: () => {
+          const current = capsuleVisibility();
+          return current?.canHide
+            ? {
+                hidden: current.temporarilyHidden,
+                toggle: () => {
+                  const latest = untracked(capsuleVisibility);
+                  if (latest?.canHide) capsuleHidden.set(!latest.temporarilyHidden);
+                },
+              }
+            : null;
+        },
+      });
+    }
+  });
   applicationMenu({
     newConversation: noop,
     chooseWorkspace: noop,

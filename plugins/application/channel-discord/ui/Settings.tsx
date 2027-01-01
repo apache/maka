@@ -32,7 +32,7 @@ import {
   SettingsSegmented,
 } from '../../../../products/maka/workbench/app/SettingsPage';
 import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
-import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import {
   ChannelAccountActions,
   ChannelPairingsSections,
@@ -179,6 +179,7 @@ export function DiscordSettings(props: {
               <Each<DiscordChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
                 {(item) => {
                   const acc = () => item();
+                  const theme = () => useResolvedTheme();
                   const meta = () => channelStatusMeta(acc(), statusLabels());
                   const confirming = () => store.confirmRemoveId() === acc().id;
                   const profile = () => store.profiles()[acc().id];
@@ -228,8 +229,12 @@ export function DiscordSettings(props: {
                       detail={
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            fontWeight: fontWeights.medium,
+                            fontSize: theme().typography.fontSizes.secondary,
+                            lineHeight: proportionalLineHeight(
+                              theme().typography.fontSizes.secondary,
+                              theme().terminal,
+                            ),
+                            fontWeight: FONT_WEIGHTS.medium,
                             color: meta().color,
                           }}
                         >

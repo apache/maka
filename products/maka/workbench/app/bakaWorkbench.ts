@@ -91,6 +91,7 @@ export function createBakaPanel(
 }
 
 export type BakaWorkbench = {
+  desktopCapsule(): boolean;
   panel: ReturnType<typeof createBakaPanel>;
   active(): boolean;
   enabled(rootId?: string): boolean;

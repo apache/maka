@@ -37,6 +37,8 @@ mod permission_settings;
 mod permission_window;
 mod plugins;
 mod quick_tools;
+mod realtime;
+pub use realtime::{CascadeDevice, CascadeMicFrame, DeviceSession, UserSpeech, cascade};
 mod remote_access;
 mod resources;
 mod roots;
@@ -78,7 +80,6 @@ use uuid::Uuid;
 use video::RoomVideo;
 
 const AGENT: &str = "agent";
-const EDITOR: &str = "composer";
 
 pub struct StartupLinks(Arc<StdMutex<VecDeque<String>>>);
 
@@ -219,6 +220,7 @@ pub struct Bindings {
 type RestartReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 type RestartHandler = Box<dyn Fn(RestartReply) + Send + Sync>;
 struct Owner {
+    realtime: realtime::Controller,
     restart: OnceLock<RestartHandler>,
     ssh_onboarding: OnceLock<Arc<dyn SshOnboarding>>,
     fleet: FleetClient,
@@ -245,6 +247,7 @@ struct Scope {
     owner: Arc<Owner>,
     client: ApplicationClient,
     session: String,
+    draft_slot: &'static str,
     /// Sends reserved by `reserve_send` until `confirm_send` takes them.
     reserved: StdMutex<HashMap<Uuid, maka_app_client::DraftSend>>,
 }
@@ -407,6 +410,7 @@ impl Bindings {
                 plugins: Default::default(),
                 reload: Default::default(),
                 staged_images: Default::default(),
+                realtime: Default::default(),
                 restart: Default::default(),
                 ssh_onboarding: Default::default(),
                 guide: Default::default(),
@@ -423,6 +427,10 @@ impl Bindings {
 
     pub fn video_frames(&self) -> maka_room_media::VideoFrameStore {
         self.owner.video_frames.clone()
+    }
+
+    pub fn attach_realtime(&self, run: realtime::DeviceRunner) {
+        self.owner.realtime.attach(run);
     }
 
     pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
@@ -1619,6 +1627,53 @@ impl ApplicationHost {
         }
     }
 
+    pub fn realtime_capabilities(&self) -> JsonValue {
+        realtime::capabilities()
+    }
+
+    pub fn realtime_cascade_supported(&self) -> bool {
+        realtime::cascade_supported()
+    }
+
+    pub fn realtime_tts_voices(&self) -> Vec<serde_json::Value> {
+        realtime::tts_voices()
+    }
+
+    pub fn resolve_realtime_endpoint(&self, input: JsonValue) -> Result<String, String> {
+        realtime::resolve_endpoint(input)
+    }
+
+    pub async fn start_realtime(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        realtime::start(&owner, input)
+    }
+
+    pub async fn stop_realtime(this: Instance<Self>) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        owner.realtime.stop().await;
+        Ok(())
+    }
+
+    pub fn mute_realtime(&self, muted: bool) -> Result<(), String> {
+        realtime::desktop(self)?.realtime.mute(muted)
+    }
+
+    pub async fn send_realtime_text(this: Instance<Self>, text: String) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.realtime.send_text(&owner, text).await
+        })
+        .await
+    }
+
+    pub async fn next_realtime(this: Instance<Self>) -> Result<JsonValue, String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move { owner.realtime.next().await }).await
+    }
+
     pub fn legacy_dictation_key(&self) -> bool {
         dictation::legacy_key()
     }
@@ -1968,7 +2023,16 @@ impl ApplicationHost {
     }
 
     /// Capture a session without rebinding another view's editor or sends.
-    pub fn session(&self, session_id: String) -> Result<Instance<ScopedHost>, String> {
+    pub fn session(
+        &self,
+        session_id: String,
+        draft_slot: Option<String>,
+    ) -> Result<Instance<ScopedHost>, String> {
+        let draft_slot = match draft_slot.as_deref() {
+            None | Some("composer") => "composer",
+            Some("voice_relay") => "voice_relay",
+            Some(other) => return Err(format!("Unknown draft slot: {other}")),
+        };
         if session_id.is_empty() {
             return Err("session must not be empty".into());
         }
@@ -1977,6 +2041,7 @@ impl ApplicationHost {
                 owner: self.owner.clone(),
                 client: self.client.clone(),
                 session: session_id,
+                draft_slot,
                 reserved: Default::default(),
             }),
         }))
@@ -2948,7 +3013,10 @@ impl ScopedHost {
         let scope = this.with(|host| host.scope.clone());
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
-            match client.load_draft(AGENT, &scope.session, EDITOR).await? {
+            match client
+                .load_draft(AGENT, &scope.session, scope.draft_slot)
+                .await?
+            {
                 Some(draft) => serde_json::to_value(draft).map_err(|error| error.to_string()),
                 None => Ok(serde_json::json!({"revision": 0, "text": "", "attachments": []})),
             }
@@ -2971,7 +3039,7 @@ impl ScopedHost {
                 .save_draft(
                     AGENT,
                     &scope.session,
-                    EDITOR,
+                    scope.draft_slot,
                     (expected_revision != 0).then_some(expected_revision),
                     edit,
                 )
@@ -3018,7 +3086,9 @@ impl ScopedHost {
         let id = Uuid::parse_str(&operation_id).map_err(|error| error.to_string())?;
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
-            let operation = client.find_upload(&scope.session, EDITOR, id).await?;
+            let operation = client
+                .find_upload(&scope.session, scope.draft_slot, id)
+                .await?;
             serde_json::to_value(operation).map_err(|error| error.to_string())
         })
         .await
@@ -3034,11 +3104,11 @@ impl ScopedHost {
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
             client
-                .operation_for_upload(&scope.session, EDITOR, id)
+                .operation_for_upload(&scope.session, scope.draft_slot, id)
                 .await?;
             client.recover(id).await?;
             let operation = client
-                .operation_for_upload(&scope.session, EDITOR, id)
+                .operation_for_upload(&scope.session, scope.draft_slot, id)
                 .await?;
             serde_json::to_value(operation).map_err(|error| error.to_string())
         })
@@ -3055,7 +3125,7 @@ impl ScopedHost {
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
             client
-                .operation_for_upload(&scope.session, EDITOR, id)
+                .operation_for_upload(&scope.session, scope.draft_slot, id)
                 .await?;
             let operation = client.abandon_unprepared(id).await?;
             serde_json::to_value(operation).map_err(|error| error.to_string())
@@ -3075,7 +3145,14 @@ impl ScopedHost {
             let client = scope.client.local(&scope.owner).await?;
             let id = Uuid::new_v4();
             let mutation = client
-                .reserve_send_draft(id, AGENT, &scope.session, EDITOR, draft_revision, selection)
+                .reserve_send_draft(
+                    id,
+                    AGENT,
+                    &scope.session,
+                    scope.draft_slot,
+                    draft_revision,
+                    selection,
+                )
                 .await?;
             scope.reserved.lock().unwrap().insert(id, mutation);
             Ok(id.to_string())
@@ -3156,7 +3233,7 @@ impl ScopedHost {
                     original,
                     AGENT,
                     &scope.session,
-                    EDITOR,
+                    scope.draft_slot,
                     (expected_revision != 0).then_some(expected_revision),
                 )
                 .await?;
@@ -3183,7 +3260,7 @@ impl ScopedHost {
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
             let operations = client
-                .pending_operations(AGENT, &scope.session, EDITOR)
+                .pending_operations(AGENT, &scope.session, scope.draft_slot)
                 .await?;
             serde_json::to_value(operations).map_err(|error| error.to_string())
         })
@@ -3224,7 +3301,7 @@ impl ScopedHost {
 impl Scope {
     async fn owned_operation(&self, client: &Client, id: Uuid) -> Result<(), String> {
         client
-            .operation_for_draft(AGENT, &self.session, EDITOR, id)
+            .operation_for_draft(AGENT, &self.session, self.draft_slot, id)
             .await?;
         Ok(())
     }

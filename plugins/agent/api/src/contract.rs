@@ -1022,6 +1022,9 @@ pub struct Session {
     /// Session that initiated creation, independent of fork ancestry and task ownership.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub parent_session_id: Option<String>,
+    /// Whether a Baka descendant belongs in Chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baka_chat: Option<bool>,
     /// Ordered live ancestor session ids from immediate parent to top-level root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestor_ids: Vec<String>,
@@ -1957,6 +1960,20 @@ pub struct HistorySearch {
     /// digits, connector punctuation or join controls); not dictionary segmentation.
     pub whole_word: bool,
     pub include_internal: bool,
+    /// Optional allow-list of canonical fields to match during backend pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<maka_agent_ports::session::history::SourceField>>,
+    /// Optional chat projection filter so in-conversation find only returns rows visible in chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_mode: Option<HistorySearchChatMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentHistorySearchChatMode")]
+pub enum HistorySearchChatMode {
+    Ordinary,
+    Baka,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2167,6 +2184,9 @@ pub struct RoomSearchRead {
     #[serde(default)]
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
+    pub before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -2182,6 +2202,8 @@ pub struct RoomSearchMatchView {
 #[schemars(rename = "AgentRoomSearchResult")]
 pub struct RoomSearchResult {
     pub items: Vec<RoomSearchMatchView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_sequence: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
@@ -2851,6 +2873,22 @@ pub fn contract() -> Contract {
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
                 (
+                    "realtimeConnections".into(),
+                    method::<RealtimeConnections, Vec<RealtimeConnection>>(MethodMode::Query),
+                ),
+                (
+                    "realtimeCall".into(),
+                    method::<RealtimeStart, RealtimeUpdate>(MethodMode::Subscription),
+                ),
+                (
+                    "realtimePush".into(),
+                    method::<RealtimePush, ()>(MethodMode::Query),
+                ),
+                (
+                    "watchDesktopOverlay".into(),
+                    method::<DesktopOverlayRead, DesktopOverlayState>(MethodMode::Subscription),
+                ),
+                (
                     "watchBakaOutbox".into(),
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Subscription),
                 ),
@@ -3085,6 +3123,10 @@ pub fn contract() -> Contract {
                 (
                     "listFiles".into(),
                     method::<FileListRead, FilePage>(MethodMode::Query),
+                ),
+                (
+                    "listDirectory".into(),
+                    method::<DirectoryListRead, DirectoryListPage>(MethodMode::Query),
                 ),
                 (
                     "watchFiles".into(),

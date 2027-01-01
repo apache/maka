@@ -24,7 +24,7 @@ use std::{
 
 use nsh_core::{
     Size,
-    platform::{Environment, Idiom, Os},
+    platform::{ColorScheme, Environment, Idiom, Os},
     prelude::px,
 };
 
@@ -188,4 +188,44 @@ fn nested_maka_ui_provider_overrides_outer_runtime_during_setup_and_in_browser_t
         app.shows("closed:1"),
         "ModalDialog onClose should fire once <Presence> exit finishes"
     );
+}
+
+#[test]
+fn standalone_fallback_theme_stays_reactive_after_first_consumer_unmounts() {
+    let mut app = start_maka_ui_fixture();
+    app.wait_for("first-disposed|no").unwrap();
+
+    // Mount the very first provider-less consumer while the host is in Light mode.
+    app.press("id:standalone-mount-first").unwrap();
+    app.wait_for("standalone-first|light|motion").unwrap();
+    assert!(app.shows("standalone-persistent|light|motion"));
+
+    // Transition Light -> Dark while the first consumer is still mounted.
+    app.set_environment("dark", |env| env.color_scheme = ColorScheme::Dark)
+        .unwrap();
+    app.wait_for("standalone-first|dark|motion").unwrap();
+    assert!(app.shows("standalone-persistent|dark|motion"));
+
+    // Unmount the first consumer so its NSH owner is genuinely disposed.
+    app.press("id:standalone-unmount-first").unwrap();
+    app.wait_for("first-disposed|yes").unwrap();
+    assert!(!app.shows("standalone-first|dark|motion"));
+
+    // Switch back Dark -> Light after the first consumer has unmounted.
+    app.set_environment("light", |env| env.color_scheme = ColorScheme::Light)
+        .unwrap();
+    app.wait_for("standalone-persistent|light|motion").unwrap();
+
+    // Mounting a second consumer must read fresh Light (not stale Dark from before unmount).
+    app.press("id:standalone-mount-second").unwrap();
+    app.wait_for("standalone-second|light|motion").unwrap();
+
+    // Subsequent theme + reducedMotion updates must remain reactive for all remaining consumers.
+    app.set_environment("dark-reduced-motion", |env| {
+        env.color_scheme = ColorScheme::Dark;
+        env.reduce_motion = true;
+    })
+    .unwrap();
+    app.wait_for("standalone-second|dark|rm").unwrap();
+    assert!(app.shows("standalone-persistent|dark|rm"));
 }

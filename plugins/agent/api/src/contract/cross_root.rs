@@ -33,7 +33,23 @@ pub struct WorkSnapshot {
     pub run: Option<RunId>,
     pub terminal: Option<Terminal>,
     pub summary: Option<String>,
-    pub interaction: Option<String>,
+    pub interaction: Option<WorkInteraction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WorkInteraction {
+    One(String),
+    Parallel(Vec<String>),
+}
+
+impl WorkInteraction {
+    pub fn requests(&self) -> &[String] {
+        match self {
+            Self::One(request) => std::slice::from_ref(request),
+            Self::Parallel(requests) => requests,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -147,6 +163,7 @@ pub enum Action {
         worker_session_id: String,
         binding: WorkBinding,
     },
+    WorkInteractionSupport,
     WorkUpdate {
         update: Box<WorkUpdate>,
     },

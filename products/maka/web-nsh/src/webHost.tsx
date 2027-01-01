@@ -953,6 +953,10 @@ class WebHostRuntime {
           'web',
           'receipts',
         ].includes(name),
+      hasMethod: async (endpoint: string, method: string) => {
+        const rpc = await this.getRpc(resolveRoot());
+        return rpc.hasMethod(endpoint, method);
+      },
       refresh: async () => {},
       query,
       mutate,

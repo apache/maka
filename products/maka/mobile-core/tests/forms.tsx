@@ -23,13 +23,16 @@ import { installTheme } from '../app/theme/tokens';
 import { GoalSheet } from '../app/screens/chats/GoalSheet';
 import { NewChatSheet } from '../app/screens/chats/NewChatSheet';
 import { AdvancedConnectSheet } from '../app/screens/onboarding/AdvancedConnectSheet';
+import { NetworkLogScreen } from '../app/screens/ConnectionDiagnostics';
 import { WelcomeScreen } from '../app/screens/onboarding/WelcomeScreen';
 import { createGoalController } from '../app/state/goal';
 import { startHostPool } from '../app/state/hostPool';
 
 installTheme();
 mount(() => {
-  const nav = createNavStack([{ name: 'welcome' }]);
+  const nav = createNavStack<{ name: 'welcome' | 'networkLog'; volume?: string }>([
+    { name: 'welcome' },
+  ]);
   startHostPool();
   const screen = signal<'welcome' | 'goal' | 'chat'>('welcome');
   const close = () => screen.set('welcome');
@@ -52,7 +55,20 @@ mount(() => {
   return (
     <View style={{ flex: 1 }}>
       <NavStack state={nav} style={{ flex: 1 }}>
-        {() => <WelcomeScreen onStartScan={() => screen.set('goal')} />}
+        {(route) =>
+          route.name === 'networkLog' ? (
+            <NetworkLogScreen
+              volume={route.volume}
+              onOpen={(volume) => nav.push({ name: 'networkLog', volume })}
+              onBack={() => nav.pop()}
+            />
+          ) : (
+            <WelcomeScreen
+              onOpenLog={() => nav.push({ name: 'networkLog' })}
+              onStartScan={() => screen.set('goal')}
+            />
+          )
+        }
       </NavStack>
       <AdvancedConnectSheet onTicketReady={close} onManualServer={() => screen.set('chat')} />
       <If when={screen() === 'goal'}>

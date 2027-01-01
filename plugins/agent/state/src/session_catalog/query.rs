@@ -120,9 +120,25 @@ pub(crate) fn read_member_activity(
     }
 }
 
+fn baka_chat(prefix: usize) -> String {
+    format!(
+        "EXISTS (
+        SELECT 1 FROM plugin_data
+        WHERE package_id='maka.baka' AND scope_id='profile'
+          AND key=?{prefix}||'watch/'||s.id
+          AND (value_json ->> 'mode'='direct' OR value_json ->> 'adopted'=1)
+    ) OR EXISTS (
+        SELECT 1 FROM plugin_data
+        WHERE package_id='maka.baka' AND scope_id='profile'
+          AND key=?{prefix}||'chat/'||s.id AND value_json IS NOT NULL
+    )"
+    )
+}
+
 // Hydrate exact session IDs (already filtered and ordered by Selection::keys or
 // direct lookup) via json_each(?4) -> session_control PK, preserving input order.
 static RECORDS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let chat = baka_chat(2);
     let activity = member_activity_sql(
         "agent_room_members",
         "m.member_session",
@@ -181,7 +197,8 @@ SELECT s.id,s.revision,s.created_at,
  CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)
  ELSE 0 END,
  CASE WHEN room.session IS NOT NULL THEN room.muted ELSE 0 END,
- {ROOM_AGENTS}
+ {ROOM_AGENTS},
+ CASE WHEN json_extract(s.configuration,'$.parentSessionId') IS NOT NULL AND ({chat}) THEN 1 END
 FROM json_each(?4) AS wanted
 CROSS JOIN session_control s ON s.id=wanted.value
 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
@@ -457,10 +474,17 @@ impl Selection {
             if s.title.is_empty() && !matches!(s.activity, ActivityFilter::NeedsYou) {
                 where_clauses.push(format!("({HOME_ROOM}) IS NULL"));
             }
-            where_clauses.push(
-                "(json_extract(s.configuration,'$.parentSessionId') IS NULL OR s.catalog_unpinned=0 OR NOT EXISTS(                 SELECT 1 FROM session_control p                 JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1                 WHERE p.id=json_extract(s.configuration,'$.parentSessionId')                   AND p.archived=0                   AND NOT EXISTS(SELECT 1 FROM session_retirements pd WHERE pd.session_id=p.id AND pd.remove_session=1)))"
-                    .to_owned(),
-            );
+            let chat = baka_chat(prefix_lo_p);
+            where_clauses.push(format!(
+                "(json_extract(s.configuration,'$.parentSessionId') IS NULL
+                  OR s.catalog_unpinned=0
+                  OR NOT EXISTS (
+                      SELECT 1 FROM session_control p
+                      JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1
+                      WHERE p.id=json_extract(s.configuration,'$.parentSessionId') AND p.archived=0
+                        AND NOT EXISTS(SELECT 1 FROM session_retirements pd WHERE pd.session_id=p.id AND pd.remove_session=1))
+                  OR (json_extract(s.configuration,'$.scheduleId') IS NULL AND ({chat})))"
+            ));
         }
     }
     // Build a scope-specific keys CTE with fixed predicates so SQLite uses
@@ -895,13 +919,17 @@ fn hydrate_records<S: AsRef<str>>(
     if !stale.is_empty() {
         return Err(IndexedReadError::NeedsRebuild(stale));
     }
-    populate_ancestors(c, &mut records)?;
+    populate_ancestors(c, id_prefix, &mut records)?;
     Ok(records)
 }
 
 // Resolve ordered live ancestors and immediate parent title for non-root rows only.
 // Root-only pages with no pinned children return immediately with zero extra queries.
-fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), StoreError> {
+fn populate_ancestors(
+    c: &Connection,
+    prefix: &str,
+    records: &mut [Record],
+) -> Result<(), StoreError> {
     if !records.iter().any(|r| {
         r.metadata
             .configuration
@@ -912,10 +940,22 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
         return Ok(());
     }
     let mut stmt = c.prepare_cached(
-        "SELECT json_extract(s.configuration,'$.parentSessionId'), COALESCE(json_extract(s.configuration,'$.title'),'')          FROM session_control s          JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1          WHERE s.id=?1            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+        "SELECT json_extract(s.configuration,'$.parentSessionId'), COALESCE(json_extract(s.configuration,'$.title'),''),
+                s.created_at, b.value_json IS NOT NULL, b.value_json ->> 'replacedAt'
+         FROM session_control s
+         JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+         LEFT JOIN plugin_data b ON b.package_id='maka.baka' AND b.scope_id='profile' AND b.key=?2||'former/'||s.id
+         WHERE s.id=?1 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
     )?;
-    let mut cache: std::collections::HashMap<String, Option<(Option<String>, String)>> =
-        std::collections::HashMap::new();
+    #[derive(Clone)]
+    struct Ancestor {
+        parent: Option<String>,
+        title: String,
+        created_at: u64,
+        baka: bool,
+        replaced_at: Option<u64>,
+    }
+    let mut cache = std::collections::HashMap::<String, Option<Ancestor>>::new();
     for record in records.iter_mut() {
         let Some(first_parent) = record
             .metadata
@@ -928,6 +968,7 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
         };
         let mut seen = std::collections::HashSet::new();
         seen.insert(record.metadata.id.clone());
+        let mut child_created_at = record.metadata.created_at;
         let mut cursor = Some(first_parent);
         let mut ancestors = Vec::new();
         let mut parent_title = None;
@@ -938,20 +979,36 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
             let entry = if let Some(cached) = cache.get(&pid) {
                 cached.clone()
             } else {
-                let row: Option<(Option<String>, String)> = stmt
-                    .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
+                let row = stmt
+                    .query_row([pid.as_str(), prefix], |r| {
+                        Ok(Ancestor {
+                            parent: r.get(0)?,
+                            title: r.get(1)?,
+                            created_at: r.get(2)?,
+                            baka: r.get(3)?,
+                            replaced_at: r.get(4)?,
+                        })
+                    })
                     .optional()?;
                 cache.insert(pid.clone(), row.clone());
                 row
             };
-            let Some((next_parent, title)) = entry else {
+            let Some(ancestor) = entry else {
                 break;
             };
+            if ancestor.baka
+                && ancestor
+                    .replaced_at
+                    .is_none_or(|end| child_created_at < end)
+            {
+                record.baka_chat.get_or_insert(false);
+            }
             if ancestors.is_empty() {
-                parent_title = Some(title);
+                parent_title = Some(ancestor.title);
             }
             ancestors.push(pid);
-            cursor = next_parent;
+            child_created_at = ancestor.created_at;
+            cursor = ancestor.parent;
         }
         record.ancestor_ids = ancestors;
         record.parent_title = parent_title;
@@ -996,6 +1053,7 @@ struct Raw {
     source_unread: bool,
     room_revision: Option<i64>,
     has_active_children: bool,
+    baka_chat: Option<bool>,
     group_id: Option<String>,
     home_room: Option<HomeRoom>,
     room_activity: RoomParticipantActivity,
@@ -1048,6 +1106,7 @@ impl Raw {
             unread_count: r.get(39)?,
             muted: r.get(40)?,
             room_agents: r.get(41)?,
+            baka_chat: r.get(42)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -1152,6 +1211,7 @@ impl Raw {
             room_revision,
             muted: self.muted,
             has_active_children: self.has_active_children,
+            baka_chat: self.baka_chat,
             ancestor_ids: Vec::new(),
             parent_title: None,
             group_id: self.group_id,

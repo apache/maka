@@ -105,6 +105,7 @@ export interface InvalidName {
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
 export interface BootstrapSnapshot extends HostStateSnapshot {
+  diagnosticEpoch?: number;
   liveActivityAvailable?: boolean;
   pendingUri?: string;
 }
@@ -576,7 +577,7 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
-  endpoint: 'agent' | 'computer' = 'agent',
+  endpoint: 'agent' | 'computer' | 'settings' = 'agent',
   onEnd?: () => void,
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';

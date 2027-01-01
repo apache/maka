@@ -191,25 +191,31 @@ impl Access {
             Error::Denied
         })?;
         let workspace = configuration.workspace.clone();
+        let access = configuration.permissions.access;
+        let held = self.native.access().permission_ceiling().clone();
         let ceiling = self.owner.network.clone();
         let floor = self
             .caller
             .sandbox_floor()
             .intersect(call.sandbox_floor())
             .map_err(|_| Error::Denied)?;
-        let full_access = configuration.permissions.access == WorkspaceAccess::DangerFullAccess
-            && matches!(floor, Sandbox::Disabled);
         let destination_copy = destination.clone();
-        let allowed = tokio::task::spawn_blocking(move || {
-            resolve_workspace_network(&workspace, &floor, &ceiling, &destination_copy)
+        let decision = tokio::task::spawn_blocking(move || {
+            resolve_workspace_network(
+                &workspace,
+                access,
+                &held,
+                &floor,
+                &ceiling,
+                &destination_copy,
+            )
         })
         .await
         .map_err(|_| Error::Denied)??;
-        if !allowed {
-            return Err(Error::Denied);
-        }
-        if full_access {
-            return Ok(true);
+        match decision {
+            WorkspaceNetworkDecision::Denied => return Err(Error::Denied),
+            WorkspaceNetworkDecision::Allowed => return Ok(true),
+            WorkspaceNetworkDecision::RequiresGrant => {}
         }
         let grants = self
             .native
@@ -496,12 +502,21 @@ impl Authority for CredentialCheck {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceNetworkDecision {
+    Denied,
+    RequiresGrant,
+    Allowed,
+}
+
 fn resolve_workspace_network(
     workspace: &maka_agent_api::contract::Workspace,
+    access: WorkspaceAccess,
+    held: &Sandbox,
     floor: &Sandbox,
     ceiling: &Network,
     destination: &Destination,
-) -> Result<bool, Error> {
+) -> Result<WorkspaceNetworkDecision, Error> {
     let requested = std::path::PathBuf::from(&workspace.path);
     let (path, _directory, identity) =
         maka_fs_tools::directory::capture_directory(&requested).map_err(|_| Error::Denied)?;
@@ -519,27 +534,42 @@ fn resolve_workspace_network(
     // it to policy spelling before compiling sandbox rules, while keeping `path`
     // for the identity-checked reopen below.
     let policy_root = maka_sandbox::policy_path_from_resolved(&path).map_err(|_| Error::Denied)?;
-    let (_, policy) =
-        maka_fs_tools::workspace::permissions::resolve(maka_sandbox::Mode::ReadOnly, &policy_root)
-            .map_err(|_| Error::Denied)?;
-    maka_fs_tools::directory::open(&path, &identity).map_err(|_| Error::Denied)?;
-    let metadata = match policy.intersect(floor).map_err(|_| Error::Denied)? {
-        Sandbox::Managed { network, .. } | Sandbox::External { network } => network,
-        Sandbox::Disabled => Network::Allowed,
+    let mode = match access {
+        WorkspaceAccess::ReadOnly => maka_sandbox::Mode::ReadOnly,
+        WorkspaceAccess::WorkspaceWrite => maka_sandbox::Mode::WorkspaceWrite,
+        WorkspaceAccess::DangerFullAccess => maka_sandbox::Mode::DangerFullAccess,
     };
-    Ok(ceiling.intersect(&metadata).allows(destination))
+    let (base, policy) = maka_fs_tools::workspace::permissions::resolve(mode, &policy_root)
+        .map_err(|_| Error::Denied)?;
+    maka_fs_tools::directory::open(&path, &identity).map_err(|_| Error::Denied)?;
+    let ceiling_network = ceiling.intersect(
+        policy
+            .intersect(floor)
+            .map_err(|_| Error::Denied)?
+            .network(),
+    );
+    if !ceiling_network.allows(destination) {
+        return Ok(WorkspaceNetworkDecision::Denied);
+    }
+    let effective = base
+        .intersect(held)
+        .map_err(|_| Error::Denied)?
+        .intersect(floor)
+        .map_err(|_| Error::Denied)?;
+    if ceiling.intersect(effective.network()).allows(destination) {
+        return Ok(WorkspaceNetworkDecision::Allowed);
+    }
+    Ok(WorkspaceNetworkDecision::RequiresGrant)
 }
 
 fn floor_network(floor: &Sandbox) -> Network {
-    match floor {
-        Sandbox::Disabled => Network::Allowed,
-        Sandbox::Managed { network, .. } | Sandbox::External { network } => network.clone(),
-    }
+    floor.network().clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maka_sandbox::filesystem::{Access as FsAccess, Policy};
 
     struct TempDir(std::path::PathBuf);
 
@@ -549,12 +579,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_workspace_network_accepts_canonical_host_workspace_path() {
-        let dir = std::env::temp_dir().join(format!("maka-web-net-test-{}", std::process::id()));
+    fn temp_workspace(name: &str) -> (TempDir, maka_agent_api::contract::Workspace) {
+        let dir = std::env::temp_dir().join(format!("maka-web-net-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let guard = TempDir(dir.clone());
+        let guard = TempDir(dir);
         let (canonical, _, _) = maka_fs_tools::directory::capture_directory(&guard.0).unwrap();
         let host_path = maka_fs_tools::workspace::project::host_path(&canonical).unwrap();
         let workspace = maka_agent_api::contract::Workspace {
@@ -562,15 +591,109 @@ mod tests {
             worktree: None,
             project_id: None,
         };
+        (guard, workspace)
+    }
+
+    #[test]
+    fn resolve_workspace_network_follows_sandbox_network_policy() {
+        let (_guard, workspace) = temp_workspace("policy");
         let destination = Destination::new("example.com", 443).unwrap();
-        assert!(
+        let ro_held = Sandbox::Managed {
+            filesystem: Policy::uniform(FsAccess::Read),
+            network: Network::Denied,
+        };
+        let ro_floor = Sandbox::Managed {
+            filesystem: Policy::uniform(FsAccess::Read),
+            network: Network::Allowed,
+        };
+        let ww_sandbox = Sandbox::Managed {
+            filesystem: Policy::uniform(FsAccess::Read),
+            network: Network::Allowed,
+        };
+
+        assert_eq!(
             resolve_workspace_network(
                 &workspace,
+                WorkspaceAccess::DangerFullAccess,
+                &Sandbox::Disabled,
                 &Sandbox::Disabled,
                 &Network::Allowed,
                 &destination,
             )
-            .unwrap()
+            .unwrap(),
+            WorkspaceNetworkDecision::Allowed
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::WorkspaceWrite,
+                &ww_sandbox,
+                &ww_sandbox,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::Allowed
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::ReadOnly,
+                &ro_held,
+                &ro_floor,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::RequiresGrant
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::WorkspaceWrite,
+                &ro_held,
+                &ro_floor,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::RequiresGrant
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::DangerFullAccess,
+                &ro_held,
+                &ro_floor,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::RequiresGrant
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::WorkspaceWrite,
+                &ww_sandbox,
+                &ro_held,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::Denied
+        );
+        assert_eq!(
+            resolve_workspace_network(
+                &workspace,
+                WorkspaceAccess::WorkspaceWrite,
+                &ww_sandbox,
+                &ww_sandbox,
+                &Network::Denied,
+                &destination,
+            )
+            .unwrap(),
+            WorkspaceNetworkDecision::Denied
         );
     }
 }

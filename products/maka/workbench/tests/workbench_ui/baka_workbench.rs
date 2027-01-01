@@ -568,29 +568,40 @@ fn task_board_sections_collapse_and_expand_independently() {
 }
 
 #[test]
-fn sidebar_running_tasks_fold_past_two_and_wait_for_the_pointer_to_leave() {
+fn sidebar_running_tasks_fold_past_two_and_tighten_immediately_while_hovered() {
     let mut app = workbench();
     let running_row = "id:navigation >> role:button[Build package, In progress]";
     let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
     let fold = "id:navigation >> role:button[3 in progress]";
+    let height = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    let bottom = |app: &nsh_testing::Headless, selector: &str| {
+        let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+        bounds.origin.y + bounds.size.height
+    };
 
     app.wait_for(WAITING).unwrap();
     app.wait_for(NOTES).unwrap();
     app.wait_for(running_row).unwrap();
     assert!(!app.screen().matches("id:sidebar-tasks-running").unwrap());
 
+    // Even while the pointer hovers over the sidebar, a third running task folds immediately.
     app.hover(running_row).unwrap();
     app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
     app.wait_for("id:computer-filter-trigger").unwrap();
-    assert!(app.screen().matches(running_row).unwrap());
-    assert!(!app.screen().matches(fold).unwrap());
-
-    app.hover("id:main").unwrap();
     app.wait_for(fold).unwrap();
     app.wait_for_gone(running_row, Duration::from_secs(2))
         .unwrap();
     assert!(app.screen().matches(WAITING).unwrap());
+
     app.press(fold).unwrap();
     app.wait_for(remote).unwrap();
     app.wait_for(running_row).unwrap();
@@ -599,9 +610,70 @@ fn sidebar_running_tasks_fold_past_two_and_wait_for_the_pointer_to_leave() {
         Some(true)
     );
 
+    let top = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let rooms_header = "id:navigation >> role:button[Rooms]";
+
+    // Finishing a task while still hovered removes the row and tightens the card immediately without blank placeholders.
+    app.hover(running_row).unwrap();
+    let list_before = height(&app, "id:sidebar-tasks-list");
+    let card_before = height(&app, "id:sidebar-baka");
+    let section_gap_before = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    app.send_host_event("finish-task", serde_json::json!("remote"))
+        .unwrap();
+    app.wait_for_gone(remote, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(fold, Duration::from_secs(2)).unwrap();
+    let list_after_one = height(&app, "id:sidebar-tasks-list");
+    let card_after_one = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_one < list_before,
+        "sidebar-tasks-list must shrink immediately on task completion (before={list_before:?}, after={list_after_one:?})"
+    );
+    assert!(
+        card_after_one < card_before,
+        "sidebar-baka card must tighten immediately on task completion (before={card_before:?}, after={card_after_one:?})"
+    );
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, running_row).0).abs() <= 2.0,
+        "card bottom must stay flush with the last remaining row with no blank placeholder gap"
+    );
+    let section_gap_after_one = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    assert!(
+        (section_gap_after_one - section_gap_before).abs() <= 0.5,
+        "outer gap between Baka card and Rooms must stay unchanged (before={section_gap_before}, after={section_gap_after_one})"
+    );
+
+    // Finishing one more task while hovered tightens the card by another row immediately.
+    app.hover(NOTES).unwrap();
+    app.send_host_event("finish-task", serde_json::json!("build"))
+        .unwrap();
+    app.wait_for_gone(running_row, Duration::from_secs(2))
+        .unwrap();
+    let list_after_two = height(&app, "id:sidebar-tasks-list");
+    let card_after_two = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_two < list_after_one,
+        "sidebar-tasks-list must shrink again when a second running task ends (prev={list_after_one:?}, next={list_after_two:?})"
+    );
+    assert!(
+        card_after_two < card_after_one,
+        "sidebar-baka card must tighten again when a second running task ends (prev={card_after_one:?}, next={card_after_two:?})"
+    );
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, NOTES).0).abs() <= 2.0,
+        "card bottom must remain flush with the last row after another task finishes"
+    );
+
+    // Clearing all remaining tasks while still hovered removes the list immediately.
     app.send_host_event("work-finished", serde_json::json!(true))
         .unwrap();
-    app.hover("id:main").unwrap();
     app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(2))
         .unwrap();
 }
@@ -820,13 +892,16 @@ fn header_hands_control_back() {
             .matches("id:main >> role:button[Done]")
             .unwrap()
     );
+    let chat = "role:button[Open conversation Record for Release notes · Working]";
     app.press(TAKE).unwrap();
     app.wait_for(HAND_BACK).unwrap();
+    app.wait_for(chat).unwrap();
     assert!(app.screen().matches("id:main >> text:Manual").unwrap());
     assert!(!app.screen().matches(TAKE).unwrap());
     assert!(app.screen().selected(NOTES).unwrap());
     app.press(HAND_BACK).unwrap();
     app.wait_for(TAKE).unwrap();
+    app.wait_for_gone(chat, Duration::from_secs(2)).unwrap();
     assert!(!app.screen().matches(HAND_BACK).unwrap());
     assert!(!app.shows("Manual"));
 }
@@ -837,12 +912,15 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     let take = "role:menuitem[Take over]";
     let hand_back = "role:menuitem[Hand back to Baka]";
     let task = "id:board >> role:button[Deploy staging, Needs you]";
+    let sidebar_manual = "id:navigation >> role:button[Deploy staging, Needs you] >> text:Manual";
     let manual = "id:board >> role:button[Deploy staging, Needs you] >> text:Manual";
     app.wait_for(WAITING).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     app.right_click(WAITING).unwrap();
     app.wait_for(take).unwrap();
     app.press(take).unwrap();
     app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(sidebar_manual).unwrap();
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(WAITING).unwrap());
 
@@ -853,10 +931,105 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     assert!(!app.screen().matches(take).unwrap());
     app.press(hand_back).unwrap();
     app.wait_for_gone(manual, Duration::from_secs(2)).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(task).unwrap());
     app.press(WAITING).unwrap();
     app.wait_for(TAKE).unwrap();
+}
+
+#[test]
+fn direct_work_item_shows_manual_in_sidebar_and_tooltips() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: true,
+            ..Environment::default()
+        },
+        true,
+    );
+    let hand_to_baka = "role:menuitem[Hand to Baka]";
+    let take = "role:menuitem[Take over]";
+    let hand_back = "role:menuitem[Hand back to Baka]";
+    let build_row = "id:navigation >> role:button[Build package, In progress]";
+    let build_manual = "id:navigation >> role:button[Build package, In progress] >> text:Manual";
+
+    app.wait_for(CHAT).unwrap();
+    app.wait_for(build_row).unwrap();
+    app.send_host_event("status-dot-scenario", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
+        .unwrap();
+
+    let height_before = app
+        .screen()
+        .layout(build_row)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert!(!app.screen().matches(build_manual).unwrap());
+
+    app.right_click(build_row).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(build_manual).unwrap();
+    assert_eq!(
+        app.screen()
+            .layout(build_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        height_before,
+    );
+
+    app.hover(build_row).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:Manual · Running cargo test --workspace")
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_to_baka).unwrap();
+    app.press(hand_to_baka).unwrap();
+    app.wait_for_gone(hand_to_baka, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Main task\nManual ·/").unwrap();
+    assert!(!app.screen().matches("text:/Managed by Baka/").unwrap());
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_back).unwrap();
+    app.press(hand_back).unwrap();
+    app.wait_for_gone(hand_back, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
 }
 
 #[test]

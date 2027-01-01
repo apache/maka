@@ -599,7 +599,7 @@ async fn read_latest_context_preview(owner: &Owner, session_id: &str) -> Option<
             .run_last_external_reply(&cut, latest.run, 8 * 1024)
             .await
             .ok()?,
-        BackendSpec::Historical {} => None,
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
     }?;
     let cleaned = spec_fallback::format_channel_text(&raw);
     let preview = truncate_single_line(&cleaned, CONTEXT_PREVIEW_MAX_CHARS);
@@ -630,7 +630,7 @@ pub(super) async fn extract_desktop_run_reply(
             .run_last_external_reply(&cut, run, MAX_DESKTOP_REPLY_BYTES)
             .await
             .map_err(|error| error.to_string())?,
-        BackendSpec::Historical {} => None,
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
     };
     if let Some(raw) = raw_reply {
         let formatted = spec_fallback::format_channel_text(&raw);

@@ -207,6 +207,10 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
             {
                 return None;
             }
+            // Only native AT-SPI nodes (with object_ref) provide an authoritative
+            // action list; keep X11 fallback nodes and scrollable containers.
+            let has_interactive_action =
+                n.object_ref.is_none() || compact::linux_has_interactive_action(&n.actions);
             Some(Element {
                 handle,
                 bounds: b,
@@ -217,6 +221,7 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
                 checked,
                 focused: n.focused == Some(true),
                 enabled: n.enabled != Some(false),
+                has_interactive_action,
             })
         })
         .collect())

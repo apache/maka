@@ -17,32 +17,18 @@
  * under the License.
  */
 
-import {
-  createAnimatedValue,
-  effect,
-  type JSX,
-  platform,
-  reduceMotion,
-  signal,
-  Text,
-  untracked,
-  View,
-} from 'nsh';
-import { Collapsible } from 'nsh/base';
+import { type JSX, Text, View } from 'nsh';
 import { sidebarRowHeight } from './chrome';
 import { Icon } from './Icon';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import { SIDEBAR_MARK_GAP, SIDEBAR_MARK_SLOT } from './SidebarStatusMark';
 import {
   Button,
-  C,
-  motion,
-  quietFocusStyle,
-  radius,
-  sidebarLabelStyle,
-  singleLineText,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  lookRadius,
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 /** The one way a sidebar list folds: what is behind the row, then its chevron. The mark column says
  * what a row is, so it stays empty unless what is behind has a state to tell. */
@@ -55,8 +41,21 @@ export function SidebarFoldRow(props: {
   mark?: () => JSX.Element;
   toggle(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const labelStyle = () => {
+    const t = theme();
+    return t.terminal
+      ? { fontSize: FONT_SIZES.secondary, lineHeight: 16 }
+      : {
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: 18,
+          transform: [{ translateY: -0.5 }],
+        };
+  };
   return (
     <Button
+      emphasis="quiet"
+      surface="canvas"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       expanded={(props.foldable ?? true) ? props.open : undefined}
       onPress={props.toggle}
@@ -64,140 +63,48 @@ export function SidebarFoldRow(props: {
         height: sidebarRowHeight(),
         flexDirection: 'row',
         alignItems: 'center',
+        justifyContent: 'flex-start',
         gap: SIDEBAR_MARK_GAP,
         paddingHorizontal: 8,
-        borderRadius: radius(CONTROL_RADIUS),
+        paddingVertical: 0,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, CONTROL_RADIUS),
       }}
-      surface="subtle"
-      focusStyle={quietFocusStyle()}
+      focusStyle={resolveFocusRingStyle(theme())}
     >
       <View style={{ width: SIDEBAR_MARK_SLOT, alignItems: 'center' }}>{props.mark?.()}</View>
       <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
         <Text
           style={{
-            ...sidebarLabelStyle,
-            ...singleLineText,
+            ...labelStyle(),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
             flexShrink: 1,
             minWidth: 0,
-            color: props.mark ? C.text : C.muted,
+            color: props.mark
+              ? theme().surfaces.canvas.foregrounds.text
+              : theme().surfaces.canvas.foregrounds.muted,
           }}
         >
           {props.label}
         </Text>
-        <Icon name={props.open ? 'up' : 'down'} size={12} color={C.muted} />
+        <Icon
+          name={props.open ? 'up' : 'down'}
+          size={12}
+          color={theme().surfaces.canvas.foregrounds.muted}
+        />
       </View>
     </Button>
   );
 }
 
-/** Beside a section's name: shown on hover while the section is open, always once it is closed. */
-export function SidebarSectionChevron(props: { open: boolean; shown: boolean }) {
+/** Beside a section's name, which folds the section. */
+export function SidebarSectionChevron(props: { open: boolean }) {
+  const theme = () => useResolvedTheme();
   return (
-    <View style={{ opacity: !props.open || props.shown ? 1 : 0, pointerEvents: 'none' }}>
-      <Icon name={props.open ? 'down' : 'right'} size={12} color={C.muted} />
-    </View>
-  );
-}
-
-export const SIDEBAR_STACK_GAP = 14;
-const STACK_REACH = 4;
-
-/**
- * Folds a list without a row of its own: the folded rows lie under the row above, which shows their
- * lip. Open, the list has no gap, and the same strip folds it back under a pointer that never moved.
- */
-export function SidebarStackEdge(props: {
-  label: string;
-  open: boolean;
-  /** The lower edge of the row above, in the parent. */
-  top: number;
-  toggle(): void;
-}) {
-  const hovered = signal(false);
-  return (
-    <Button
-      accessibilityLabel={props.label}
-      expanded={props.open}
-      tooltip={textTooltip(() => props.label, 'right')}
-      onMouseEnter={() => hovered.set(true)}
-      onMouseLeave={() => hovered.set(false)}
-      onPress={props.toggle}
-      style={{
-        position: 'absolute',
-        top: props.top - STACK_REACH,
-        left: 0,
-        right: 0,
-        height: 12,
-        zIndex: 1,
-        backgroundColor: 'transparent',
-      }}
-      hoverStyle={{ backgroundColor: 'transparent' }}
-      activeStyle={{ backgroundColor: 'transparent' }}
-      focusStyle={quietFocusStyle()}
-    >
-      <View
-        style={{
-          position: 'absolute',
-          top: hovered() ? 0 : -STACK_REACH,
-          left: 16,
-          right: 16,
-          height: SIDEBAR_STACK_GAP,
-          borderBottomLeftRadius: 9,
-          borderBottomRightRadius: 9,
-          backgroundImage: `linear-gradient(180deg, ${C.muted}00 50%, ${C.muted} 100%)`,
-          opacity: props.open ? 0 : 0.32,
-          transition: `top ${motion.hoverIn}ms ${motion.ease}`,
-          pointerEvents: 'none',
-        }}
-      />
-      <View
-        style={{
-          position: 'absolute',
-          top: STACK_REACH - 1.5,
-          left: 0,
-          right: 0,
-          alignItems: 'center',
-          opacity: props.open && hovered() ? 0.8 : 0,
-          transition: `opacity ${motion.hoverIn}ms ${motion.ease}`,
-          pointerEvents: 'none',
-        }}
-      >
-        <View style={{ width: 28, height: 3, borderRadius: 1.5, backgroundColor: C.muted }} />
-      </View>
-    </Button>
-  );
-}
-
-/** Rows that lie under the row above: they slide out whole from under it, and back. */
-export function SidebarStackedRows(props: {
-  open: boolean;
-  height: number;
-  children: JSX.Element;
-}) {
-  const out = createAnimatedValue(untracked(() => (props.open ? 1 : 0)));
-  effect(() => {
-    const to = props.open ? 1 : 0;
-    if (reduceMotion()) out.set(to);
-    else out.spring(to, motion.weight);
-  });
-  return (
-    <Collapsible
-      open={props.open}
-      reveal={platform.idiom !== 'terminal'}
-      revealSpring={motion.weight}
-      content={
-        <View
-          style={{
-            translate: [
-              0,
-              out.interpolate({ inputRange: [0, 1], outputRange: [-props.height, 0] }),
-            ],
-            opacity: out.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 0, 1] }),
-          }}
-        >
-          {props.children}
-        </View>
-      }
+    <Icon
+      name={props.open ? 'down' : 'right'}
+      size={12}
+      color={theme().surfaces.canvas.foregrounds.muted}
     />
   );
 }

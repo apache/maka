@@ -17,27 +17,54 @@
  * under the License.
  */
 
-import { Text, View, type JSX, type ViewStyle } from 'nsh';
-import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
+import { LayoutAnimation, reduceMotion, Text, View, type JSX, type ViewStyle } from 'nsh';
+import {
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
+  proportionalLineHeight,
+  type SurfaceLevel,
+} from '../tokens/index.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
-import { resolveButtonRecipe, resolveListRowDangerRecipe } from './recipes.ts';
+import {
+  resolveButtonRecipe,
+  resolveDividerColor,
+  resolveFocusRingStyle,
+  resolveListRowDangerRecipe,
+} from './recipes.ts';
 import { Surface } from './Surface.tsx';
+
+/**
+ * Glides layout siblings when a disclosure section opens or folds.
+ * No-ops when reduced motion is active.
+ */
+export function animateDisclosure(): void {
+  if (!reduceMotion()) {
+    LayoutAnimation.configureNext({
+      duration: MOTION_TOKENS.collapse,
+      update: { type: 'spring', ...MOTION_TOKENS.weight },
+      delete: { type: 'easeOut', property: 'opacity', duration: MOTION_TOKENS.listExit },
+    });
+  }
+}
 
 export type DividerProps = {
   orientation?: 'horizontal' | 'vertical';
   /** Stronger hairline (`colors.line` instead of `colors.lineSoft`). */
   strong?: boolean;
+  /** Backing surface context (pass `'canvas'` on dark/custom sidebars for soft hairlines). */
+  surface?: SurfaceLevel;
   /** Leading inset in points for inset list dividers. */
   inset?: number;
   style?: ViewStyle;
 };
 
-/** 1-line-width semantic hairline divider. */
+/** 1-line-width semantic hairline divider with surface-aware contrast on dark sidebars. */
 export function Divider(props: DividerProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const orientation = () => props.orientation ?? 'horizontal';
-  const color = () => (props.strong ? theme().colors.line : theme().colors.lineSoft);
+  const color = () =>
+    resolveDividerColor(theme(), { surface: props.surface, strong: props.strong });
   const thickness = () => theme().geometry.lineWidth;
 
   return (
@@ -232,16 +259,8 @@ export function ListRow(props: ListRowProps): JSX.Element {
     justifyContent: 'flex-start',
   });
 
-  const rowFocusStyle = (): ViewStyle => {
-    const t = theme();
-    if (t.terminal) return { backgroundColor: t.colors.raised };
-    return {
-      outlineWidth: 2,
-      outlineStyle: 'solid',
-      outlineColor: isDanger() ? dangerColor() : t.states.focusRing,
-      outlineOffset: -2,
-    };
-  };
+  const rowFocusStyle = (): ViewStyle =>
+    resolveFocusRingStyle(theme(), { color: isDanger() ? dangerColor() : undefined });
 
   return (
     <View>

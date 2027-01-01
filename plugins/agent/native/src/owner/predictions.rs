@@ -784,7 +784,7 @@ impl Owner {
                 };
                 ((source, dialogue), Some(selection))
             }
-            BackendSpec::Historical {} => return Ok(None),
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => return Ok(None),
         };
         let (source, dialogue) = source;
         let source = match &self.pricing {
@@ -1008,7 +1008,7 @@ impl Owner {
                             .run_last_external_reply(cut, run, MAX_FALLBACK_MESSAGE_BYTES)
                             .await
                             .map_err(|error| error.to_string())?,
-                        BackendSpec::Historical {} => None,
+                        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
                     }
                 };
 

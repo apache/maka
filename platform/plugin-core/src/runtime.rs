@@ -219,33 +219,49 @@ impl<T> Runtime<T> {
     }
 
     pub fn install(&mut self, plan: Plan) -> Vec<Activation> {
-        let changed: Vec<_> = self
-            .live
-            .iter()
-            .filter(|(origin, live)| match origin {
-                Origin::Local(id) => !plan.instances().get(id).is_some_and(|next| {
-                    live.plan
-                        .as_ref()
-                        .is_some_and(|previous| same_instance(previous, next))
-                }),
-                Origin::Remote(target) => {
-                    !remote_expected(&plan, target, &live.exports[&target.export].contract)
-                }
-            })
-            .map(|(_, live)| live.activation.clone())
-            .collect();
-        self.desired = Arc::new(plan);
+        self.install_with_reconfiguration(plan, |_, _, _| false)
+    }
+
+    pub fn install_with_reconfiguration(
+        &mut self,
+        plan: Plan,
+        apply: impl FnOnce(&Activation, &serde_json::Value, &serde_json::Value) -> bool,
+    ) -> Vec<Activation> {
+        let mut changed = Vec::new();
         for (origin, live) in &mut self.live {
-            if let Origin::Local(id) = origin
-                && let Some(next) = self.desired.instances().get(id)
-                && live
-                    .plan
-                    .as_ref()
-                    .is_some_and(|previous| same_instance(previous, next))
-            {
-                live.plan = Some(next.clone());
+            match origin {
+                Origin::Local(id) => {
+                    if let Some(next) = plan.instances().get(id)
+                        && live
+                            .plan
+                            .as_ref()
+                            .is_some_and(|previous| same_instance(previous, next))
+                    {
+                        live.plan = Some(next.clone());
+                        continue;
+                    }
+                }
+                Origin::Remote(target) => {
+                    if remote_expected(&plan, target, &live.exports[&target.export].contract) {
+                        continue;
+                    }
+                }
             }
+            changed.push(live.activation.clone());
         }
+        if let [activation] = changed.as_slice()
+            && let Origin::Local(id) = &activation.origin
+            && let Some(live) = self.live.get_mut(&activation.origin)
+            && live.phase == Phase::Active
+            && let Some(previous) = &live.plan
+            && let Some(next) = plan.instances().get(id)
+            && previous.configuration_only_change(next)
+            && apply(activation, &previous.configuration, &next.configuration)
+        {
+            live.plan = Some(next.clone());
+            changed.clear();
+        }
+        self.desired = Arc::new(plan);
         let mut retired = Vec::new();
         for activation in changed {
             retired.extend(

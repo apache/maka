@@ -154,6 +154,7 @@ impl PlannedCatalog {
             room_revision: None,
             muted: false,
             has_active_children: false,
+            baka_chat: None,
             ancestor_ids: Vec::new(),
             parent_title: None,
             group_id: None,

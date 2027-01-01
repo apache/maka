@@ -26,6 +26,7 @@ import {
   proportionalLineHeight,
   resolveStatusDot,
   type StatusDotTone,
+  type SurfaceLevel,
 } from '../tokens/index.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
@@ -33,12 +34,17 @@ import {
   resolveBadgeAnchor,
   resolveOnSolidColor,
   resolvePillRecipe,
+  resolveStatusDotColor,
   type BadgeAnchorKind,
   type PillTone,
 } from './recipes.ts';
 
 export type StatusDotProps = {
   tone?: StatusDotTone;
+  /** Backing surface used to guarantee >= 3.0:1 UI contrast (pass `'canvas'` on dark sidebars). */
+  surface?: SurfaceLevel;
+  /** Optional explicit contrast-solved color override (e.g. against a tinted card background). */
+  color?: string;
   /** Render a hollow ring instead of a solid dot (e.g., completed/idle status). */
   ring?: boolean;
   accessibilityLabel?: string;
@@ -48,11 +54,12 @@ export type StatusDotProps = {
 
 /**
  * Canonical 6 pt status indicator (`STATUS_DOT_SIZE = 6`, `STATUS_DOT_RADIUS = 3`)
- * resolving semantic tone colors from the active `ResolvedTheme`.
+ * resolving surface-aware semantic tone colors (>= 3.0:1 UI contrast) from `ResolvedTheme`.
  */
 export function StatusDot(props: StatusDotProps): JSX.Element {
   const theme = () => useResolvedTheme();
-  const recipe = () => resolveStatusDot(props.tone ?? 'muted', theme().colors);
+  const dotColor = () =>
+    props.color ?? resolveStatusDotColor(theme(), props.tone ?? 'muted', props.surface ?? 'panel');
 
   return (
     <View
@@ -65,11 +72,11 @@ export function StatusDot(props: StatusDotProps): JSX.Element {
           height: STATUS_DOT_SIZE,
           borderRadius: STATUS_DOT_RADIUS,
           flexShrink: 0,
-          backgroundColor: props.ring ? 'transparent' : recipe().color,
+          backgroundColor: props.ring ? 'transparent' : dotColor(),
           ...(props.ring
             ? {
                 borderWidth: 1.5,
-                borderColor: recipe().color,
+                borderColor: dotColor(),
               }
             : {}),
         },
@@ -83,6 +90,8 @@ export type PillProps = {
   label: string;
   tone?: PillTone;
   size?: 'sm' | 'md';
+  /** Backing surface context (pass `'canvas'` on dark/custom chrome sidebars). */
+  surface?: SurfaceLevel;
   icon?: string;
   dot?: StatusDotTone;
   selected?: boolean;
@@ -101,6 +110,7 @@ export function Pill(props: PillProps): JSX.Element {
       tone: props.tone ?? 'neutral',
       selected: props.selected,
       size: props.size ?? 'md',
+      surface: props.surface ?? 'panel',
     });
   const fontSize = () =>
     props.size === 'sm' ? theme().typography.fontSizes.caption : theme().typography.fontSizes.small;
@@ -108,7 +118,7 @@ export function Pill(props: PillProps): JSX.Element {
   const inner = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
       <If when={props.dot !== undefined}>
-        <StatusDot tone={props.dot} />
+        <StatusDot tone={props.dot} surface={props.surface} color={recipe().dotColor} />
       </If>
       <If when={props.icon !== undefined}>
         <UiIcon
@@ -287,6 +297,43 @@ export type BadgeAnchorProps = {
   children: JSX.Element;
   style?: ViewStyle;
 };
+
+export type DisclosureChevronProps = {
+  open: boolean;
+  size?: number;
+  color?: string;
+  /** Backing surface used when `color` is omitted (default `'group'`). */
+  surface?: SurfaceLevel;
+};
+
+/**
+ * Canonical animated disclosure chevron (`right` rotating 90deg when open;
+ * swaps to `down` glyph in terminal mode and skips transition under reduced motion).
+ */
+export function DisclosureChevron(props: DisclosureChevronProps): JSX.Element {
+  const theme = () => useResolvedTheme();
+  const color = () =>
+    props.color ?? theme().surfaces[props.surface ?? 'group'].foregrounds.secondary;
+  return (
+    <If
+      when={!theme().terminal}
+      else={<UiIcon name={props.open ? 'down' : 'right'} size={props.size} color={color()} />}
+    >
+      <View
+        style={{
+          rotate: props.open ? '90deg' : '0deg',
+          ...(theme().reducedMotion
+            ? {}
+            : {
+                transition: `transform ${theme().motion.collapse}ms ${theme().motion.ease}`,
+              }),
+        }}
+      >
+        <UiIcon name="right" size={props.size} color={color()} />
+      </View>
+    </If>
+  );
+}
 
 /**
  * Standardized badge corner anchor solving #9112 item 5 offset drift across toolbars and tabs.

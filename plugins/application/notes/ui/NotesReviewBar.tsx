@@ -23,14 +23,12 @@ import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { NoteDiffHunk } from './noteDiff';
 
 export interface NotesReviewBarProps {
@@ -62,12 +60,35 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
     return { added, removed };
   };
 
+  const theme = () => useResolvedTheme();
+  const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const caption = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const codeLineHeight = () => (theme().terminal ? 16 : 20);
+  const acceptBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'group',
+      disabled: props.busy?.() ?? false,
+    });
+  const discardBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'quiet',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'group',
+      disabled: props.busy?.() ?? false,
+    });
+
   return (
     <View
       style={{
-        backgroundColor: C.card,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        backgroundColor: theme().surfaces.group.background,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <View
@@ -80,44 +101,63 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
           flexWrap: 'wrap',
         }}
       >
-        <Icon name="ask" size={14} color={C.accentText} />
-        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        <Icon name="ask" size={14} color={theme().surfaces.group.foregrounds.accentText} />
+        <Text
+          style={{
+            ...caption(),
+            color: theme().surfaces.group.foregrounds.text,
+            fontWeight: FONT_WEIGHTS.medium,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
           {`${tr('Review')} · ${Math.min(props.activeIndex() + 1, props.hunks().length)}/${props.hunks().length} (+${totals().added} / -${totals().removed})`}
         </Text>
 
         <If when={props.hunks().length > 1}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
             <Button
+              emphasis="quiet"
+              surface="group"
+              size="sm"
               accessibilityLabel={tr('Previous match')}
               onPress={() => {
                 const len = props.hunks().length;
                 if (len > 0) props.onSelectIndex((props.activeIndex() - 1 + len) % len);
               }}
               style={{
+                minHeight: 0,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 width: 22,
                 height: 22,
-                borderRadius: radius(5),
+                borderRadius: r(5),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Icon name="up" size={12} color={C.secondary} />
+              <Icon name="up" size={12} color={theme().surfaces.group.foregrounds.secondary} />
             </Button>
             <Button
+              emphasis="quiet"
+              surface="group"
+              size="sm"
               accessibilityLabel={tr('Next match')}
               onPress={() => {
                 const len = props.hunks().length;
                 if (len > 0) props.onSelectIndex((props.activeIndex() + 1) % len);
               }}
               style={{
+                minHeight: 0,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 width: 22,
                 height: 22,
-                borderRadius: radius(5),
+                borderRadius: r(5),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Icon name="down" size={12} color={C.secondary} />
+              <Icon name="down" size={12} color={theme().surfaces.group.foregrounds.secondary} />
             </Button>
           </View>
         </If>
@@ -125,22 +165,34 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
         <View style={{ flex: 1 }} />
 
         <Button
+          emphasis="quiet"
+          surface="group"
+          size="sm"
+          selected={expanded()}
           accessibilityLabel={tr('Review')}
           onPress={() => expanded.set(!expanded())}
           style={{
+            minHeight: 0,
             height: 24,
             paddingHorizontal: 6,
-            borderRadius: radius(6),
-            backgroundColor: expanded() ? stateLayer('selected') : 'transparent',
+            paddingVertical: 0,
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name={expanded() ? 'up' : 'down'} size={12} color={C.secondary} />
+          <Icon
+            name={expanded() ? 'up' : 'down'}
+            size={12}
+            color={theme().surfaces.group.foregrounds.secondary}
+          />
         </Button>
 
         <If when={activeHunk() !== null}>
           <Button
+            emphasis="primary"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Accept')}
             disabled={props.busy?.() ?? false}
             onPress={() => {
@@ -148,20 +200,28 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
               if (h && !(props.busy?.() ?? false)) props.onAcceptHunk(h);
             }}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.accent,
+              paddingVertical: 0,
+              borderRadius: r(6),
               justifyContent: 'center',
             }}
           >
             <Text
-              style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
+              style={{
+                ...caption(),
+                color: acceptBtn().foregroundColor,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
             >
               {tr('Accept')}
             </Text>
           </Button>
           <Button
+            emphasis="subtle"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Undo')}
             disabled={props.busy?.() ?? false}
             onPress={() => {
@@ -169,47 +229,69 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
               if (h && !(props.busy?.() ?? false)) props.onRejectHunk(h);
             }}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.raised,
+              paddingVertical: 0,
+              borderRadius: r(6),
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Undo')}</Text>
+            <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
+              {tr('Undo')}
+            </Text>
           </Button>
         </If>
 
         <If when={props.hunks().length > 1}>
           <Button
+            emphasis="quiet"
+            tone="danger"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Discard')}
             disabled={props.busy?.() ?? false}
             onPress={() => {
               if (!(props.busy?.() ?? false)) props.onRejectAll();
             }}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
+              paddingVertical: 0,
+              borderRadius: r(6),
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Discard')}</Text>
+            <Text
+              style={{
+                ...caption(),
+                color: discardBtn().foregroundColor,
+              }}
+            >
+              {tr('Discard')}
+            </Text>
           </Button>
         </If>
 
         <Button
+          emphasis="quiet"
+          surface="group"
+          size="sm"
           accessibilityLabel={tr('Close')}
           onPress={props.onAcceptAll}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 22,
             height: 22,
-            borderRadius: radius(5),
+            borderRadius: r(5),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={C.muted} />
+          <Icon name="close" size={12} color={theme().surfaces.group.foregrounds.muted} />
         </Button>
       </View>
 
@@ -222,8 +304,8 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
             layout="unified"
             indicators="classic"
             lineNumbers={false}
-            fontSize={codeTextStyle.fontSize}
-            lineHeight={codeTextStyle.lineHeight}
+            fontSize={FONT_SIZES.secondary}
+            lineHeight={codeLineHeight()}
             softWrap
             style={{
               height: Math.min(
@@ -231,13 +313,13 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
                 Math.max(
                   48,
                   (activeHunk()!.beforeLines.length + activeHunk()!.afterLines.length + 1) *
-                    codeTextStyle.lineHeight,
+                    codeLineHeight(),
                 ),
               ),
-              borderRadius: radius(6),
+              borderRadius: r(6),
               overflow: 'hidden',
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
             }}
           />
         </View>

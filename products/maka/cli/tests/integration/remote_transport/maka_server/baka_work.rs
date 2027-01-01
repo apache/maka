@@ -384,6 +384,14 @@ impl<'a> Manager<'a> {
     }
 
     async fn wakes(&self) -> Vec<Value> {
+        self.wake_rows()
+            .await
+            .into_iter()
+            .map(|mut row| row["origin"].take())
+            .collect()
+    }
+
+    async fn wake_rows(&self) -> Vec<Value> {
         let mut input =
             json!({"sessionId":self.session, "position":{"kind":"tail"}, "view":"conversation"});
         let mut wakes = Vec::new();
@@ -403,7 +411,7 @@ impl<'a> Manager<'a> {
                                 Some("baka_worker" | "cross_root" | "session_completion")
                             )
                     })
-                    .map(|row| row["origin"].clone()),
+                    .cloned(),
             );
             if page["before"].is_null() {
                 return wakes;
@@ -546,6 +554,33 @@ async fn start_mock(script: Arc<Mutex<Option<Step>>>) -> maka_mock_ai::MockAiSer
                 .iter()
                 .rev()
                 .find(|m| m.role == NormalizedRole::User);
+            if last_user.is_some_and(|m| {
+                m.text.contains("Ask both reviewers") && !m.text.contains("work_facts_delta")
+            }) && !request.messages.iter().any(|m| {
+                m.role == NormalizedRole::Tool
+                    && matches!(m.tool_call_id.as_deref(), Some("design" | "release"))
+            }) {
+                let mut plan = TurnPlan::new();
+                if request.tools.iter().any(|t| t.name == "AskUserQuestion") {
+                    for id in ["design", "release"] {
+                        plan = plan.push_tool_call(
+                            id,
+                            "AskUserQuestion",
+                            json!({
+                                "questions":[{"question":format!("Approve {id}?"),
+                                    "options":[{"label":"Yes"},{"label":"No"}]}]
+                            }),
+                        );
+                    }
+                } else {
+                    plan = plan.push_tool_call(
+                        "find_question",
+                        "tool_search",
+                        json!({"query":"AskUserQuestion","limit":5}),
+                    );
+                }
+                return plan.finish(FinishReason::ToolCalls);
+            }
             if last_user.is_some_and(|m| m.text.contains("Fail this lookup")) {
                 return TurnPlan::http_error(maka_mock_ai::HttpErrorSpec::new(
                     400,
@@ -577,6 +612,83 @@ async fn with_sites(test: impl AsyncFnOnce(&Site, &Site, Manager<'_>)) {
     })
     .await
     .expect("cross root Baka work timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopting_a_remote_worker_reports_each_parallel_question_before_any_answer() {
+    with_sites(async |a, b, manager| {
+        let link = connect(a, b, Link::Normal).await;
+        a.run(&manager.session, "Prepare to track delegated tasks")
+            .await;
+        let worker = b.ordinary().await;
+        let sent = b.call("send", json!({
+            "sessionId":worker,"message":"Ask both reviewers","delivery":"queue","backend":b.backend
+        })).await;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        let pending = async || {
+            b.call("pendingInteractions", json!({"sessionId":worker}))
+                .await
+        };
+        let questions = loop {
+            let mut page = pending().await;
+            if page["entries"].as_array().unwrap().len() == 2 {
+                break page["entries"].take();
+            }
+            sleep(Duration::from_millis(75)).await;
+        };
+        let run = b.call("sessionRead", json!({"sessionId":worker})).await["run"]["runId"].clone();
+        assert!(run.is_string());
+        a.call(
+            CHANGE,
+            json!({"kind":"adopt","rootId":b.root(),"sessionId":worker,"mode":"delegated"}),
+        )
+        .await;
+        let uri = b.uri(&worker);
+        let notices = async || {
+            manager
+                .wake_rows()
+                .await
+                .into_iter()
+                .filter(|row| {
+                    row["origin"]["kind"] == "baka_worker"
+                        && row["origin"]["runId"] == run
+                        && row["origin"]["sessionId"] == uri
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = notices().await;
+                if rows.len() >= 2 {
+                    break rows;
+                }
+                sleep(Duration::from_millis(75)).await;
+            }
+        })
+        .await
+        .expect("a parallel question was blocked behind an unanswered question");
+        assert_eq!(pending().await["entries"], questions);
+        assert_eq!(rows.len(), 2);
+        for question in questions.as_array().unwrap() {
+            let id = question["requestId"].as_str().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row["text"].as_str().unwrap().contains(id))
+                    .count(),
+                1,
+                "{rows:?}"
+            );
+            let result = b.call("respond", json!({
+                "sessionId":worker,"requestId":id,"answer":{"kind":"question","answers":["Yes"]}
+            })).await;
+            assert_eq!(result["kind"], "recorded", "{result}");
+        }
+        wait_completed(&b.client, &worker, &sent["messageId"]).await;
+        wait_member(a, b, &worker, reviewed).await;
+        assert_eq!(pending().await["entries"], json!([]));
+        disconnect(link, a, b).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

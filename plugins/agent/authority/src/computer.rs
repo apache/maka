@@ -56,6 +56,13 @@ pub struct RoomResource {
     pub mime_type: String,
     pub bytes: Vec<u8>,
 }
+
+#[derive(Default)]
+pub struct RenderedSessionResource {
+    pub markdown: String,
+    pub through: Option<u64>,
+    pub terminal_run: Option<maka_agent_facts::durable::RunId>,
+}
 pub trait NativeCallAccess: Access {
     fn read_joined_room<'a>(
         &'a self,
@@ -95,7 +102,15 @@ pub trait NativeCallAccess: Access {
         through: Option<u64>,
         before: Option<&'a str>,
         context: &'a Context,
-    ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>>;
+    ) -> BoxFuture<'a, Result<RenderedSessionResource, ToolError>>;
+    fn claim_session_read_completion<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _run: maka_agent_facts::durable::RunId,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn read_external_history<'a>(
         &'a self,
         task_id: &'a str,

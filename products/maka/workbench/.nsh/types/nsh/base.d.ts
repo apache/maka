@@ -6013,6 +6013,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   selectable?: boolean;
   /** Ranges of its plain text (`TextView.plainText`, in UTF-16 code units) to show as search matches: a background behind their glyphs (the `searchMatch` part, a translucent amber), their text and layout as they are. A find bar's results. Ranges in code blocks, formulas and images count but are not drawn; overlapping ranges keep what the ones before leave. They are the text's they were given with: once the text changes they show no more, until new ones are given. */
   searchMatches?: (TextViewRange)[];
+  /** Optional document-version token for `searchMatches`. When updated alongside a new or appended document, matching highlights stay bound to the new document even when the numeric UTF-16 ranges are unchanged. */
+  searchMatchesVersion?: string | null;
   /** The match of `searchMatches` (its place, from 0) the find is on: drawn over its others (the `currentSearchMatch` part, a stronger amber). `revealRange` with its range brings it into view. */
   currentSearchMatch?: number | null;
   /** What a press on a link does: `"report"` (the default) reports it (`onLinkPress`) and opens nothing; `"open"` also opens a link to another app or site outside the app (`openUrl` of `nsh/device`, under the app's `openUrl` capability; the embedding app may route it), while anchors in the document (`#…`) are only reported. */

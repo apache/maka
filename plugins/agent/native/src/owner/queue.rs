@@ -25,6 +25,7 @@ use super::scheduler::Retry;
 use super::*;
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use maka_agent_api::executor::{NativeRuntime, NativeRuntimeSwitches};
 use maka_agent_facts::durable::*;
 use maka_agent_facts::tools::ToolError;
 use maka_agent_state::{
@@ -61,6 +62,7 @@ type AdmissionJob = BoxFuture<'static, AdmissionResult>;
 enum AdmissionOutcome {
     Settled,
     Deferred,
+    RuntimeDisabled(NativeRuntime),
     Rescan,
 }
 
@@ -71,26 +73,30 @@ enum Admitted {
     Rescan,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum BlockScope {
-    /// Cannot succeed for this request within the current activation.
-    Activation,
-    /// Blocked until a Queue topic commit advances `AdmissionEpochs::queue`.
-    Queue { epoch: u64 },
+    Activation(String),
+    Runtime(NativeRuntime),
+    Queue { epoch: u64, error: String },
 }
 
 struct BlockedAdmission {
     request: RequestId,
     scope: BlockScope,
-    error: String,
 }
 
 impl BlockedAdmission {
-    fn is_parked(&self, request: &RequestId, queue_epoch: u64) -> bool {
+    fn is_parked(
+        &self,
+        request: &RequestId,
+        queue_epoch: u64,
+        runtimes: &NativeRuntimeSwitches,
+    ) -> bool {
         &self.request == request
-            && match self.scope {
-                BlockScope::Activation => true,
-                BlockScope::Queue { epoch } => epoch == queue_epoch,
+            && match &self.scope {
+                BlockScope::Activation(_) => true,
+                BlockScope::Runtime(runtime) => !runtimes.enabled(*runtime),
+                BlockScope::Queue { epoch, .. } => *epoch == queue_epoch,
             }
     }
 }
@@ -112,6 +118,7 @@ impl RetryAdmission {
 
 #[derive(Default)]
 struct Admissions {
+    runtimes: NativeRuntimeSwitches,
     in_flight: BTreeSet<String>,
     deferred: BTreeMap<String, RequestId>,
     blocked: BTreeMap<String, BlockedAdmission>,
@@ -120,6 +127,35 @@ struct Admissions {
 }
 
 impl Admissions {
+    fn park(&mut self, session: String, request: RequestId, scope: BlockScope) {
+        self.deferred.remove(&session);
+        self.retries.remove(&session);
+        let already_logged = self.blocked.get(&session).is_some_and(|entry| {
+            entry.request == request
+                && match (&entry.scope, &scope) {
+                    (BlockScope::Queue { error: old, .. }, BlockScope::Queue { error, .. }) => {
+                        old == error
+                    }
+                    _ => entry.scope == scope,
+                }
+        });
+        if !already_logged {
+            match &scope {
+                BlockScope::Activation(error) => {
+                    tracing::warn!(%session, %error, "Queued admission is permanently blocked");
+                }
+                BlockScope::Runtime(runtime) => {
+                    tracing::warn!(%session, runtime = runtime.as_str(), "Queued admission is waiting for the runtime");
+                }
+                BlockScope::Queue { error, .. } => {
+                    tracing::warn!(%session, %error, "Queued admission is blocked until the queue changes");
+                }
+            }
+        }
+        self.blocked
+            .insert(session, BlockedAdmission { request, scope });
+    }
+
     fn retry_at(&self, now: Instant) -> Option<Instant> {
         self.retries
             .iter()
@@ -152,7 +188,7 @@ impl Admissions {
             || self
                 .blocked
                 .get(session)
-                .is_some_and(|blocked| blocked.is_parked(request, queue_epoch))
+                .is_some_and(|blocked| blocked.is_parked(request, queue_epoch, &self.runtimes))
             || self
                 .retries
                 .get(session)
@@ -267,51 +303,21 @@ fn settle_admission(
                 },
             );
         }
+        Ok(AdmissionOutcome::RuntimeDisabled(runtime)) => {
+            admissions.park(session, request, BlockScope::Runtime(runtime));
+        }
         Err(AdmissionError::BlockedUntilQueueChange(error)) => {
-            admissions.deferred.remove(&session);
-            admissions.retries.remove(&session);
-            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
-                entry.request == request
-                    && matches!(entry.scope, BlockScope::Queue { .. })
-                    && entry.error == error
-            });
-            if !already_logged {
-                tracing::warn!(
-                    %session,
-                    %error,
-                    "Queued admission is blocked until the queue changes"
-                );
-            }
-            admissions.blocked.insert(
+            admissions.park(
                 session,
-                BlockedAdmission {
-                    request,
-                    scope: BlockScope::Queue {
-                        epoch: attempt.queue,
-                    },
+                request,
+                BlockScope::Queue {
+                    epoch: attempt.queue,
                     error,
                 },
             );
         }
         Err(AdmissionError::Permanent(error)) => {
-            admissions.deferred.remove(&session);
-            admissions.retries.remove(&session);
-            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
-                entry.request == request
-                    && entry.scope == BlockScope::Activation
-                    && entry.error == error
-            });
-            if !already_logged {
-                tracing::warn!(%session, %error, "Queued admission is permanently blocked");
-            }
-            admissions.blocked.insert(
-                session,
-                BlockedAdmission {
-                    request,
-                    scope: BlockScope::Activation,
-                    error,
-                },
-            );
+            admissions.park(session, request, BlockScope::Activation(error));
         }
     }
 }
@@ -688,6 +694,9 @@ impl Owner {
             }
         }
         let mut pending: BTreeMap<String, RequestId> = BTreeMap::new();
+        if !admissions.blocked.is_empty() {
+            admissions.runtimes = self.executors.runtimes().native_switches();
+        }
         // An unreadable queue or an attempt still in flight says nothing about
         // whether the request left the queue, so keep its backoff until it settles.
         let mut unresolved = BTreeSet::new();
@@ -930,8 +939,16 @@ impl Owner {
                 && queued.spec.budget_basis.is_none()
                 && matches!(&queued.spec.trigger, Trigger::Message { .. }) =>
             {
-                // Executors are captured once per activation; a disabled runtime
-                // or invalid selection cannot heal until a new activation starts.
+                if selection.host_root_id.is_none()
+                    && let Some(runtime) = selection
+                        .settings
+                        .runtime
+                        .as_deref()
+                        .and_then(|name| name.parse::<NativeRuntime>().ok())
+                    && !self.executors.runtimes().native_switches().enabled(runtime)
+                {
+                    return Ok(AdmissionOutcome::RuntimeDisabled(runtime));
+                }
                 let accepted = self
                     .executors
                     .select(selection.clone())
@@ -1230,7 +1247,7 @@ impl Owner {
                     .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
                 Ok(accepted.editing_tools())
             }
-            BackendSpec::Historical {} => Ok(None),
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => Ok(None),
         }
     }
 
@@ -1918,6 +1935,29 @@ mod tests {
             attempt,
             result,
         }
+    }
+
+    #[test]
+    fn runtime_wait_survives_unrelated_changes_and_checks_availability_at_dispatch() {
+        let mut admissions = Admissions::default();
+        let now = Instant::now();
+        let park = || {
+            outcome(
+                "s",
+                "codex",
+                AdmissionEpochs::default(),
+                Ok(AdmissionOutcome::RuntimeDisabled(NativeRuntime::Codex)),
+            )
+        };
+        settle_admission(&mut admissions, AdmissionEpochs::default(), park(), now);
+        admissions.runtimes.claude = true;
+        assert!(admissions.is_skipped("s", &req("codex"), 1, now));
+        assert!(!admissions.is_skipped("s", &req("next"), 1, now));
+        assert_eq!(admissions.retry_at(now), None);
+        admissions.runtimes.codex = true;
+        assert!(!admissions.is_skipped("s", &req("codex"), 1, now));
+        settle_admission(&mut admissions, AdmissionEpochs::default(), park(), now);
+        assert!(!admissions.is_skipped("s", &req("codex"), 1, now));
     }
 
     #[test]

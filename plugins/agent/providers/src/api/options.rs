@@ -96,6 +96,7 @@ pub(super) fn resolve(
             }
             json!({"openResponses":options})
         }
+        ProviderKind::BuiltinLocal => return Err(Error::UnsupportedProtocol),
     };
     if let Some(tier) = service_tier {
         if !row.model.service_tiers.iter().any(|entry| entry.id == tier) {
@@ -107,7 +108,9 @@ pub(super) fn resolve(
             ProviderKind::OpenaiResponses | ProviderKind::OpenaiChatCompletions => "openai",
             ProviderKind::OpenaiCompatible { .. } => "openaiCompatible",
             ProviderKind::OpenResponses(_) => "openResponses",
-            ProviderKind::Anthropic => return Err(Error::UnsupportedProtocol),
+            ProviderKind::Anthropic | ProviderKind::BuiltinLocal => {
+                return Err(Error::UnsupportedProtocol);
+            }
         };
         options[namespace]["serviceTier"] = json!(tier);
     }

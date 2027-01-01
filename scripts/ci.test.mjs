@@ -973,7 +973,6 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
             `FORGE_HOME=${home}`,
             'FORGE_CARGO=real-cargo',
             'MAKA_CI_FORGE_VERSION=v0.42.0',
-            'FORGE_NO_LLVM_FALLBACK=1',
             'FORGE_THREADS=1',
             ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
           ]),

@@ -53,15 +53,18 @@ import {
   type ReorderSlotBox,
 } from './dragDropCore';
 import {
-  C,
-  captionTextStyle,
-  floatingStyle,
-  fontWeights,
-  lineWidth,
-  motion,
-  radius,
-  stateLayer,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  floatingSurfaceStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
 
 export * from './dragDropCore';
 
@@ -383,7 +386,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   };
   const land = (id: Id) => {
     const slot = slotMotions.get(id);
-    const flight = slot && glide(slot, 0, motion.toss);
+    const flight = slot && glide(slot, 0, theme().motion.toss);
     if (!flight) return;
     landing.set(id);
     void flight.then(({ finished }) => {
@@ -397,7 +400,8 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     if (!next?.insideTrack) {
       // Let go of, or carried away from the strip: everything goes back to its place.
       const id = (next ?? before)?.id;
-      for (const [other, slot] of slotMotions) if (other !== id) void glide(slot, 0, motion.weight);
+      for (const [other, slot] of slotMotions)
+        if (other !== id) void glide(slot, 0, theme().motion.weight);
       if (id) land(id);
       return;
     }
@@ -409,7 +413,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
       void glide(
         slot,
         shifts.get(id) ?? 0,
-        inHand && Date.now() > catchUpUntil ? null : motion.weight,
+        inHand && Date.now() > catchUpUntil ? null : theme().motion.weight,
       );
     }
   };
@@ -426,7 +430,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
       slot.value.setOffset(slot.base);
       slot.to = Number.NaN;
       if (slotId === id) land(id);
-      else void glide(slot, 0, motion.weight);
+      else void glide(slot, 0, theme().motion.weight);
     }
   };
   const slotMotion = (id: Id) => {
@@ -688,9 +692,9 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
         >
           <Presence
             when={ghost() !== null}
-            class={`transition-opacity duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+            class={`transition-opacity duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
             startingClass="opacity-0"
-            endingClass={`opacity-0 duration-${motion.overlayExit}`}
+            endingClass={`opacity-0 duration-${theme().motion.overlayExit}`}
             style={{ flex: 1, pointerEvents: 'none' }}
             onClose={() => veiled.set(false)}
           >
@@ -701,7 +705,7 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
                   style={{
                     position: 'absolute',
                     ...part(),
-                    backgroundColor: C.background,
+                    backgroundColor: theme().colors.background,
                     opacity: 0.62,
                     pointerEvents: 'none',
                   }}
@@ -716,7 +720,7 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
                   top: zone()!.rect.top + 8,
                   width: Math.max(0, zone()!.rect.width - 16),
                   height: Math.max(0, zone()!.rect.height - 16),
-                  borderRadius: radius(14),
+                  borderRadius: resolveThemeNominalRadius(theme(), 14),
                   alignItems: 'center',
                   justifyContent: 'center',
                   pointerEvents: 'none',
@@ -730,28 +734,28 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
                     top: 0,
                     right: 0,
                     bottom: 0,
-                    borderRadius: radius(14),
-                    borderWidth: lineWidth(),
-                    borderColor: C.accent,
-                    backgroundColor: C.accent,
+                    borderRadius: resolveThemeNominalRadius(theme(), 14),
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.accent,
+                    backgroundColor: theme().colors.accent,
                     opacity: 0.1,
                   }}
                 />
                 <View
                   style={{
-                    ...floatingStyle(),
+                    ...floatingSurfaceStyle(theme()),
                     maxWidth: '80%',
                     paddingHorizontal: 14,
                     paddingVertical: 8,
-                    borderRadius: radius(10),
+                    borderRadius: resolveThemeNominalRadius(theme(), 10),
                   }}
                 >
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: C.text,
-                        fontWeight: fontWeights.medium,
+                        ...captionStyleOf(theme()),
+                        color: theme().colors.text,
+                        fontWeight: FONT_WEIGHTS.medium,
                       },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
@@ -784,13 +788,13 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
             accessibilityElementsHidden
             style={[
               {
-                ...floatingStyle(),
+                ...floatingSurfaceStyle(theme()),
                 maxWidth: 240,
                 paddingHorizontal: 10,
                 paddingVertical: 6,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: ghost()?.targetLabel ? C.accent : C.line,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: ghost()?.targetLabel ? theme().colors.accent : theme().colors.line,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 6,
@@ -800,14 +804,14 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
             ]}
           >
             <If when={Boolean(ghost()?.icon)}>
-              <Icon name={ghost()!.icon!} size={13} color={C.accentText} />
+              <Icon name={ghost()!.icon!} size={13} color={theme().colors.accentText} />
             </If>
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -821,17 +825,17 @@ export function DragGhostOverlay(props: { active(): DragScene | null }) {
                 style={{
                   paddingHorizontal: 6,
                   paddingVertical: 1,
-                  borderRadius: radius(4),
-                  backgroundColor: stateLayer('selected'),
+                  borderRadius: resolveThemeNominalRadius(theme(), 4),
+                  backgroundColor: theme().surfaces.floating.states.selected,
                   flexShrink: 0,
                 }}
               >
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
-                      color: C.accentText,
-                      fontWeight: fontWeights.medium,
+                      ...captionStyleOf(theme()),
+                      color: theme().colors.accentText,
+                      fontWeight: FONT_WEIGHTS.medium,
                     },
                     { numberOfLines: 1 },
                   ]}

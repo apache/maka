@@ -35,7 +35,12 @@ import { tr } from './locale';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import type { MessageSelection } from './messageSelection';
 import { toast } from './toastStore';
-import { C, captionTextStyle, floatingStyle, menuRowHoverStyle, menuRowStyle } from './ui';
+import {
+  resolveFloatingSurfaceStyle,
+  resolveMenuRowStyle,
+  resolveSecondaryTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { ContextMenu } from './Workbench';
 
 export { isCopyableLinkUrl, type LinkMenuItemSpec };
@@ -188,12 +193,18 @@ export function LinkContextMenu(props: {
   trigger: JSX.Element;
 }) {
   const host = useOptionalHost();
+  const theme = () => useResolvedTheme();
+  const hoverStyle = () => ({ backgroundColor: theme().surfaces.floating.states.hover });
+  const itemTextStyle = () => ({
+    ...resolveSecondaryTextStyle(theme()),
+    color: theme().surfaces.floating.foregrounds.text,
+  });
   return (
     <ContextMenu
       offset={4}
       margin={8}
       style={props.style}
-      popupStyle={floatingStyle()}
+      popupStyle={resolveFloatingSurfaceStyle(theme())}
       disabled={!isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump}
       trigger={props.trigger}
     >
@@ -203,11 +214,11 @@ export function LinkContextMenu(props: {
           onSelect={() => {
             props.onOpen?.();
           }}
-          style={{ ...menuRowStyle(), minWidth: 160 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open link')}</Text>
+          <Text style={itemTextStyle()}>{tr('Open link')}</Text>
         </MenuItem>
       </If>
       <If when={Boolean(props.onOpen) && Boolean(props.sessionId)}>
@@ -227,11 +238,11 @@ export function LinkContextMenu(props: {
           onSelect={() => {
             void copyLinkToClipboard(props.url(), { onError: props.onError });
           }}
-          style={{ ...menuRowStyle(), minWidth: 160 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy link')}</Text>
+          <Text style={itemTextStyle()}>{tr('Copy link')}</Text>
         </MenuItem>
       </If>
       <If when={Boolean(props.onJump)}>
@@ -240,11 +251,11 @@ export function LinkContextMenu(props: {
           onSelect={() => {
             props.onJump?.();
           }}
-          style={{ ...menuRowStyle(), minWidth: 160 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+          hoverStyle={hoverStyle()}
+          focusStyle={hoverStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Jump to message')}</Text>
+          <Text style={itemTextStyle()}>{tr('Jump to message')}</Text>
         </MenuItem>
       </If>
     </ContextMenu>

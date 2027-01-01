@@ -20,7 +20,8 @@
 import type { InteractionAnswer } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
 export type QuestionAnswer = Extract<InteractionAnswer, { kind: 'question' }>;
-export type QuestionValues = Partial<Record<number, string | null>>;
+export type QuestionValue = string | { custom: string } | null;
+export type QuestionValues = Partial<Record<number, QuestionValue>>;
 
 export function questionAnswer(
   count: number,
@@ -30,7 +31,8 @@ export function questionAnswer(
   if (!count || composing.size) return null;
   const answers: QuestionAnswer['answers'] = [];
   for (let index = 0; index < count; index++) {
-    const value = values[index];
+    const draft = values[index];
+    const value = draft !== null && typeof draft === 'object' ? draft.custom : draft;
     const answer = value === null ? null : value?.trim();
     if (answer === undefined || answer === '') return null;
     answers.push(answer);

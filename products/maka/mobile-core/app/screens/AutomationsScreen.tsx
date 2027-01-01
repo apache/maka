@@ -27,17 +27,27 @@ import type {
   Outcome,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import {
-  intervalToUnit,
+  formatDateTimeLocalized,
+  formatScheduleCaptionLocalized,
   isFinishedStatus,
-  msToWallClock,
-  formatDateValue,
-  formatTimeValue,
+  scheduleOutcomeLabelKey,
+  scheduleStatusLabelKey,
 } from '../../../workbench/app/automationsCore';
 import { hostQuery } from '../bridge';
-import { tr } from '../locale';
+import { currentLocale, currentTimeZone, tr, type MessageKey } from '../locale';
 import { automationPages, changeAutomation, automationError } from '../state/automations';
-import { activeHostInfo } from '../state/hostPool';
-import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScopePills } from '../ui';
+import { activeHostInfo, hostById } from '../state/hostPool';
+import {
+  ActionButton,
+  BannerNotice,
+  Button,
+  EmptyState,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  ScopePills,
+  ScreenHeader,
+} from '../ui';
 import { ComputerTitle, OfflineComputer } from './settings/ComputerContext';
 import { SettingSwitch } from './settings/SettingsForm';
 import { AutomationEditor } from './AutomationEditor';
@@ -54,55 +64,22 @@ type Editor = {
   detail: AgentScheduledDetail | null;
   duplicate?: boolean;
 };
-function time(ms: number, zone: string) {
-  const clock = msToWallClock(ms, zone);
-  return clock
-    ? formatDateValue(clock) + ' ' + formatTimeValue(clock) + ' ' + zone
-    : new Date(ms).toISOString();
+function translate(key: string, values?: Readonly<Record<string, string | number>>): string {
+  return tr(key as MessageKey, values);
+}
+function dateTime(at: number) {
+  return formatDateTimeLocalized(at, currentLocale(), currentTimeZone());
 }
 function caption(row: AgentScheduledSummary) {
-  const s = row.schedule;
-  switch (s.kind) {
-    case 'once':
-      return tr('Once · {time}', { time: time(s.runAt, row.timezone) });
-    case 'calendar':
-      return s.recurrence === 'daily'
-        ? tr('Daily schedule')
-        : s.recurrence === 'weekly'
-          ? tr('Weekly schedule')
-          : tr('Monthly schedule');
-    case 'cron':
-      return 'Cron · ' + s.expression;
-    case 'script':
-    case 'interval': {
-      const { amount, unit } = intervalToUnit(s.everySeconds);
-      const interval = tr('Every {amount} {unit}', {
-        amount,
-        unit: tr(
-          (
-            {
-              seconds: 'Unit seconds',
-              minutes: 'Unit minutes',
-              hours: 'Unit hours',
-              days: 'Unit days',
-            } as const
-          )[unit],
-        ),
-      });
-      return s.kind === 'script'
-        ? tr('Script · {interval}', { interval })
-        : s.cadence === 'after_completion'
-          ? interval + ' · ' + tr('After completion')
-          : interval;
-    }
-  }
+  return formatScheduleCaptionLocalized(
+    row.schedule,
+    row.timezone,
+    currentTimeZone(),
+    currentLocale(),
+    translate,
+  );
 }
-const outcome = (value: Outcome) =>
-  value === 'failed'
-    ? tr('Run failed')
-    : value === 'blocked'
-      ? tr('Run blocked')
-      : tr('Run succeeded');
+const outcome = (value: Outcome) => tr(scheduleOutcomeLabelKey(value));
 function failed(row: AgentScheduledSummary) {
   return !!row.lastError || row.lastOutcome === 'failed' || row.lastOutcome === 'blocked';
 }
@@ -116,24 +93,20 @@ function subtitle(row: AgentScheduledSummary) {
         : row.lastOutcome
           ? outcome(row.lastOutcome)
           : null;
+  const schedule = caption(row);
   const next =
     row.nextFireAt != null && row.status === 'active'
-      ? tr('Automation next run: {time}', { time: time(row.nextFireAt, row.timezone) })
-      : caption(row);
-  return [[row.sessionTitle || row.sessionId, status].filter(Boolean).join(' · '), next].join('\n');
+      ? tr('Automation next run: {time}', { time: dateTime(row.nextFireAt) })
+      : null;
+  return [
+    [row.sessionTitle || row.sessionId, status].filter(Boolean).join(' · '),
+    next ? `${schedule} · ${next}` : schedule,
+  ].join('\n');
 }
 
 function roomSubtitle(row: AgentScheduledSummary) {
   const status =
-    row.status === 'active'
-      ? tr('Schedule active')
-      : row.status === 'paused'
-        ? tr('Schedule paused')
-        : row.status === 'expired'
-          ? tr('Schedule expired')
-          : failed(row)
-            ? null
-            : tr('Completed');
+    row.status === 'completed' && failed(row) ? null : tr(scheduleStatusLabelKey(row.status));
   return [subtitle(row), status, row.lastError].filter(Boolean).join(' · ');
 }
 
@@ -258,7 +231,7 @@ function AutomationDetails(props: {
         <If when={!!row().lastFireAt}>
           <GroupRow
             title={tr('Automation last run: {time}', {
-              time: time(row().lastFireAt!, row().timezone),
+              time: dateTime(row().lastFireAt!),
             })}
             multiline
             subtitle={
@@ -374,6 +347,8 @@ export function AutomationsScreen(props: {
   };
   const title = () => (room ? tr('Scheduled messages') : tr('Automations'));
   const add = () => (room ? tr('New scheduled message') : tr('New automation'));
+  const backLabel = () =>
+    room?.title ?? props.scope.sessionTitle ?? hostById(rootId)?.hostName ?? tr('Settings');
   const insets = safeAreaInsets();
   return (
     <NavPage
@@ -381,6 +356,21 @@ export function AutomationsScreen(props: {
       headerTitle={<ComputerTitle rootId={rootId} title={title()} />}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
+      headerRight={
+        <Button
+          accessibilityLabel={add()}
+          disabled={generation() === undefined}
+          onPress={create}
+          style={{
+            minWidth: 48,
+            minHeight: 48,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="plus" color={token('primary')} size={22} />
+        </Button>
+      }
       ios={{
         headerRightItems: [
           {
@@ -392,6 +382,23 @@ export function AutomationsScreen(props: {
           },
         ],
       }}
+      header={
+        <ScreenHeader
+          title={title()}
+          backLabel={backLabel()}
+          onBack={props.onBack}
+          trailing={
+            <ActionButton
+              title={add()}
+              variant="quiet"
+              compact
+              minHeight={44}
+              disabled={generation() === undefined}
+              onPress={create}
+            />
+          }
+        />
+      }
       style={{ flex: 1 }}
     >
       <Scroll

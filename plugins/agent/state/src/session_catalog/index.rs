@@ -52,7 +52,7 @@ pub(crate) fn index_batch(
     admission_sequence: u64,
     items: &[(&RecordedFact, u64)],
 ) -> Result<(), StoreError> {
-    if items.is_empty() {
+    if items.is_empty() || matches!(spec.backend, BackendSpec::Realtime { .. }) {
         return Ok(());
     }
     if spec.schema_version != SCHEMA_VERSION {
@@ -124,6 +124,9 @@ pub(crate) fn index_fact(
     fact: &RecordedFact,
     sequence: u64,
 ) -> Result<(), StoreError> {
+    if matches!(spec.backend, BackendSpec::Realtime { .. }) {
+        return Ok(());
+    }
     if fact.schema_version != SCHEMA_VERSION
         || spec.schema_version != SCHEMA_VERSION
         || fact.at.0 < 0
@@ -351,6 +354,9 @@ pub(crate) fn run_status(view: &RunView, late_sequence: u64) -> RunStatus {
 }
 
 pub(crate) fn index_run(c: &Connection, view: &RunView) -> Result<(), StoreError> {
+    if matches!(view.spec.backend, BackendSpec::Realtime { .. }) {
+        return Ok(());
+    }
     let (blocked, unknown, cleanup) = run_flags(view);
     let changed = c
         .prepare_cached("UPDATE agent_catalog_runs SET live=?,terminal=?,stopped=?,blocked=?,unknown_effects=?,cleanup_pending=? WHERE run=?")?
@@ -585,6 +591,7 @@ pub(super) fn mark_read(
         }
     };
     append_read_through(c, &owner, session, command, Some(resolved_message_id))?;
+    refresh_room_unread_count(c, &owner, session)?;
     let updated = catalog
         .record_in_tx(c, session)?
         .ok_or(StoreError::SessionNotFound)?;
@@ -592,39 +599,49 @@ pub(super) fn mark_read(
 }
 
 pub fn mark_archived_worker_read_in_tx(c: &Connection, session: &str) -> Result<(), StoreError> {
-    mark_worker_read_in_tx(c, session, None).map(|_| ())
+    let owner: Option<String> = c
+        .prepare_cached(
+            "SELECT owner FROM agent_runs r WHERE session=?1
+         AND EXISTS(SELECT 1 FROM agent_catalog_sessions a WHERE a.owner=r.owner AND a.session=r.session)
+         ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?;
+    if let Some(owner) = owner {
+        mark_worker_read_in_tx(c, session, owner)?;
+    }
+    Ok(())
 }
 
 pub fn mark_worker_run_read_in_tx(
     c: &Connection,
     session: &str,
-    run: RunId,
-) -> Result<bool, StoreError> {
-    mark_worker_read_in_tx(c, session, Some(run))
-}
-
-fn mark_worker_read_in_tx(
-    c: &Connection,
-    session: &str,
-    expected_run: Option<RunId>,
+    expected: RunId,
 ) -> Result<bool, StoreError> {
     let latest: Option<(String, String, Option<String>)> = c
         .prepare_cached(
             "SELECT owner, run, terminal FROM agent_runs
-             WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+             WHERE session=?1 AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
         )?
         .query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     let Some((owner, run, terminal)) = latest else {
         return Ok(false);
     };
-    if let Some(expected) = expected_run
-        && (run != expected.to_string()
-            || terminal.is_none()
-            || terminal.as_deref() == Some(r#""failed""#))
+    if run != expected.to_string()
+        || terminal.is_none()
+        || terminal.as_deref() == Some(r#""failed""#)
     {
         return Ok(false);
     }
+    mark_worker_read_in_tx(c, session, owner)
+}
+
+fn mark_worker_read_in_tx(
+    c: &Connection,
+    session: &str,
+    owner: String,
+) -> Result<bool, StoreError> {
     let tail: Option<Option<String>> = c
         .prepare_cached(
             "SELECT (SELECT message FROM agent_catalog_messages m
@@ -651,6 +668,7 @@ fn mark_worker_read_in_tx(
     Ok(true)
 }
 
+// Migration 118 runs this before `agent_catalog_sessions.unread_count` exists (migration 126).
 fn append_read_through(
     c: &Connection,
     owner: &str,
@@ -703,8 +721,7 @@ fn append_read_through(
             serde_json::to_string(&event)?
         ],
     )?;
-    fold_event(c, owner, session, next, &event)?;
-    refresh_room_unread_count(c, owner, session)
+    fold_event(c, owner, session, next, &event)
 }
 
 pub(super) fn refresh_room_unread_count(

@@ -21,6 +21,84 @@
 //! uses a Host-owned outbox for user-facing replies. Ordinary model output stays internal.
 use super::*;
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOverlayRead {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopPlacement {
+    Nearby,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopAttention {
+    Glance,
+    Expand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DesktopTarget {
+    Message { session_id: String, sequence: u64 },
+    Stage { session_id: String, sequence: u64 },
+    Session { session_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopPosition {
+    Cursor,
+    Auto,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DesktopMove {
+    Named {
+        position: DesktopPosition,
+    },
+    Point {
+        #[schemars(range(min = 0, max = 1))]
+        x: f64,
+        #[schemars(range(min = 0, max = 1))]
+        y: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DesktopOverlayState {
+    Hidden,
+    Moved {
+        seq: u64,
+        destination: DesktopMove,
+    },
+    Shown {
+        target: DesktopTarget,
+        attention: DesktopAttention,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<DesktopPlacement>,
+    },
+}
+
 /// Open this installation's Baka Session, creating it on first use.
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +148,8 @@ pub enum BakaRejection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBakaOutboxRead")]
 pub struct BakaOutboxRead {
+    #[serde(default)]
+    pub call_id: Option<maka_agent_facts::durable::RunId>,
     /// Return messages with a sequence greater than this cursor, oldest first.
     #[serde(default)]
     pub after: u64,
@@ -146,6 +226,8 @@ pub enum BakaChoiceDismissActor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBakaChoiceResolution")]
 pub struct BakaChoiceResolution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utterance_id: Option<maka_agent_facts::durable::FactId>,
     pub selected_option_ids: Vec<String>,
     pub selected_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +373,12 @@ pub struct BakaChoiceResolutionUpdate {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBakaOutbox")]
 pub struct BakaOutbox {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<maka_agent_facts::durable::CallSummary>,
+    #[serde(default)]
+    pub call_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utterances: Vec<maka_agent_facts::durable::CallUtterance>,
     pub enabled: bool,
     /// The registered Baka Session, including while archived or awaiting replacement.
     pub session_id: Option<String>,
@@ -346,6 +434,8 @@ pub struct BakaMarkRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBakaChoiceRespond")]
 pub struct BakaChoiceRespond {
+    #[serde(default)]
+    pub utterance_id: Option<maka_agent_facts::durable::FactId>,
     #[schemars(length(min = 1))]
     pub session_id: String,
     #[schemars(range(min = 1, max = MAX_SAFE_INT))]
@@ -567,4 +657,130 @@ pub enum BakaWorkChange {
 #[schemars(rename = "AgentBakaWorkChanged")]
 pub struct BakaWorkChanged {
     pub id: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimeConnections {
+    pub backend: maka_agent_facts::duplex::RealtimeProtocol,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeConnection {
+    pub connection_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeCallMode {
+    #[default]
+    Realtime,
+    Cascade,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimeStart {
+    #[serde(default)]
+    pub mode: RealtimeCallMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<maka_agent_facts::duplex::RealtimeProtocol>,
+    pub connection_id: Option<String>,
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    pub screen: bool,
+    pub test: bool,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct RealtimePush {
+    pub id: uuid::Uuid,
+    pub command: RealtimeCommand,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RealtimeCommand {
+    Media {
+        audio: String,
+        jpeg: Option<String>,
+        force_listen: bool,
+    },
+    Playout {
+        report: maka_agent_facts::duplex::Playout,
+    },
+    UserEndpoint {
+        through_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechStarted {
+        turn_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechAudio {
+        turn_id: u64,
+        audio: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechFailed {
+        turn_id: u64,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserUtterance {
+        text: String,
+        start_ms: u64,
+    },
+    CancelSpeech,
+    Text {
+        text: String,
+    },
+    Interrupt,
+    StopActions,
+    Hangup,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RealtimeUpdate {
+    #[serde(rename_all = "camelCase")]
+    Ready {
+        id: uuid::Uuid,
+        #[serde(default)]
+        sidecar_user_transcript: bool,
+        #[serde(default)]
+        user_text: bool,
+    },
+    Audio {
+        data: String,
+        output: maka_agent_facts::duplex::Output,
+    },
+    SpeakClause {
+        id: String,
+        output: maka_agent_facts::duplex::Output,
+        text: String,
+    },
+    StopAudio,
+    FcDecision {
+        unit: u64,
+        listen: bool,
+    },
+    AwaitPlayout {
+        id: String,
+        output: maka_agent_facts::duplex::Output,
+    },
+    Caption {
+        text: String,
+        thinking: bool,
+    },
+    Closed,
 }

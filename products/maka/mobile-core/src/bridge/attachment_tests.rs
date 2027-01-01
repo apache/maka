@@ -1178,7 +1178,13 @@ async fn upload_receipt_connection(
             .await
             .unwrap();
             bridge
-                .install(generation, connection, "quic", None)
+                .install_observed(
+                    bridge.trace("host", "root"),
+                    generation,
+                    connection,
+                    "quic",
+                    None,
+                )
                 .await
                 .unwrap()
         },

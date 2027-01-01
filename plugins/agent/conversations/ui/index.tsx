@@ -34,9 +34,12 @@ import {
   type RoomWorkspaceInput,
   type ConversationNavigationInput,
   type ConversationSessionInput,
+  type SessionViewInput,
+  type FloatingSessionInput,
   type ConversationPreviewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createConversationUi, type ConversationWindow } from './SessionSurface';
+import { createConversationUi, SessionSurface, type ConversationWindow } from './SessionSurface';
+import { resourceSessions } from '../../../../products/maka/workbench/app/floating/FloatingOverlayController';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { StageComposerOutlet } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
@@ -59,7 +62,8 @@ import type { RoomComposerHandle } from '../../../../products/maka/workbench/app
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { Header, IconButton } from '../../../../products/maka/workbench/app/ui';
+import { IconButton } from '@maka-agent/ui';
+import { Header } from '../../../../products/maka/workbench/app/WorkbenchHeader';
 import { createText, errorText, UiError } from '../../../../products/maka/workbench/app/text';
 
 type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
@@ -82,6 +86,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       deliverPrompt(action: Parameters<typeof views.deliverPrompt>[0]): boolean;
     }[]
   >([]);
+  const floating = signal<FloatingSessionInput | null>(null);
+  type RoomFindOwner = {
+    sessionId(): string | null;
+    canFind(): boolean;
+    openFind(): boolean;
+  };
+  const roomFindOwners = signal<RoomFindOwner[]>([]);
+  const registerRoomFind = (entry: RoomFindOwner) => {
+    roomFindOwners.set([...roomFindOwners(), entry]);
+    return () => {
+      roomFindOwners.set(roomFindOwners().filter((candidate) => candidate !== entry));
+    };
+  };
+  const roomFindOwner = (sessionId: string | null) => {
+    if (!sessionId) return undefined;
+    return roomFindOwners().find((entry) => entry.sessionId() === sessionId && entry.canFind());
+  };
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
     forwardTarget(sessionId) {
@@ -93,16 +114,32 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
       return null;
     },
-    sessions: () => [
-      ...[views, ...sides()].flatMap((pane) => {
-        const id = pane.sessionId();
-        return id === null ? [] : [id];
-      }),
-      ...rooms().map((room) => room.id),
-    ],
+    sessions: () =>
+      resourceSessions(
+        [
+          ...[views, ...sides()].flatMap((pane) => {
+            const id = pane.sessionId();
+            return id === null ? [] : [id];
+          }),
+          ...rooms().map((room) => room.id),
+        ],
+        floating(),
+      ),
     sideViewing: (id) =>
       sides().some((pane) => pane.viewing(id)) || rooms().some((room) => room.viewing(id)),
-    command: (id) => invokeFocusedConversation([views, ...sides()], id),
+    command: (id) => {
+      const panes = [views, ...sides()];
+      const focusedPane = panes.find((pane) => pane.focused());
+      if (focusedPane) {
+        focusedPane.command(id);
+        return;
+      }
+      if (id === 'find') {
+        const activeRoom = roomFindOwners().find((entry) => entry.canFind());
+        if (activeRoom?.openFind()) return;
+      }
+      invokeFocusedConversation(panes, id);
+    },
     fileDropTarget: (sessionId) => owner(sessionId)?.fileDropTarget() ?? null,
     chatDropTargets: () =>
       [views, ...sides()].flatMap((pane) => {
@@ -267,6 +304,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           attach={(handle) => {
             composer = handle;
           }}
+          attachFind={(handler) =>
+            registerRoomFind({
+              sessionId: () => id,
+              canFind: () => (shell.paneVisible ?? shell.visible)() && !shell.blocked(),
+              openFind: handler,
+            })
+          }
         />
       </View>
     );
@@ -399,8 +443,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       id,
       {
         kind: 'command' as const,
-        enabled: (input: UiCommandContext) => owner(input.sessionId)?.enabled(id) ?? false,
-        run: (input: UiCommandContext) => owner(input.sessionId)?.run(id, input.argument),
+        enabled: (input: UiCommandContext) => {
+          const pane = owner(input.sessionId);
+          if (pane) return pane.enabled(id);
+          if (id === 'find') return roomFindOwner(input.sessionId) !== undefined;
+          return false;
+        },
+        run: (input: UiCommandContext) => {
+          const pane = owner(input.sessionId);
+          if (pane) return pane.run(id, input.argument);
+          if (id === 'find') {
+            roomFindOwner(input.sessionId)?.openFind();
+          }
+        },
       },
     ]),
   );
@@ -421,6 +476,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               input={input}
               sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
+              registerFind={registerRoomFind}
               renderSide={(side) => (
                 <HostProvider value={host}>
                   <Split
@@ -474,10 +530,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       session: {
         kind: 'view',
         contract: conversationSessionView.id,
-        render({ input }: UiEmbeddedViewProps<ConversationSessionInput, JSX.Element>) {
+        render({ input }: UiEmbeddedViewProps<SessionViewInput, JSX.Element>) {
+          if ('chrome' in input) {
+            floating.set(input);
+            cleanup(() => floating.update((current) => (current === input ? null : current)));
+          }
           return (
             <HostProvider value={host}>
-              <Session input={input} />
+              {'chrome' in input ? (
+                <SessionSurface input={input} host={host} workspace={window.workspace} />
+              ) : (
+                <Session input={input} />
+              )}
             </HostProvider>
           );
         },

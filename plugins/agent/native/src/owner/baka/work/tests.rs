@@ -774,6 +774,9 @@ async fn in_progress_work_items_keep_stable_order_while_other_buckets_sort_by_up
             .collect::<Vec<_>>()
     };
 
+    assert_eq!(in_progress_ids().await, Vec::<String>::new());
+    bump_session(&older_local, "older-local-start").await;
+    bump_session(&newer_local, "newer-local-start").await;
     assert_eq!(
         in_progress_ids().await,
         vec![newer_local.clone(), older_local.clone()]
@@ -951,7 +954,10 @@ async fn in_progress_work_items_keep_stable_order_while_other_buckets_sort_by_up
 
 #[tokio::test]
 async fn group_work_freezes_legacy_created_at_when_removing_earliest_member() {
-    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+        crate::owner::settings_test_support::reply("done")
+    })
+    .await;
     let fx = Boundary::open(mock, true).await;
     fx.owner.stop_baka_wake().await;
     let opened = fx.mutate("openBaka", json!({})).await;
@@ -967,6 +973,11 @@ async fn group_work_freezes_legacy_created_at_when_removing_earliest_member() {
             .as_u64()
             .unwrap();
         assert!(created > prev);
+        let sent = fx
+            .send(&id, json!({"message": "start", "backend": fx.backend()}))
+            .await;
+        fx.wait_done(&id, &sent).await;
+        fx.wait_idle(&id).await;
         (id, created)
     };
 

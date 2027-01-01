@@ -26,6 +26,7 @@ import {
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   UI_RUNTIME_CONTRACT_VERSION,
   createRuntimeRegistry,
+  createStandaloneThemeReader,
   createUiThemeAdapter,
   resolveSharedContextSlot,
   resolveThemeCornerRadius,
@@ -172,6 +173,54 @@ test('createRuntimeRegistry handles out-of-order disposal without resurrecting u
   assert.equal(registry.current(), rtC);
   disposeC();
   assert.equal(registry.current(), null);
+});
+
+test('createStandaloneThemeReader caches identical inputs while reading signals on every call', () => {
+  let scheme = 'light';
+  let reduced = false;
+  let schemeReads = 0;
+  let motionReads = 0;
+
+  const reader = createStandaloneThemeReader({
+    colorScheme: () => {
+      schemeReads += 1;
+      return scheme;
+    },
+    reduceMotion: () => {
+      motionReads += 1;
+      return reduced;
+    },
+    os: () => 'macos',
+    idiom: () => 'desktop',
+  });
+
+  const lightA = reader();
+  const lightB = reader();
+  assert.equal(lightA.appearance, 'light');
+  assert.equal(lightA.reducedMotion, false);
+  // Repeated reads with identical inputs reuse the cached snapshot while still reading signals
+  // synchronously so every caller subscribes directly in its own reactive tracking scope.
+  assert.strictEqual(lightA, lightB);
+  assert.equal(schemeReads, 2);
+  assert.equal(motionReads, 2);
+
+  scheme = 'dark';
+  const dark = reader();
+  assert.equal(dark.appearance, 'dark');
+  assert.notStrictEqual(dark, lightA);
+
+  scheme = 'light';
+  reduced = true;
+  const lightReduced = reader();
+  assert.equal(lightReduced.appearance, 'light');
+  assert.equal(lightReduced.reducedMotion, true);
+  assert.strictEqual(reader(), lightReduced);
+});
+
+test('standalone fallback runtime does not bind an owner-scoped computed() memo', () => {
+  const contextFile = fileURLToPath(new URL('../src/runtime/context.tsx', import.meta.url));
+  const source = readFileSync(contextFile, 'utf8');
+  assert.equal(/\bcomputed\s*(?:<|\()/.test(source), false);
 });
 
 test('pure runtime contract module stays free of NSH runtime imports', () => {

@@ -101,6 +101,11 @@ pub struct TextViewProps {
     /// given.
     #[prop(default)]
     pub search_matches: Prop<Vec<TextViewRange>>,
+    /// Optional document-version token for `searchMatches`. When updated alongside
+    /// a new or appended document, matching highlights stay bound to the new
+    /// document even when the numeric UTF-16 ranges are unchanged.
+    #[prop(default)]
+    pub search_matches_version: Prop<Option<SharedString>>,
     /// The match of `searchMatches` (its place, from 0) the find is on:
     /// drawn over its others (the `currentSearchMatch` part, a stronger
     /// amber). `revealRange` with its range brings it into view.
@@ -864,23 +869,42 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             })
         }
     }
-    let given = RefCell::new(None::<(Vec<TextViewRange>, Document)>);
+    let input_rev_counter = std::cell::Cell::new(0u64);
+    let input_rev = computed(move || {
+        props.markdown.with(|_| ());
+        props.html.with(|_| ());
+        props.document.with(|_| ());
+        let next = input_rev_counter.get().wrapping_add(1);
+        input_rev_counter.set(next);
+        next
+    });
+    let given = RefCell::new(None::<(Vec<TextViewRange>, Option<SharedString>, u64)>);
     let marked = computed(move || {
         let current = props.current_search_match.get();
+        let version = props.search_matches_version.get();
+        let doc_rev = input_rev.get();
         props.marks.with(|marks| {
             props.search_matches.with(|ranges| {
+                if ranges.is_empty() {
+                    *given.borrow_mut() = None;
+                }
                 if marks.is_empty() && ranges.is_empty() {
                     return None;
                 }
                 source_document.with(|projection| {
-                    let active_ranges = if ranges.is_empty() {
+                    let active_ranges = if ranges.is_empty()
+                        || (projection.document.blocks.is_empty()
+                            && projection.document.footnotes.is_empty())
+                    {
                         false
                     } else {
                         let mut given = given.borrow_mut();
-                        if given.as_ref().is_none_or(|(old, _)| old != ranges) {
-                            *given = Some((ranges.clone(), projection.document.clone()));
+                        if given.as_ref().is_none_or(|(old_ranges, old_version, _)| {
+                            old_ranges != ranges || old_version != &version
+                        }) {
+                            *given = Some((ranges.clone(), version.clone(), doc_rev));
                         }
-                        matches!(&*given, Some((_, of)) if *of == projection.document)
+                        matches!(&*given, Some((_, _, of_rev)) if *of_rev == doc_rev)
                     };
                     if marks.is_empty() && !active_ranges {
                         return None;
@@ -1652,10 +1676,63 @@ impl CodeHighlighter {
         Self(Rc::new(highlight))
     }
 
-    /// `code` in spans styled as the highlighter says.
-    fn spans(&self, code: &CodeBlock) -> Vec<AnyElement> {
+    /// `code` in spans styled as the highlighter says, overlaid with search matches.
+    fn spans_with_matches(
+        &self,
+        code: &CodeBlock,
+        matches: &[super::document::CodeSearchMatch],
+        mark: impl Fn(Text, bool) -> Text,
+    ) -> Vec<AnyElement> {
         let source = code.code.as_str();
         let mut out = Vec::new();
+        let mut match_idx = 0usize;
+        let emit = |out: &mut Vec<AnyElement>,
+                    start: usize,
+                    end: usize,
+                    style: Option<&StyleRefinement>,
+                    match_idx: &mut usize| {
+            if start >= end {
+                return;
+            }
+            while *match_idx < matches.len() && matches[*match_idx].end <= start {
+                *match_idx += 1;
+            }
+            let mut cur = start;
+            let mut scan = *match_idx;
+            while scan < matches.len() && matches[scan].start < end {
+                let m = &matches[scan];
+                let m_start = cur.max(m.start);
+                let m_end = end.min(m.end);
+                if m_start > cur {
+                    let mut span = text(source[cur..m_start].to_owned());
+                    if let Some(style) = style {
+                        *span.style() = style.clone();
+                    }
+                    out.push(span.into_element());
+                }
+                if m_end > m_start {
+                    let mut span = text(source[m_start..m_end].to_owned());
+                    if let Some(style) = style {
+                        *span.style() = style.clone();
+                    }
+                    out.push(mark(span, m.current).into_element());
+                    cur = m_end;
+                }
+                if m.end <= end {
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+            *match_idx = scan;
+            if cur < end {
+                let mut span = text(source[cur..end].to_owned());
+                if let Some(style) = style {
+                    *span.style() = style.clone();
+                }
+                out.push(span.into_element());
+            }
+        };
         let mut at = 0;
         for (range, style) in (self.0)(code) {
             // Ranges out of order, overlapping or off a character boundary
@@ -1668,15 +1745,19 @@ impl CodeHighlighter {
                 continue;
             }
             if range.start > at {
-                out.push(text(source[at..range.start].to_owned()).into_element());
+                emit(&mut out, at, range.start, None, &mut match_idx);
             }
-            let mut span = text(source[range.clone()].to_owned());
-            *span.style() = style;
-            out.push(span.into_element());
+            emit(
+                &mut out,
+                range.start,
+                range.end,
+                Some(&style),
+                &mut match_idx,
+            );
             at = range.end;
         }
         if at < source.len() {
-            out.push(text(source[at..].to_owned()).into_element());
+            emit(&mut out, at, source.len(), None, &mut match_idx);
         }
         out
     }
@@ -2401,6 +2482,7 @@ impl Cx {
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
                     | Inline::Small { content }
+                    | Inline::CodeMarked { content }
                     | Inline::Link { content, .. } => indices(content, out),
                     _ => {}
                 }
@@ -2408,6 +2490,10 @@ impl Cx {
         }
         let mut held = Vec::new();
         indices(content, &mut held);
+        self.holding_match_indices(el, held)
+    }
+
+    fn holding_match_indices<E: Element>(&self, el: E, held: Vec<u32>) -> E {
         if held.is_empty() {
             return el;
         }
@@ -2415,9 +2501,12 @@ impl Cx {
         let found = self.found.clone();
         found.borrow_mut().extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
-            found
-                .borrow_mut()
-                .retain(|i, t| !(held.contains(i) && *t == target));
+            let mut map = found.borrow_mut();
+            for i in held {
+                if map.get(&i) == Some(&target) {
+                    map.remove(&i);
+                }
+            }
         });
         el.element_ref(&target)
     }
@@ -3658,7 +3747,7 @@ impl Cx {
             let wrap = wrapped.get();
             let last = tail.get();
             code.with(|block| {
-                if !block.content.is_empty() {
+                if !block.content.is_empty() || !block.search_matches.is_empty() {
                     return None;
                 }
                 let tokens = super::highlight::highlighted_now(block)?;
@@ -3743,16 +3832,46 @@ impl Cx {
         }))
     }
 
+    fn style_search_match(&self, span: Text, current: bool) -> Text {
+        let opacity = if current { 0.55 } else { 0.25 };
+        let span = span
+            .bg(move || SEARCH_MATCH.opacity(opacity))
+            .rounded(px(2.0));
+        let part = if current {
+            Part::CurrentSearchMatch
+        } else {
+            Part::SearchMatch
+        };
+        self.part(span, part)
+    }
+
     fn code_body(&self, code: &CodeBlock, key: &str) -> Text {
         match annotated(code) {
-            Some(content) => self.span(content, key),
-            None => match &self.highlighter {
-                Some(h) => text("").children(h.spans(code)),
-                None => match super::highlight::built_in(code) {
-                    Some(spans) => text("").children(spans),
-                    None => text(code.code.clone()),
-                },
-            },
+            Some(content) => self.holding_matches(self.span(content, key), content),
+            None => {
+                let held: Vec<u32> = code.search_matches.iter().map(|m| m.index).collect();
+                let mark_cx = self.clone();
+                let mark =
+                    move |span: Text, current: bool| mark_cx.style_search_match(span, current);
+                let body = match &self.highlighter {
+                    Some(h) => {
+                        text("").children(h.spans_with_matches(code, &code.search_matches, mark))
+                    }
+                    None => match super::highlight::built_in(code, mark.clone()) {
+                        Some(spans) => text("").children(spans),
+                        None if !code.search_matches.is_empty() => {
+                            text("").children(super::highlight::spans_with_matches(
+                                &code.code,
+                                &[],
+                                &code.search_matches,
+                                mark,
+                            ))
+                        }
+                        None => text(code.code.clone()),
+                    },
+                };
+                self.holding_match_indices(body, held)
+            }
         }
     }
 
@@ -4531,6 +4650,9 @@ impl Cx {
                 };
                 self.part(code_span(inner), Part::Code).into_element()
             }
+            Inline::CodeMarked { content } => self
+                .part(code_span(self.span(content, key)), Part::Code)
+                .into_element(),
             Inline::Keyboard { text: keys } => {
                 if self.stream_frame.is_some() {
                     self.stream_offset
@@ -5048,6 +5170,7 @@ fn previewable_images_in_inlines(inlines: &[Inline]) -> u32 {
             }
             Inline::Text { .. }
             | Inline::Code { .. }
+            | Inline::CodeMarked { .. }
             | Inline::Keyboard { .. }
             | Inline::Math { .. }
             | Inline::Break { .. }
@@ -5386,7 +5509,7 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
 
 /// Search matches' background (the `Editor`'s amber), at 25%, the
 /// current one's at 55%.
-const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
+const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xa14906);
 
 /// Highlighted text's background, at 40% (`==text==`, `<mark>`): a
 /// marker's yellow.
@@ -5667,6 +5790,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
+        | Inline::CodeMarked { content }
         | Inline::SearchMatch { content, .. }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
@@ -6132,9 +6256,7 @@ fn annotated(code: &CodeBlock) -> Option<&[Inline]> {
     if code.content.is_empty() {
         return None;
     }
-    let mut plain = String::new();
-    super::document::inline_text(&code.content, &mut plain);
-    if plain == code.code {
+    if super::document::has_annotated_content(code) {
         Some(&code.content)
     } else {
         log::warn!("TextView: a code block's content does not spell its code; showing the code");

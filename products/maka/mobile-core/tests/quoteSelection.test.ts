@@ -213,7 +213,7 @@ test('publication source survives reconnect and prepend without selecting anothe
     sourceTurnId: 'turn',
     truncated: false,
   };
-  const message = (sequence: number) => ({ sequence, turnId: 'turn', text: 'same' });
+  const message = (sequence: number) => ({ sequence, at: sequence, turnId: 'turn', text: 'same' });
   for (const generation of [7, 8]) {
     const rows = bakaRows(
       generation,

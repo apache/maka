@@ -180,6 +180,7 @@ pub struct Record {
     pub room_revision: Option<u64>,
     pub muted: bool,
     pub has_active_children: bool,
+    pub baka_chat: Option<bool>,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,
     pub group_id: Option<String>,

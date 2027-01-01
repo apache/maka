@@ -24,20 +24,21 @@ import { composerToolbar } from './composerToolbar';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveFloatingSurfaceStyle,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { formatCompactCount, formatDecimal } from './numberFormat';
 import { TokenCount } from './TokenCount';
 
 // A ring for how much of the model's context the conversation uses; the
 // numbers are in its tooltip and popover. Visibility follows Settings › General › Composer.
 export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
+  const theme = () => useResolvedTheme();
   const open = signal(false);
   const prefix = () => (props.usage().approximate ? '≈' : '');
   const percent = () => {
@@ -61,7 +62,22 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
     const mode = composerToolbar.contextUsage();
     return mode === 'always' || (mode === 'high' && share() >= 0.7);
   };
-  const color = () => (share() >= 0.9 ? C.danger : share() >= 0.7 ? C.warning : C.muted);
+  const color = () => {
+    const t = theme();
+    return share() >= 0.9 ? t.colors.danger : share() >= 0.7 ? t.colors.warning : t.colors.muted;
+  };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const floatingMuted = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.muted,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
   return (
     <If when={visible()}>
       <Popover
@@ -72,19 +88,25 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
         placement="top"
         align="end"
         offset={8}
-        {...dropdownMotionProps('top', 'end')}
-        popupStyle={{ ...floatingStyle(), padding: 12 }}
+        {...dropdownMotionConfig(theme(), 'top', 'end')}
+        popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), padding: 12 }}
         trigger={
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="sheet"
             accessibilityLabel={summary()}
-            tooltip={textTooltip(() => (open() ? undefined : summary()))}
+            tooltip={<Tooltip content={open() ? undefined : summary()} />}
             style={{
               width: 24,
               height: 28,
+              minHeight: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
-              borderRadius: radius(6),
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
               cursor: 'pointer',
             }}
           >
@@ -92,9 +114,10 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
               accessibilityElementsHidden
               style={[{ width: 14, height: 14 }, { pointerEvents: 'none' }]}
               draw={(cx) => {
+                const t = theme();
                 cx.lineWidth = 1.5;
                 cx.lineCap = 'round';
-                cx.strokeStyle = C.pressed;
+                cx.strokeStyle = t.colors.pressed;
                 cx.beginPath();
                 cx.arc(7, 7, 5.5, 0, Math.PI * 2);
                 cx.stroke();
@@ -110,20 +133,26 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
         }
       >
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 5 }}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Context')}</Text>
+          <Text style={{ ...captionStyle(), color: floatingMuted() }}>{tr('Context')}</Text>
           <TokenCount
             label={tr('Context used (tokens)')}
             prefix={prefix()}
             value={props.usage().tokens}
-            style={captionTextStyle}
+            style={captionStyle()}
           />
-          <Text style={{ ...captionTextStyle, color: C.muted }}>/</Text>
+          <Text style={{ ...captionStyle(), color: floatingMuted() }}>/</Text>
           <TokenCount
             label={tr('Context window (tokens)')}
             value={props.usage().window}
-            style={captionTextStyle}
+            style={captionStyle()}
           />
-          <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
+          <Text
+            style={{
+              ...captionStyle(),
+              color: floatingMuted(),
+              fontVariant: ['tabular-nums'],
+            }}
+          >
             {[percent(), speed()].filter(Boolean).join(' · ')}
           </Text>
         </View>
