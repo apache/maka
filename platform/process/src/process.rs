@@ -25,11 +25,11 @@ use crate::{
 use maka_agent_facts::tools::ToolError;
 use maka_plugin_core::shell_run::PipeStream;
 use std::{io, time::Duration};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::watch};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) enum Mode {
-    Shell,
+    Shell { owns_tree: bool },
     Protocol { input: Vec<u8>, stdout_limit: usize },
 }
 
@@ -43,6 +43,9 @@ pub(crate) async fn run(
     if cancellation.is_cancelled() {
         return Err(failed("Shell cancelled before spawn"));
     }
+    let wait_foreground = matches!(mode, Mode::Shell { owns_tree: false })
+        && (!cfg!(unix)
+            || (observer.is_none() && matches!(plan.sandbox, maka_sandbox::Sandbox::Disabled)));
     #[cfg(windows)]
     let plan = plan.with_startup_cancellation(cancellation.clone());
     let plan = plan.prepare().await?;
@@ -60,25 +63,27 @@ pub(crate) async fn run(
     if let Some(observer) = &observer {
         let _ = observer.try_send(PipeEvent::Started);
     }
-    let exited = CancellationToken::new();
-    let (input, owns_tree, stdout_limit) = match mode {
-        Mode::Shell => (None, false, tail::TAIL_BYTES),
+    let (settled, drain) = watch::channel(false);
+    let (input, stdout_limit) = match mode {
+        Mode::Shell { .. } => (None, tail::TAIL_BYTES),
         Mode::Protocol {
             input,
             stdout_limit,
-        } => (Some(input), true, stdout_limit),
+        } => (Some(input), stdout_limit),
     };
     let lifecycle = async {
-        let outcome = settle(&mut child, timeout_ms, cancellation, owns_tree).await;
-        exited.cancel();
+        let outcome = settle(&mut child, timeout_ms, cancellation, wait_foreground).await;
+        settled.send_replace(
+            cfg!(unix) && wait_foreground && matches!(outcome, Ok(Outcome::Exited(_))),
+        );
         outcome
     };
-    let input_exited = exited.clone();
+    let mut input_exited = drain.clone();
     let send_input = async move {
         if let Some(input) = input {
             tokio::select! {
                 result = stdin.write_all(&input) => result?,
-                _ = input_exited.cancelled() => {},
+                _ = input_exited.changed() => {},
             }
         }
         Ok::<_, io::Error>(())
@@ -88,13 +93,13 @@ pub(crate) async fn run(
         send_input,
         tail::capture(
             stdout,
-            exited.clone(),
+            drain.clone(),
             stdout_limit,
             observer.clone().map(|o| (o, PipeStream::Stdout))
         ),
         tail::capture(
             stderr,
-            exited.clone(),
+            drain,
             tail::TAIL_BYTES,
             observer.map(|o| (o, PipeStream::Stderr))
         ),
@@ -111,20 +116,14 @@ async fn settle(
     child: &mut crate::pipe::Child,
     timeout_ms: Option<u64>,
     cancellation: CancellationToken,
-    owns_tree: bool,
+    wait_foreground: bool,
 ) -> Result<Outcome, ToolError> {
-    #[cfg(windows)]
     let wait = async {
-        if owns_tree {
-            child.wait().await
-        } else {
+        if wait_foreground {
             child.wait_foreground().await
+        } else {
+            child.wait().await
         }
-    };
-    #[cfg(unix)]
-    let wait = {
-        let _ = owns_tree;
-        child.wait()
     };
     let reason = tokio::select! {
         biased;
