@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, lifecycle, untracked } from 'nsh';
+import { cleanup, computed, effect, signal, lifecycle } from 'nsh';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   CredentialStatus,
@@ -127,10 +127,7 @@ export function settingsWork(rootId: string, active?: () => boolean) {
     });
     effect(() => {
       scope();
-      cleanup(() => {
-        if (untracked(value)) ++epoch;
-        value.set('');
-      });
+      cleanup(() => value.set(''));
     });
     const read = () => value();
     read.set = (next: string) => value.set(alive && scope() !== undefined ? next : '');
