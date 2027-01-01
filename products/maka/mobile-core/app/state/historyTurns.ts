@@ -67,8 +67,11 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
   );
 }
 
-export function activityIncludesBodyRow(row: Pick<HistoryRow, 'first'>): boolean {
-  return row.first.role !== 'user' || !isInternalControlOrigin(row.first.origin);
+export function activityIncludesBodyRow(
+  row: Pick<HistoryRow, 'first'>,
+  bakaChat: boolean,
+): boolean {
+  return !bakaChat || row.first.role !== 'user' || !isInternalControlOrigin(row.first.origin);
 }
 
 export function groupHistoryTurns(

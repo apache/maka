@@ -297,6 +297,18 @@ test('work updates anchor Baka replies without showing a user message or filteri
   assert.equal(turns[0].baka, publication);
 });
 
+test('a normal scheduled activity with no tools or thoughts keeps its only prompt on expansion', () => {
+  const [turn] = groupHistoryTurns([wake('scheduled', 0)]);
+  assert.deepEqual(turn.groups[0].work, { tools: 0, messages: 1, thoughts: 0 });
+  const prompt = row('Prepare the daily report', 'scheduled', 'user');
+  Object.assign(prompt.first, {
+    field: 'body',
+    origin: { kind: 'automation', automationId: 'daily', title: 'Daily report' },
+  });
+  assert.equal(activityIncludesBodyRow(prompt, false), true);
+  assert.equal(activityIncludesBodyRow(prompt, true), false);
+});
+
 test('Baka chat isolates host automation control wakes while keeping reminders, literal user quotes, and session/cross_root messages', () => {
   const triggerText =
     '[Trigger context]\nSummary: [[9263,"review",["PRR_1:2027-01-01T01:12:13Z"]]]\nData: {"pr":9263}';
@@ -372,18 +384,21 @@ test('Baka chat isolates host automation control wakes while keeping reminders, 
   assert.equal(turns[1].folded?.foldedWork?.tools, 1);
   assert.equal(turns[2].quotes?.[0]?.text, 'Quoted reply excerpt');
 
-  assert.equal(activityIncludesBodyRow({ first: autoFirst }), false);
-  assert.equal(activityIncludesBodyRow({ first: snapAutoFirst }), false);
-  assert.equal(activityIncludesBodyRow({ first: { ...row('a', '1').first } }), true);
-  assert.equal(activityIncludesBodyRow({ first: sessionFirst }), true);
-  assert.equal(activityIncludesBodyRow({ first: crossRootFirst }), true);
+  assert.equal(activityIncludesBodyRow({ first: autoFirst }, true), false);
+  assert.equal(activityIncludesBodyRow({ first: snapAutoFirst }, true), false);
+  assert.equal(activityIncludesBodyRow({ first: { ...row('a', '1').first } }, true), true);
+  assert.equal(activityIncludesBodyRow({ first: sessionFirst }, true), true);
+  assert.equal(activityIncludesBodyRow({ first: crossRootFirst }, true), true);
   assert.equal(
-    activityIncludesBodyRow({
-      first: {
-        ...row('r', '1', 'user').first,
-        origin: { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' },
+    activityIncludesBodyRow(
+      {
+        first: {
+          ...row('r', '1', 'user').first,
+          origin: { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' },
+        },
       },
-    }),
+      true,
+    ),
     true,
   );
 });
