@@ -25,7 +25,10 @@ use nsh_engine::HostChannel;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -319,6 +322,7 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
         "Prelude body\n\n# Intro\n\n{}\n\n## Details\nBody",
         "a".repeat(270 * 1024)
     );
+    let fail_first_long_read = AtomicBool::new(true);
     channel.handle("ios.hostQuery", move |mut call| {
         let request = call.take_data();
         tx.send(request.clone()).unwrap();
@@ -365,6 +369,10 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
                         "endLine": input["endLine"]
                     })
                 } else if input["id"] == "projects/long.md" {
+                    if fail_first_long_read.swap(false, Ordering::Relaxed) {
+                        call.reply(Err("injected read failure".into()));
+                        return;
+                    }
                     json!({
                         "note": {
                             "id": "projects/long.md",
@@ -407,6 +415,8 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     app.wait_for("Long spec").unwrap();
     assert!(!app.screen().texts().join(" ").contains("SECRET_SNIPPET"));
     app.press("Long spec").unwrap();
+    app.wait_for("Could not load notes.").unwrap();
+    app.press("role:button[Retry]").unwrap();
     app.wait_for("This note is long; showing by section.")
         .unwrap();
     app.wait_for("Prelude body").unwrap();

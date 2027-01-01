@@ -896,7 +896,7 @@ function NoteReaderPage(props: {
   let jumpLocalFn: ((heading: LocalNoteHeading) => void) | null = null;
   let jumpRemoteFn: ((heading: NoteOutlineHeading) => void) | null = null;
 
-  const resetReaderState = () => {
+  const resetReaderState = (preserveJumpBindings = false) => {
     showNavTitle.set(false);
     currentUri.set(undefined);
     currentTitle.set(tr('Notes'));
@@ -905,8 +905,10 @@ function NoteReaderPage(props: {
     remoteOutline.set([]);
     outlineOpen.set(false);
     backlinksOpen.set(false);
-    jumpLocalFn = null;
-    jumpRemoteFn = null;
+    if (!preserveJumpBindings) {
+      jumpLocalFn = null;
+      jumpRemoteFn = null;
+    }
   };
 
   const copyNoteText = useNoteCopy();
@@ -1090,7 +1092,7 @@ function NoteReader(props: {
   onOpen: (id: string) => void;
   onOpenAllNotes?: () => void;
   onScrollPastTitle: (past: boolean) => void;
-  onReset: () => void;
+  onReset: (preserveJumpBindings?: boolean) => void;
   onLoaded: (info: {
     uri?: string;
     title: string;
@@ -1118,7 +1120,7 @@ function NoteReader(props: {
     try {
       const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
       if (!doc || abort.aborted) {
-        if (!abort.aborted) props.onReset();
+        if (!abort.aborted) props.onReset(true);
         return null;
       }
       if (doc.id !== props.id) throw new Error('Unexpected note');
@@ -1141,7 +1143,7 @@ function NoteReader(props: {
         localOutline,
       };
     } catch (err) {
-      if (!abort.aborted) props.onReset();
+      if (!abort.aborted) props.onReset(true);
       throw err;
     }
   });
