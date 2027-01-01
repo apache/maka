@@ -72,7 +72,11 @@ export function liveActivityModel() {
       for (const rootId of waitingRoots) {
         if (revoked || !saved.has(rootId)) waitingRoots.delete(rootId);
       }
-      const clear = removed || revoked || (environment.saved.length === 0 && authoritative);
+      const clear =
+        removed ||
+        revoked ||
+        (hosts.size > 0 && !connected.length) ||
+        (environment.saved.length === 0 && authoritative);
       if (clear) lastPublished = undefined;
       const generations = new Map(connected.map(({ rootId, generation }) => [rootId, generation]));
       const stop: ActivityHost[] = [];
@@ -120,7 +124,7 @@ export function liveActivityModel() {
       return true;
     },
     publish(
-      connected: readonly Connected[],
+      connected: readonly (Connected & { pendingReady: boolean })[],
       directory: Directory,
       now: number,
     ): LiveActivityInput | undefined {
@@ -131,21 +135,31 @@ export function liveActivityModel() {
       let oldestActive = Infinity;
       let latest = -Infinity;
       let partial = directory != null && directory !== 'ready';
-      for (const { rootId, generation } of connected) {
+      for (const { rootId, generation, pendingReady } of connected) {
         const entry = hosts.get(rootId);
         const snapshot = entry?.generation === generation ? entry.snapshot : undefined;
         if (!snapshot || now - snapshot.observedAt >= 300) {
           partial = true;
           continue;
         }
-        missing.delete(rootId);
+        if (!pendingReady && snapshot.waiting) {
+          partial = true;
+        } else {
+          missing.delete(rootId);
+        }
         running += snapshot.running;
-        waiting += snapshot.waiting;
+        if (pendingReady) waiting += snapshot.waiting;
         latest = Math.max(latest, snapshot.observedAt);
-        if (snapshot.running || snapshot.waiting)
+        if (snapshot.running || (pendingReady && snapshot.waiting))
           oldestActive = Math.min(oldestActive, snapshot.observedAt);
       }
-      if (!Number.isFinite(latest)) return;
+      if (!Number.isFinite(latest)) {
+        if (lastPublished && connected.every(({ rootId }) => !hosts.get(rootId)?.snapshot)) {
+          lastPublished = undefined;
+          return { kind: 'clear' };
+        }
+        return;
+      }
       partial ||= missing.size > 0;
       const offlineWaiting = [...missing].some((rootId) => waitingRoots.has(rootId));
       const observedAt = running || waiting ? oldestActive : latest;

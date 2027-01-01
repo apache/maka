@@ -32,7 +32,7 @@ const page = (revision: string, sessions: AgentSession[], after: string | null =
   ({ revision, sessions, after }) as AgentSessionPage;
 const row = (id: string, activity: string, extra = {}) =>
   ({ id, activity, ...extra }) as AgentSession;
-const host = (rootId: string, generation = 1) => ({ rootId, generation });
+const host = (rootId: string, generation = 1) => ({ rootId, generation, pendingReady: true });
 const environment = (
   saved: { rootId: string; mirrored?: boolean }[],
   connected: ReturnType<typeof host>[],
@@ -332,4 +332,20 @@ test('inbox needs-you pagination consumes the complete revision and keeps later 
       ['three', 'waiting'],
     ],
   );
+});
+
+test('waiting sessions require a trustworthy inbox; a lost last host clears the activity', () => {
+  const model = liveActivityModel();
+  const [{ host: active }] = model.reconcile(environment([a], [a]))!.start;
+  const work = catalogHead(page('1', [row('x', 'working'), row('y', 'waiting')]));
+  model.complete(model.receive(active)!, work, 100);
+  const ready = model.publish([a], undefined, 100);
+  assert.ok(ready?.kind === 'update' && ready.waiting === 1);
+  const partial = model.publish([{ ...a, pendingReady: false }], undefined, 101);
+  assert.ok(partial?.kind === 'update' && partial.waiting === 0 && partial.running === 1);
+  assert.equal(partial.partial, true);
+  assert.deepEqual(model.publish([a], undefined, 102), ready);
+  model.fail(active, 'watch');
+  assert.deepEqual(model.publish([a], undefined, 103), { kind: 'clear' });
+  assert.equal(model.reconcile(environment([a], []))!.clear, true);
 });

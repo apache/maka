@@ -107,6 +107,12 @@ struct ManagerScenario: App {
         try await eventually(.waitingNotEnded) {
             (online.activityState == .ended || online.activityState == .dismissed) && !online.contentState.finished
         }
+        let obsolete = try request(old)
+        await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
+        try await eventually(.waitingNotEnded) {
+            obsolete.activityState == .ended || obsolete.activityState == .dismissed
+        }
+        await manager.end().value
         let expired = MakaActivity.ContentState(running: 1, waiting: 0, observedAt: Date().addingTimeInterval(-301), finished: false)
         let running: Activity<MakaActivity>
         if #available(iOS 16.2, *) {
@@ -123,6 +129,7 @@ struct ManagerScenario: App {
         await manager.end().value
         await manager.update(running: 0, waiting: 1, observedAt: Date().addingTimeInterval(-298)).value
         guard let expiring = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.waiting == 1 }) else { throw Failure.noActivity }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true, offlineWaiting: true).value
         try await eventually(.waitingNotEnded) { expiring.activityState == .ended || expiring.activityState == .dismissed }
         await manager.update(running: 3, waiting: 0, observedAt: Date().addingTimeInterval(-298)).value
         guard let renewed = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.running == 3 }) else { throw Failure.noActivity }

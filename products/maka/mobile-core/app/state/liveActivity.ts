@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, untracked } from 'nsh';
+import { effect, network, untracked } from 'nsh';
 import {
   hasAgentEndpoint,
   hostSnapshot,
@@ -30,6 +30,7 @@ import {
   type LiveActivityInput,
 } from '../bridge';
 import { connectedHosts, hostConnectionState, isBootstrapped, savedHosts } from './hostPool';
+import { pendingForHost } from './inbox';
 import { readCatalog } from './sessionCatalog';
 import { liveActivityModel, type ActivityHost } from './liveActivityModel';
 
@@ -49,13 +50,18 @@ function submit(input: LiveActivityInput) {
 }
 
 function connected() {
+  if (!network().online) return [];
   return connectedHosts()
     .filter(({ connection }) => hasAgentEndpoint(connection))
-    .map(({ host, connection }) => ({ rootId: host.rootId, generation: connection.generation }));
+    .map(({ host, connection }) => ({
+      rootId: host.rootId,
+      generation: connection.generation,
+      pendingReady: pendingForHost(host.rootId).kind === 'ready',
+    }));
 }
 
-function publish() {
-  const output = model.publish(connected(), hostSnapshot()?.server?.sync, Date.now() / 1000);
+function publish(sources = connected()) {
+  const output = model.publish(sources, hostSnapshot()?.server?.sync, Date.now() / 1000);
   if (output) submit(output);
 }
 
@@ -161,6 +167,6 @@ export function startLiveActivityStore() {
         untracked(() => subscribe(host, input)),
       );
     }
-    untracked(publish);
+    publish(active);
   });
 }

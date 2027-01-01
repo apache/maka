@@ -19,7 +19,6 @@
 "No active sessions" = "No active sessions";
 "Attention was needed at last sync" = "Attention was needed at last sync";
 "Observed at" = "Observed at";
-"Status expired" = "Status expired";
 "Last observed" = "Last observed";
 "Activity at last sync" = "Activity at last sync";
 "Running: %lld" = "Running: %lld";
@@ -30,3 +29,4 @@
 "%lld sessions are waiting" = "%lld sessions are waiting";
 "Sessions are waiting" = "Sessions are waiting";
 "Sessions are running" = "Sessions are running";
+"Open Maka" = "Open Maka";
