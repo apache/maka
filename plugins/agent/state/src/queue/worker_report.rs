@@ -20,8 +20,8 @@ use super::{EXECUTOR_REPLACED, RequestId, RunId, STEERING_INTERRUPT, sql::id};
 use crate::store::invalid;
 use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
 use maka_event_log::StoreError;
-use rusqlite::{Connection, params};
-use std::collections::BTreeSet;
+use rusqlite::{Connection, Statement, params};
+use std::collections::{BTreeMap, BTreeSet};
 
 // SQLite STAT4 can recompile the recursive query on each binding of a bare
 // indexed parameter. Cast the bound values, keeping the indexed columns bare.
@@ -177,12 +177,11 @@ enum WorkerReport {
 }
 
 fn report(
-    c: &Connection,
+    query: &mut Statement<'_>,
     session: &str,
     completion: &RequestId,
     wake: Option<&RequestId>,
 ) -> Result<WorkerReport, StoreError> {
-    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
     let mut rows = query.query(params![
         session,
         completion.0,
@@ -220,7 +219,8 @@ fn single_entry(
     request: &RequestId,
     purpose: Purpose,
 ) -> Result<Disposition, StoreError> {
-    match report(c, session, request, None)? {
+    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
+    match report(&mut query, session, request, None)? {
         WorkerReport::Consumed => Ok(Disposition::Occupied),
         WorkerReport::Open { completion, .. } => completion.disposition(c, session, purpose),
     }
@@ -238,6 +238,7 @@ pub(super) fn can_claim(
 }
 
 enum Decision {
+    Consumed,
     New(RequestId),
     Recover {
         retry: RequestId,
@@ -262,7 +263,7 @@ impl WorkerReport {
             wake: woken,
         } = self
         else {
-            return Ok(Decision::Wait);
+            return Ok(Decision::Consumed);
         };
         let finished = finished.disposition(c, session, purpose)?;
         if matches!(finished, Occupied) {
@@ -294,6 +295,7 @@ impl WorkerReport {
 
 fn for_run(
     c: &Connection,
+    query: &mut Statement<'_>,
     session: &str,
     worker: &str,
     run: RunId,
@@ -301,7 +303,7 @@ fn for_run(
 ) -> Result<Decision, StoreError> {
     let completion = RequestId(finished_run_identity(worker, run));
     let wake = RequestId(worker_wake_identity(worker, run));
-    report(c, session, &completion, Some(&wake))?.decide(
+    report(query, session, &completion, Some(&wake))?.decide(
         c,
         session,
         completion,
@@ -317,10 +319,13 @@ pub(super) fn worker_report_delivery(
     run: RunId,
     older_review: bool,
 ) -> Result<Option<RequestId>, StoreError> {
-    Ok(match for_run(c, session, worker, run, older_review)? {
-        Decision::New(id) | Decision::Recover { retry: id, .. } => Some(id),
-        _ => None,
-    })
+    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
+    Ok(
+        match for_run(c, &mut query, session, worker, run, older_review)? {
+            Decision::New(id) | Decision::Recover { retry: id, .. } => Some(id),
+            _ => None,
+        },
+    )
 }
 
 pub(super) fn claimable_completion(
@@ -336,8 +341,9 @@ pub(super) fn claimable_completion(
         )
         .then_some(request));
     };
+    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
     Ok(
-        match report(c, session, &request, Some(&wake))?.decide(
+        match report(&mut query, session, &request, Some(&wake))?.decide(
             c,
             session,
             request,
@@ -365,42 +371,38 @@ pub(super) fn has_effective_entry(
     ))
 }
 
-pub(super) fn consumed_worker_reports(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerReportStatus {
+    Consumed,
+    Recoverable,
+    Waiting,
+}
+
+pub(super) fn worker_reports(
     c: &Connection,
     session: &str,
     workers: Vec<(String, RunId)>,
-) -> Result<BTreeSet<RunId>, StoreError> {
-    let mut consumed = BTreeSet::new();
-    for (worker, run) in workers {
-        let completion = RequestId(finished_run_identity(&worker, run));
-        let wake = RequestId(worker_wake_identity(&worker, run));
-        if matches!(
-            report(c, session, &completion, Some(&wake))?,
-            WorkerReport::Consumed
-        ) {
-            consumed.insert(run);
-        }
-    }
-    Ok(consumed)
-}
-
-pub(super) fn orphaned_worker_reports(
-    c: &Connection,
-    session: &str,
-    workers: &[(String, RunId)],
     older_reviews: &BTreeSet<RunId>,
-) -> Result<BTreeSet<RunId>, StoreError> {
+) -> Result<BTreeMap<RunId, WorkerReportStatus>, StoreError> {
     id(session)?;
-    let mut orphaned = BTreeSet::new();
+    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
+    let mut reports = BTreeMap::new();
     for (worker, run) in workers {
-        if matches!(
-            for_run(c, session, worker, *run, older_reviews.contains(run))?,
-            Decision::Recover { .. }
-        ) {
-            orphaned.insert(*run);
-        }
+        let state = match for_run(
+            c,
+            &mut query,
+            session,
+            &worker,
+            run,
+            older_reviews.contains(&run),
+        )? {
+            Decision::Consumed => WorkerReportStatus::Consumed,
+            Decision::Recover { .. } => WorkerReportStatus::Recoverable,
+            Decision::New(_) | Decision::Claim(_) | Decision::Wait => WorkerReportStatus::Waiting,
+        };
+        reports.insert(run, state);
     }
-    Ok(orphaned)
+    Ok(reports)
 }
 
 #[cfg(test)]

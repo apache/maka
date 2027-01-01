@@ -29,7 +29,10 @@ use maka_event_log::{
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 mod sql;
 mod submission;
@@ -41,6 +44,7 @@ pub(crate) use sql::{
     stop_completions, stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
+pub use worker_report::WorkerReportStatus;
 
 pub const GOAL_CONTROL_STOP: &str = "goal_control";
 pub const USER_STOP: &str = "user_requested_stop";
@@ -361,23 +365,17 @@ impl QueueStore {
             .query(ReadAdmittableFollowup(owner, session, completion_owner))
             .await
     }
-    pub async fn consumed_worker_reports(
-        &self,
-        session: String,
-        workers: Vec<(String, RunId)>,
-    ) -> Result<BTreeSet<RunId>, StoreError> {
-        self.data
-            .query(ConsumedWorkerReports { session, workers })
-            .await
-    }
-    pub async fn orphaned_worker_reports(
+    pub async fn worker_reports(
         &self,
         session: String,
         workers: Vec<(String, RunId)>,
         older_reviews: BTreeSet<RunId>,
-    ) -> Result<BTreeSet<RunId>, StoreError> {
+    ) -> Result<BTreeMap<RunId, WorkerReportStatus>, StoreError> {
+        if workers.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         self.data
-            .query(OrphanedWorkerReports {
+            .query(ReadWorkerReports {
                 session,
                 workers,
                 older_reviews,
@@ -926,28 +924,15 @@ impl Query for IsHolding {
         sql::holding(c, &self.0)
     }
 }
-struct ConsumedWorkerReports {
+struct ReadWorkerReports {
     session: String,
     workers: Vec<(String, RunId)>,
-}
-
-impl Query for ConsumedWorkerReports {
-    type Output = BTreeSet<RunId>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        worker_report::consumed_worker_reports(c, &self.session, self.workers)
-    }
-}
-
-struct OrphanedWorkerReports {
-    session: String,
     older_reviews: BTreeSet<RunId>,
-    workers: Vec<(String, RunId)>,
 }
-
-impl Query for OrphanedWorkerReports {
-    type Output = BTreeSet<RunId>;
+impl Query for ReadWorkerReports {
+    type Output = BTreeMap<RunId, WorkerReportStatus>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        worker_report::orphaned_worker_reports(c, &self.session, &self.workers, &self.older_reviews)
+        worker_report::worker_reports(c, &self.session, self.workers, &self.older_reviews)
     }
 }
 
