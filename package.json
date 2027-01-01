@@ -24,6 +24,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.3",
+    "@napi-rs/canvas": "1.2.1",
     "esbuild": "0.28.2",
     "husky": "^9.1.7",
     "katex": "0.19.1",

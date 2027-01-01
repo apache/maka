@@ -101,8 +101,11 @@ enum LiveActivity {
         observed_at: f64,
         partial: bool,
         offline_waiting: bool,
+        avatar_preset: Option<u8>,
+        avatar_png: Option<Vec<u8>>,
     },
     Reconcile,
+    HidePortrait,
     Clear,
 }
 
@@ -1045,6 +1048,7 @@ impl Bridge {
                 Ok(snapshot)
             }
             "ios.liveActivity" => {
+                use crate::platform::ActivityControl;
                 let action: LiveActivity = decode(data)?;
                 let platform = crate::platform::platform();
                 match action {
@@ -1054,24 +1058,48 @@ impl Bridge {
                         observed_at,
                         partial,
                         offline_waiting,
+                        avatar_preset,
+                        avatar_png,
                     } if running >= 0
                         && waiting >= 0
                         && observed_at.is_finite()
                         && observed_at >= 0.0 =>
                     {
+                        use crate::platform::ActivityPortrait;
+                        let portrait = match (avatar_preset, avatar_png.as_deref()) {
+                            (Some(id @ 1..=64), None) => Some(ActivityPortrait::Preset(id)),
+                            (None, Some(png))
+                                if png.len() <= 2304
+                                    && png.starts_with(
+                                        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x14\0\0\0\x14",
+                                    ) =>
+                            {
+                                Some(ActivityPortrait::Photo(png))
+                            }
+                            (None, None) => None,
+                            _ => return Err("invalid Live Activity portrait".into()),
+                        };
                         platform.live_activity_update(
                             running,
                             waiting,
                             observed_at,
                             partial,
                             offline_waiting,
+                            portrait,
                         )?;
                     }
                     LiveActivity::Update { .. } => {
                         return Err("invalid Live Activity snapshot".into());
                     }
-                    LiveActivity::Reconcile => platform.live_activity_control(false)?,
-                    LiveActivity::Clear => platform.live_activity_control(true)?,
+                    LiveActivity::Reconcile => {
+                        platform.live_activity_control(ActivityControl::Reconcile)?
+                    }
+                    LiveActivity::HidePortrait => {
+                        platform.live_activity_control(ActivityControl::HidePortrait)?
+                    }
+                    LiveActivity::Clear => {
+                        platform.live_activity_control(ActivityControl::Clear)?
+                    }
                 }
                 Ok(Value::Null)
             }

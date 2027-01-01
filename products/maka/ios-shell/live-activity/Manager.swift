@@ -26,6 +26,7 @@ final class ActivityManager {
     static let shared = ActivityManager()
     private var previous: Task<Void, Never>?
     private var expiry: Timer?
+    private var expirySequence = 0
     private var inheritedWaitingUntil: Date?
 
     @discardableResult
@@ -39,7 +40,8 @@ final class ActivityManager {
     }
 
     @discardableResult
-    func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false, offlineWaiting: Bool = false) -> Task<Void, Never> {
+    func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false,
+                offlineWaiting: Bool = false, avatarPreset: UInt8? = nil, avatarPNG: Data? = nil) -> Task<Void, Never> {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             let now = Date()
@@ -49,7 +51,7 @@ final class ActivityManager {
                 await self.expire(activities)
                 return
             }
-            self.expiry?.invalidate()
+            self.cancelExpiry()
             guard Self.hasExtension(), ActivityAuthorizationInfo().areActivitiesEnabled else {
                 self.inheritedWaitingUntil = nil
                 await Self.end(activities)
@@ -77,8 +79,10 @@ final class ActivityManager {
                     observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
                 }
             }
+            let showPortrait = running + waiting > 0 && !partial
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
-                                                 finished: false, offlineWaiting: idle)
+                                                 finished: false, offlineWaiting: idle,
+                                                 avatarPreset: showPortrait ? avatarPreset : nil, avatarPNG: showPortrait ? avatarPNG : nil)
             await Self.end(activities.filter { $0.id != activity?.id })
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: state.expiresAt)
@@ -101,38 +105,47 @@ final class ActivityManager {
     @discardableResult
     func end() -> Task<Void, Never> {
         enqueue {
-            self.expiry?.invalidate()
+            self.cancelExpiry()
             self.inheritedWaitingUntil = nil
             await Self.end(Activity<MakaActivity>.activities)
         }
     }
 
     @discardableResult
-    func reconcile() -> Task<Void, Never> {
+    func reconcile(hidePortrait: Bool = false) -> Task<Void, Never> {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             guard Self.hasExtension(), ActivityAuthorizationInfo().areActivitiesEnabled else {
-                self.expiry?.invalidate()
+                self.cancelExpiry()
                 self.inheritedWaitingUntil = nil
                 await Self.end(activities)
                 return
             }
-            await Self.end(activities.filter { Self.state($0).finished })
-            await self.expire(activities)
+            await self.expire(activities, hidePortrait: hidePortrait)
         }
     }
 
-    private func expire(_ activities: [Activity<MakaActivity>]) async {
-        expiry?.invalidate()
+    private func expire(_ activities: [Activity<MakaActivity>], hidePortrait: Bool = false) async {
+        let recovering = expiry == nil
+        cancelExpiry()
         let now = Date()
         var next: Date?
         var expired: [Activity<MakaActivity>] = []
         for activity in activities {
-            let state = Self.state(activity)
-            if state.finished { continue }
-            if activity.activityState != .active || state.expiresAt <= now {
+            var state = Self.state(activity)
+            if state.finished || activity.activityState != .active || state.expiresAt <= now {
                 expired.append(activity)
             } else {
+                // On launch the new process hasn't verified the previous image's owner.
+                if (recovering || hidePortrait) && (state.avatarPreset != nil || state.avatarPNG != nil) {
+                    state.avatarPreset = nil
+                    state.avatarPNG = nil
+                    if #available(iOS 16.2, *) {
+                        await activity.update(ActivityContent(state: state, staleDate: state.expiresAt))
+                    } else {
+                        await activity.update(using: state)
+                    }
+                }
                 next = min(next ?? .distantFuture, state.expiresAt)
             }
         }
@@ -144,11 +157,21 @@ final class ActivityManager {
         await Self.end(expired)
     }
 
+    private func cancelExpiry() {
+        expiry?.invalidate()
+        expiry = nil
+        expirySequence += 1
+    }
+
     private func scheduleExpiry(at date: Date) {
         // ActivityKit marks content stale without ending it; iOS can suspend this timer.
+        let sequence = expirySequence
         let timer = Timer(fire: date, interval: 0, repeats: false) { _ in
             Task { @MainActor in
-                self.enqueue { await self.expire(Activity<MakaActivity>.activities) }
+                self.enqueue {
+                    guard self.expirySequence == sequence else { return }
+                    await self.expire(Activity<MakaActivity>.activities)
+                }
             }
         }
         expiry = timer
@@ -182,11 +205,17 @@ final class ActivityManager {
     }
 }
 
-@_cdecl("maka_live_activity_update")
-public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double, _ partial: Bool, _ offlineWaiting: Bool) {
+@_cdecl("maka_live_activity_update_portrait")
+public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double,
+                                   _ partial: Bool, _ offlineWaiting: Bool, _ preset: UInt8,
+                                   _ bytes: UnsafePointer<UInt8>?, _ length: Int) {
+    let png = bytes.map { Data(bytes: $0, count: length) }
     guard #available(iOS 16.1, *) else { return }
     Task { @MainActor in
-        ActivityManager.shared.update(running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt), partial: partial, offlineWaiting: offlineWaiting)
+        ActivityManager.shared.update(
+            running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt),
+            partial: partial, offlineWaiting: offlineWaiting, avatarPreset: preset == 0 ? nil : preset, avatarPNG: png
+        )
     }
 }
 
@@ -194,6 +223,12 @@ public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observe
 public func makaLiveActivityEnd() {
     guard #available(iOS 16.1, *) else { return }
     Task { @MainActor in ActivityManager.shared.end() }
+}
+
+@_cdecl("maka_live_activity_hide_portrait")
+public func makaLiveActivityHidePortrait() {
+    guard #available(iOS 16.1, *) else { return }
+    Task { @MainActor in ActivityManager.shared.reconcile(hidePortrait: true) }
 }
 
 @_cdecl("maka_live_activity_reconcile")

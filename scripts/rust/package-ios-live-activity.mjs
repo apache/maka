@@ -109,6 +109,8 @@ async function buildNested(app, settings) {
   for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
     await cp(join(source, locale + '.lproj'), join(widget, locale + '.lproj'), { recursive: true });
   }
+  const { stageActivityPresets } = await import('./activity-presets.mjs');
+  const presets = await stageActivityPresets(widget);
   swift([
     '-emit-library',
     '-Xlinker',
@@ -138,6 +140,7 @@ async function buildNested(app, settings) {
       command('codesign', ['--verify', '--strict', bundle]);
     }
   }
+  return presets;
 }
 
 export async function packageLiveActivity(input, out, simulator = false) {
@@ -176,12 +179,15 @@ export async function packageLiveActivity(input, out, simulator = false) {
       'YES',
       join(app, 'Info.plist'),
     ]);
-    await buildNested(app, settings);
+    const presets = await buildNested(app, settings);
     if (simulator) {
       await rename(app, destination);
     } else {
       const ipa = join(staging, basename(destination));
-      await archiveIpa(payload, ipa, required);
+      await archiveIpa(payload, ipa, [
+        ...required,
+        ...presets.map((name) => `Payload/Maka.app/PlugIns/${extension}/${name}`),
+      ]);
       await link(ipa, destination);
       try {
         await link(ipa + '.sha256', destination + '.sha256');

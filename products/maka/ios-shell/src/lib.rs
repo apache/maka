@@ -60,7 +60,9 @@ mod ios_platform {
             DocumentGallery, MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile,
             check_size, error,
         },
-        platform::{AttachmentPlatform, BoxFuture, MobilePlatform},
+        platform::{
+            ActivityControl, ActivityPortrait, AttachmentPlatform, BoxFuture, MobilePlatform,
+        },
     };
     use maka_remote_client::DeviceIdentity;
     use nsh_core::{
@@ -77,9 +79,12 @@ mod ios_platform {
             observed_at: f64,
             partial: bool,
             offline_waiting: bool,
+            preset: u8,
+            png: *const u8,
+            len: usize,
         );
         fn maka_activity_available() -> bool;
-        fn maka_activity_control(clear: bool);
+        fn maka_activity_control(name: *const std::ffi::c_char);
     }
 
     type JsonBlock<'a> = block2::DynBlock<dyn Fn(*const objc2_foundation::NSString) + 'a>;
@@ -168,17 +173,37 @@ mod ios_platform {
             observed_at: f64,
             partial: bool,
             offline_waiting: bool,
+            portrait: Option<ActivityPortrait<'_>>,
         ) -> Result<(), String> {
-            // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+            let (preset, png): (u8, &[u8]) = match portrait {
+                Some(ActivityPortrait::Preset(id)) => (id, &[]),
+                Some(ActivityPortrait::Photo(bytes)) => (0, bytes),
+                None => (0, &[]),
+            };
+            // SAFETY: Native copies the borrowed bytes synchronously before dispatching.
             unsafe {
-                maka_activity_update(running, waiting, observed_at, partial, offline_waiting);
+                maka_activity_update(
+                    running,
+                    waiting,
+                    observed_at,
+                    partial,
+                    offline_waiting,
+                    preset,
+                    png.as_ptr(),
+                    png.len(),
+                );
             }
             Ok(())
         }
 
-        fn live_activity_control(&self, clear: bool) -> Result<(), String> {
-            // SAFETY: The native bridge dispatches control updates safely on the main queue.
-            unsafe { maka_activity_control(clear) };
+        fn live_activity_control(&self, control: ActivityControl) -> Result<(), String> {
+            let name = match control {
+                ActivityControl::Reconcile => c"maka_live_activity_reconcile",
+                ActivityControl::HidePortrait => c"maka_live_activity_hide_portrait",
+                ActivityControl::Clear => c"maka_live_activity_end",
+            };
+            // SAFETY: The C string is static and outlives the queued native callback.
+            unsafe { maka_activity_control(name.as_ptr()) };
             Ok(())
         }
 

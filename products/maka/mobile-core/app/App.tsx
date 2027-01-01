@@ -133,6 +133,7 @@ import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen'
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
 import { NetworkLogScreen } from './screens/ConnectionDiagnostics';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
+import { ActivityPortraitScreen } from './screens/settings/ActivityPortraitScreen';
 import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
 import type { ConnectionCatalog } from './state/settings/models';
@@ -227,6 +228,7 @@ type SettingsRoute =
   | { name: 'automations'; scope: AutomationScope }
   | { name: 'networkLog'; volume?: string }
   | { name: 'notifications' }
+  | { name: 'activityPortrait' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
@@ -402,7 +404,7 @@ function MainTabShell() {
     if (page?.name === 'baka') return bakaRoot(page.rootId);
     if (page?.name === 'chat') return page.item.rootId;
   });
-  if (nativeTabs) watchBakaAppearance(homeRoot);
+  watchBakaAppearance(nativeTabs ? homeRoot : () => undefined);
   const feedback = createBakaFeedback(homeRoot);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const routes = homeNav.routes().slice();
@@ -1369,6 +1371,8 @@ function MainTabShell() {
           onBack={() => settingsNav.pop()}
         />
       );
+    if (route.name === 'activityPortrait')
+      return <ActivityPortraitScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'notifications')
       return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')
@@ -1673,6 +1677,7 @@ function MainTabShell() {
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
         onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
+        onOpenActivityPortrait={() => settingsNav.push({ name: 'activityPortrait' })}
         onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })

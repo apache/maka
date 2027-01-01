@@ -67,6 +67,7 @@ PLIST
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 target=arm64-apple-ios16.1-simulator
 native=../../live-activity
+node ../../../../../scripts/rust/activity-presets.mjs "$extension"
 for locale in en zh-Hans zh-Hant; do cp -R "$native/$locale.lproj" "$extension/"; done
 xcrun --sdk iphonesimulator swiftc -sdk "$sdk" -target "$target" -module-name MakaLiveActivity \
   -parse-as-library -application-extension -Xlinker -e -Xlinker _NSExtensionMain \

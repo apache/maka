@@ -23,6 +23,7 @@ import {
   finishRequest,
   newRequests,
   notificationPress,
+  notificationPortrait,
   notificationSlot,
   pendingNotices,
   requestCategory,
@@ -157,4 +158,16 @@ test('iOS turn alerts skip history, replay and unfenced watches', () => {
   assert.deepEqual(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), []);
   assert.deepEqual(end([ended(7), ended(8)]), [ended(8)]);
   assert.deepEqual(end([ended(8)]), []);
+});
+
+test('only a known public session on the live generation may attach the iPhone portrait', () => {
+  const source = { ...row('r', 'question'), incognito: false };
+  const local = { kind: 'preset', shape: 'cat', color: 'sky' } as const;
+  assert.deepEqual(notificationPortrait(source, 2, local), { generation: 2, avatar: local });
+  for (const generation of [undefined, 1, 3])
+    assert.equal(notificationPortrait(source, generation, local), undefined);
+  for (const incognito of [undefined, true])
+    assert.equal(notificationPortrait({ ...source, incognito }, 2, local), undefined);
+  for (const value of [undefined, null])
+    assert.equal(notificationPortrait(source, 2, value), undefined);
 });

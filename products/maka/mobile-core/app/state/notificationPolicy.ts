@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { BakaAvatar } from '../../../workbench/app/bakaAppearance';
 import type { AgentDelivery } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { InboxItem } from './inbox';
 import type { AgentInteractionRecord, SavedHostItem, AgentInteractionSummary } from '../bridge';
@@ -29,6 +30,15 @@ export type AlertSource = {
   sessionTitle: string;
   incognito?: boolean;
 };
+export function notificationPortrait(
+  source: Pick<AlertSource, 'generation' | 'incognito'>,
+  currentGeneration: number | undefined,
+  local: BakaAvatar | null | undefined,
+) {
+  if (source.incognito === false && source.generation === currentGeneration && local)
+    return { generation: currentGeneration, avatar: local };
+}
+
 type Pending = AlertSource & { summary: AgentInteractionSummary };
 
 export function requestCategory({ summary }: Pending) {

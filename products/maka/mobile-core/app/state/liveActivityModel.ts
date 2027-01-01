@@ -29,6 +29,10 @@ export type ActivityHost = {
   snapshot?: Snapshot | 'failed';
 };
 type Connected = { rootId: string; generation: number };
+type Portrait = number | number[];
+export type ActivityAvatar = ((Connected & { kind: 'preset' | 'custom' }) | { kind: 'device' }) & {
+  thumbnail(state: 'working' | 'waiting'): Portrait | undefined;
+};
 type Saved = { rootId: string; mirrored?: boolean; ephemeral?: boolean };
 type Directory = NonNullable<HostStateSnapshot['server']>['sync'] | undefined;
 type Environment = {
@@ -43,7 +47,8 @@ export function liveActivityModel() {
   const hosts = new Map<string, ActivityHost>();
   const waitingObservedAt = new Map<string, number>();
   let saved: Map<string, boolean> | undefined;
-  let lastPublished: string | undefined;
+  let owner: Connected | undefined;
+  let lastPublished: { key: string; portrait?: Portrait } | undefined;
 
   function current({ host, sequence }: Request) {
     return hosts.get(host.rootId) === host && host.sequence === sequence;
@@ -51,6 +56,7 @@ export function liveActivityModel() {
 
   return {
     current,
+    owner: () => owner,
     reconcile(environment: Environment | undefined) {
       if (!environment) return;
       const { connected, directory, revoked } = environment;
@@ -77,7 +83,10 @@ export function liveActivityModel() {
         revoked ||
         (hosts.size > 0 && !connected.length) ||
         (environment.saved.length === 0 && authoritative);
-      if (clear) lastPublished = undefined;
+      if (clear) {
+        lastPublished = undefined;
+        owner = undefined;
+      }
       const generations = new Map(connected.map(({ rootId, generation }) => [rootId, generation]));
       const stop: ActivityHost[] = [];
       for (const [rootId, host] of hosts) {
@@ -126,8 +135,13 @@ export function liveActivityModel() {
       connected: readonly (Connected & { pendingReady: boolean })[],
       directory: Directory,
       now: number,
+      avatar?: ActivityAvatar,
+      publicDefault?: ActivityAvatar['thumbnail'],
     ): LiveActivityInput | undefined {
+      owner = undefined;
       if (!connected.length) return;
+      let contributors = 0;
+      let candidate: Connected | undefined;
       const missing = new Set(saved?.keys());
       let initializing = false;
       let running = 0;
@@ -145,19 +159,24 @@ export function liveActivityModel() {
         }
         if (!pendingReady && snapshot.waiting) {
           partial = true;
-        } else {
-          missing.delete(rootId);
-        }
+        } else if (!missing.delete(rootId)) partial = true;
         running += snapshot.running;
         if (pendingReady && snapshot.waiting) {
           waiting += snapshot.waiting;
           waitingObservedAt.set(rootId, snapshot.observedAt);
         }
         latest = Math.max(latest, snapshot.observedAt);
-        if (snapshot.running || (pendingReady && snapshot.waiting))
+        if (snapshot.running || (pendingReady && snapshot.waiting)) {
+          contributors++;
+          candidate = { rootId, generation };
           oldestActive = Math.min(oldestActive, snapshot.observedAt);
+        }
       }
-      if (initializing && !running && !waiting && lastPublished) return;
+      if (initializing && !running && !waiting && lastPublished) {
+        if (!lastPublished.portrait) return;
+        lastPublished = { key: lastPublished.key };
+        return { kind: 'hidePortrait' };
+      }
       if (!Number.isFinite(latest)) {
         if (lastPublished) {
           lastPublished = undefined;
@@ -176,10 +195,31 @@ export function liveActivityModel() {
       const active = running > 0 || waiting > 0;
       const offlineWaiting = !active && Number.isFinite(historical);
       const observedAt = active ? oldestActive : offlineWaiting ? historical : latest;
+      if (!partial && contributors === 1) owner = candidate;
+      const eligible =
+        avatar?.kind === 'device' ||
+        (owner &&
+          avatar &&
+          owner.rootId === avatar.rootId &&
+          owner.generation === avatar.generation &&
+          (connected.length === 1 || avatar.kind === 'preset'));
+      const thumbnail = eligible ? avatar?.thumbnail : publicDefault;
+      const portrait =
+        contributors && !partial ? thumbnail?.(waiting ? 'waiting' : 'working') : undefined;
       const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}`;
-      if (lastPublished === key) return;
-      lastPublished = key;
-      return { kind: 'update', running, waiting, observedAt, partial, offlineWaiting };
+      if (lastPublished?.key === key && lastPublished.portrait === portrait) return;
+      lastPublished = { key, portrait };
+      return {
+        kind: 'update',
+        running,
+        waiting,
+        observedAt,
+        partial,
+        offlineWaiting,
+        ...(typeof portrait === 'number'
+          ? { avatarPreset: portrait }
+          : portrait && { avatarPng: portrait }),
+      };
     },
   };
 }
