@@ -219,11 +219,6 @@ export function ConnectionFormScreen(
         })
       : key();
     return work.run(async () => {
-      if (isUsage) {
-        usageId.set('');
-        usageSecret.set('');
-        team.set('');
-      } else key.set('');
       await saveCredential(
         rpc,
         detail()!.target,
@@ -231,6 +226,12 @@ export function ConnectionFormScreen(
         secret,
         isUsage,
       );
+      if (!work.canWrite()) return;
+      if (isUsage) {
+        usageId.set('');
+        usageSecret.set('');
+        team.set('');
+      } else key.set('');
       await load();
     }, tr('Could not save the credential.'));
   };
@@ -485,6 +486,7 @@ export function ConnectionFormScreen(
               label={tr('Team ID')}
               value={team()}
               edit={team.set}
+              secret
               disabled={!canOperate()}
               divider
             />

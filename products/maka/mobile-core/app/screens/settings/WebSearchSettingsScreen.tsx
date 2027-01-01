@@ -43,7 +43,7 @@ export function WebSearchSettingsScreen(props: SettingsPageProps) {
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const basis = signal<WebSnapshot | null>(null);
   const draft = signal<WebSettings | null>(null);
-  const secret = work.secret();
+  const secret = work.secret('web');
   const urlParameters = signal('{}');
   const body = signal('{}');
 
@@ -159,8 +159,10 @@ export function WebSearchSettingsScreen(props: SettingsPageProps) {
     const key = action === 'saveKey' ? secret() : undefined;
     void work.run(
       async () => {
+        const next = await updateWebKey(rpc, basis()!, action, key);
+        if (!work.canWrite()) return;
+        accept(next);
         if (action !== 'checkKey') secret.set('');
-        accept(await updateWebKey(rpc, basis()!, action, key));
       },
       action === 'saveKey' ? tr('Could not save the search API key.') : undefined,
     );

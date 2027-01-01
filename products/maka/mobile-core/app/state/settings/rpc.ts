@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, lifecycle } from 'nsh';
+import { cleanup, computed, effect, signal, lifecycle, untracked } from 'nsh';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   CredentialStatus,
@@ -114,15 +114,27 @@ export function settingsWork(rootId: string, active?: () => boolean) {
     generation();
     ++epoch;
   });
-  const secret = () => {
+  const secret = (endpoint = 'settings', ...required: string[]) => {
     const value = signal('');
-    effect(() => {
-      generation();
-      active?.();
-      lifecycle();
-      cleanup(() => value.set(''));
+    const scope = computed(() => {
+      if (lifecycle() !== 'active' || active?.() === false) return;
+      const host = activeHostInfo(rootId);
+      if (
+        host?.endpoints.includes(endpoint) &&
+        required.every((name) => host.endpoints.includes(name))
+      )
+        return host.generation;
     });
-    return value;
+    effect(() => {
+      scope();
+      cleanup(() => {
+        if (untracked(value)) ++epoch;
+        value.set('');
+      });
+    });
+    const read = () => value();
+    read.set = (next: string) => value.set(alive && scope() !== undefined ? next : '');
+    return read;
   };
   const fence = () => {
     const started = epoch;

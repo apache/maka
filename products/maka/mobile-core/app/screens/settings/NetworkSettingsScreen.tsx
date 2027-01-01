@@ -88,7 +88,6 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     const secret = password();
     void work.run(
       async () => {
-        password.set('');
         await saveNetwork(
           rpc,
           basis()!,
@@ -103,6 +102,8 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           },
           secret,
         );
+        if (!work.canWrite()) return;
+        password.set('');
         basis.set(null);
         draft.set(null);
         try {

@@ -292,7 +292,6 @@ export function SettingSwitch(props: {
   return (
     <GroupRow
       title={props.title}
-      multiline
       disabled={props.disabled}
       divider={props.divider}
       accessible={false}
