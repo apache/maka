@@ -18,6 +18,7 @@
  */
 
 import {
+  cleanup,
   computed,
   effect,
   fontScale,
@@ -26,6 +27,7 @@ import {
   safeAreaInsets,
   Scroll,
   type ScrollRef,
+  type Signal,
   signal,
   Text,
   untracked,
@@ -211,6 +213,7 @@ export function SettingField(props: {
   value: string;
   placeholder?: string;
   edit: (value: string) => void;
+  composing?: Signal<boolean>;
   multiline?: boolean;
   prose?: boolean;
   inline?: boolean;
@@ -231,7 +234,8 @@ export function SettingField(props: {
     fontScale() < 1.5 &&
     windowSize().width >= 340 * fontScale();
   const focused = signal(false);
-  const composing = signal(false);
+  const composing = (ios && props.composing) || signal(false);
+  if (ios && props.composing) cleanup(() => composing.set(false));
   const clearable = () =>
     ios &&
     !props.multiline &&

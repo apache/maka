@@ -358,6 +358,12 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const original = signal<RoleDetail | null>(null);
   const choices = signal<ModelChoice[]>([]);
   const draft = signal<RoleDraft | null>(null);
+  const nameComposing = signal(false);
+  const slugComposing = signal(false);
+  const descriptionComposing = signal(false);
+  const instructionComposing = signal(false);
+  const composing = () =>
+    nameComposing() || slugComposing() || descriptionComposing() || instructionComposing();
   const skillCatalog = signal<SkillLibraryEntry[]>([]);
   const skillsLoading = signal(false);
   const skillsLoaded = signal(false);
@@ -721,7 +727,8 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
 
   const dirty = () => !!draft() && JSON.stringify(draft()) !== baseline;
 
-  const save = () =>
+  const save = () => {
+    if (composing()) return;
     void work.run(async () => {
       const value = draft()!;
       if (!value.name.trim()) throw new Error(tr('Enter a role name.'));
@@ -733,6 +740,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       );
       if (work.canWrite()) props.onBack();
     });
+  };
 
   const remove = async () => {
     const role = original()!;
@@ -777,6 +785,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       ready={!!draft()}
       reload={load}
       dirty={dirty()}
+      saveDisabled={composing()}
       save={save}
     >
       <InsetGroup>
@@ -785,6 +794,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           inline
           prose
           value={draft()!.name}
+          composing={nameComposing}
           edit={(name) => {
             const changes: Partial<RoleDraft> = { name };
             if (!original() && !slugTouched) changes.slug = slugifyRoleName(name);
@@ -797,6 +807,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           <SettingField
             label={tr('Slug')}
             value={draft()!.slug}
+            composing={slugComposing}
             edit={(slug) => {
               slugTouched = true;
               edit({ slug });
@@ -817,6 +828,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           label={tr('Description')}
           prose
           value={draft()!.description}
+          composing={descriptionComposing}
           edit={(description) => edit({ description })}
           disabled={work.busy()}
           divider
@@ -825,6 +837,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           label={tr('Instructions')}
           prose
           value={draft()!.instruction}
+          composing={instructionComposing}
           edit={(instruction) => edit({ instruction })}
           multiline
           disabled={work.busy()}
