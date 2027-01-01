@@ -581,7 +581,13 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   });
   return (
     <If when={props.items.length}>
-      <View style={{ gap: 4, alignItems: props.thumbnails ? 'flex-end' : 'flex-start' }}>
+      <View
+        style={{
+          maxWidth: props.thumbnails ? '100%' : undefined,
+          gap: 4,
+          alignItems: props.thumbnails ? 'flex-end' : 'flex-start',
+        }}
+      >
         <If when={hasImages()}>
           <View
             style={
@@ -625,12 +631,18 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
         <Each of={props.items}>
           {(item, index) => {
             const source = () => props.source(item(), index());
+            const stacked = () =>
+              !!props.thumbnails && (isVideo(item().mimeType) || fontScale() > 1.3);
             return (
               <If when={!isThumbnail(item(), index())}>
-                <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
+                <If
+                  when={props.onPreview && source()}
+                  else={<AttachmentChip item={item()} stacked={stacked()} />}
+                >
                   {(location) => (
                     <AttachmentChip
                       item={item()}
+                      stacked={stacked()}
                       sheet={props.sheet}
                       onPress={(source) =>
                         props.onPreview!.open(item(), location(), source, props.items)
@@ -773,6 +785,7 @@ export function UploadedAttachments(props: {
 }
 
 function AttachmentChip(props: {
+  stacked: boolean;
   item: AttachmentInfo;
   sheet?: boolean;
   onPress?: (source?: string) => void;
@@ -796,6 +809,22 @@ function AttachmentChip(props: {
     ]
       .filter(Boolean)
       .join(' · ');
+  const labels = () => (
+    <>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token(props.onPress ? 'glass-accent' : 'glass-foreground'),
+          flexShrink: 1,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {props.item.name}
+      </Text>
+      <Text style={{ ...type.caption, color: token('glass-muted') }}>{detail()}</Text>
+    </>
+  );
   const content = () => (
     <>
       <If
@@ -815,18 +844,9 @@ function AttachmentChip(props: {
           <Icon name="play" size={16} color={token('glass-primary-fg')} />
         </View>
       </If>
-      <Text
-        style={{
-          ...type.footnote,
-          color: token(props.onPress ? 'glass-accent' : 'glass-foreground'),
-          flexShrink: 1,
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {props.item.name}
-      </Text>
-      <Text style={{ ...type.caption, color: token('glass-muted') }}>{detail()}</Text>
+      <If when={props.stacked} else={labels()}>
+        <View style={{ flexShrink: 1 }}>{labels()}</View>
+      </If>
     </>
   );
   return (
