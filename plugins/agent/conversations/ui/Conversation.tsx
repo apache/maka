@@ -5941,6 +5941,7 @@ export function Conversation(props: ConversationProps) {
       },
     });
   };
+  const starredTurnTarget = () => (reading() === 'chat' ? 'reply' : 'turn');
   const navigateTurn = async (
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
@@ -5949,7 +5950,7 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (!alive) return;
     const reply =
-      reading() === 'chat' && !chapter && !preferredAnchorKey
+      starredTurnTarget() === 'reply' && !chapter && !preferredAnchorKey
         ? importantReplies.latest(item.turnKey)
         : undefined;
     const key = loadedAnchorKey(item, reply);
@@ -11686,7 +11687,7 @@ export function Conversation(props: ConversationProps) {
     <TurnNavigation
       sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
-      important={(key) => !!importantReplies.latest(key)}
+      starredTarget={(key) => (importantReplies.latest(key) ? starredTurnTarget() : undefined)}
       active={visibleTurn}
       visible={visibleTurns}
       busy={navigatingTurn}

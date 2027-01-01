@@ -232,10 +232,12 @@ function RailFade(props: { bottom: boolean; height: number }) {
 
 export type { TurnNavigationItem };
 
+type StarredTarget = 'reply' | 'turn';
+
 function NavigationMark(props: {
   item(): TurnNavigationItem;
   active: boolean;
-  important: boolean;
+  starredTarget: StarredTarget | undefined;
   busy: boolean;
   distance: number;
   select(item: TurnNavigationItem): void;
@@ -353,7 +355,9 @@ function NavigationMark(props: {
         trigger = node;
       }}
       accessibilityLabel={tr(
-        props.important ? 'Jump to important reply: {label}' : 'Jump to turn: {label}',
+        props.starredTarget === 'reply'
+          ? 'Jump to important reply: {label}'
+          : 'Jump to turn: {label}',
         {
           label: props.item().label || tr('Recorded turn'),
         },
@@ -378,7 +382,7 @@ function NavigationMark(props: {
     >
       <TurnMark
         active={props.active}
-        important={props.important}
+        important={props.starredTarget !== undefined}
         busy={props.busy}
         distance={props.distance}
       />
@@ -468,7 +472,7 @@ function NavigationMark(props: {
 /** Host landmarks and the loaded window retain one native, independently scrolling rail. */
 export function TurnNavigation(props: {
   items(): readonly TurnNavigationItem[];
-  important?(turnKey: string): boolean;
+  starredTarget?(turnKey: string): StarredTarget | undefined;
   active(): string | null;
   visible?(): ReadonlySet<string>;
   busy(): string | null;
@@ -592,7 +596,7 @@ export function TurnNavigation(props: {
               owner={previewOwner}
               own={(key) => previewOwner.set(key)}
               active={(props.visible?.().has(item().turnKey) ?? false) || activeIndex() === index()}
-              important={props.important?.(item().turnKey) ?? false}
+              starredTarget={props.starredTarget?.(item().turnKey)}
               busy={props.busy() === item().turnKey}
               sections={props.sections}
               reply={props.reply}

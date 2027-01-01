@@ -1541,6 +1541,19 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
         })
         .await;
     desktop.artifact("important-reply-away");
+    desktop.press("Trajectory").await;
+    desktop
+        .until("the trajectory did not show any requests", || {
+            desktop
+                .controls("Inspect model request fixture-model")
+                .into_iter()
+                .next()
+        })
+        .await;
+    desktop.control("Jump to turn: History prompt 2").await;
+    desktop.artifact("important-reply-trajectory");
+    desktop.press("Chat").await;
+    desktop.control("▸ History reply 6").await;
     desktop
         .press("Jump to important reply: History prompt 2")
         .await;
