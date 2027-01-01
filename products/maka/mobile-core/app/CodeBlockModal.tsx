@@ -21,6 +21,8 @@ import {
   announce,
   cleanup,
   Clipboard,
+  computed,
+  effect,
   fontScale,
   Keyboard,
   platform,
@@ -54,7 +56,7 @@ const copying = signal(false);
 
 type CopyResult = 'Copied' | 'Copy failed';
 
-async function copyText(text: string): Promise<CopyResult | undefined> {
+async function copyText(text: string, requireReceipt = false): Promise<CopyResult | undefined> {
   if (!text || copying()) return;
   copying.set(true);
   try {
@@ -65,9 +67,8 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
       console.warn('Could not copy text', cause);
       result = 'failed' as const;
     }
-    const feedback = copyFeedback(
-      platform.os === 'ios' && result === 'requested' ? 'failed' : result,
-    );
+    if (requireReceipt && result === 'requested') return;
+    const feedback = copyFeedback(result);
     if (feedback.impact) hapticImpact(feedback.impact);
     return feedback.message;
   } finally {
@@ -75,7 +76,9 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
   }
 }
 
-export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: string) => void }) {
+export function ChatMarkdown(
+  props: TextViewProps & { copyOwner: string; onShareFile?: (path: string) => void },
+) {
   const open = { id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' };
   const menu = {
     openTextLink: true,
@@ -112,9 +115,7 @@ export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: strin
       }
     },
   };
-  return (
-    <ContextMenu {...menu} trigger={<Markdown {...props} inlineCopy={platform.os === 'ios'} />} />
-  );
+  return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
 }
 
 function CodeCopyLabel(props: { result?: CopyResult }) {
@@ -135,7 +136,7 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
           flexDirection: 'row',
           gap: 4,
           alignItems: 'center',
-          justifyContent: 'center',
+          justifyContent: 'flex-end',
           opacity: copied === (props.result === 'Copied') ? 1 : 0,
         }}
       >
@@ -148,7 +149,7 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
               fontWeight: '500',
               numberOfLines: 1,
               flexShrink: 1,
-              color: color(),
+              color: token('foreground'),
             }}
           >
             {copied ? tr('Copied') : failed() ? tr('Copy failed') : tr('Copy')}
@@ -168,13 +169,18 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
   );
 }
 
-export function Markdown(props: TextViewProps & { inlineCopy?: boolean }) {
-  const feedback = signal<{ key: number; result: CopyResult }>();
+export function Markdown(props: TextViewProps & { copyOwner?: string }) {
+  const feedback = signal<{ owner: string; key: number; result: CopyResult }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let disposed = false;
-  cleanup(() => {
-    disposed = true;
-    clearTimeout(timer);
+  const owner = computed(() => (platform.os === 'ios' ? props.copyOwner : undefined));
+  let generation = 0;
+  effect(() => {
+    owner();
+    feedback.set(undefined);
+    return () => {
+      ++generation;
+      clearTimeout(timer);
+    };
   });
   const codeAction = async ({ id, code, zoomSource, blockKey }: TextViewCodeActionEvent) => {
     if (codeBlockOpen()) return;
@@ -183,12 +189,14 @@ export function Markdown(props: TextViewProps & { inlineCopy?: boolean }) {
       hapticSelection();
       reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
     } else if (id === 'copyCode') {
-      const result = await copyText(code.code);
-      if (disposed || !result) return;
-      if (!props.inlineCopy) return showToast(tr(result));
+      const request = generation;
+      const target = owner();
+      const result = await copyText(code.code, target !== undefined);
+      if (request !== generation || !result || target !== owner()) return;
+      if (target === undefined) return showToast(tr(result));
       announce(tr(result));
       clearTimeout(timer);
-      feedback.set({ key: blockKey, result });
+      feedback.set({ owner: target, key: blockKey, result });
       timer = setTimeout(() => feedback.set(undefined), 1600);
     }
   };
@@ -207,8 +215,14 @@ export function Markdown(props: TextViewProps & { inlineCopy?: boolean }) {
       }
       onCodeBlockAction={codeAction}
       renderCodeBlockAction={({ id, blockKey }) =>
-        props.inlineCopy && id === 'copyCode' ? (
-          <CodeCopyLabel result={feedback()?.key === blockKey ? feedback()?.result : undefined} />
+        owner() !== undefined && id === 'copyCode' ? (
+          <CodeCopyLabel
+            result={
+              feedback()?.owner === owner() && feedback()?.key === blockKey
+                ? feedback()?.result
+                : undefined
+            }
+          />
         ) : (
           <View
             testID={id === 'expand' ? 'chat-code' : undefined}

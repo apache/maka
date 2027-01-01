@@ -687,6 +687,7 @@ export function RoomTranscriptItem(
                       when={!sender()}
                       else={
                         <ChatMarkdown
+                          copyOwner={props.message.id}
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}

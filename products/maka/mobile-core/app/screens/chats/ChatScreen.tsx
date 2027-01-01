@@ -3335,6 +3335,7 @@ export function ChatScreen(
   const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
     const content = () => (
       <ReplyMarkdown
+        copyOwner={props.publication.part}
         sessions={specSessions}
         part={props.publication.part}
         body={publicationText(props.publication)}
@@ -6015,6 +6016,7 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
+                        copyOwner={ctrl.livePreview().bodyParts[0]!.key}
                         part={ctrl.livePreview().bodyParts}
                         sessions={specSessions}
                         body={ctrl.livePreview().body}

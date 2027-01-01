@@ -556,7 +556,6 @@ export type OnAttachmentPreview = {
 const chipStyle = {
   flexDirection: 'row',
   alignItems: 'center',
-  alignSelf: 'flex-start',
   maxWidth: '100%',
   gap: 6,
   borderRadius: 8,
@@ -582,7 +581,7 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   });
   return (
     <If when={props.items.length}>
-      <View style={{ gap: 4 }}>
+      <View style={{ gap: 4, alignItems: props.thumbnails ? 'flex-end' : 'flex-start' }}>
         <If when={hasImages()}>
           <View
             style={
@@ -847,7 +846,6 @@ function AttachmentChip(props: {
       <View
         sharedElement={zoomSource()}
         style={{
-          alignSelf: chipStyle.alignSelf,
           maxWidth: chipStyle.maxWidth,
           borderRadius: chipStyle.borderRadius,
         }}
