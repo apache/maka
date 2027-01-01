@@ -1008,7 +1008,10 @@ function RoleSkillsSheet(props: {
       style={{ flex: 1 }}
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
-      contentStyle={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)' }}
+      contentStyle={{
+        paddingTop: platform.os === 'ios' ? 16 : 0,
+        paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)',
+      }}
     >
       <If when={props.error()}>
         <BannerNotice title={props.error()} tone="destructive" />
