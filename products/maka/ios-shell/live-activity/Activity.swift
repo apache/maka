@@ -32,8 +32,11 @@ struct MakaActivity: ActivityAttributes {
         var finished: Bool
         var offlineWaiting: Bool?
         var avatarPreset: UInt8?
-        var presetResource: String? {
-            avatarPreset.map { "Baka-\($0)-\(waiting > 0 ? "waiting" : "working")" }
+        private var expression: String { waiting > 0 ? "waiting" : "working" }
+        var presetResource: String? { avatarPreset.map { "Baka-\($0)-\(expression)" } }
+        var publicPresetResource: String? {
+            guard !finished, running > 0 || waiting > 0 else { return nil }
+            return "Baka-1-\(expression)"
         }
         var avatarPNG: Data?
         var expiresAt: Date { observedAt.addingTimeInterval(MakaActivity.freshness) }
