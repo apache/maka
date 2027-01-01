@@ -1104,7 +1104,7 @@ async fn queued_followup_admission_allows_rebound_tool_selection_but_rejects_aut
 #[tokio::test]
 async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_manual_stop() {
     use maka_agent_facts::message::finished_run_identity;
-    use maka_agent_state::queue::{Followup, PreparedEnqueue};
+    use maka_agent_state::queue::{Followup, PreparedEnqueue, WorkerReportStatus};
 
     let temp = tempfile::tempdir().unwrap();
     let (root, store) = open_store(&temp.path().join("state")).await;
@@ -1262,29 +1262,33 @@ async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_
 
     let run2 = interrupt_and_admit(run1, "handoff_1", 120).await;
     let run3 = interrupt_and_admit(run2, "handoff_2", 130).await;
-    assert!(
+    assert_eq!(
         store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_handoff".into(), worker_handoff_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .is_empty(),
+            .get(&worker_handoff_run),
+        Some(&WorkerReportStatus::Waiting),
         "report stays unconsumed while the interrupted handoff chain is still running"
     );
     terminate(run3, Terminal::Completed, 140).await;
-    assert!(
+    assert_eq!(
         store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_handoff".into(), worker_handoff_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .contains(&worker_handoff_run),
+            .get(&worker_handoff_run),
+        Some(&WorkerReportStatus::Consumed),
         "completed successor across steering_interrupt handoff must consume the worker report"
     );
 
@@ -1374,16 +1378,18 @@ async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_
         .facts[0]
         .run;
     terminate(run_new, Terminal::Completed, 171).await;
-    assert!(
-        !store
+    assert_eq!(
+        store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_manual".into(), worker_manual_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .contains(&worker_manual_run),
+            .get(&worker_manual_run),
+        Some(&WorkerReportStatus::Waiting),
         "a fresh message after manual Stop has no interrupted_run edge and must not settle the report"
     );
 

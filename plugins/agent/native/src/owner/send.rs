@@ -971,7 +971,7 @@ impl Owner {
         };
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         let skill_tools = self.skill_tool_names(
             &id,
@@ -1156,7 +1156,7 @@ impl Owner {
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         if initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;

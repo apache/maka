@@ -153,14 +153,16 @@ export const savedHosts = computed<SavedHostItem[]>(() => snapshot()?.hosts ?? [
 export const devicePeerId = computed<string>(() => snapshot()?.devicePeerId ?? '');
 export const joinedServer = () => snapshot()?.server;
 export const serverConfigured = () => joinedServer() != null;
-export function directoryStatus() {
-  const status = joinedServer()?.sync;
-  if (!status) return undefined;
-  if (status === 'accessDenied') return tr('Maka Server denied access');
-  if (status === 'unavailable' || !network().online) return tr('Can’t reach Maka Server');
-  if (status === 'loading') return tr('Syncing computers…');
-  return undefined;
+export function directoryFeedback() {
+  const sync = joinedServer()?.sync;
+  if (sync === 'accessDenied')
+    return { status: tr('Maka Server denied access'), canAddComputer: true };
+  if (sync === 'unavailable' || (sync && !network().online))
+    return { status: tr('Can’t reach Maka Server'), canAddComputer: true };
+  if (sync === 'loading') return { status: tr('Syncing computers…'), canAddComputer: false };
+  return { status: undefined, canAddComputer: true };
 }
+export const directoryStatus = () => directoryFeedback().status;
 export const hasPairedHosts = computed<boolean>(
   () => savedHosts().length > 0 || serverConfigured(),
 );
@@ -815,7 +817,12 @@ function refreshDirectory() {
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
   const hosts = savedHosts();
   let retrying = false;
-  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
+  const directory = joinedServer()?.sync;
+  let refreshMirrors =
+    scopeRootId === null &&
+    (directory === 'unavailable' ||
+      directory === 'accessDenied' ||
+      !hosts.some((host) => host.mirrored));
   for (const { rootId, mirrored, ephemeral } of hosts) {
     if (ephemeral || (scopeRootId !== null && rootId !== scopeRootId)) continue;
     const state = hostConnectionState(rootId);

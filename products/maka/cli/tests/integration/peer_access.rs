@@ -290,7 +290,7 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
 
         // A newer phone can also pair against a v1-only Host endpoint. It must
         // not send a metadata query on this connection.
-        let new_phone = DeviceIdentity::generate().unwrap();
+        let new_phone = maka_remote_client::PairingDevice::new(DeviceIdentity::generate().unwrap());
         let saved = SavedHosts::load(sandbox.directory.path().join("hosts.json")).unwrap();
         let (pending, old_host_connection) = tokio::join!(
             PendingPairing::begin(

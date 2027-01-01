@@ -26,7 +26,7 @@ pub(crate) mod refresh;
 
 use diagnostics::Trace;
 use maka_remote_client::{
-    ConnectionStats, DeviceIdentity, DialStage, FleetRouter, HostProfile, MirrorRequest,
+    ConnectionStats, DialStage, FleetRouter, HostProfile, MirrorRequest, PairingDevice,
     PairingNameError, PendingOperationJournal, PendingPairing, RelayAuthorization,
     RemoteCallHandle, RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId,
     SavedHosts, ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory,
@@ -228,6 +228,19 @@ enum Admission {
         can_retry: bool,
         server_failure: Option<ServerConnectFailure>,
     },
+}
+
+impl Admission {
+    fn via_server(&self) -> bool {
+        matches!(
+            self,
+            Self::Connecting(_, Authority::Server)
+                | Self::Error {
+                    server_failure: Some(_),
+                    ..
+                }
+        )
+    }
 }
 
 struct Redeeming {
@@ -597,7 +610,7 @@ pub struct Bridge {
     state: Mutex<State>,
     fleet: FleetRouter,
     operations: Operations,
-    identity: DeviceIdentity,
+    device: PairingDevice,
     peer_id: Arc<str>,
     saved: Arc<SyncMutex<SavedHosts>>,
     profile_path: PathBuf,
@@ -698,7 +711,7 @@ impl HostBridge {
             fleet: FleetRouter::new(journal.clone()),
             operations: Operations::new(journal, progress_ack_stall_timeout),
             peer_id: identity.public_key().to_string().into(),
-            identity,
+            device: PairingDevice::new(identity),
             saved: Arc::new(SyncMutex::new(saved)),
             profile_path,
             dictation_path,
@@ -944,13 +957,22 @@ impl Bridge {
                         host,
                     ),
                 };
-                hosts.push(json!({
+                let paired = state
+                    .profiles
+                    .get(root)
+                    .filter(|profile| profile.host_peer_id() == host.peer_id.as_str());
+                let mut entry = json!({
                     "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
-                    "paired": state.profiles.get(root)
-                        .is_some_and(|profile| profile.host_peer_id() == host.peer_id.as_str()),
-                }));
+                    "paired": paired.is_some(),
+                });
+                if let Some(profile) = paired {
+                    entry["pairingId"] = json!(profile.pairing_id());
+                    entry["endpoints"] = json!(profile.direct_endpoints());
+                    entry["platform"] = json!(profile.platform());
+                }
+                hosts.push(entry);
             }
         }
         if let Some(DirectorySync::DeviceDenied(denial, roots)) =
@@ -1088,7 +1110,7 @@ impl Bridge {
                 let trace = self.checkpoint(trace, "enroll", started);
                 let server = ServerConnection::enroll(
                     &self.server_path,
-                    &self.identity,
+                    self.device.identity(),
                     input,
                     previous.as_ref(),
                 )
@@ -1312,7 +1334,7 @@ impl Bridge {
                 &mut self.trace("pair", ""),
                 DialStage::Ticket,
                 PendingPairing::begin(
-                    &self.identity,
+                    &self.device,
                     uri.trim(),
                     now,
                     credential.as_deref().map(RelayCredential::authorization),
@@ -1603,16 +1625,11 @@ impl Bridge {
     }
 
     fn retire_server_host(&self, state: &mut State, root: &RootId) {
-        if matches!(
-            state.admissions.get(root.as_str()),
-            Some(
-                Admission::Connecting(_, Authority::Server)
-                    | Admission::Error {
-                        server_failure: Some(_),
-                        ..
-                    }
-            )
-        ) {
+        if state
+            .admissions
+            .get(root.as_str())
+            .is_some_and(Admission::via_server)
+        {
             state.clear_admission(root.as_str());
         }
         if state
@@ -1714,7 +1731,7 @@ impl Bridge {
                     };
                 }
             };
-            let device_denial = directory.device_denial(&self.identity);
+            let device_denial = directory.device_denial(self.device.identity());
             if device_denial.is_none() {
                 state.server.as_mut().unwrap().revoked.clear();
             }
@@ -1848,7 +1865,7 @@ impl Bridge {
                         .run_until_cancelled(Box::pin(bridge.dial(
                             &mut trace,
                             DialStage::Endpoint,
-                            directory.connect(&bridge.identity, &host),
+                            directory.connect(bridge.device.identity(), &host),
                         )))
                         .await
                         .ok_or("connection cancelled")?
@@ -1965,7 +1982,7 @@ impl Bridge {
                     &mut trace,
                     DialStage::Endpoint,
                     profile.reconnect(
-                        &self.identity,
+                        &self.device,
                         credential.as_deref().map(RelayCredential::authorization),
                     ),
                 )))
@@ -2108,8 +2125,20 @@ impl Bridge {
         {
             state.cancel_pairing();
         }
-        state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "unpair", None);
+        if !state
+            .admissions
+            .get(root)
+            .is_some_and(Admission::via_server)
+        {
+            state.clear_admission(root);
+        }
+        if state
+            .connections
+            .get(root)
+            .is_some_and(|active| active.authority == Authority::Independent)
+        {
+            self.end_connection(&mut state, root_id, "unpair", None);
+        }
         Ok(self.snapshot(&state))
     }
 

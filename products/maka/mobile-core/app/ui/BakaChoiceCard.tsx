@@ -182,6 +182,7 @@ export function BakaChoiceCard(props: {
     </Each>
   );
   const supplement = () => ios && draft().selectedIds.length > 0;
+  const entryLabel = () => (supplement() ? tr('Add a note…') : tr('Enter another answer…'));
   const noteLabel = () =>
     supplement() ? tr('Additional note (optional)') : tr('Write your own answer');
   const editor = signal<'idle' | 'opening' | 'focused'>('idle');
@@ -194,7 +195,7 @@ export function BakaChoiceCard(props: {
     return (
       <Input
         accessibilityLabel={noteLabel()}
-        placeholder={ios && prompt().options.length ? undefined : noteLabel()}
+        placeholder={ios && prompt().options.length ? entryLabel() : noteLabel()}
         autoFocus={editor() === 'opening'}
         onFocus={ios ? () => editor.set('focused') : undefined}
         onBlur={ios ? () => editor.set('idle') : undefined}
@@ -209,19 +210,13 @@ export function BakaChoiceCard(props: {
         onCompositionChange={({ composing: active }) => composing.set(active)}
         style={{
           ...type.body,
-          minHeight: spacing.rowMinHeight,
+          minHeight: ios ? 96 : spacing.rowMinHeight,
           color: token('foreground'),
-          maxHeight: ios ? spacing.rowMinHeight * 3 : undefined,
-          backgroundColor: token(ios ? 'surface-elevated' : 'inline-command'),
-          borderWidth: ios ? 1 : undefined,
-          borderColor: ios
-            ? editor() === 'focused'
-              ? token('glass-accent')
-              : 'transparent'
-            : undefined,
-          borderRadius: ios ? spacing.groupRadius : 8,
-          paddingLeft: ios ? spacing.pageX : 10,
-          paddingRight: ios ? (draft().note ? spacing.rowMinHeight : spacing.pageX) : 10,
+          maxHeight: ios ? 220 : undefined,
+          backgroundColor: ios ? 'transparent' : token('inline-command'),
+          borderRadius: ios ? undefined : 8,
+          paddingLeft: ios ? 6 : 10,
+          paddingRight: ios ? (draft().note ? spacing.rowMinHeight : 6) : 10,
           paddingVertical: ios ? 10 : 6,
         }}
       />
@@ -269,7 +264,6 @@ export function BakaChoiceCard(props: {
     const submitDisabled = computed(
       () => disabled() || composing() || !canSubmitChoice(prompt(), draft()),
     );
-    const entryLabel = () => (supplement() ? tr('Add a note…') : tr('Enter another answer…'));
     const showEditor = () =>
       !prompt().options.length || editor() !== 'idle' || !!draft().note || composing();
     // An attached hardware keyboard can leave the accessory visible with no keyboard inset.

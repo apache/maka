@@ -235,7 +235,7 @@ impl Bridge {
                             .candidates(profile.relays(), profile.direct_endpoints()),
                         deadline,
                         profile.reconnect(
-                            &self.identity,
+                            &self.device,
                             credential.as_deref().map(RelayCredential::authorization),
                         ),
                     )
