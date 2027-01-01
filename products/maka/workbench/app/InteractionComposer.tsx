@@ -20,14 +20,23 @@
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
 import {
-  actionFocusStyle,
   Button,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  radius,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  layeredColor,
+  resolveActionFocusStyle,
+  resolveButtonRecipe,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveOnSolidColor,
+  resolveSecondaryTextStyle,
+  resolveSheetStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   createText,
   UiError,
@@ -56,19 +65,27 @@ import type {
   InteractionRequest,
   PermissionScope,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import {
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  cardFocusStyle,
-  controlStyle,
-  inputTextStyle,
-  layered,
-  sheetStyle,
-  shortcut,
-} from './ui';
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const shortcut = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : 24,
+});
+const codeTextStyle = () => ({
+  fontFamily: 'monospace',
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+});
+const inputTextStyle = () => ({
+  fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : isTouchIdiom() ? 22 : 20,
+});
+const layeredSelected = (fill: string) => {
+  const t = useResolvedTheme();
+  return t.terminal
+    ? t.colors.raised
+    : layeredColor(fill, t.colors.text, 'selected', t.dark, t.highContrast);
+};
 import {
   clampQuestionStep,
   findUnansweredQuestionStep,
@@ -118,39 +135,48 @@ export function InteractionAction(props: {
   icon?: 'refresh';
   tooltip?: string;
 }) {
+  const theme = () => useResolvedTheme();
   const primaryFill = () => Boolean(props.primary && !props.disabled);
-  const terminalDisabled = () => platform.idiom === 'terminal' && Boolean(props.disabled);
+  const recipe = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: primaryFill() ? 'primary' : 'default',
+      surface: 'sheet',
+      disabled: Boolean(props.disabled),
+      fill: primaryFill() ? undefined : theme().surfaces.group.background,
+    });
   return (
     <Button
+      emphasis={primaryFill() ? 'primary' : 'default'}
+      surface="sheet"
+      fill={primaryFill() ? undefined : theme().surfaces.group.background}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
       onPress={props.onPress}
-      tooltip={textTooltip(() => props.tooltip)}
+      tooltip={props.tooltip ? <Tooltip content={props.tooltip} /> : undefined}
       style={{
-        ...controlStyle(),
+        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
         minWidth: 32,
         paddingHorizontal: 12,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        backgroundColor: primaryFill() ? C.action : C.card,
+        backgroundColor: recipe().backgroundColor,
       }}
-      surface={props.primary ? 'action' : 'filled'}
-      fill={C.card}
-      focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
+      hoverStyle={{ backgroundColor: recipe().hoverBackgroundColor }}
+      activeStyle={{ backgroundColor: recipe().pressBackgroundColor }}
+      focusVisibleStyle={
+        props.primary ? resolveActionFocusStyle(theme()) : resolveControlFocusStyle(theme())
+      }
     >
       <If when={props.icon}>
-        <Icon
-          name={props.icon!}
-          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
-        />
+        <Icon name={props.icon!} color={recipe().iconColor} />
       </If>
       <Text
         style={{
-          ...bodyTextStyle,
+          ...bodyTextStyle(),
           flexShrink: 1,
-          color: primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.text,
-          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
+          color: recipe().foregroundColor,
+          fontWeight: props.primary ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
         }}
       >
         {props.label}
@@ -859,7 +885,7 @@ export function InteractionComposer({
         style={{
           minHeight: 0,
           flexShrink: 1,
-          ...sheetStyle(compactQuestion() ? 24 : 16),
+          ...resolveSheetStyle(useResolvedTheme(), { radius: compactQuestion() ? 24 : 16 }),
         }}
       >
         <View
@@ -872,14 +898,19 @@ export function InteractionComposer({
             paddingTop: 12,
             paddingBottom: compactQuestion() ? 4 : 12,
             borderBottomWidth: compactQuestion() ? 0 : 1,
-            borderBottomColor: C.lineSoft,
+            borderBottomColor: useResolvedTheme().colors.lineSoft,
             flexShrink: 0,
           }}
         >
           <If
             when={compactQuestion()}
             else={
-              <AgentLoader state={() => 'waiting'} size={18} surface={() => C.card} nudgeY={0} />
+              <AgentLoader
+                state={() => 'waiting'}
+                size={18}
+                surface={() => useResolvedTheme().surfaces.group.background}
+                nudgeY={0}
+              />
             }
           >
             <View
@@ -892,7 +923,7 @@ export function InteractionComposer({
                 flexShrink: 0,
               }}
             >
-              <Icon name="ask" size={16} color={C.muted} />
+              <Icon name="ask" size={16} color={useResolvedTheme().colors.muted} />
             </View>
           </If>
           <If
@@ -901,11 +932,11 @@ export function InteractionComposer({
               <Text
                 style={[
                   {
-                    ...bodyTextStyle,
+                    ...bodyTextStyle(),
                     flex: 1,
                     minWidth: 0,
-                    color: C.text,
-                    fontWeight: fontWeights.semibold,
+                    color: useResolvedTheme().colors.text,
+                    fontWeight: FONT_WEIGHTS.semibold,
                   },
                   { userSelect: 'text' },
                 ]}
@@ -918,9 +949,9 @@ export function InteractionComposer({
               <Text
                 style={[
                   {
-                    ...bodyTextStyle,
-                    color: C.text,
-                    fontWeight: fontWeights.medium,
+                    ...bodyTextStyle(),
+                    color: useResolvedTheme().colors.text,
+                    fontWeight: FONT_WEIGHTS.medium,
                   },
                   { userSelect: 'text' },
                 ]}
@@ -940,22 +971,34 @@ export function InteractionComposer({
               }}
             >
               <Button
+                emphasis="subtle"
+                surface="sheet"
                 accessibilityLabel={tr('Previous')}
                 disabled={blocked() || questionStep() <= 0}
                 onPress={() => activeQuestion.set(Math.max(0, questionStep() - 1))}
                 style={{
                   width: 22,
+                  minHeight: 22,
                   height: 22,
-                  borderRadius: radius(6),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 6),
                   alignItems: 'center',
                   justifyContent: 'center',
                   backgroundColor: 'transparent',
                 }}
-                surface="subtle"
-                focusVisibleStyle={cardFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusVisibleStyle={resolveControlFocusStyle(useResolvedTheme())}
+                disabledStyle={resolveDisabledStyle(useResolvedTheme())}
               >
-                <Icon name="back" size={14} color={questionStep() <= 0 ? C.muted : C.secondary} />
+                <Icon
+                  name="back"
+                  size={14}
+                  color={
+                    questionStep() <= 0
+                      ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').muted
+                      : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').secondary
+                  }
+                />
               </Button>
               <View
                 style={{
@@ -967,16 +1010,18 @@ export function InteractionComposer({
               >
                 <Text
                   style={{
-                    fontSize: fontSizes.small,
+                    fontSize: FONT_SIZES.small,
                     lineHeight: 16,
-                    color: C.muted,
-                    fontWeight: fontWeights.medium,
+                    color: useResolvedTheme().colors.muted,
+                    fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
                   {`${questionStep() + 1}/${questionCount()}`}
                 </Text>
               </View>
               <Button
+                emphasis="subtle"
+                surface="sheet"
                 accessibilityLabel={tr('Next')}
                 disabled={blocked() || questionStep() >= questionCount() - 1}
                 onPress={() =>
@@ -984,20 +1029,26 @@ export function InteractionComposer({
                 }
                 style={{
                   width: 22,
+                  minHeight: 22,
                   height: 22,
-                  borderRadius: radius(6),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 6),
                   alignItems: 'center',
                   justifyContent: 'center',
                   backgroundColor: 'transparent',
                 }}
-                surface="subtle"
-                focusVisibleStyle={cardFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusVisibleStyle={resolveControlFocusStyle(useResolvedTheme())}
+                disabledStyle={resolveDisabledStyle(useResolvedTheme())}
               >
                 <Icon
                   name="right"
                   size={14}
-                  color={questionStep() >= questionCount() - 1 ? C.muted : C.secondary}
+                  color={
+                    questionStep() >= questionCount() - 1
+                      ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').muted
+                      : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').secondary
+                  }
                 />
               </Button>
             </View>
@@ -1015,7 +1066,7 @@ export function InteractionComposer({
           }}
         >
           <If when={!record()}>
-            <Text style={{ ...bodyTextStyle, color: C.muted }}>
+            <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.muted }}>
               {loading() ? tr('Reading the original request…') : tr('Request not available.')}
             </Text>
           </If>
@@ -1035,7 +1086,7 @@ export function InteractionComposer({
                       { sessionId: sessionApprovalRequest()!.sessionId },
                     )}
                   />
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.secondary }}>
                     {tr('Approve only the proposed child decision shown below.')}
                   </Text>
                 </If>
@@ -1049,14 +1100,23 @@ export function InteractionComposer({
                   <View style={{ gap: 4 }}>
                     <Text
                       style={[
-                        { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        {
+                          ...bodyTextStyle(),
+                          color: useResolvedTheme().colors.text,
+                          fontWeight: FONT_WEIGHTS.medium,
+                        },
                         { userSelect: 'text' },
                       ]}
                     >
                       {approvalRequest()?.toolName}
                     </Text>
                     <If when={!settingsChanges() && !quickToolsChanges()}>
-                      <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+                      <Text
+                        style={[
+                          { ...codeTextStyle(), color: useResolvedTheme().colors.muted },
+                          { userSelect: 'text' },
+                        ]}
+                      >
                         {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
                       </Text>
                     </If>
@@ -1066,11 +1126,16 @@ export function InteractionComposer({
                       style={{
                         gap: 8,
                         padding: 12,
-                        backgroundColor: C.panel,
-                        borderRadius: radius(8),
+                        backgroundColor: useResolvedTheme().surfaces.panel.background,
+                        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 8),
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(useResolvedTheme()),
+                          color: useResolvedTheme().colors.muted,
+                        }}
+                      >
                         {tr('Proposed changes')}
                       </Text>
                       <View style={{ gap: 8 }}>
@@ -1080,9 +1145,9 @@ export function InteractionComposer({
                               <Text
                                 style={[
                                   {
-                                    ...codeTextStyle,
-                                    color: C.text,
-                                    fontWeight: fontWeights.medium,
+                                    ...codeTextStyle(),
+                                    color: useResolvedTheme().colors.text,
+                                    fontWeight: FONT_WEIGHTS.medium,
                                     flexShrink: 1,
                                     maxWidth: '100%',
                                   },
@@ -1103,8 +1168,8 @@ export function InteractionComposer({
                                 <Text
                                   style={[
                                     {
-                                      ...codeTextStyle,
-                                      color: C.muted,
+                                      ...codeTextStyle(),
+                                      color: useResolvedTheme().colors.muted,
                                       flexShrink: 1,
                                       maxWidth: '100%',
                                     },
@@ -1113,13 +1178,20 @@ export function InteractionComposer({
                                 >
                                   {item().before}
                                 </Text>
-                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <Text
+                                  style={{
+                                    ...resolveSecondaryTextStyle(useResolvedTheme()),
+                                    color: useResolvedTheme().colors.muted,
+                                  }}
+                                >
+                                  →
+                                </Text>
                                 <Text
                                   style={[
                                     {
-                                      ...codeTextStyle,
-                                      color: C.text,
-                                      fontWeight: fontWeights.medium,
+                                      ...codeTextStyle(),
+                                      color: useResolvedTheme().colors.text,
+                                      fontWeight: FONT_WEIGHTS.medium,
                                       flexShrink: 1,
                                       maxWidth: '100%',
                                     },
@@ -1140,11 +1212,16 @@ export function InteractionComposer({
                       style={{
                         gap: 8,
                         padding: 12,
-                        backgroundColor: C.panel,
-                        borderRadius: radius(8),
+                        backgroundColor: useResolvedTheme().surfaces.panel.background,
+                        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 8),
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(useResolvedTheme()),
+                          color: useResolvedTheme().colors.muted,
+                        }}
+                      >
                         {tr('Proposed changes')}
                       </Text>
                       <View style={{ gap: 10 }}>
@@ -1154,9 +1231,9 @@ export function InteractionComposer({
                               <Text
                                 style={[
                                   {
-                                    ...bodyTextStyle,
-                                    color: C.text,
-                                    fontWeight: fontWeights.medium,
+                                    ...bodyTextStyle(),
+                                    color: useResolvedTheme().colors.text,
+                                    fontWeight: FONT_WEIGHTS.medium,
                                     flexShrink: 1,
                                     maxWidth: '100%',
                                   },
@@ -1179,18 +1256,21 @@ export function InteractionComposer({
                                     style={{
                                       width: 12,
                                       height: 12,
-                                      borderRadius: radius(999),
+                                      borderRadius: resolveThemeNominalRadius(
+                                        useResolvedTheme(),
+                                        999,
+                                      ),
                                       backgroundColor: item().swatchBefore,
                                       borderWidth: 1,
-                                      borderColor: C.secondary,
+                                      borderColor: useResolvedTheme().colors.secondary,
                                     }}
                                   />
                                 </If>
                                 <Text
                                   style={[
                                     {
-                                      ...codeTextStyle,
-                                      color: C.muted,
+                                      ...codeTextStyle(),
+                                      color: useResolvedTheme().colors.muted,
                                       flexShrink: 1,
                                       maxWidth: '100%',
                                     },
@@ -1199,25 +1279,35 @@ export function InteractionComposer({
                                 >
                                   {item().before}
                                 </Text>
-                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <Text
+                                  style={{
+                                    ...resolveSecondaryTextStyle(useResolvedTheme()),
+                                    color: useResolvedTheme().colors.muted,
+                                  }}
+                                >
+                                  →
+                                </Text>
                                 <If when={item().swatchAfter}>
                                   <View
                                     style={{
                                       width: 12,
                                       height: 12,
-                                      borderRadius: radius(999),
+                                      borderRadius: resolveThemeNominalRadius(
+                                        useResolvedTheme(),
+                                        999,
+                                      ),
                                       backgroundColor: item().swatchAfter,
                                       borderWidth: 1,
-                                      borderColor: C.secondary,
+                                      borderColor: useResolvedTheme().colors.secondary,
                                     }}
                                   />
                                 </If>
                                 <Text
                                   style={[
                                     {
-                                      ...codeTextStyle,
-                                      color: C.text,
-                                      fontWeight: fontWeights.medium,
+                                      ...codeTextStyle(),
+                                      color: useResolvedTheme().colors.text,
+                                      fontWeight: FONT_WEIGHTS.medium,
                                       flexShrink: 1,
                                       maxWidth: '100%',
                                     },
@@ -1235,9 +1325,11 @@ export function InteractionComposer({
                     <If when={!record()?.outcome && quickToolsTargetState() !== 'ready'}>
                       <Text
                         style={{
-                          ...bodyTextStyle,
+                          ...bodyTextStyle(),
                           color:
-                            quickToolsTargetState() === 'reconnecting' ? C.warning : C.secondary,
+                            quickToolsTargetState() === 'reconnecting'
+                              ? useResolvedTheme().colors.warning
+                              : useResolvedTheme().colors.secondary,
                         }}
                       >
                         {quickToolsTargetState() === 'reconnecting'
@@ -1248,7 +1340,7 @@ export function InteractionComposer({
                       </Text>
                     </If>
                   </If>
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.secondary }}>
                     {tr(
                       'Approve this original call only. This does not grant access to future calls.',
                     )}
@@ -1257,18 +1349,33 @@ export function InteractionComposer({
                     style={{
                       gap: 8,
                       padding: 12,
-                      backgroundColor: C.panel,
-                      borderRadius: radius(8),
+                      backgroundColor: useResolvedTheme().surfaces.panel.background,
+                      borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 8),
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{
+                        ...resolveSecondaryTextStyle(useResolvedTheme()),
+                        color: useResolvedTheme().colors.muted,
+                      }}
+                    >
                       {tr('Original arguments')}
                     </Text>
-                    <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                    <Text
+                      style={[
+                        { ...codeTextStyle(), color: useResolvedTheme().colors.text },
+                        { userSelect: 'text' },
+                      ]}
+                    >
                       {argumentsText()}
                     </Text>
                   </View>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(useResolvedTheme()),
+                      color: useResolvedTheme().colors.muted,
+                    }}
+                  >
                     {completeArguments()
                       ? tr('Complete original arguments loaded.')
                       : tr('{loaded} of {total} argument bytes loaded. Read all before allowing.', {
@@ -1287,11 +1394,18 @@ export function InteractionComposer({
                         sourceJSON: sourceIdentity(),
                       })}
                     />
-                    <Text style={{ ...bodyTextStyle, color: C.danger }}>{argumentError()}</Text>
+                    <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.danger }}>
+                      {argumentError()}
+                    </Text>
                   </If>
                 </If>
                 <If when={detailRequest()?.kind === 'permissions'}>
-                  <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                  <Text
+                    style={[
+                      { ...bodyTextStyle(), color: useResolvedTheme().colors.text },
+                      { userSelect: 'text' },
+                    ]}
+                  >
                     {permissionsRequest()?.request.reason}
                   </Text>
                   <If when={permissionsRequest()?.request.command}>
@@ -1299,15 +1413,26 @@ export function InteractionComposer({
                       style={{
                         gap: 8,
                         padding: 12,
-                        backgroundColor: C.panel,
-                        borderRadius: radius(8),
+                        backgroundColor: useResolvedTheme().surfaces.panel.background,
+                        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 8),
                       }}
                     >
-                      <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                      <Text
+                        style={[
+                          { ...codeTextStyle(), color: useResolvedTheme().colors.text },
+                          { userSelect: 'text' },
+                        ]}
+                      >
                         {permissionsRequest()?.request.command?.command}
                       </Text>
                       <Text
-                        style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}
+                        style={[
+                          {
+                            ...resolveSecondaryTextStyle(useResolvedTheme()),
+                            color: useResolvedTheme().colors.muted,
+                          },
+                          { userSelect: 'text' },
+                        ]}
                       >
                         {tr('Working directory: {path}', {
                           path: permissionsRequest()?.request.command?.cwd ?? '',
@@ -1316,10 +1441,20 @@ export function InteractionComposer({
                     </View>
                   </If>
                   <View style={{ gap: 8 }}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{
+                        ...resolveSecondaryTextStyle(useResolvedTheme()),
+                        color: useResolvedTheme().colors.muted,
+                      }}
+                    >
                       {tr('Requested access')}
                     </Text>
-                    <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                    <Text
+                      style={[
+                        { ...bodyTextStyle(), color: useResolvedTheme().colors.text },
+                        { userSelect: 'text' },
+                      ]}
+                    >
                       {permissionsRequest()
                         ? interactionPermissions(permissionsRequest()!.request.permissions)
                         : ''}
@@ -1332,8 +1467,26 @@ export function InteractionComposer({
                       {(option, optionIndex) => {
                         const selected = () =>
                           !currentAnswer()?.other && currentAnswer()?.value === option().label;
+                        const selectedBg = () =>
+                          layeredSelected(useResolvedTheme().surfaces.group.background);
+                        const optionColors = () =>
+                          resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet', {
+                            includeSelected: true,
+                            backdrop: selected() ? selectedBg() : undefined,
+                          });
+                        const badgeTextColor = () => {
+                          const t = useResolvedTheme();
+                          return selected()
+                            ? resolveOnSolidColor(t.colors.accent, t).foreground
+                            : resolveInteractiveSurfaceTextColors(t, 'sheet', {
+                                backdrop: t.colors.raised,
+                              }).muted;
+                        };
                         return (
                           <Button
+                            emphasis="subtle"
+                            surface="sheet"
+                            backdrop={selected() ? selectedBg() : undefined}
                             accessibilityLabel={`${option().label} · ${questionStep() + 1}. ${currentQuestion()!.question}`}
                             disabled={blocked()}
                             selected={selected()}
@@ -1354,22 +1507,23 @@ export function InteractionComposer({
                               gap: 10,
                               paddingHorizontal: 8,
                               paddingVertical: 6,
-                              borderRadius: radius(10),
-                              backgroundColor: selected()
-                                ? layered(C.card, 'selected')
-                                : 'transparent',
+                              borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 10),
+                              backgroundColor: selected() ? selectedBg() : 'transparent',
                             }}
-                            surface="subtle"
-                            focusVisibleStyle={cardFocusStyle()}
-                            disabledStyle={controlDisabledStyle}
+                            hoverStyle={{ backgroundColor: optionColors().hoverBg }}
+                            activeStyle={{ backgroundColor: optionColors().pressBg }}
+                            focusVisibleStyle={resolveControlFocusStyle(useResolvedTheme())}
+                            disabledStyle={resolveDisabledStyle(useResolvedTheme())}
                           >
                             <View
                               style={{
                                 width: 20,
                                 height: 20,
                                 marginTop: 2,
-                                borderRadius: radius(6),
-                                backgroundColor: selected() ? C.accent : C.raised,
+                                borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 6),
+                                backgroundColor: selected()
+                                  ? useResolvedTheme().colors.accent
+                                  : useResolvedTheme().colors.raised,
                                 alignItems: 'center',
                                 justifyContent: 'center',
                                 flexShrink: 0,
@@ -1377,10 +1531,11 @@ export function InteractionComposer({
                             >
                               <Text
                                 style={{
-                                  fontSize: fontSizes.caption,
+                                  fontSize: FONT_SIZES.caption,
                                   lineHeight: 16,
-                                  fontWeight: fontWeights.medium,
-                                  color: selected() ? C.onAccent : C.muted,
+                                  fontWeight: FONT_WEIGHTS.medium,
+                                  color: badgeTextColor(),
+                                  fontVariant: ['tabular-nums'],
                                 }}
                               >
                                 {String(optionIndex() + 1)}
@@ -1394,10 +1549,12 @@ export function InteractionComposer({
                             >
                               <Text
                                 style={{
-                                  fontSize: bodyTextStyle.fontSize,
+                                  fontSize: FONT_SIZES.body,
                                   lineHeight: 20,
-                                  fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
-                                  color: blocked() ? C.muted : C.text,
+                                  fontWeight: selected()
+                                    ? FONT_WEIGHTS.medium
+                                    : FONT_WEIGHTS.regular,
+                                  color: blocked() ? optionColors().muted : optionColors().text,
                                 }}
                               >
                                 {option().label}
@@ -1405,9 +1562,9 @@ export function InteractionComposer({
                               <If when={option().description}>
                                 <Text
                                   style={{
-                                    fontSize: captionTextStyle.fontSize,
+                                    fontSize: FONT_SIZES.secondary,
                                     lineHeight: 16,
-                                    color: C.muted,
+                                    color: optionColors().muted,
                                   }}
                                 >
                                   {option().description}
@@ -1454,15 +1611,15 @@ export function InteractionComposer({
           >
             <View style={{ gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Icon name="check" color={C.accentText} />
+                <Icon name="check" color={useResolvedTheme().colors.accentText} />
                 <Text
                   style={[
                     {
-                      ...bodyTextStyle,
+                      ...bodyTextStyle(),
                       flex: 1,
                       minWidth: 0,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
+                      color: useResolvedTheme().colors.text,
+                      fontWeight: FONT_WEIGHTS.medium,
                     },
                     { userSelect: 'text' },
                   ]}
@@ -1475,17 +1632,22 @@ export function InteractionComposer({
             </View>
           </If>
           <If when={error()}>
-            <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                { ...bodyTextStyle(), color: useResolvedTheme().colors.danger },
+                { userSelect: 'text' },
+              ]}
+            >
               {error()}
             </Text>
           </If>
           <If when={uncertain() && !record()?.outcome && !error()}>
-            <Text style={{ ...bodyTextStyle, color: C.muted }}>
+            <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.muted }}>
               {tr('Checking whether your answer was received…')}
             </Text>
           </If>
           <If when={needsRefresh()}>
-            <Text style={{ ...bodyTextStyle, color: C.warning }}>
+            <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.warning }}>
               {tr('This request is no longer pending. Refresh to see the result.')}
             </Text>
             <View style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
@@ -1528,8 +1690,10 @@ export function InteractionComposer({
                 style={{
                   width: 20,
                   height: 20,
-                  borderRadius: radius(6),
-                  backgroundColor: otherSelected() ? C.accent : C.raised,
+                  borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 6),
+                  backgroundColor: otherSelected()
+                    ? useResolvedTheme().colors.accent
+                    : useResolvedTheme().colors.raised,
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexShrink: 0,
@@ -1537,10 +1701,12 @@ export function InteractionComposer({
               >
                 <Text
                   style={{
-                    fontSize: fontSizes.caption,
+                    fontSize: FONT_SIZES.caption,
                     lineHeight: 16,
-                    fontWeight: fontWeights.medium,
-                    color: otherSelected() ? C.onAccent : C.muted,
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: otherSelected()
+                      ? useResolvedTheme().colors.onAccent
+                      : useResolvedTheme().colors.muted,
                   }}
                 >
                   {String((currentQuestion()?.options.length ?? 0) + 1)}
@@ -1564,14 +1730,14 @@ export function InteractionComposer({
                   action.run();
                 }}
                 style={{
-                  ...inputTextStyle,
-                  placeholderColor: C.muted,
+                  ...inputTextStyle(),
+                  placeholderColor: useResolvedTheme().colors.muted,
                   flex: 1,
                   minWidth: 80,
                   height: 28,
                   paddingHorizontal: 0,
                   paddingVertical: 2,
-                  color: C.text,
+                  color: useResolvedTheme().colors.text,
                   backgroundColor: 'transparent',
                 }}
               />
@@ -1587,68 +1753,105 @@ export function InteractionComposer({
                 flexShrink: 0,
               }}
             >
-              <Button
-                accessibilityLabel={`${tr('Skip')} · ${questionStep() + 1}. ${currentQuestion()!.question}`}
-                disabled={blocked()}
-                selected={currentAnswer()?.value === null}
-                onPress={inputAction(skipQuestionStep, {
-                  sessionId,
-                  requestId,
-                  questionsJSON: questionIdentity(),
-                })}
-                style={{
-                  minHeight: 28,
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  borderRadius: radius(14),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor:
-                    currentAnswer()?.value === null ? layered(C.card, 'selected') : 'transparent',
-                }}
-                surface="subtle"
-                focusVisibleStyle={cardFocusStyle()}
-                disabledStyle={controlDisabledStyle}
-              >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: currentAnswer()?.value === null ? C.accentText : C.muted,
-                    fontWeight: fontWeights.medium,
-                  }}
-                >
-                  {tr('Skip')}
-                </Text>
-              </Button>
-              <Button
-                testID="question-primary-action"
-                accessibilityLabel={questionPrimaryAction().accessibilityLabel}
-                tooltip={textTooltip(() => questionPrimaryAction().tooltip)}
-                disabled={questionPrimaryAction().disabled}
-                onPress={() => questionPrimaryAction().run()}
-                style={{
-                  minHeight: 28,
-                  paddingHorizontal: 12,
-                  paddingVertical: 4,
-                  borderRadius: radius(14),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor: !questionPrimaryAction().disabled ? C.action : C.raised,
-                }}
-                surface="action"
-                focusVisibleStyle={actionFocusStyle()}
-                disabledStyle={controlDisabledStyle}
-              >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    fontWeight: fontWeights.medium,
-                    color: !questionPrimaryAction().disabled ? C.onAction : C.muted,
-                  }}
-                >
-                  {questionPrimaryAction().label}
-                </Text>
-              </Button>
+              {(() => {
+                const isSkipped = () => currentAnswer()?.value === null;
+                const skipBg = () => layeredSelected(useResolvedTheme().surfaces.group.background);
+                const skipColors = () =>
+                  resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet', {
+                    includeSelected: true,
+                    backdrop: isSkipped() ? skipBg() : undefined,
+                  });
+                const primaryRecipe = () =>
+                  resolveButtonRecipe(useResolvedTheme(), {
+                    emphasis: questionPrimaryAction().disabled ? 'default' : 'primary',
+                    surface: 'sheet',
+                    disabled: questionPrimaryAction().disabled,
+                    fill: questionPrimaryAction().disabled
+                      ? useResolvedTheme().colors.raised
+                      : undefined,
+                  });
+                return (
+                  <>
+                    <Button
+                      emphasis="subtle"
+                      surface="sheet"
+                      backdrop={isSkipped() ? skipBg() : undefined}
+                      accessibilityLabel={`${tr('Skip')} · ${questionStep() + 1}. ${currentQuestion()!.question}`}
+                      disabled={blocked()}
+                      selected={isSkipped()}
+                      onPress={inputAction(skipQuestionStep, {
+                        sessionId,
+                        requestId,
+                        questionsJSON: questionIdentity(),
+                      })}
+                      style={{
+                        minHeight: 28,
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 14),
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor: isSkipped() ? skipBg() : 'transparent',
+                      }}
+                      hoverStyle={{ backgroundColor: skipColors().hoverBg }}
+                      activeStyle={{ backgroundColor: skipColors().pressBg }}
+                      focusVisibleStyle={resolveControlFocusStyle(useResolvedTheme())}
+                      disabledStyle={resolveDisabledStyle(useResolvedTheme())}
+                    >
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(useResolvedTheme()),
+                          color: isSkipped() ? skipColors().accent : skipColors().muted,
+                          fontWeight: FONT_WEIGHTS.medium,
+                        }}
+                      >
+                        {tr('Skip')}
+                      </Text>
+                    </Button>
+                    <Button
+                      testID="question-primary-action"
+                      emphasis={questionPrimaryAction().disabled ? 'default' : 'primary'}
+                      surface="sheet"
+                      fill={
+                        questionPrimaryAction().disabled
+                          ? useResolvedTheme().colors.raised
+                          : undefined
+                      }
+                      accessibilityLabel={questionPrimaryAction().accessibilityLabel}
+                      tooltip={
+                        questionPrimaryAction().tooltip ? (
+                          <Tooltip content={questionPrimaryAction().tooltip} />
+                        ) : undefined
+                      }
+                      disabled={questionPrimaryAction().disabled}
+                      onPress={() => questionPrimaryAction().run()}
+                      style={{
+                        minHeight: 28,
+                        paddingHorizontal: 12,
+                        paddingVertical: 4,
+                        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 14),
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor: primaryRecipe().backgroundColor,
+                      }}
+                      hoverStyle={{ backgroundColor: primaryRecipe().hoverBackgroundColor }}
+                      activeStyle={{ backgroundColor: primaryRecipe().pressBackgroundColor }}
+                      focusVisibleStyle={resolveActionFocusStyle(useResolvedTheme())}
+                      disabledStyle={resolveDisabledStyle(useResolvedTheme())}
+                    >
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(useResolvedTheme()),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: primaryRecipe().foregroundColor,
+                        }}
+                      >
+                        {questionPrimaryAction().label}
+                      </Text>
+                    </Button>
+                  </>
+                );
+              })()}
             </View>
           </View>
         </If>
@@ -1661,7 +1864,7 @@ export function InteractionComposer({
               paddingTop: showPermissionScope() ? 10 : 12,
               paddingBottom: 12,
               borderTopWidth: 1,
-              borderTopColor: C.lineSoft,
+              borderTopColor: useResolvedTheme().colors.lineSoft,
               flexShrink: 0,
             }}
           >
@@ -1669,8 +1872,8 @@ export function InteractionComposer({
               <Text
                 testID="approval-grant-scope-label"
                 style={{
-                  ...captionTextStyle,
-                  color: C.secondary,
+                  ...resolveSecondaryTextStyle(useResolvedTheme()),
+                  color: useResolvedTheme().colors.secondary,
                 }}
               >
                 {tr('Allow exactly these paths and network destinations for:')}

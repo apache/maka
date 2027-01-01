@@ -60,6 +60,7 @@
     "../../../products/maka/workbench/tests/fixtures/maka-ui-pr7-migration.tsx",
     "../../../products/maka/workbench/tests/fixtures/maka-ui-pr8-migration.tsx",
     "../../../products/maka/workbench/tests/fixtures/maka-ui-pr9/maka-ui-pr9-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr15/maka-ui-pr15-migration.tsx",
     "../../../products/maka/workbench/tests/fixtures/maka-ui-provider.tsx",
     "../../../products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
     "../../../products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",

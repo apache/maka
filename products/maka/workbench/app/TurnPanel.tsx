@@ -56,27 +56,23 @@ import {
 } from './processGroups';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  animateDisclosure,
   DISCLOSURE_LEADING_SLOT,
-  Disclosure,
   DisclosureChevron,
-  disclosureContentInset,
-  disclosureTitleStyle,
-  fontSizes,
-  isTouchIdiom,
-  layered,
-  lineWidth,
-  motion,
-  quietFocusStyle,
-  radius,
-  sheetStyle,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  Tooltip,
+  animateDisclosure,
+  layeredColor,
+  resolveControlStyle,
+  resolveDisclosureContentInset,
+  resolveDisclosureTitleStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveSecondaryTextStyle,
+  resolveSheetStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { Disclosure } from './Disclosure';
 import { BakaReplyHeader, type MergedBakaHeaderProps } from './BakaReply';
 import { resolveInlineSummaryEmphasis } from './compactTurnHeaderCore';
 import { Icon } from './Icon';
@@ -111,13 +107,24 @@ const panelStyle = {
   padding: 0,
   borderWidth: 0,
 };
-const groupHeaderHeight = () =>
-  Math.max(
-    controlStyle().minHeight,
-    captionTextStyle.lineHeight + 2 * controlStyle().paddingVertical,
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const layeredSelected = (fill: string) => {
+  const t = useResolvedTheme();
+  return t.terminal
+    ? t.colors.raised
+    : layeredColor(fill, t.colors.text, 'selected', t.dark, t.highContrast);
+};
+const groupHeaderHeight = () => {
+  const t = useResolvedTheme();
+  const ctrl = resolveControlStyle(t, { touch: isTouchIdiom() });
+  return Math.max(
+    ctrl.minHeight,
+    resolveSecondaryTextStyle(t).lineHeight + 2 * ctrl.paddingVertical,
   );
+};
 const memberGap = platform.idiom === 'terminal' ? 6 : 0;
-const activityFollowThreshold = captionTextStyle.lineHeight;
+const activityFollowThreshold = () => resolveSecondaryTextStyle(useResolvedTheme()).lineHeight;
 const activityEdgeFadeHeight = 14;
 
 export type LiveActivity = {
@@ -266,14 +273,18 @@ export function liveActivityTitle(
 }
 
 function TrajectoryLinkButton(props: { onPress: () => void; iconOnly?: () => boolean }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), 'panel');
   const compact = () => props.iconOnly?.() ?? false;
   return (
     <Button
+      emphasis="subtle"
+      surface="panel"
       accessibilityLabel={tr('View trajectory')}
-      tooltip={textTooltip(() => tr('View trajectory'))}
+      tooltip={<Tooltip content={tr('View trajectory')} />}
       onPress={props.onPress}
       style={{
-        ...controlStyle(),
+        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
         paddingHorizontal: compact() ? 6 : 8,
         flexDirection: 'row',
         alignItems: 'center',
@@ -281,22 +292,26 @@ function TrajectoryLinkButton(props: { onPress: () => void; iconOnly?: () => boo
       }}
     >
       <If when={!compact()}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('View trajectory')}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelText().muted }}>
+          {tr('View trajectory')}
+        </Text>
       </If>
-      <Icon name="arrow" size={12} color={C.muted} />
+      <Icon name="arrow" size={12} color={panelText().muted} />
     </Button>
   );
 }
 
-const quietRunNestedIndent = () =>
-  platform.idiom === 'terminal'
+const quietRunNestedIndent = () => {
+  const theme = useResolvedTheme();
+  return theme.terminal
     ? { marginLeft: 2, paddingLeft: 2 }
     : {
-        marginLeft: Math.max(0, disclosureContentInset(0) - 8),
+        marginLeft: Math.max(0, resolveDisclosureContentInset(theme, 0) - 8),
         paddingLeft: 10,
-        borderLeftWidth: lineWidth(),
-        borderLeftColor: C.lineSoft,
+        borderLeftWidth: theme.geometry.lineWidth,
+        borderLeftColor: theme.colors.lineSoft,
       };
+};
 
 function SummaryStatusContent(props: {
   compact?: boolean;
@@ -312,16 +327,23 @@ function SummaryStatusContent(props: {
   liveMeta: () => string | null;
   label: () => string;
 }) {
-  const liveTextStyle = props.compact
-    ? { fontSize: fontSizes.small, lineHeight: 18 }
-    : captionTextStyle;
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', {
+      includeSelected: Boolean(props.compact),
+    });
+  const liveTextStyle = () =>
+    props.compact
+      ? { fontSize: FONT_SIZES.small, lineHeight: 18 }
+      : resolveSecondaryTextStyle(theme());
   const staticTextColor = () =>
     props.failed()
-      ? C.danger
+      ? panelText().danger
       : props.running() || (props.compact && props.expanded())
-        ? C.secondary
-        : C.muted;
-  const chevronColor = () => (props.compact && props.expanded() ? C.secondary : C.muted);
+        ? panelText().secondary
+        : panelText().muted;
+  const chevronColor = () =>
+    props.compact && props.expanded() ? panelText().secondary : panelText().muted;
   return (
     <If
       when={platform.idiom !== 'terminal' && props.running()}
@@ -348,7 +370,7 @@ function SummaryStatusContent(props: {
             style={[
               props.compact
                 ? {
-                    fontSize: fontSizes.small,
+                    fontSize: FONT_SIZES.small,
                     lineHeight: 18,
                     color: staticTextColor(),
                     fontVariant: ['tabular-nums'],
@@ -356,7 +378,7 @@ function SummaryStatusContent(props: {
                     flexShrink: 1,
                   }
                 : {
-                    ...disclosureTitleStyle,
+                    ...resolveDisclosureTitleStyle(theme()),
                     color: staticTextColor(),
                     fontVariant: ['tabular-nums'],
                   },
@@ -388,15 +410,15 @@ function SummaryStatusContent(props: {
         </If>
         <FadingText
           text={props.displayTitle()}
-          style={liveTextStyle}
-          color={C.secondary}
+          style={liveTextStyle()}
+          color={panelText().secondary}
           shimmer={props.loaderState() === 'thinking' || props.loaderState() === 'working'}
         />
         <If when={Boolean(props.liveMeta())}>
           <Text
             style={{
-              ...liveTextStyle,
-              color: C.muted,
+              ...liveTextStyle(),
+              color: panelText().muted,
               flexShrink: 0,
               fontVariant: ['tabular-nums'],
             }}
@@ -437,6 +459,8 @@ function InlineSummaryTrigger(props: {
   };
   return (
     <Button
+      emphasis="subtle"
+      surface="panel"
       accessibilityLabel={props.accessibilityLabel}
       disabled={!props.canFold()}
       selected={props.expanded()}
@@ -448,15 +472,18 @@ function InlineSummaryTrigger(props: {
         gap: 4,
         minHeight: 22,
         paddingHorizontal: 6,
+        paddingVertical: 0,
         marginHorizontal: -2,
-        borderRadius: radius(6),
+        borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 6),
         minWidth: 0,
         flexShrink: 1,
-        backgroundColor: props.expanded() ? stateLayer('quiet') : 'transparent',
+        backgroundColor: props.expanded()
+          ? useResolvedTheme().surfaces.panel.states.quiet
+          : 'transparent',
       }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
+      hoverStyle={{ backgroundColor: useResolvedTheme().surfaces.panel.states.hover }}
+      activeStyle={{ backgroundColor: useResolvedTheme().surfaces.panel.states.press }}
+      focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
     >
       <SummaryStatusContent
         compact
@@ -695,7 +722,7 @@ export function TurnSummary(props: {
     <View
       class={
         hasMergedHeader() && !reduceMotion()
-          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+          ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
           : undefined
       }
       style={{
@@ -710,9 +737,15 @@ export function TurnSummary(props: {
             : platform.idiom === 'terminal' || props.expanded() || props.joinsNext
               ? 0
               : 8,
-        borderTopLeftRadius: mergedHighlighted() ? radius(12) : 0,
-        borderTopRightRadius: mergedHighlighted() ? radius(12) : 0,
-        backgroundColor: mergedHighlighted() ? layered(C.sheet, 'selected') : undefined,
+        borderTopLeftRadius: mergedHighlighted()
+          ? resolveThemeNominalRadius(useResolvedTheme(), 12)
+          : 0,
+        borderTopRightRadius: mergedHighlighted()
+          ? resolveThemeNominalRadius(useResolvedTheme(), 12)
+          : 0,
+        backgroundColor: mergedHighlighted()
+          ? layeredSelected(useResolvedTheme().surfaces.sheet.background)
+          : undefined,
       }}
     >
       <If
@@ -724,7 +757,9 @@ export function TurnSummary(props: {
             foldable={props.canFold()}
             reserveChevron={platform.idiom !== 'terminal'}
             mark={marked() ? renderTurnMark : undefined}
-            terminalInset={controlStyle().paddingHorizontal}
+            terminalInset={
+              resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).paddingHorizontal
+            }
             onPress={inputAction(choose, {
               turnKey: props.turn().turnKey,
               open: !props.expanded(),
@@ -941,7 +976,9 @@ export function QuietRunSummary(props: {
         foldable
         reserveChevron={platform.idiom !== 'terminal'}
         mark={marked() ? renderMark : undefined}
-        terminalInset={controlStyle().paddingHorizontal}
+        terminalInset={
+          resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).paddingHorizontal
+        }
         onPress={inputAction(choose, {
           groupKey: props.groupKey,
           open: !props.expanded(),
@@ -1042,7 +1079,9 @@ export function QuietTurnRow(props: {
         open={props.expanded()}
         foldable={props.canFold()}
         reserveChevron={platform.idiom !== 'terminal'}
-        terminalInset={controlStyle().paddingHorizontal}
+        terminalInset={
+          resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).paddingHorizontal
+        }
         onPress={inputAction(choose, {
           turnKey: props.turn().turnKey,
           open: !props.expanded(),
@@ -1051,13 +1090,13 @@ export function QuietTurnRow(props: {
         <Text
           style={[
             {
-              ...captionTextStyle,
+              ...resolveSecondaryTextStyle(useResolvedTheme()),
               color:
                 turnOutcome(props.turn()) === 'failed'
-                  ? C.danger
+                  ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').danger
                   : props.running()
-                    ? C.secondary
-                    : C.muted,
+                    ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary
+                    : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted,
               fontVariant: ['tabular-nums'],
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -1106,10 +1145,11 @@ function ActivityEdgeFade(props: { bottom?: boolean }) {
         pointerEvents: 'none',
       }}
       draw={(cx, size) => {
+        const panel = useResolvedTheme().surfaces.panel.background;
         const fade = cx.createLinearGradient(0, 0, 0, size.height);
-        const clear = `${C.panel}00`;
-        fade.addColorStop(0, props.bottom ? clear : C.panel);
-        fade.addColorStop(1, props.bottom ? C.panel : clear);
+        const clear = `${panel}00`;
+        fade.addColorStop(0, props.bottom ? clear : panel);
+        fade.addColorStop(1, props.bottom ? panel : clear);
         cx.fillStyle = fade;
         cx.fillRect(0, 0, size.width, size.height);
       }}
@@ -1201,7 +1241,8 @@ function ActivityLog(props: {
       height +=
         row?.width === viewport.width
           ? row.height
-          : controlStyle().minHeight + (id === ids.at(-1) ? 0 : memberGap);
+          : resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).minHeight +
+            (id === ids.at(-1) ? 0 : memberGap);
       if (height >= maximum) return maximum;
     }
     return Math.min(maximum, Math.max(16, height));
@@ -1235,11 +1276,13 @@ function ActivityLog(props: {
             if (alive && lease === state.lease)
               state.visibleRows.set(new Set(event.viewableItems.map((item) => item.item)));
           }}
-          estimatedItemSize={controlStyle().minHeight + memberGap}
+          estimatedItemSize={
+            resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).minHeight + memberGap
+          }
           scrollValue={state.offset}
           contentOffset={initial()!}
           maintainVisibleContentPosition={
-            state.following() ? { autoscrollToBottomThreshold: activityFollowThreshold } : {}
+            state.following() ? { autoscrollToBottomThreshold: activityFollowThreshold() } : {}
           }
           scrollbar={true}
           onScrollDragStart={() => {
@@ -1273,8 +1316,8 @@ function ActivityLog(props: {
             }
             if (end <= 1) props.pageSteps?.(props.group().closed ? 'after' : 'before');
             const moreAfter = props.hasMoreAfter?.() ?? false;
-            nearStart = lastOffset <= activityFollowThreshold;
-            nearEnd = distance <= activityFollowThreshold;
+            nearStart = lastOffset <= activityFollowThreshold();
+            nearEnd = distance <= activityFollowThreshold();
             atEnd = distance <= 1 && !moreAfter;
             props.settled?.(atEnd);
             // Reflow and restoring a saved offset also report scroll geometry.
@@ -1387,7 +1430,7 @@ function ActivityLog(props: {
         </If>
       </If>
       <If when={error()}>
-        <Text style={{ color: C.danger }}>{error()}</Text>
+        <Text style={{ color: useResolvedTheme().colors.danger }}>{error()}</Text>
       </If>
     </View>
   );
@@ -1442,12 +1485,12 @@ function recommendationSummary(recommendations: TurnRecommendations): string {
 }
 
 const recommendationCardOutset = 8;
-const recommendationCardPadding = {
+const recommendationCardPadding = () => ({
   top: 12,
   right: 12 + recommendationCardOutset,
   bottom: 12,
-  left: disclosureContentInset(0) + recommendationCardOutset,
-};
+  left: resolveDisclosureContentInset(useResolvedTheme(), 0) + recommendationCardOutset,
+});
 
 function RecommendationDetails(props: { recommendations(): TurnRecommendations }) {
   const tools = () => props.recommendations().tools ?? [];
@@ -1456,18 +1499,25 @@ function RecommendationDetails(props: { recommendations(): TurnRecommendations }
     <View
       selectable
       style={
-        platform.idiom !== 'terminal'
-          ? {
-              ...sheetStyle(12),
-              marginHorizontal: -recommendationCardOutset,
-              paddingTop: recommendationCardPadding.top - lineWidth(),
-              paddingRight: recommendationCardPadding.right - lineWidth(),
-              paddingBottom: recommendationCardPadding.bottom - lineWidth(),
-              paddingLeft: recommendationCardPadding.left - lineWidth(),
-              gap: 8,
-            }
+        !useResolvedTheme().terminal
+          ? (() => {
+              const t = useResolvedTheme();
+              const pad = recommendationCardPadding();
+              const lw = t.geometry.lineWidth;
+              return {
+                ...resolveSheetStyle(t, { radius: 12 }),
+                marginHorizontal: -recommendationCardOutset,
+                paddingTop: pad.top - lw,
+                paddingRight: pad.right - lw,
+                paddingBottom: pad.bottom - lw,
+                paddingLeft: pad.left - lw,
+                gap: 8,
+              };
+            })()
           : {
-              paddingLeft: controlStyle().paddingHorizontal + 2,
+              paddingLeft:
+                resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() })
+                  .paddingHorizontal + 2,
               paddingVertical: 6,
               gap: 8,
             }
@@ -1475,13 +1525,20 @@ function RecommendationDetails(props: { recommendations(): TurnRecommendations }
     >
       <If when={tools().length > 0}>
         <View style={{ gap: 4 }}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Tools')}</Text>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(useResolvedTheme()),
+              color: useResolvedTheme().colors.muted,
+            }}
+          >
+            {tr('Tools')}
+          </Text>
           <Text
             style={{
               fontFamily: 'monospace',
-              fontSize: fontSizes.small,
+              fontSize: FONT_SIZES.small,
               lineHeight: 18,
-              color: C.text,
+              color: useResolvedTheme().colors.text,
             }}
           >
             {tools().join(', ')}
@@ -1490,7 +1547,14 @@ function RecommendationDetails(props: { recommendations(): TurnRecommendations }
       </If>
       <If when={skills().length > 0}>
         <View style={{ gap: 4 }}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Skills')}</Text>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(useResolvedTheme()),
+              color: useResolvedTheme().colors.muted,
+            }}
+          >
+            {tr('Skills')}
+          </Text>
           <Each of={skills()} key={(item) => item.reference}>
             {(item) => (
               <View
@@ -1499,14 +1563,21 @@ function RecommendationDetails(props: { recommendations(): TurnRecommendations }
                 <Text
                   style={{
                     fontFamily: 'monospace',
-                    fontSize: fontSizes.small,
+                    fontSize: FONT_SIZES.small,
                     lineHeight: 18,
-                    color: C.text,
+                    color: useResolvedTheme().colors.text,
                   }}
                 >
                   {item().name}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{item().reference}</Text>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(useResolvedTheme()),
+                    color: useResolvedTheme().colors.muted,
+                  }}
+                >
+                  {item().reference}
+                </Text>
               </View>
             )}
           </Each>
@@ -1532,7 +1603,9 @@ function RecommendationCard(props: {
         icon="cpu"
         open={props.open()}
         foldable
-        terminalInset={controlStyle().paddingHorizontal}
+        terminalInset={
+          resolveControlStyle(useResolvedTheme(), { touch: isTouchIdiom() }).paddingHorizontal
+        }
         onPress={toggle}
       >
         <View
@@ -1541,18 +1614,24 @@ function RecommendationCard(props: {
           <Text
             style={[
               {
-                ...captionTextStyle,
+                ...resolveSecondaryTextStyle(useResolvedTheme()),
                 minWidth: 0,
                 flexShrink: 1,
-                color: props.open() ? C.text : C.secondary,
+                color: props.open()
+                  ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').text
+                  : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {title()}
           </Text>
-          <If when={platform.idiom !== 'terminal'}>
-            <DisclosureChevron open={props.open()} size={12} color={C.muted} />
+          <If when={!useResolvedTheme().terminal}>
+            <DisclosureChevron
+              open={props.open()}
+              size={12}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted}
+            />
           </If>
         </View>
       </Disclosure>
@@ -1693,7 +1772,12 @@ export function TurnPanel(props: TurnPanelProps) {
           <View
             style={
               desktop
-                ? { marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderColor: C.line }
+                ? {
+                    marginLeft: 7,
+                    paddingLeft: 16,
+                    borderLeftWidth: 1,
+                    borderColor: useResolvedTheme().colors.line,
+                  }
                 : {}
             }
           >
@@ -1839,11 +1923,19 @@ function GroupHeader(props: TurnPanelProps & { header: GroupHeaderModel }) {
         <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
           <FadingText
             text={active() ? stableTitle() : desiredTitle()}
-            style={captionTextStyle}
-            color={active() ? C.secondary : C.muted}
+            style={resolveSecondaryTextStyle(useResolvedTheme())}
+            color={
+              active()
+                ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary
+                : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted
+            }
           />
           <If when={foldable()}>
-            <DisclosureChevron open={props.state.open()} size={12} color={C.muted} />
+            <DisclosureChevron
+              open={props.state.open()}
+              size={12}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted}
+            />
           </If>
         </View>
       </Disclosure>
@@ -1872,14 +1964,25 @@ function GroupHeader(props: TurnPanelProps & { header: GroupHeaderModel }) {
       </If>
       <Text
         style={[
-          { ...disclosureTitleStyle, color: active() ? C.secondary : C.muted },
+          {
+            ...resolveDisclosureTitleStyle(useResolvedTheme()),
+            color: active()
+              ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary
+              : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted,
+          },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
         ]}
       >
         {active() ? stableTitle() : desiredTitle()}
       </Text>
       <If when={active()}>
-        <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
+        <Text
+          style={{
+            ...resolveSecondaryTextStyle(useResolvedTheme()),
+            color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted,
+            fontVariant: ['tabular-nums'],
+          }}
+        >
           {duration(props.turn(), clock())}
         </Text>
       </If>

@@ -99,204 +99,25 @@ const ALLOWED = new Set([
  * production consumers from 23 to 10), locking 7 complete plugin UI packages + 4 plugin
  * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 164 Workbench
  * modules onto `@maka-agent/ui`.
+ * Wave 11 (PR 15) completed the 100% repository-wide production zero-legacy-ui migration by
+ * migrating the final 10 core Workbench shell and chat engine files (Conversation, SessionSurface,
+ * App, Workbench, WorkspaceBrowser, MessageRow, ToolCard, TurnPanel, SessionInspector,
+ * InteractionComposer) onto `@maka-agent/ui` (reducing remaining non-test production `ui.tsx`
+ * consumers from 10 to 0), pruning 51 dead exports from `ui.tsx`, and locking 100% of all
+ * non-test production directories onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
 const LEGACY_UI_CANONICAL_PATH = 'products/maka/workbench/app/ui';
-const PLUGIN_SETTINGS_RE =
-  /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
-const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
-const MIGRATED_PLUGIN_PACKAGES_RE =
-  /^plugins\/(?:agent\/composer|workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser|notes))\/.+\.tsx?$/u;
-const MIGRATED_WEB_NSH_RE = /^products\/maka\/web-nsh\/.+\.tsx?$/u;
-const MIGRATED_WORKBENCH_SUBDIRS_RE =
-  /^products\/maka\/workbench\/app\/(?:viewers|floating|stage|spec|trajectory)\/.+\.tsx?$/u;
-const MIGRATED_PLUGIN_UI_FILES = new Set([
-  'plugins/agent/conversations/ui/CompactComposer.tsx',
-  'plugins/agent/conversations/ui/ComputerStage.tsx',
-  'plugins/agent/conversations/ui/ForwardMessagesDialog.tsx',
-  'plugins/agent/conversations/ui/index.tsx',
-]);
-const MIGRATED_WORKBENCH_UI_FILES = new Set([
-  'products/maka/workbench/app/AnswerSources.tsx',
-  'products/maka/workbench/app/AppliedRoleDetails.tsx',
-  'products/maka/workbench/app/Bootstrap.tsx',
-  'products/maka/workbench/app/BrandIcon.tsx',
-  'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
-  'products/maka/workbench/app/CapabilityRequest.tsx',
-  'products/maka/workbench/app/CatalogModelAssociation.tsx',
-  'products/maka/workbench/app/Checklist.tsx',
-  'products/maka/workbench/app/ChoiceIndicator.tsx',
-  'products/maka/workbench/app/CommunityPlugins.tsx',
-  'products/maka/workbench/app/CompactDialog.tsx',
-  'products/maka/workbench/app/CompactReplyFooter.tsx',
-  'products/maka/workbench/app/CompactionDivider.tsx',
-  'products/maka/workbench/app/ComputerPermissionSetupEntry.tsx',
-  'products/maka/workbench/app/ConnectionForm.tsx',
-  'products/maka/workbench/app/ConnectionLogin.tsx',
-  'products/maka/workbench/app/ConnectionModel.tsx',
-  'products/maka/workbench/app/ConversationFindBar.tsx',
-  'products/maka/workbench/app/DesktopLeaseDialog.tsx',
-  'products/maka/workbench/app/FileDropHint.tsx',
-  'products/maka/workbench/app/FinalActions.tsx',
-  'products/maka/workbench/app/FormRequest.tsx',
-  'products/maka/workbench/app/ForwardedMessages.tsx',
-  'products/maka/workbench/app/GoalDialog.tsx',
-  'products/maka/workbench/app/HostUpdates.tsx',
-  'products/maka/workbench/app/ImageThumbnail.tsx',
-  'products/maka/workbench/app/ImageViewer.tsx',
-  'products/maka/workbench/app/MarkdownBody.tsx',
-  'products/maka/workbench/app/MarkdownImage.tsx',
-  'products/maka/workbench/app/MarkdownToc.tsx',
-  'products/maka/workbench/app/MemoryToolCard.tsx',
-  'products/maka/workbench/app/MermaidView.tsx',
-  'products/maka/workbench/app/MessageCopy.tsx',
-  'products/maka/workbench/app/MessageEdit.tsx',
-  'products/maka/workbench/app/MessageExportMenu.tsx',
-  'products/maka/workbench/app/MessageQuote.tsx',
-  'products/maka/workbench/app/MessageQuotes.tsx',
-  'products/maka/workbench/app/MessageSelectionBar.tsx',
-  'products/maka/workbench/app/MirrorBrowser.tsx',
-  'products/maka/workbench/app/ModalDialog.tsx',
-  'products/maka/workbench/app/PairingCode.tsx',
-  'products/maka/workbench/app/PendingMessage.tsx',
-  'products/maka/workbench/app/PluginIcon.tsx',
-  'products/maka/workbench/app/ProfileAvatar.tsx',
-  'products/maka/workbench/app/ProjectMcpConsent.tsx',
-  'products/maka/workbench/app/ProjectRestoreDialog.tsx',
-  'products/maka/workbench/app/ProviderPicker.tsx',
-  'products/maka/workbench/app/ProviderSearchCard.tsx',
-  'products/maka/workbench/app/RoomRemovalDialog.tsx',
-  'products/maka/workbench/app/RuntimeSnapshotToolCard.tsx',
-  'products/maka/workbench/app/SelectionToolbar.tsx',
-  'products/maka/workbench/app/SessionApprovalRequest.tsx',
-  'products/maka/workbench/app/SessionCompactionPrompt.tsx',
-  'products/maka/workbench/app/SideQuestionCard.tsx',
-  'products/maka/workbench/app/SidebarFoldRow.tsx',
-  'products/maka/workbench/app/SidebarUpdateButton.tsx',
-  'products/maka/workbench/app/SkillMessage.tsx',
-  'products/maka/workbench/app/SourceText.tsx',
-  'products/maka/workbench/app/StartupProgressEntry.tsx',
-  'products/maka/workbench/app/StreamText.tsx',
-  'products/maka/workbench/app/SystemPermissionRequest.tsx',
-  'products/maka/workbench/app/Terminal.tsx',
-  'products/maka/workbench/app/TerminalFindBar.tsx',
-  'products/maka/workbench/app/TerminalInterrupt.tsx',
-  'products/maka/workbench/app/Terminals.tsx',
-  'products/maka/workbench/app/ThemeCard.tsx',
-  'products/maka/workbench/app/ThemeEditor.tsx',
-  'products/maka/workbench/app/ThemeSpecimen.tsx',
-  'products/maka/workbench/app/TimelineDividers.tsx',
-  'products/maka/workbench/app/TokenCount.tsx',
-  'products/maka/workbench/app/ToolImage.tsx',
-  'products/maka/workbench/app/ToolSource.tsx',
-  'products/maka/workbench/app/TurnUsage.tsx',
-  'products/maka/workbench/app/UpdateCountdownBanner.tsx',
-  'products/maka/workbench/app/UsageLimits.tsx',
-  'products/maka/workbench/app/UserMessageBody.tsx',
-  'products/maka/workbench/app/VideoViewCard.tsx',
-  'products/maka/workbench/app/VoiceCallCard.tsx',
-  'products/maka/workbench/app/BakaCapsule.tsx',
-  'products/maka/workbench/app/BakaComposerActions.tsx',
-  'products/maka/workbench/app/BakaReply.tsx',
-  'products/maka/workbench/app/BakaSidebarAvatar.tsx',
-  'products/maka/workbench/app/BakaTaskBoard.tsx',
-  'products/maka/workbench/app/BakaWorkerPills.tsx',
-  'products/maka/workbench/app/CollapsedBakaNeedsYou.tsx',
-  'products/maka/workbench/app/ComposerDetails.tsx',
-  'products/maka/workbench/app/ComposerUsageLimits.tsx',
-  'products/maka/workbench/app/ContextGauge.tsx',
-  'products/maka/workbench/app/ProjectActions.tsx',
-  'products/maka/workbench/app/RoleSelect.tsx',
-  'products/maka/workbench/app/SessionActions.tsx',
-  'products/maka/workbench/app/SessionFamily.tsx',
-  'products/maka/workbench/app/SessionPermissionsSelect.tsx',
-  'products/maka/workbench/app/SessionSystemPrompt.tsx',
-  'products/maka/workbench/app/SessionTree.tsx',
-  'products/maka/workbench/app/SidebarStatusMark.tsx',
-  'products/maka/workbench/app/StageFloatingComposer.tsx',
-  'products/maka/workbench/app/StageLaunchpad.tsx',
-  'products/maka/workbench/app/WhatsNew.tsx',
-  'products/maka/workbench/app/WorkspacePicker.tsx',
-  'products/maka/workbench/app/WorktreePicker.tsx',
-  'products/maka/workbench/app/BakaAppearancePanel.tsx',
-  'products/maka/workbench/app/BakaChoiceCard.tsx',
-  'products/maka/workbench/app/BakaPanel.tsx',
-  'products/maka/workbench/app/BakaRestart.tsx',
-  'products/maka/workbench/app/BakaTaskHeader.tsx',
-  'products/maka/workbench/app/ComputerFilterPopover.tsx',
-  'products/maka/workbench/app/ComputerModals.tsx',
-  'products/maka/workbench/app/ComputerPermissionSetup.tsx',
-  'products/maka/workbench/app/FileActionMenu.tsx',
-  'products/maka/workbench/app/LinkContextMenu.tsx',
-  'products/maka/workbench/app/NativeFileTree.tsx',
-  'products/maka/workbench/app/Palette.tsx',
-  'products/maka/workbench/app/QuickBar.tsx',
-  'products/maka/workbench/app/QuickCommands.tsx',
-  'products/maka/workbench/app/RecentWorkspaces.tsx',
-  'products/maka/workbench/app/RoomAgentLabels.tsx',
-  'products/maka/workbench/app/RoomAvatar.tsx',
-  'products/maka/workbench/app/RoomInviteCard.tsx',
-  'products/maka/workbench/app/RoomInvites.tsx',
-  'products/maka/workbench/app/RoomJoin.tsx',
-  'products/maka/workbench/app/RoomPlanChecks.tsx',
-  'products/maka/workbench/app/RoomPluginSurface.tsx',
-  'products/maka/workbench/app/RoomSchedules.tsx',
-  'products/maka/workbench/app/SessionGroupActions.tsx',
-  'products/maka/workbench/app/SessionMenu.tsx',
-  'products/maka/workbench/app/WorkspaceFiles.tsx',
-  'products/maka/workbench/app/bakaNavigation.ts',
-  'products/maka/workbench/app/codeBlockLook.tsx',
-  'products/maka/workbench/app/composerSession.tsx',
-  'products/maka/workbench/app/roomMotion.ts',
-  'products/maka/workbench/app/Attachments.tsx',
-  'products/maka/workbench/app/DiscoveryToolPicker.tsx',
-  'products/maka/workbench/app/Loading.tsx',
-  'products/maka/workbench/app/MessagesDock.tsx',
-  'products/maka/workbench/app/ModelSelect.tsx',
-  'products/maka/workbench/app/ReviewComposer.tsx',
-  'products/maka/workbench/app/RichInput.tsx',
-  'products/maka/workbench/app/RoomComposer.tsx',
-  'products/maka/workbench/app/RoomMessageRow.tsx',
-  'products/maka/workbench/app/RoomPanels.tsx',
-  'products/maka/workbench/app/RoomReactions.tsx',
-  'products/maka/workbench/app/RoomSpacePicker.tsx',
-  'products/maka/workbench/app/RoomWorkspace.tsx',
-  'products/maka/workbench/app/SpecView.tsx',
-  'products/maka/workbench/app/ToolReader.tsx',
-  'products/maka/workbench/app/TrajectoryLedger.tsx',
-  'products/maka/workbench/app/TurnNavigation.tsx',
-  'products/maka/workbench/app/WorkbenchHeader.tsx',
-  'products/maka/workbench/app/dragDrop.tsx',
-  'products/maka/workbench/app/uiRuntime.ts',
-  'products/maka/workbench/app/Automations.tsx',
-  'products/maka/workbench/app/ChangesStudio.tsx',
-  'products/maka/workbench/app/CurrentDiff.tsx',
-  'products/maka/workbench/app/CurrentFile.tsx',
-  'products/maka/workbench/app/DiscoveryPanel.tsx',
-  'products/maka/workbench/app/Feedback.tsx',
-  'products/maka/workbench/app/InlineDictation.tsx',
-  'products/maka/workbench/app/ModelShareViews.tsx',
-  'products/maka/workbench/app/PullRequestTab.tsx',
-  'products/maka/workbench/app/QuickLauncher.tsx',
-  'products/maka/workbench/app/QuickTools.tsx',
-  'products/maka/workbench/app/RecallSearch.tsx',
-  'products/maka/workbench/app/holdDictation.tsx',
-]);
-
-/** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
+const GUARDED_PRODUCTION_ROOT_RE =
+  /^(?:packages\/maka-ui\/src|products\/maka\/workbench\/app|products\/maka\/web-nsh|products\/maka\/mobile-core\/app|plugins)\/.+\.tsx?$/u;
+/** Returns true if relPath is any non-test production source file forbidden from importing legacy ui.tsx. */
 export function isLegacyUiGuardedFile(relPath) {
-  return (
-    PLUGIN_SETTINGS_RE.test(relPath) ||
-    WORKBENCH_SETTINGS_RE.test(relPath) ||
-    MIGRATED_PLUGIN_PACKAGES_RE.test(relPath) ||
-    MIGRATED_WEB_NSH_RE.test(relPath) ||
-    MIGRATED_WORKBENCH_SUBDIRS_RE.test(relPath) ||
-    MIGRATED_PLUGIN_UI_FILES.has(relPath) ||
-    MIGRATED_WORKBENCH_UI_FILES.has(relPath)
-  );
+  const normalized = relPath.replace(/\\/gu, '/');
+  if (normalized === LEGACY_UI_CANONICAL_PATH + '.tsx') return false;
+  if (/(?:^|\/)(?:tests|fixtures)\//u.test(normalized)) return false;
+  return GUARDED_PRODUCTION_ROOT_RE.test(normalized);
 }
-
 function walk(dir, files = []) {
   if (!existsSync(dir)) return files;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -540,7 +361,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (legacyViolations.length > 0) {
     console.error(
       [
-        'Legacy `products/maka/workbench/app/ui.tsx` imports are forbidden in migrated Settings and plugin settings files:',
+        'Legacy `products/maka/workbench/app/ui.tsx` imports are forbidden in all non-test production files:',
         ...legacyViolations.map((file) => `  - ${file}`),
         'Import primitives, patterns, and theme hooks (`useResolvedTheme`, `Button`, `IconButton`, `Menu`, `Popover`, `Pill`, etc.) from `@maka-agent/ui` (see `skills/maka-design/SKILL.md`).',
       ].join('\n'),

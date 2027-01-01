@@ -79,6 +79,15 @@ import {
   resolveSidebarSelectedRowStyle,
   resolveTitleTextStyle,
   sidebarSelectedUsesSheet,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
+  resolveDisclosureContentInset,
+  resolveDisclosureInset,
+  resolveDisclosureTitleStyle,
+  resolveInsetPanelShadow,
+  resolveReadingMotion,
+  resolveToolbarControlStyle,
+  resolveViewSegmentRecipe,
 } from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
@@ -608,4 +617,65 @@ test('Wave 10 recipes: top highlight, feedback surface (incl. Paper Light dark s
   const termRow = resolveInteractiveSurfaceTextColors(term, 'floating', { includeSelected: true });
   assert.equal(termRow.hoverBg, term.colors.raised);
   assert.equal(termRow.pressBg, term.colors.pressed);
+});
+
+test('Wave 11 recipes: inset panel shadow, reading motion, toolbar control, disclosure metrics, view segments, and sidebar status tones', () => {
+  const light = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const dark = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  const paperDarkSidebar = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+
+  assert.ok(resolveInsetPanelShadow(dark).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(light).includes('inset 0 1px 0'));
+
+  assert.ok(resolveReadingMotion(light).class?.includes('transition-[opacity,transform]'));
+  assert.deepEqual(resolveReadingMotion(term), {});
+
+  assert.equal(resolveToolbarControlStyle(light).paddingHorizontal, 8);
+  assert.equal(resolveToolbarControlStyle(term).paddingHorizontal, 12);
+  assert.equal(resolveToolbarControlStyle(light, { touch: true }).minHeight, 36);
+
+  assert.equal(DISCLOSURE_LEADING_SLOT, 16);
+  assert.equal(DISCLOSURE_GAP, 8);
+  assert.equal(resolveDisclosureInset(light, 2), 8);
+  assert.equal(resolveDisclosureInset(term, 2), 2);
+  assert.equal(resolveDisclosureContentInset(light, 24), 24);
+  assert.equal(resolveDisclosureContentInset(term, 24), 24);
+  assert.equal(resolveDisclosureTitleStyle(light).lineHeight, 20);
+  assert.equal(resolveDisclosureTitleStyle(term).lineHeight, 16);
+
+  const segGui = resolveViewSegmentRecipe(light, 'sheet');
+  assert.ok(segGui.selectedTextColor.startsWith('#'));
+  assert.ok(segGui.unselectedTextColor.startsWith('#'));
+  assert.ok(segGui.disabledTextColor.startsWith('#'));
+  const segTerm = resolveViewSegmentRecipe(term, 'panel');
+  assert.equal(segTerm.trackBackgroundColor, term.colors.background);
+  assert.equal(segTerm.thumbBackgroundColor, term.colors.raised);
+
+  const canvasHeader = resolveSectionHeaderStyle(paperDarkSidebar, 'canvas');
+  assert.ok(canvasHeader.color.startsWith('#'));
+
+  const selPaper = resolveSidebarSelectedRowInteractiveColors(paperDarkSidebar);
+  assert.equal(selPaper.usesSheet, true);
+  assert.ok(selPaper.warningColor.startsWith('#'));
+  assert.ok(selPaper.dangerColor.startsWith('#'));
+  assert.ok(selPaper.successColor.startsWith('#'));
 });

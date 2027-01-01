@@ -130,7 +130,7 @@ import {
   View,
 } from 'nsh';
 import type { Bounds, JSX, ListRef, Point, ReadonlyListSource, Signal, ViewRef } from 'nsh';
-import { MenuItem, Presence, TextView } from 'nsh/base';
+import { Presence, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
   buildTurnWindowBounds,
@@ -185,25 +185,24 @@ import {
 } from '../../../../products/maka/workbench/app/host';
 import {
   Button,
-  animateDisclosure,
-  Disclosure,
+  FONT_WEIGHTS,
   IconButton,
-  C,
+  MenuItem,
+  animateDisclosure,
+  resolveInspectorLayoutTransition,
+  resolveInspectorPanelMotion,
+  resolveInteractiveSurfaceTextColors,
+  resolveReadingMotion,
+  resolveSecondaryTextStyle,
+  resolveToolbarControlStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { Disclosure } from '../../../../products/maka/workbench/app/Disclosure';
+import { ViewSegment, ViewSegmentGroup } from '../../../../products/maka/workbench/app/ViewSegment';
+import {
   Header,
-  menuRowHoverStyle,
-  menuRowStyle,
-  ViewSegment,
-  ViewSegmentGroup,
-  captionTextStyle,
-  controlStyle,
-  inspectorLayoutTransition,
-  readingMotion,
-  inspectorPanelMotionProps,
-  toolbarControlStyle,
   type BrowserHeader,
-  fontWeights,
-  lineWidth,
-} from '../../../../products/maka/workbench/app/ui';
+} from '../../../../products/maka/workbench/app/WorkbenchHeader';
 import {
   acceptedSend,
   activityMessage,
@@ -12892,7 +12891,15 @@ export function Conversation(props: ConversationProps) {
                       rowState(current().key).expanded.set(!open());
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>{label}</Text>
+                    <Text
+                      style={{
+                        ...resolveSecondaryTextStyle(useResolvedTheme()),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                          .muted,
+                      }}
+                    >
+                      {label}
+                    </Text>
                   </Disclosure>
                   <If when={open()}>
                     <AnswerSourceList sources={() => current().sources} openLink={openLink} />
@@ -12949,7 +12956,7 @@ export function Conversation(props: ConversationProps) {
             flexShrink: 1,
             minHeight: 0,
             borderTopWidth: historyList().length && !props.side ? 1 : 0,
-            borderTopColor: C.lineSoft,
+            borderTopColor: useResolvedTheme().colors.lineSoft,
           }}
         >
           <If when={platform.idiom === 'terminal' && find.active()}>
@@ -13104,7 +13111,7 @@ export function Conversation(props: ConversationProps) {
     !panel() && inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
   const inspectorDocked = () => inspectorShown() && inspectorSideBySide();
   const inspectorMotion = computed(() =>
-    inspectorPanelMotionProps(inspectorSideBySide() ? 'docked' : 'floating'),
+    resolveInspectorPanelMotion(useResolvedTheme(), inspectorSideBySide() ? 'docked' : 'floating'),
   );
   let lastInspectorLayout = untracked(() => ({
     docked: inspectorDocked(),
@@ -13130,7 +13137,7 @@ export function Conversation(props: ConversationProps) {
     ) {
       return;
     }
-    inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
+    inspectorSlot?.animateLayout(resolveInspectorLayoutTransition(useResolvedTheme(), next.docked));
   });
   const headerTitle = () =>
     displayTitle() === null
@@ -13149,23 +13156,32 @@ export function Conversation(props: ConversationProps) {
             <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0, gap: 4 }}>
               <If when={props.openHomeRoom}>
                 <Button
+                  emphasis="subtle"
+                  surface="panel"
                   accessibilityLabel={backToRoom()}
                   onPress={() => props.openHomeRoom!(homeRoom()!)}
                   style={{
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 4,
                     minWidth: 0,
                     flexShrink: 1,
                   }}
-                  surface="subtle"
                 >
-                  <Icon name="back" size={14} color={C.secondary} />
+                  <Icon
+                    name="back"
+                    size={14}
+                    color={
+                      resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary
+                    }
+                  />
                   <Text
                     style={{
-                      ...captionTextStyle,
+                      ...resolveSecondaryTextStyle(useResolvedTheme()),
                       flexShrink: 1,
-                      color: C.secondary,
+                      color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                        .secondary,
                       numberOfLines: 1,
                     }}
                   >
@@ -13177,15 +13193,16 @@ export function Conversation(props: ConversationProps) {
                 style={{
                   minWidth: 0,
                   flexShrink: 1,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  color: useResolvedTheme().colors.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                   numberOfLines: 1,
                 }}
               >
                 {headerTitle()}
               </Text>
               <IconButton
-                compact
+                size="sm"
+                surface="panel"
                 icon="conversation"
                 label={tr('Move to Conversations')}
                 disabled={familyActionsDisabled() || archived()}
@@ -13291,19 +13308,12 @@ export function Conversation(props: ConversationProps) {
         overflowItems={
           platform.idiom === 'terminal' || ownHandle.empty() ? undefined : (
             <MenuItem
-              accessibilityLabel={reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
+              label={reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
               onSelect={inputAction(chooseReading, {
                 owner: sessionId,
                 mode: reading() === 'chat' ? 'trajectory' : 'chat',
               })}
-              style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
-              </Text>
-            </MenuItem>
+            />
           )
         }
       />
@@ -13319,7 +13329,7 @@ export function Conversation(props: ConversationProps) {
           flexBasis: 'auto',
           flexShrink: 0,
           minHeight: 0,
-          backgroundColor: C.panel,
+          backgroundColor: useResolvedTheme().surfaces.panel.background,
           opacity: arriving,
         }}
       >
@@ -13334,48 +13344,72 @@ export function Conversation(props: ConversationProps) {
             gap: 8,
             paddingVertical: 4,
             borderBottomWidth: 1,
-            borderBottomColor: C.surface,
+            borderBottomColor: useResolvedTheme().colors.surface,
           }}
         >
           <Button
+            emphasis="subtle"
+            surface="panel"
             role="tab"
             accessibilityLabel={tr('Chat')}
             selected={reading() === 'chat'}
-            style={toolbarControlStyle()}
+            style={{
+              ...resolveToolbarControlStyle(useResolvedTheme()),
+              backgroundColor: 'transparent',
+            }}
             onPress={inputAction(chooseReading, {
               owner: sessionId,
               mode: 'chat',
             })}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={{ backgroundColor: C.raised }}
-            activeStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: useResolvedTheme().colors.surface }}
+            focusVisibleStyle={{ backgroundColor: useResolvedTheme().colors.raised }}
+            activeStyle={{ backgroundColor: useResolvedTheme().colors.pressed }}
           >
             <Text
               style={{
-                color: reading() === 'chat' ? C.accentText : C.muted,
-                fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
+                color:
+                  reading() === 'chat'
+                    ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                        includeSelected: true,
+                      }).accent
+                    : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                        includeSelected: true,
+                      }).muted,
+                fontWeight: reading() === 'chat' ? FONT_WEIGHTS.bold : FONT_WEIGHTS.regular,
               }}
             >
               {tr('Chat')}
             </Text>
           </Button>
           <Button
+            emphasis="subtle"
+            surface="panel"
             role="tab"
             accessibilityLabel={tr('Trajectory')}
             selected={reading() === 'trajectory'}
-            style={toolbarControlStyle()}
+            style={{
+              ...resolveToolbarControlStyle(useResolvedTheme()),
+              backgroundColor: 'transparent',
+            }}
             onPress={inputAction(chooseReading, {
               owner: sessionId,
               mode: 'trajectory',
             })}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={{ backgroundColor: C.raised }}
-            activeStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: useResolvedTheme().colors.surface }}
+            focusVisibleStyle={{ backgroundColor: useResolvedTheme().colors.raised }}
+            activeStyle={{ backgroundColor: useResolvedTheme().colors.pressed }}
           >
             <Text
               style={{
-                color: reading() === 'trajectory' ? C.accentText : C.muted,
-                fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
+                color:
+                  reading() === 'trajectory'
+                    ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                        includeSelected: true,
+                      }).accent
+                    : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                        includeSelected: true,
+                      }).muted,
+                fontWeight: reading() === 'trajectory' ? FONT_WEIGHTS.bold : FONT_WEIGHTS.regular,
               }}
             >
               {tr('Trajectory')}
@@ -13411,7 +13445,7 @@ export function Conversation(props: ConversationProps) {
           >
             <Presence
               when={reading() === 'trajectory'}
-              {...readingMotion}
+              {...resolveReadingMotion(useResolvedTheme())}
               style={
                 reading() === 'trajectory'
                   ? { flexShrink: 0 }
@@ -13674,7 +13708,12 @@ export function Conversation(props: ConversationProps) {
                     else={
                       <If when={ready() && reading() === 'trajectory'}>
                         <View style={{ ...readingColumn, paddingVertical: 12 }}>
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          <Text
+                            style={{
+                              ...resolveSecondaryTextStyle(useResolvedTheme()),
+                              color: useResolvedTheme().colors.muted,
+                            }}
+                          >
                             {trajectoryFiltering()
                               ? tr('No matching execution records')
                               : tr('No execution records')}
@@ -13900,8 +13939,10 @@ export function Conversation(props: ConversationProps) {
                         flexShrink: 0,
                         minHeight: 0,
                         borderTopWidth:
-                          trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
-                        borderTopColor: C.lineSoft,
+                          trajectoryContainerLayout().kind === 'sheet'
+                            ? useResolvedTheme().geometry.lineWidth
+                            : 0,
+                        borderTopColor: useResolvedTheme().colors.lineSoft,
                       }}
                     >
                       <If when={trajectoryContainerLayout().kind === 'docked'}>
@@ -13914,14 +13955,16 @@ export function Conversation(props: ConversationProps) {
                             alignItems: 'flex-start',
                             justifyContent: 'center',
                             cursor: 'col-resize',
-                            backgroundColor: C.panel,
+                            backgroundColor: useResolvedTheme().surfaces.panel.background,
                           }}
                         >
                           <View
                             style={{
-                              width: lineWidth(),
+                              width: useResolvedTheme().geometry.lineWidth,
                               height: '100%',
-                              backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
+                              backgroundColor: trajectoryResizing()
+                                ? useResolvedTheme().colors.accent
+                                : useResolvedTheme().colors.lineSoft,
                             }}
                           />
                         </View>
@@ -13964,9 +14007,9 @@ export function Conversation(props: ConversationProps) {
                         flexShrink: 0,
                         flexDirection: 'column',
                         minHeight: 0,
-                        backgroundColor: C.panel,
-                        borderLeftWidth: lineWidth(),
-                        borderLeftColor: C.lineSoft,
+                        backgroundColor: useResolvedTheme().surfaces.panel.background,
+                        borderLeftWidth: useResolvedTheme().geometry.lineWidth,
+                        borderLeftColor: useResolvedTheme().colors.lineSoft,
                       }}
                     >
                       {details}
@@ -14100,12 +14143,13 @@ function HistoryEdgeFade(props: { inset: () => number; bottom?: boolean }) {
         pointerEvents: 'none',
       }}
       draw={(cx, size) => {
+        const panel = useResolvedTheme().surfaces.panel.background;
         const fade = cx.createLinearGradient(0, 0, 0, size.height);
-        const clear = `${C.panel}00`;
-        const mid = `${C.panel}73`;
-        fade.addColorStop(0, props.bottom ? clear : C.panel);
+        const clear = `${panel}00`;
+        const mid = `${panel}73`;
+        fade.addColorStop(0, props.bottom ? clear : panel);
         fade.addColorStop(props.bottom ? 0.55 : 0.45, mid);
-        fade.addColorStop(1, props.bottom ? C.panel : clear);
+        fade.addColorStop(1, props.bottom ? panel : clear);
         cx.fillStyle = fade;
         cx.fillRect(0, 0, size.width, size.height);
       }}

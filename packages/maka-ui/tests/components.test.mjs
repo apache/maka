@@ -68,6 +68,7 @@ import {
   resolveSwitchRecipe,
   resolveTextFieldRecipe,
   resolveTooltipBody,
+  resolveViewSegmentRecipe,
 } from '../src/components/recipes.ts';
 
 function allBuiltInThemes() {
@@ -2888,6 +2889,248 @@ test('PR 14 Wave 10 WCAG matrix: Feedback surfaces, QuickLauncher/Discovery/Auto
             `${label}: RegionEmptyError(${surface},${tone}) secondary button on ${st} (${contrast(fb.actionSecondaryColor, bg).toFixed(2)} < ${minText})`,
           );
         }
+      }
+    }
+  }
+});
+
+test('Wave 11 40-theme WCAG contrast matrix (WorkspaceBrowser dark-sidebar selected/unselected/open, SessionInspector, InteractionComposer, ViewSegment, Disclosure, TurnPanel)', () => {
+  const paperLightLook = (sidebarHex) => ({
+    ...presetLooks.paper,
+    cssVars: {
+      ...presetLooks.paper.cssVars,
+      light: { ...presetLooks.paper.cssVars.light, card: sidebarHex },
+    },
+  });
+  const extraThemes = [
+    ...allBuiltInThemes(),
+    ...[false, true].flatMap((highContrast) =>
+      ['#101010', '#333333'].map((sidebarHex) => ({
+        label: `paper-dark-sidebar(${sidebarHex})/light/${highContrast ? 'hc' : 'std'}`,
+        theme: resolveTheme({
+          look: paperLightLook(sidebarHex),
+          environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        }),
+        expectedDarkSidebar: true,
+      })),
+    ),
+  ];
+  assert.equal(extraThemes.length, 40);
+
+  for (const { label, theme, expectedDarkSidebar } of extraThemes) {
+    const minText = theme.highContrast ? 7.0 : 4.5;
+
+    // 1. WorkspaceBrowser selected sidebar rows (Baka, session, Automations, and session '...' menu open state)
+    const sel = resolveSidebarSelectedRowInteractiveColors(theme);
+    const restDark = darkBackground(sel.restBg);
+    assert.equal(
+      darkBackground(sel.hoverBg),
+      restDark,
+      `${label}: selected sidebar row hoverBg must preserve same polarity as restBg (${sel.hoverBg} vs ${sel.restBg})`,
+    );
+    assert.equal(
+      darkBackground(sel.pressBg),
+      restDark,
+      `${label}: selected sidebar row pressBg must preserve same polarity as restBg (${sel.pressBg} vs ${sel.restBg})`,
+    );
+    if (expectedDarkSidebar) {
+      assert.equal(
+        sel.usesSheet,
+        true,
+        `${label}: Paper Light dark sidebar selected row uses sheet`,
+      );
+      assert.equal(restDark, false, `${label}: Paper Light dark sidebar selected row stays light`);
+    }
+    for (const [st, bg] of [
+      ['rest', sel.restBg],
+      ['hover', sel.hoverBg],
+      ['press', sel.pressBg],
+      ['open', sel.hoverBg],
+    ]) {
+      for (const [role, fg] of [
+        ['text', sel.textColor],
+        ['secondary', sel.secondaryColor],
+        ['muted', sel.mutedColor],
+        ['accent', sel.accentColor],
+        ['warning', sel.warningColor],
+        ['danger', sel.dangerColor],
+        ['success', sel.successColor],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: WorkspaceBrowser selected row ${role} on ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // 2. WorkspaceBrowser unselected canvas rows & section headers against real resolveButtonRecipe backgrounds
+    const canvasBtn = resolveButtonRecipe(theme, { emphasis: 'subtle', surface: 'canvas' });
+    const canvasSolved = resolveInteractiveSurfaceTextColors(theme, 'canvas', {
+      includeSelected: true,
+    });
+    const canvasBg = theme.surfaces.canvas.background;
+    const canvasHeader = resolveSectionHeaderStyle(theme, 'canvas');
+    assert.ok(
+      contrast(canvasHeader.color, canvasBg) >= minText,
+      `${label}: canvas section header contrast (${contrast(canvasHeader.color, canvasBg).toFixed(2)} < ${minText})`,
+    );
+    for (const [st, rawBg] of [
+      ['rest', canvasBtn.backgroundColor ?? canvasBg],
+      ['hover', canvasBtn.hoverBackgroundColor ?? canvasBg],
+      ['press', canvasBtn.pressBackgroundColor ?? canvasBg],
+      ['selected', theme.surfaces.canvas.states.selected],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, canvasBg);
+      for (const [role, fg] of [
+        ['text', canvasSolved.text],
+        ['secondary', canvasSolved.secondary],
+        ['muted', canvasSolved.muted],
+        ['accent', canvasSolved.accent],
+        ['warning', canvasSolved.warning],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: WorkspaceBrowser canvas Button ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+
+    // 3. SessionInspector filter chip (selected backdrop=raised) and sheet/floating rows against real Button recipes
+    for (const surface of ['sheet', 'floating']) {
+      const hostBg = theme.surfaces[surface].background;
+      const chipBtn = resolveButtonRecipe(theme, {
+        emphasis: 'subtle',
+        surface,
+        backdrop: theme.colors.raised,
+      });
+      const chipSolved = resolveInteractiveSurfaceTextColors(theme, surface, {
+        backdrop: theme.colors.raised,
+      });
+      for (const [st, rawBg] of [
+        ['rest', chipBtn.backgroundColor ?? theme.colors.raised],
+        ['hover', chipBtn.hoverBackgroundColor ?? theme.colors.raised],
+        ['press', chipBtn.pressBackgroundColor ?? theme.colors.raised],
+      ]) {
+        const bg = resolveOpaqueLayer(rawBg, theme.colors.raised);
+        assert.ok(
+          contrast(chipSolved.text, bg) >= minText,
+          `${label}: SessionInspector(${surface}) selected chip text on real ${st} (${bg}, ${contrast(chipSolved.text, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+      const rowBtn = resolveButtonRecipe(theme, { emphasis: 'subtle', surface });
+      const rowSolved = resolveInteractiveSurfaceTextColors(theme, surface);
+      for (const [st, rawBg] of [
+        ['rest', rowBtn.backgroundColor ?? hostBg],
+        ['hover', rowBtn.hoverBackgroundColor ?? hostBg],
+        ['press', rowBtn.pressBackgroundColor ?? hostBg],
+      ]) {
+        const bg = resolveOpaqueLayer(rawBg, hostBg);
+        for (const [role, fg] of [
+          ['text', rowSolved.text],
+          ['secondary', rowSolved.secondary],
+          ['muted', rowSolved.muted],
+          ['accent', rowSolved.accent],
+          ['success', rowSolved.success],
+          ['danger', rowSolved.danger],
+        ]) {
+          assert.ok(
+            contrast(fg, bg) >= minText,
+            `${label}: SessionInspector(${surface}) row ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+      }
+    }
+
+    // 4. InteractionComposer primary & default+fill(group) ActionButton + disabled primary submit(fill=raised)
+    for (const cfg of [
+      { name: 'primary', input: { emphasis: 'primary', surface: 'sheet' } },
+      {
+        name: 'secondary-filled',
+        input: {
+          emphasis: 'default',
+          surface: 'sheet',
+          fill: theme.surfaces.group.background,
+        },
+      },
+      {
+        name: 'disabled-submit',
+        input: {
+          emphasis: 'default',
+          surface: 'sheet',
+          disabled: true,
+          fill: theme.colors.raised,
+        },
+      },
+    ]) {
+      const btn = resolveButtonRecipe(theme, cfg.input);
+      const baseBg = btn.backgroundColor ?? theme.surfaces.sheet.background;
+      for (const [st, rawBg] of [
+        ['rest', baseBg],
+        ['hover', btn.hoverBackgroundColor ?? baseBg],
+        ['press', btn.pressBackgroundColor ?? baseBg],
+      ]) {
+        const bg = resolveOpaqueLayer(rawBg, baseBg);
+        // Solid neutral primary action uses Look's actionMin (4.5, matching contrast.ts) because accent-filled looks like Bauhaus keep brand red >= 4.5.
+        const required = cfg.name === 'primary' ? 4.5 : minText;
+        assert.ok(
+          contrast(btn.foregroundColor, bg) >= required,
+          `${label}: InteractionComposer ${cfg.name} fg on real ${st} (${bg}, ${contrast(btn.foregroundColor, bg).toFixed(2)} < ${required})`,
+        );
+      }
+    }
+
+    // 5. ViewSegment (Conversation & SessionInspector) across panel, sheet, and floating surfaces
+    for (const surface of ['panel', 'sheet', 'floating']) {
+      const hostBg = theme.surfaces[surface].background;
+      const seg = resolveViewSegmentRecipe(theme, surface);
+      const trackBg = resolveOpaqueLayer(seg.trackBackgroundColor, hostBg);
+      const thumbBg = resolveOpaqueLayer(seg.thumbBackgroundColor, trackBg);
+      const hoverBg = resolveOpaqueLayer(seg.hoverBackgroundColor, trackBg);
+      const pressBg = resolveOpaqueLayer(seg.pressBackgroundColor, trackBg);
+      assert.ok(
+        contrast(seg.selectedTextColor, thumbBg) >= minText,
+        `${label}: ViewSegment(${surface}) selected text (${contrast(seg.selectedTextColor, thumbBg).toFixed(2)} < ${minText})`,
+      );
+      for (const [st, bg] of [
+        ['rest', trackBg],
+        ['hover', hoverBg],
+        ['press', pressBg],
+      ]) {
+        assert.ok(
+          contrast(seg.unselectedTextColor, bg) >= minText,
+          `${label}: ViewSegment(${surface}) unselected text on ${st} (${contrast(seg.unselectedTextColor, bg).toFixed(2)} < ${minText})`,
+        );
+      }
+      assert.ok(
+        contrast(seg.disabledTextColor, trackBg) >= minText,
+        `${label}: ViewSegment(${surface}) disabled text (${contrast(seg.disabledTextColor, trackBg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // 6. Disclosure & TurnPanel CompactSummaryButton on panel surface against real Button backgrounds
+    const panelBg = theme.surfaces.panel.background;
+    const panelBtn = resolveButtonRecipe(theme, { emphasis: 'subtle', surface: 'panel' });
+    const panelSolved = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      includeSelected: true,
+    });
+    for (const [st, rawBg] of [
+      ['rest', panelBtn.backgroundColor ?? panelBg],
+      ['quiet', theme.surfaces.panel.states.quiet],
+      ['hover', panelBtn.hoverBackgroundColor ?? panelBg],
+      ['press', panelBtn.pressBackgroundColor ?? panelBg],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, panelBg);
+      for (const [role, fg] of [
+        ['text', panelSolved.text],
+        ['secondary', panelSolved.secondary],
+        ['muted', panelSolved.muted],
+        ['danger', panelSolved.danger],
+      ]) {
+        assert.ok(
+          contrast(fg, bg) >= minText,
+          `${label}: Disclosure/TurnPanel ${role} on real ${st} (${bg}, ${contrast(fg, bg).toFixed(2)} < ${minText})`,
+        );
       }
     }
   }

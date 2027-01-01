@@ -29,6 +29,7 @@ import {
   compositeOver,
   concentricRadius,
   contrast,
+  controlWellRadius,
   darkBackground,
   layeredColor,
   lookChoice,
@@ -1994,15 +1995,15 @@ export function resolveSectionHeaderStyle(
   readonly fontWeight: '500';
   readonly color: string;
 } {
+  const bg = theme.surfaces[surface].background;
   return {
     fontSize: FONT_SIZES.small,
     lineHeight: 20,
     fontWeight: FONT_WEIGHTS.medium,
-    color: resolveReadableToneForeground(
-      theme.surfaces[surface].foregrounds.muted,
-      theme.surfaces[surface].background,
-      theme,
-    ),
+    color: resolveReadableToneForeground(theme.surfaces[surface].foregrounds.muted, bg, {
+      dark: darkBackground(bg),
+      highContrast: theme.highContrast,
+    }),
   };
 }
 
@@ -2327,6 +2328,9 @@ export type SidebarSelectedRowInteractiveColors = {
   readonly secondaryColor: string;
   readonly mutedColor: string;
   readonly accentColor: string;
+  readonly warningColor: string;
+  readonly dangerColor: string;
+  readonly successColor: string;
 };
 
 /**
@@ -2355,6 +2359,9 @@ export function resolveSidebarSelectedRowInteractiveColors(
       secondaryColor: resolveReadableToneAcross(sheet.foregrounds.secondary, bgs, ctx),
       mutedColor: resolveReadableToneAcross(sheet.foregrounds.muted, bgs, ctx),
       accentColor: resolveReadableToneAcross(sheet.foregrounds.accentText, bgs, ctx),
+      warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+      dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+      successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
     };
   }
   const canvas = theme.surfaces.canvas;
@@ -2378,6 +2385,9 @@ export function resolveSidebarSelectedRowInteractiveColors(
     secondaryColor: resolveReadableToneAcross(canvas.foregrounds.secondary, bgs, ctx),
     mutedColor: resolveReadableToneAcross(canvas.foregrounds.muted, bgs, ctx),
     accentColor: resolveReadableToneAcross(canvas.foregrounds.accentText, bgs, ctx),
+    warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+    dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+    successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
   };
 }
 
@@ -2672,6 +2682,158 @@ export function resolveInteractiveSurfaceTextColors(
     danger: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
     warning: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
     success: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+  };
+}
+
+/**
+ * Inset panel shadow framing the primary content panel inside the desktop chrome.
+ */
+export function resolveInsetPanelShadow(theme: Pick<ResolvedTheme, 'dark'>): string {
+  return theme.dark ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
+}
+
+/**
+ * Shared transition classes for toggling conversation reading modes (Chat vs Trajectory).
+ */
+export function resolveReadingMotion(theme: Pick<ResolvedTheme, 'terminal' | 'motion'>): {
+  readonly class?: string;
+  readonly startingClass?: string;
+  readonly endingClass?: string;
+} {
+  if (theme.terminal) return {};
+  const ease = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
+  return {
+    class: `transition-[opacity,transform] duration-${theme.motion.overlayEnter} ${ease}`,
+    startingClass: 'opacity-0 -translate-y-[4px]',
+    endingClass: `opacity-0 duration-${theme.motion.overlayExit}`,
+  };
+}
+
+/**
+ * Compact toolbar tab/control geometry derived from resolveControlStyle.
+ */
+export function resolveToolbarControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  return {
+    ...resolveControlStyle(theme, options),
+    paddingHorizontal: theme.terminal ? 12 : 8,
+  };
+}
+
+/** Leading icon/mark/chevron slot width shared by desktop stream disclosure rows. */
+export const DISCLOSURE_LEADING_SLOT = 16;
+/** Horizontal gap between the leading slot and label lane on desktop stream disclosure rows. */
+export const DISCLOSURE_GAP = 8;
+
+/**
+ * Horizontal padding of disclosure rows in a turn (status, process group, thinking, tool).
+ */
+export function resolveDisclosureInset(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  terminalInset = 0,
+): number {
+  return theme.terminal ? terminalInset : 8;
+}
+
+/**
+ * Where a disclosure row's text starts, past its 16-point glyph and gap.
+ */
+export function resolveDisclosureContentInset(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  terminalInset = 0,
+): number {
+  return theme.terminal ? terminalInset : DISCLOSURE_LEADING_SLOT + DISCLOSURE_GAP;
+}
+
+/**
+ * Flex title text style shared by disclosure headers.
+ */
+export function resolveDisclosureTitleStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly flex: 1;
+  readonly minWidth: 0;
+} {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+    flex: 1,
+    minWidth: 0,
+  };
+}
+
+export type ViewSegmentRecipe = {
+  readonly trackBackgroundColor: string;
+  readonly trackBorderRadius: number;
+  readonly thumbBackgroundColor: string;
+  readonly thumbStyle: {
+    readonly backgroundColor: string;
+    readonly boxShadow?: string;
+    readonly borderWidth?: number;
+    readonly borderColor?: string;
+  };
+  readonly segmentBorderRadius: number;
+  readonly hoverBackgroundColor: string;
+  readonly pressBackgroundColor: string;
+  readonly selectedTextColor: string;
+  readonly unselectedTextColor: string;
+  readonly disabledTextColor: string;
+};
+
+/**
+ * Pure recipe for horizontal view-segment tracks and tabs (Conversation Chat/Trajectory,
+ * SessionInspector Assets/Workspace) with WCAG-verified foregrounds across track/thumb/hover/press.
+ */
+export function resolveViewSegmentRecipe(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'panel',
+): ViewSegmentRecipe {
+  const host = theme.surfaces[surface];
+  const trackFill = theme.terminal
+    ? theme.colors.background
+    : `${host.foregrounds.text}${alphaHex(0.055)}`;
+  const trackBg = theme.terminal
+    ? theme.colors.background
+    : resolveOpaqueLayer(trackFill, host.background);
+  const thumb = resolveSegmentedThumbStyle(theme);
+  const thumbBg = theme.terminal
+    ? theme.colors.raised
+    : resolveOpaqueLayer(thumb.backgroundColor, trackBg);
+  const hoverLayer = theme.terminal ? theme.colors.raised : host.states.hover;
+  const pressLayer = theme.terminal ? theme.colors.pressed : host.states.press;
+  const hoverBg = theme.terminal ? theme.colors.raised : resolveOpaqueLayer(hoverLayer, trackBg);
+  const pressBg = theme.terminal ? theme.colors.pressed : resolveOpaqueLayer(pressLayer, trackBg);
+
+  const thumbCtx = { dark: darkBackground(thumbBg), highContrast: theme.highContrast };
+  const trackCtx = { dark: darkBackground(trackBg), highContrast: theme.highContrast };
+
+  return {
+    trackBackgroundColor: trackFill,
+    trackBorderRadius: theme.terminal
+      ? lookRadius(theme.look, 8)
+      : controlWellRadius(lookRadius(theme.look, PILL), 2),
+    thumbBackgroundColor: thumbBg,
+    thumbStyle: thumb,
+    segmentBorderRadius: theme.terminal ? lookRadius(theme.look, 6) : lookRadius(theme.look, PILL),
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
+    selectedTextColor: resolveReadableToneAcross(host.foregrounds.text, [thumbBg], thumbCtx),
+    unselectedTextColor: resolveReadableToneAcross(
+      host.foregrounds.secondary,
+      [trackBg, hoverBg, pressBg],
+      trackCtx,
+    ),
+    disabledTextColor: theme.terminal
+      ? theme.colors.muted
+      : resolveReadableToneAcross(host.foregrounds.muted, [trackBg], trackCtx),
   };
 }
 
