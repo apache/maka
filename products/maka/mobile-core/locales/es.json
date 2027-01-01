@@ -1522,6 +1522,5 @@
   "This action cannot be undone.": "Esta acción no se puede deshacer.",
   "Could not delete note.": "No se pudo eliminar la nota.",
   "Load latest": "Cargar última versión",
-  "[Draft] {text}": "[Borrador] {text}",
-  "Retry local storage": "Reintentar el almacenamiento local"
+  "[Draft] {text}": "[Borrador] {text}"
 }

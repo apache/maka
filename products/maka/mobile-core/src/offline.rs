@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub trait DeviceKeys: Send + Sync {
-    fn protect(&self, dir: &Path) -> Result<()>;
+    fn protect(&self, dir: &Path, complete: bool) -> Result<()>;
     fn load(&self, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
     fn create(&self, id: &str, bytes: &[u8]) -> Result<()>;
     fn destroy(&self, id: &str) -> Result<()>;
@@ -84,26 +84,20 @@ impl Grant {
 
 impl Access {
     pub(crate) fn bindings(&self) -> Value {
-        let bindings: Vec<_> = self
-            .routes
-            .values()
-            .flat_map(|routes| {
-                routes
-                    .direct
-                    .iter()
-                    .chain(routes.server.iter().map(|(_, binding)| binding))
-            })
-            .collect();
+        let bindings:Vec<_>=self.routes.iter().map(|(owner,routes)|json!({
+            "owner":owner,"direct":routes.direct,"server":routes.server.as_ref().map(|(_,binding)|binding)
+        })).collect();
         json!({"bindings":bindings, "pending": self.pending_enrollment.as_deref().map(enrollment_tag)})
     }
 
-    fn refresh(&self, grant: &mut Grant) -> bool {
+    fn refresh(&self, grant: &mut Grant, allowed: Option<&[String]>) -> bool {
         if self.device != grant.device {
             return false;
         }
         let old = &grant.routes;
         let mut next = self.routes.get(&grant.owner).cloned().unwrap_or_default();
-        if let Some((id, _)) = &old.server
+        if let Some((id, binding)) = &old.server
+            && allowed.is_none_or(|tags| tags.contains(&enrollment_tag(binding)))
             && self.pending_enrollment.as_ref() == Some(id)
         {
             next.server = old.server.clone();
@@ -137,8 +131,6 @@ pub(crate) enum Task {
     },
     #[serde(skip)]
     Reconcile,
-    #[serde(skip)]
-    Remove(String),
 }
 
 #[derive(Deserialize)]
@@ -151,10 +143,14 @@ pub(crate) enum Task {
 pub(crate) enum Action {
     Draft {
         text: String,
+        title: Option<String>,
+        baka: Option<bool>,
     },
     History {
         rows: Vec<Message>,
         baka: bool,
+        title: Option<String>,
+        end: Option<Order>,
         through: u64,
         complete: bool,
         start: Option<Order>,
@@ -231,6 +227,7 @@ impl Vault {
 #[serde(rename_all = "camelCase")]
 struct Chat {
     session_id: String,
+    title: Option<String>,
     baka: bool,
     draft: String,
     preview: String,
@@ -243,8 +240,23 @@ fn session_key(session: &str) -> String {
 
 fn db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path.join("messages.sqlite")).map_err(error)?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS chats(k TEXT PRIMARY KEY, data BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS messages(k TEXT NOT NULL,pos BLOB NOT NULL,data BLOB NOT NULL,PRIMARY KEY(k,pos)) WITHOUT ROWID;").map_err(error)?;
+    if conn
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .map_err(error)?
+        == 0
+    {
+        conn.execute_batch("PRAGMA auto_vacuum=FULL;")
+            .map_err(error)?;
+        if conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, u32>(0))
+            .map_err(error)?
+            == 0
+        {
+            conn.execute_batch("VACUUM").map_err(error)?;
+        }
+        conn.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS chats(k TEXT PRIMARY KEY, data BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS messages(k TEXT NOT NULL,pos BLOB NOT NULL,data BLOB NOT NULL,PRIMARY KEY(k,pos)) WITHOUT ROWID; PRAGMA user_version=1; COMMIT;").map_err(error)?;
+    }
     Ok(conn)
 }
 
@@ -289,6 +301,7 @@ fn apply(db: &mut Connection, key: &Vault, session: String, action: Action) -> R
         Some(bytes) => key.open::<Chat>(&k, bytes)?,
         None => Chat {
             session_id: session,
+            title: None,
             baka: false,
             draft: String::new(),
             preview: String::new(),
@@ -297,7 +310,15 @@ fn apply(db: &mut Connection, key: &Vault, session: String, action: Action) -> R
     };
     match action {
         Action::Page { .. } => unreachable!(),
-        Action::Draft { text } => chat.draft = text,
+        Action::Draft { text, title, baka } => {
+            chat.draft = text;
+            if title.is_some() {
+                chat.title = title;
+            }
+            if let Some(value) = baka {
+                chat.baka = value;
+            }
+        }
         Action::Forget => {
             tx.execute("DELETE FROM messages WHERE k=?1", [&k])
                 .map_err(error)?;
@@ -305,22 +326,35 @@ fn apply(db: &mut Connection, key: &Vault, session: String, action: Action) -> R
         }
         Action::History {
             rows,
+            title,
+            end,
             baka,
             through,
             complete,
             start,
         } => {
+            if title.is_some() {
+                chat.title = title;
+            }
             if complete || start.is_some() {
                 let pos = if complete {
                     vec![]
                 } else {
                     start.unwrap().index()
                 };
-                tx.execute(
-                    "DELETE FROM messages WHERE k=?1 AND pos>=?2",
-                    params![k, pos],
-                )
-                .map_err(error)?;
+                if let Some(end) = end {
+                    tx.execute(
+                        "DELETE FROM messages WHERE k=?1 AND pos>=?2 AND pos<?3",
+                        params![k, pos, end.index()],
+                    )
+                    .map_err(error)?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM messages WHERE k=?1 AND pos>=?2",
+                        params![k, pos],
+                    )
+                    .map_err(error)?;
+                }
             }
             let mut write = tx
                 .prepare_cached("INSERT OR REPLACE INTO messages(k,pos,data) VALUES (?1,?2,?3)")
@@ -378,99 +412,177 @@ fn load(dir: &Path, id: &str, keys: &dyn DeviceKeys) -> Result<(Vault, Grant)> {
     Ok((key, grant))
 }
 
-pub(crate) fn run(
-    base: &Path,
-    keys: &dyn DeviceKeys,
-    mut access: Access,
-    task: Task,
-) -> Result<Value> {
-    if let Task::Chat {
-        id,
-        session_id,
-        action,
-    } = task
-    {
-        let id = id.to_string();
-        let dir = base.join(&id);
-        let (key, mut grant) = load(&dir, &id, keys)?;
-        if !access.refresh(&mut grant) {
-            return Err("Authorization changed".into());
-        }
-        return apply(&mut db(&dir)?, &key, session_id, action);
-    }
-    fs::create_dir_all(base).map_err(error)?;
-    keys.protect(base)?;
-    if let Task::Remove(root) = &task {
-        for (owner, routes) in &mut access.routes {
-            if &owner.root_id == root {
-                routes.direct = None;
-            }
-        }
-    }
-    let mut result = vec![];
-    for item in fs::read_dir(base).map_err(error)? {
-        let entry = item.map_err(error)?;
-        let dir = entry.path();
-        let id = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "Invalid cache path")?;
-        if Uuid::parse_str(&id).is_err() {
-            continue;
-        }
-        let Some(bytes) = keys.load(&id)? else {
-            fs::remove_dir_all(dir).map_err(error)?;
-            continue;
+fn server_fence(base: &Path, access: &Access, update: bool) -> Result<Option<Vec<String>>> {
+    let path = base.join("server-bindings");
+    if access.pending_enrollment.is_some() {
+        return match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(error),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(error(e)),
         };
-        let key = Vault::new(&bytes)?;
-        let mut grant: Grant = key.open(&id, fs::read(dir.join("grant")).map_err(error)?)?;
-        let old = grant.routes.clone();
-        if !access.refresh(&mut grant) {
-            keys.destroy(&id)?;
-            fs::remove_dir_all(dir).map_err(error)?;
-            continue;
-        }
-        if grant.routes != old {
-            write_grant(&dir, &id, &key, &grant)?;
-        }
-        access.routes.remove(&grant.owner);
-        if matches!(task, Task::Index) {
-            let db = db(&dir)?;
-            let mut statement = db.prepare("SELECT k,data FROM chats").map_err(error)?;
-            let mut rows = statement.query([]).map_err(error)?;
-            let mut chats = vec![];
-            while let Some(row) = rows.next().map_err(error)? {
-                chats.push(key.open::<Chat>(
-                    &row.get::<_, String>(0).map_err(error)?,
-                    row.get(1).map_err(error)?,
-                )?);
-            }
-            result.push(grant.summary(&id, &chats));
+    }
+    if update {
+        let tags: Vec<_> = access
+            .routes
+            .values()
+            .filter_map(|r| r.server.as_ref().map(|(_, b)| enrollment_tag(b)))
+            .collect();
+        let tmp = tempfile::NamedTempFile::new_in(base).map_err(error)?;
+        fs::write(tmp.path(), serde_json::to_vec(&tags).map_err(error)?).map_err(error)?;
+        tmp.as_file().sync_all().map_err(error)?;
+        tmp.persist(path).map_err(error)?;
+    }
+    Ok(None)
+}
+
+fn read_chats(dir: &Path, key: &Vault) -> Result<Vec<Chat>> {
+    let db = db(dir)?;
+    let mut statement = db.prepare("SELECT k,data FROM chats").map_err(error)?;
+    let mut rows = statement.query([]).map_err(error)?;
+    let mut chats = Vec::new();
+    while let Some(row) = rows.next().map_err(error)? {
+        match key.open::<Chat>(
+            &row.get::<_, String>(0).map_err(error)?,
+            row.get(1).map_err(error)?,
+        ) {
+            Ok(chat) => chats.push(chat),
+            Err(_) => log::error!("Unreadable local chat metadata"),
         }
     }
-    if matches!(task, Task::Index) {
-        for (owner, routes) in access.routes {
-            let id = Uuid::new_v4().to_string();
-            let tmp = tempfile::tempdir_in(base).map_err(error)?;
-            keys.protect(tmp.path())?;
-            let mut bytes = Zeroizing::new([0; 32]);
-            SystemRandom::new().fill(&mut *bytes).map_err(error)?;
-            let key = Vault::new(&*bytes)?;
-            let grant = Grant {
-                owner,
-                routes,
-                device: access.device.clone(),
+    Ok(chats)
+}
+
+#[derive(Default)]
+pub(crate) struct Store {
+    current: Option<(Uuid, Connection)>,
+}
+
+impl Store {
+    pub(crate) fn run(
+        &mut self,
+        support: &Path,
+        keys: &dyn DeviceKeys,
+        mut access: Access,
+        task: Task,
+    ) -> Result<Value> {
+        let base = support.join("Offline-v1");
+        let fence = support.join("Offline-access");
+        if let Task::Chat {
+            id,
+            session_id,
+            action,
+        } = task
+        {
+            let dir = base.join(id.to_string());
+            let (key, mut grant) = load(&dir, &id.to_string(), keys)?;
+            if !access.refresh(&mut grant, server_fence(&fence, &access, false)?.as_deref()) {
+                return Err("Authorization changed".into());
+            }
+            if self.current.as_ref().map(|(k, _)| *k) != Some(id) {
+                self.current = Some((id, db(&dir)?));
+            }
+            let result = apply(
+                &mut self.current.as_mut().unwrap().1,
+                &key,
+                session_id,
+                action,
+            );
+            if result.is_err() {
+                self.current = None;
+            }
+            return result;
+        }
+        self.current = None;
+        fs::create_dir_all(&fence).map_err(error)?;
+        keys.protect(&fence, false)?;
+        let allowed = server_fence(&fence, &access, true)?;
+        fs::create_dir_all(&base).map_err(error)?;
+        keys.protect(&base, true)?;
+        let mut result = vec![];
+        let mut unavailable = false;
+        for item in fs::read_dir(&base).map_err(error)? {
+            let entry = item.map_err(error)?;
+            let dir = entry.path();
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if let Some(pending) = id
+                .strip_prefix("creating-")
+                .filter(|id| Uuid::parse_str(id).is_ok())
+            {
+                if keys.destroy(pending).is_err() || fs::remove_dir_all(dir).is_err() {
+                    log::error!("Could not clean interrupted offline partition");
+                }
+                continue;
+            }
+            if Uuid::parse_str(&id).is_err() {
+                if id.starts_with(".tmp")
+                    && id.len() == 10
+                    && dir.join("grant").is_file()
+                    && fs::remove_dir_all(dir).is_err()
+                {
+                    log::error!("Could not clean temporary offline directory");
+                }
+                continue;
+            }
+            let mut scan = || -> Result<()> {
+                let Some(bytes) = keys.load(&id)? else {
+                    fs::remove_dir_all(&dir).map_err(error)?;
+                    return Ok(());
+                };
+                let key = Vault::new(&bytes)?;
+                let mut grant: Grant =
+                    key.open(&id, fs::read(dir.join("grant")).map_err(error)?)?;
+                let old = grant.routes.clone();
+                if !access.refresh(&mut grant, allowed.as_deref()) {
+                    keys.destroy(&id)?;
+                    fs::remove_dir_all(&dir).map_err(error)?;
+                    return Ok(());
+                }
+                access.routes.remove(&grant.owner);
+                if grant.routes != old {
+                    write_grant(&dir, &id, &key, &grant)?;
+                }
+                if matches!(task, Task::Index) {
+                    result.push(grant.summary(&id, &read_chats(&dir, &key)?));
+                }
+                Ok(())
             };
-            write_grant(tmp.path(), &id, &key, &grant)?;
-            keys.create(&id, &*bytes)?;
-            if let Err(cause) = fs::rename(tmp.path(), base.join(&id)) {
-                keys.destroy(&id)?;
-                return Err(error(cause));
+            if scan().is_err() {
+                log::error!("Could not reconcile one offline partition");
+                unavailable = true;
             }
-            result.push(grant.summary(&id, &[]));
         }
+        if unavailable && result.is_empty() {
+            return Err("Offline storage unavailable".into());
+        }
+        if !unavailable && matches!(task, Task::Index) {
+            for (owner, routes) in access.routes {
+                let id = Uuid::new_v4().to_string();
+                let tmp = base.join(format!("creating-{id}"));
+                fs::create_dir(&tmp).map_err(error)?;
+                keys.protect(&tmp, true)?;
+                let mut bytes = Zeroizing::new([0; 32]);
+                SystemRandom::new().fill(&mut *bytes).map_err(error)?;
+                let key = Vault::new(&*bytes)?;
+                let grant = Grant {
+                    owner,
+                    routes,
+                    device: access.device.clone(),
+                };
+                write_grant(&tmp, &id, &key, &grant)?;
+                keys.create(&id, &*bytes)?;
+                if let Err(cause) = fs::rename(&tmp, base.join(&id)) {
+                    keys.destroy(&id)?;
+                    return Err(error(cause));
+                }
+                result.push(grant.summary(&id, &[]));
+            }
+        }
+        Ok(Value::Array(result))
     }
-    Ok(Value::Array(result))
+}
+#[cfg(test)]
+fn run(base: &Path, keys: &dyn DeviceKeys, access: Access, task: Task) -> Result<Value> {
+    Store::default().run(base, keys, access, task)
 }
 
 #[cfg(test)]
@@ -479,9 +591,15 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Keys(Mutex<BTreeMap<String, Vec<u8>>>);
+    struct Keys(
+        Mutex<BTreeMap<String, Vec<u8>>>,
+        std::sync::atomic::AtomicBool,
+    );
     impl DeviceKeys for Keys {
-        fn protect(&self, _: &Path) -> Result<()> {
+        fn protect(&self, _: &Path, complete: bool) -> Result<()> {
+            if complete && self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("locked".into());
+            }
             Ok(())
         }
         fn create(&self, id: &str, key: &[u8]) -> Result<()> {
@@ -495,6 +613,9 @@ mod tests {
             Ok(())
         }
         fn load(&self, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("locked".into());
+            }
             Ok(self.0.lock().unwrap().get(id).cloned().map(Zeroizing::new))
         }
         fn destroy(&self, id: &str) -> Result<()> {
@@ -557,7 +678,7 @@ mod tests {
             assert_eq!(result[0]["id"], id);
             assert_eq!(result[0]["chats"][0]["draft"], "never send this");
         }
-        run(access(true, true), Task::Remove("root".into()));
+        run(access(false, true), Task::Reconcile);
         assert_eq!(run(offline(), Task::Index)[0]["id"], id);
         run(access(false, false), Task::Reconcile);
         assert!(keys.0.lock().unwrap().is_empty());
@@ -571,6 +692,83 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn first_offline_upgrade_preserves_server_only_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::default();
+        let run = |a, t| super::run(dir.path(), &keys, a, t).unwrap();
+        let id = run(access(false, true), Task::Index)[0]["id"].clone();
+        run(access(false,true),serde_json::from_value(json!({"kind":"chat","id":id,"sessionId":"a","action":{"kind":"draft","text":"existing"}})).unwrap());
+        fs::remove_file(dir.path().join("Offline-access/server-bindings")).unwrap();
+        let db = db(&dir.path().join("Offline-v1").join(id.as_str().unwrap())).unwrap();
+        db.execute_batch("PRAGMA user_version=0;PRAGMA auto_vacuum=NONE;VACUUM;")
+            .unwrap();
+        drop(db);
+        let pending = Access {
+            pending_enrollment: Some("enrol".into()),
+            ..access(false, false)
+        };
+        let index = run(pending, Task::Index);
+        assert_eq!(index[0]["chats"][0]["draft"], "existing");
+        assert_eq!(index[0]["id"], id);
+    }
+
+    #[test]
+    fn locked_revocation_survives_restart_without_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::default();
+        let run = |a, t| super::run(dir.path(), &keys, a, t);
+        let id = run(access(false, true), Task::Index).unwrap()[0]["id"].clone();
+        keys.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(run(access(false, false), Task::Reconcile).is_err());
+        keys.1.store(false, std::sync::atomic::Ordering::Relaxed);
+        let pending = || Access {
+            pending_enrollment: Some("enrol".into()),
+            ..access(false, false)
+        };
+        let page = serde_json::from_value(
+            json!({"kind":"chat","id":id,"sessionId":"a","action":{"kind":"page"}}),
+        )
+        .unwrap();
+        assert!(run(pending(), page).is_err());
+        assert_eq!(run(pending(), Task::Index).unwrap(), json!([]));
+        assert!(keys.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn damaged_grant_does_not_block_reading_or_removing_a_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::default();
+        let both = || {
+            let mut a = access(true, false);
+            a.routes.insert(
+                Owner {
+                    root_id: "other".into(),
+                    peer: "second".into(),
+                },
+                Routes {
+                    direct: Some("second".into()),
+                    ..Default::default()
+                },
+            );
+            a
+        };
+        let index = super::run(dir.path(), &keys, both(), Task::Index).unwrap();
+        let bad = index[0]["id"].as_str().unwrap();
+        let good = index[1]["id"].as_str().unwrap();
+        fs::write(
+            dir.path().join("Offline-v1").join(bad).join("grant"),
+            b"bad",
+        )
+        .unwrap();
+        assert_eq!(
+            super::run(dir.path(), &keys, both(), Task::Index).unwrap(),
+            json!([index[1]])
+        );
+        assert!(super::run(dir.path(), &keys, access(false, false), Task::Reconcile).is_err());
+        assert!(!keys.0.lock().unwrap().contains_key(good));
     }
 
     #[test]
@@ -609,6 +807,52 @@ mod tests {
     }
 
     #[test]
+    fn prepending_preserves_ciphertext_of_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Vault::new(&[11; 32]).unwrap();
+        let mut db = db(dir.path()).unwrap();
+        let patch = |n, end| Action::History {
+            rows: vec![Message {
+                order: Order(vec![n], 0, 0),
+                text: n.to_string(),
+                mine: true,
+            }],
+            title: Some("Conversation".into()),
+            end,
+            baka: false,
+            through: 1,
+            complete: true,
+            start: None,
+        };
+        apply(&mut db, &key, "chat".into(), patch(2, None)).unwrap();
+        let last = |db: &Connection| {
+            db.query_row(
+                "SELECT data FROM messages ORDER BY pos DESC LIMIT 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap()
+        };
+        let original = last(&db);
+        let chat = apply(
+            &mut db,
+            &key,
+            "chat".into(),
+            patch(1, Some(Order(vec![2], 0, 0))),
+        )
+        .unwrap();
+        assert_eq!(chat["title"], "Conversation");
+        assert_eq!(last(&db), original);
+        assert_eq!(
+            page(&db, &key, &session_key("chat"), None).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn encrypted_paging_overlap_removal_and_draft() {
         let dir = tempfile::tempdir().unwrap();
         let key = Vault::new(&[28; 32]).unwrap();
@@ -616,6 +860,8 @@ mod tests {
             |action| apply(&mut db(dir.path()).unwrap(), &key, "session".into(), action).unwrap();
         save(Action::Draft {
             text: "unsubmitted text".into(),
+            title: None,
+            baka: None,
         });
         for (start, end) in [(40, 100), (1, 100), (90, 102)] {
             save(Action::History {
@@ -627,6 +873,8 @@ mod tests {
                     })
                     .collect(),
                 baka: true,
+                title: None,
+                end: None,
                 through: 1,
                 complete: false,
                 start: Some(Order(vec![start], 0, 0)),

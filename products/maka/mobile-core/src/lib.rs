@@ -21,6 +21,7 @@ pub mod attachments;
 pub mod bridge;
 pub mod dictation_unavailable;
 pub mod media;
+#[cfg(any(target_os = "ios", test))]
 pub mod offline;
 pub mod platform;
 

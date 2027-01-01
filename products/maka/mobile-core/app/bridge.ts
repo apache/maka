@@ -86,7 +86,14 @@ export type HostConnectionState =
 
 export interface HostStateSnapshot {
   offlineRevision?: number;
-  offlineAccess?: { bindings: string[]; pending: string | null } | null;
+  offlineAccess?: {
+    bindings: {
+      owner: { rootId: string; peer: string };
+      direct: string | null;
+      server: string | null;
+    }[];
+    pending: string | null;
+  } | null;
   revision: number;
   devicePeerId: string;
   server: {

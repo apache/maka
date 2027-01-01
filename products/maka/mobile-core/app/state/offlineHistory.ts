@@ -68,7 +68,9 @@ export function localKey([path, index, pub]: Order) {
 
 export interface Projection {
   rows: CachedMessage[];
+  title?: string;
   start?: Order;
+  end?: Order;
   complete: boolean;
   baka: boolean;
 }
@@ -76,9 +78,23 @@ export function historyPatch(
   previous: Projection | undefined,
   next: Projection,
 ): Projection | undefined {
+  if (!previous || previous.baka !== next.baka) return next;
+  const same = (a: CachedMessage, b: CachedMessage) =>
+    compareOrders(a.order, b.order) === 0 && a.mine === b.mine && a.text === b.text;
+  const offset = next.rows.length - previous.rows.length;
+  const before = previous.start ?? previous.rows[0]?.order;
+  const after = next.start ?? next.rows[0]?.order;
   if (
-    !previous ||
-    previous.baka !== next.baka ||
+    !previous.complete &&
+    before &&
+    previous.rows.length &&
+    offset >= 0 &&
+    (next.complete || (after && compareOrders(after, before) < 0)) &&
+    previous.rows.every((row, i) => same(row, next.rows[offset + i]))
+  ) {
+    return { ...next, start: after, end: previous.rows[0].order, rows: next.rows.slice(0, offset) };
+  }
+  if (
     previous.complete !== next.complete ||
     (previous.start && next.start
       ? compareOrders(previous.start, next.start) !== 0
@@ -89,10 +105,13 @@ export function historyPatch(
   while (i < previous.rows.length && i < next.rows.length) {
     const a = previous.rows[i],
       b = next.rows[i];
-    if (compareOrders(a.order, b.order) !== 0 || a.mine !== b.mine || a.text !== b.text) break;
+    if (!same(a, b)) break;
     i++;
   }
-  if (i === previous.rows.length && i === next.rows.length) return;
+  if (i === previous.rows.length && i === next.rows.length) {
+    if (previous.title === next.title) return;
+    return { ...next, rows: [], complete: false, start: undefined };
+  }
   const a = previous.rows[i]?.order,
     b = next.rows[i]?.order;
   const start = !a ? b : !b || compareOrders(a, b) < 0 ? a : b;

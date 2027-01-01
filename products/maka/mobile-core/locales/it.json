@@ -1522,6 +1522,5 @@
   "This action cannot be undone.": "Questa azione non può essere annullata.",
   "Could not delete note.": "Impossibile eliminare la nota.",
   "Load latest": "Carica l’ultima versione",
-  "[Draft] {text}": "[Bozza] {text}",
-  "Retry local storage": "Riprova archiviazione locale"
+  "[Draft] {text}": "[Bozza] {text}"
 }

@@ -24,12 +24,14 @@ import type { CachedMessage, Order, Projection } from './offlineHistory';
 export interface CachedChat {
   sessionId: string;
   draft: string;
+  title?: string | null;
   preview: string;
   baka: boolean;
   savedAt: number;
 }
 export interface LocalHost {
   id: string;
+  draftOwner: string;
   direct: string | null;
   server: string | null;
   enrollment: string | null;
@@ -38,13 +40,38 @@ export interface LocalHost {
   chats: CachedChat[];
 }
 export type LocalRef = { id: string; sessionId: string };
+type DraftRef = LocalRef & { title?: string; baka?: boolean };
+type Binding = Pick<LocalHost, 'owner' | 'direct' | 'server'>;
+const sameBinding = (a: Binding, b: Binding) =>
+  a.owner.rootId === b.owner.rootId &&
+  a.owner.peer === b.owner.peer &&
+  ((a.direct !== null && a.direct === b.direct) || (a.server !== null && a.server === b.server));
+const provisional = signal<(Binding & { draftOwner: string })[]>([]);
+export function draftOwner(h: SavedHostItem | undefined, partition?: string) {
+  if (partition) return localHosts().find((x) => x.id === partition)?.draftOwner;
+  if (!h || h.ephemeral) return;
+  return (
+    offlineHost(h)?.draftOwner ??
+    provisional().find(({ owner }) => owner.rootId === h.rootId && owner.peer === h.peerId)
+      ?.draftOwner
+  );
+}
 export const localHosts = signal<LocalHost[]>([]);
-export const offlineFailure = signal<LocalRef | 'index'>();
+type Failure = (LocalRef & { operation: 'draft' | 'history' | 'page' | 'forget' }) | 'index';
+export const offlineFailure = signal<Failure>();
 export const retryIndex = () => enqueue(loadIndex, 'index');
 async function loadIndex() {
-  const current = revision;
+  const current = revision,
+    ownerDevice = device;
   const result = (await host.call('ios.offline', { kind: 'index' })) as LocalHost[];
-  if (current === revision) {
+  if (current === revision && device === ownerDevice) {
+    const owners = new Map(localHosts().map((h) => [h.id, h.draftOwner]));
+    for (const item of result) {
+      item.draftOwner =
+        owners.get(item.id) ??
+        provisional().find((b) => sameBinding(item, b))?.draftOwner ??
+        item.id;
+    }
     localHosts.set(result);
     if (offlineFailure() === 'index') offlineFailure.set(undefined);
   }
@@ -59,7 +86,7 @@ export const localChat = (ref: LocalRef) =>
     ?.chats.find((c) => c.sessionId === ref.sessionId);
 
 let chain = Promise.resolve();
-function enqueue(run: () => Promise<void>, ref: LocalRef | 'index') {
+function enqueue(run: () => Promise<void>, ref: Failure) {
   const next = chain.then(run);
   chain = next.catch(() => {
     offlineFailure.set(ref);
@@ -81,59 +108,95 @@ export function refreshLocal(next: HostStateSnapshot) {
   revision = next.offlineRevision;
   device = next.devicePeerId;
   offlineFailure.set(undefined);
-  const bindings = new Set(next.offlineAccess?.bindings);
+  const bindings = next.offlineAccess?.bindings ?? [];
+  const known = old === device ? [...localHosts(), ...provisional()] : [];
+  provisional.set(
+    bindings.map((b) => ({
+      ...b,
+      draftOwner:
+        known.find((previous) => sameBinding(previous, b))?.draftOwner ?? crypto.randomUUID(),
+    })),
+  );
   localHosts.update((hosts) =>
     hosts.filter(
-      ({ direct, server, enrollment }) =>
+      (h) =>
         old === device &&
-        ((direct && bindings.has(direct)) ||
-          (server &&
-            (bindings.has(server) || (enrollment && enrollment === next.offlineAccess?.pending)))),
+        (bindings.some((b) => sameBinding(h, b)) ||
+          (h.server && h.enrollment && h.enrollment === next.offlineAccess?.pending)),
     ),
   );
   return retryIndex();
 }
 
-function write(ref: LocalRef, action: object | (() => object | undefined), accepted?: () => void) {
-  return enqueue(async () => {
-    if (!localHosts().some((h) => h.id === ref.id)) return;
-    const data = typeof action === 'function' ? action() : action;
-    if (!data) return;
-    const value = (await host.call('ios.offline', {
-      kind: 'chat',
-      id: ref.id,
-      sessionId: ref.sessionId,
-      action: data,
-    })) as CachedChat;
-    if (!localHosts().some((h) => h.id === ref.id)) return;
-    accepted?.();
-    localHosts.update((all) =>
-      all.map((h) => {
-        if (h.id !== ref.id) return h;
-        const chats = h.chats.filter((c) => c.sessionId !== ref.sessionId);
-        if (value.draft || value.preview) chats.unshift(value);
-        return { ...h, chats };
-      }),
-    );
-  }, ref);
+function write(
+  ref: LocalRef,
+  action:
+    | { kind: 'draft'; text: string; title?: string; baka?: boolean }
+    | { kind: 'forget' }
+    | (() => object | undefined),
+  accepted?: () => void,
+) {
+  const operation = typeof action === 'function' ? 'history' : action.kind;
+  return enqueue(
+    async () => {
+      if (!localHosts().some((h) => h.id === ref.id)) return;
+      const data = typeof action === 'function' ? action() : action;
+      if (!data) return;
+      const value = (await host.call('ios.offline', {
+        kind: 'chat',
+        id: ref.id,
+        sessionId: ref.sessionId,
+        action: data,
+      })) as CachedChat;
+      if (!localHosts().some((h) => h.id === ref.id)) return;
+      const failure = offlineFailure();
+      if (
+        failure &&
+        failure !== 'index' &&
+        failure.id === ref.id &&
+        failure.sessionId === ref.sessionId &&
+        failure.operation === operation
+      )
+        offlineFailure.set(undefined);
+      accepted?.();
+      localHosts.update((all) =>
+        all.map((h) => {
+          if (h.id !== ref.id) return h;
+          const chats = h.chats.filter((c) => c.sessionId !== ref.sessionId);
+          if (value.draft || value.preview) chats.unshift(value);
+          return { ...h, chats };
+        }),
+      );
+    },
+    { ...ref, operation },
+  );
 }
 
 const edits = new Map<
   string,
-  { ref: LocalRef; text: string; timer: ReturnType<typeof setTimeout> }
+  { ref: DraftRef; text: string; timer: ReturnType<typeof setTimeout> }
 >();
 function flush(key: string) {
   const edit = edits.get(key);
   if (!edit) return;
   clearTimeout(edit.timer);
   edits.delete(key);
-  void write(edit.ref, { kind: 'draft', text: edit.text });
+  void write(edit.ref, {
+    kind: 'draft',
+    text: edit.text,
+    title: edit.ref.title,
+    baka: edit.ref.baka,
+  });
 }
 export function watchOffline(prune: (ids: Set<string>) => void) {
   effect(() => {
     const ids = new Set(localHosts().map((h) => h.id));
+    const owners = new Set([
+      ...localHosts().map((h) => h.draftOwner),
+      ...provisional().map((h) => h.draftOwner),
+    ]);
     untracked(() => {
-      prune(ids);
+      prune(owners);
       for (const [key, edit] of edits)
         if (!ids.has(edit.ref.id)) {
           clearTimeout(edit.timer);
@@ -143,10 +206,11 @@ export function watchOffline(prune: (ids: Set<string>) => void) {
   });
   effect(() => {
     if (lifecycle() !== 'active') for (const key of edits.keys()) flush(key);
+    else if (untracked(offlineFailure) === 'index') void retryIndex();
   });
 }
 
-export function saveText(ref: LocalRef, text: string, immediate = false) {
+export function saveText(ref: DraftRef, text: string, immediate = false) {
   const key = JSON.stringify([ref.id, ref.sessionId]);
   clearTimeout(edits.get(key)?.timer);
   edits.set(key, { ref, text, timer: setTimeout(() => flush(key), 300) });
@@ -196,7 +260,7 @@ export function localItem(ref: LocalRef) {
     session: {
       kind: 'agent' as const,
       id: ref.sessionId,
-      title: chat.baka ? 'Baka' : chat.preview,
+      title: chat.baka ? 'Baka' : chat.title || host.name,
       labels: [],
       activity: 'idle' as const,
       hasUnread: false,

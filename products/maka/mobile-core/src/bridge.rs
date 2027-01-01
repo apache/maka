@@ -20,6 +20,7 @@
 mod consent;
 mod diagnostics;
 mod log_store;
+#[cfg(any(target_os = "ios", test))]
 mod offline;
 mod operation;
 pub mod preview_stream;
@@ -597,7 +598,8 @@ pub struct HostBridge {
 }
 
 pub struct Bridge {
-    offline_io: Arc<Mutex<()>>,
+    #[cfg(any(target_os = "ios", test))]
+    offline_io: Arc<Mutex<crate::offline::Store>>,
     logs: Option<log_store::Recorder>,
     state: Mutex<State>,
     fleet: FleetRouter,
@@ -692,6 +694,7 @@ impl HostBridge {
             None
         };
         let bridge = Arc::new(Bridge {
+            #[cfg(any(target_os = "ios", test))]
             offline_io: Default::default(),
             logs,
             state: Mutex::new(State {
@@ -988,10 +991,16 @@ impl Bridge {
                     })
                 }),
         );
+        #[cfg(any(target_os = "ios", test))]
+        let offline_access = crate::platform::platform()
+            .offline_keys()
+            .map(|_| self.offline_access(state).bindings());
+        #[cfg(not(any(target_os = "ios", test)))]
+        let offline_access = Value::Null;
         json!({
             "revision": self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1,
             "offlineRevision": state.offline_revision,
-            "offlineAccess": crate::platform::platform().offline_keys().map(|_|self.offline_access(state).bindings()),
+            "offlineAccess":offline_access,
             "devicePeerId": self.peer_id,
             "server": state.server.as_ref().map(|server| json!({
                 "origin": server.connection.server_url().trim_end_matches('/'),
@@ -1012,6 +1021,7 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
+            #[cfg(any(target_os = "ios", test))]
             "ios.offline" => {
                 let task = serde_json::from_value(data).map_err(|_| "Invalid offline request")?;
                 self.offline(task).await
@@ -1116,6 +1126,7 @@ impl Bridge {
                 let snapshot = self.snapshot(&state);
                 self.emit("ios.hostState", snapshot.clone());
                 drop(state);
+                #[cfg(any(target_os = "ios", test))]
                 self.sync_offline().await;
                 Ok(snapshot)
             }
@@ -1496,6 +1507,7 @@ impl Bridge {
             }
             self.emit("ios.hostState", self.snapshot(&state));
         }
+        #[cfg(any(target_os = "ios", test))]
         self.sync_offline().await;
         Ok(())
     }
@@ -1722,6 +1734,7 @@ impl Bridge {
                     let snapshot = self.snapshot(&state);
                     drop(state);
                     if auth_rejected {
+                        #[cfg(any(target_os = "ios", test))]
                         self.sync_offline().await;
                         server.clear_relay_grants().await;
                     }
@@ -1733,6 +1746,7 @@ impl Bridge {
                     };
                 }
             };
+            #[cfg(any(target_os = "ios", test))]
             let before = crate::platform::platform()
                 .offline_keys()
                 .map(|_| self.offline_access(&state));
@@ -1762,6 +1776,7 @@ impl Bridge {
                 self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
                 let snapshot = self.snapshot(&state);
                 drop(state);
+                #[cfg(any(target_os = "ios", test))]
                 self.sync_offline().await;
                 server.clear_relay_grants().await;
                 self.emit("ios.hostState", snapshot.clone());
@@ -1836,7 +1851,10 @@ impl Bridge {
                 parent
             });
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
+            #[cfg(any(target_os = "ios", test))]
             let changed = before.is_some_and(|old| old != self.offline_access(&state));
+            #[cfg(not(any(target_os = "ios", test)))]
+            let changed = false;
             if changed {
                 state.offline_revision += 1;
             }
@@ -1844,6 +1862,7 @@ impl Bridge {
             drop(state);
             drop(_edit);
             if changed {
+                #[cfg(any(target_os = "ios", test))]
                 self.sync_offline().await;
             }
             (directory, admissions, directory_attempt)
@@ -2112,8 +2131,12 @@ impl Bridge {
         self.persist_profile(&profile).await?;
         let mut state = self.state.lock().await;
         state.profiles.insert(root_id.to_string(), profile);
+        state.offline_revision += 1;
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
+        drop(state);
+        #[cfg(any(target_os = "ios", test))]
+        self.sync_offline().await;
         Ok(NameEditOutcome::Saved { snapshot })
     }
 
@@ -2124,8 +2147,7 @@ impl Bridge {
         if !self.state.lock().await.knows_root(root) {
             return Err(error(RemoteClientError::UnknownRoot(root_id.clone())));
         }
-        self.offline(crate::offline::Task::Remove(root.to_owned()))
-            .await?;
+
         let key = root.to_owned();
         tokio::task::spawn_blocking(move || saved.lock().expect("saved Host lock").remove(&key))
             .await
@@ -2145,7 +2167,11 @@ impl Bridge {
         }
         state.clear_admission(root);
         self.end_connection(&mut state, root_id, "unpair", None);
-        Ok(self.snapshot(&state))
+        let snapshot = self.snapshot(&state);
+        drop(state);
+        #[cfg(any(target_os = "ios", test))]
+        self.sync_offline().await;
+        Ok(snapshot)
     }
 
     async fn install_observed(

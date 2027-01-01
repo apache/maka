@@ -92,7 +92,6 @@ import {
   localPage,
   localChat,
   offlineFailure,
-  saveText,
   retryIndex,
 } from '../../state/offline';
 
@@ -125,15 +124,11 @@ import {
   conversationKey,
   draftQuote,
   createConversationController,
-  getDraft,
-  editLocal,
-  trackText,
   historyAddressKey,
   historyQuote,
   quoteLimit,
   removeDraftLink,
   removeDraftQuote,
-  setDraft,
   type DraftQuote,
   type RunTarget,
   type SideAnchor,
@@ -1106,7 +1101,13 @@ export function ChatScreen(
   const sideDraft =
     pending &&
     createSideDraft(pending.request, props.active, pending.onConnectionChanged, pending.onForked);
-  const ctrl = createConversationController(rootId, props.item.session, props.active, !pending);
+  const ctrl = createConversationController(
+    rootId,
+    props.item.session,
+    props.active,
+    !pending,
+    props.item.localId,
+  );
   const feedback = approvalFeedback<ApprovalReceipt>();
   const inlineInteractions = computed(() =>
     pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
@@ -1475,9 +1476,17 @@ export function ChatScreen(
   const localId = computed(() => {
     if (pending || session().incognito || session().kind !== 'agent') return;
     const current = hostById(rootId);
-    if (!ownerAtOpen) return offlineHost(current)?.id;
+    if (!ownerAtOpen) {
+      const id = offlineHost(current)?.id;
+      return id && ctrl.ownsPartition(id) ? id : undefined;
+    }
     const host = localHosts().find((h) => h.id === ownerAtOpen);
-    if (host && (!current || current.peerId === host.owner.peer)) return host.id;
+    if (
+      host &&
+      ctrl.ownsPartition(host.id) &&
+      (!current || (!current.ephemeral && current.peerId === host.owner.peer))
+    )
+      return host.id;
   });
   const localRows = signal<CachedMessage[]>([]);
   const moreLocal = signal(false);
@@ -1492,7 +1501,7 @@ export function ChatScreen(
     const id = localId();
     if (!id) return;
     offlineFailure.set(undefined);
-    saveText({ id, sessionId }, draft().input.text, true);
+    ctrl.retryText();
     if (failedPage) void earlierLocal(failedPage.before);
     retryLocal.update((n) => n + 1);
   };
@@ -1515,7 +1524,7 @@ export function ChatScreen(
     } catch {
       if (!disposed && id === localId()) {
         failedPage = { before };
-        offlineFailure.set({ id, sessionId });
+        offlineFailure.set({ id, sessionId, operation: 'page' });
       }
     } finally {
       readingLocal = false;
@@ -1529,9 +1538,19 @@ export function ChatScreen(
       return;
     }
     untracked(() => {
-      trackText(rootId, { id, sessionId });
       if (localChat({ id, sessionId })) void earlierLocal();
     });
+  });
+  const localTitle = () =>
+    ctrl.observation()?.session.title ??
+    (props.item.localId ? undefined : props.item.session.title);
+  const localBaka = computed(() => {
+    const id = localId();
+    return !!props.bakaHome || isBaka() || !!(id && localChat({ id, sessionId })?.baka);
+  });
+  effect(() => {
+    const id = localId();
+    if (id) ctrl.bindDraft({ id, sessionId, title: localTitle(), baka: localBaka() });
   });
   let previousProjection: Projection | undefined;
   let projectionRevision = 0;
@@ -1547,7 +1566,7 @@ export function ChatScreen(
       !ctrl.historyLoaded()
     )
       return;
-    const home = !!props.bakaHome || isBaka() || !!localChat({ id, sessionId })?.baka;
+    const home = localBaka();
     if (home && (baka()?.generation !== fence.generation || bakaCursor() != null)) return;
     const rows = historyTurns();
     const first = ctrl.chunks()[0];
@@ -1555,6 +1574,7 @@ export function ChatScreen(
     if (!complete && !first) return;
     const next: Projection = {
       rows: visibleHistory(rows),
+      title: localTitle(),
       baka: home,
       start: first && first.offset === 0 ? [first.order.path, first.order.itemIndex, 0] : undefined,
       complete,
@@ -1574,11 +1594,13 @@ export function ChatScreen(
       () => {
         if (!disposed && localId() === id && generation() === fence.generation) {
           previousProjection = next;
-          const head = next.rows[0]?.order;
+          const head = next.start ?? next.rows[0]?.order;
           localRows.update((old) =>
-            !complete && head
-              ? [...old.filter((row) => compareOrders(row.order, head) < 0), ...next.rows]
-              : next.rows,
+            complete
+              ? next.rows
+              : head
+                ? [...old.filter((row) => compareOrders(row.order, head) < 0), ...next.rows]
+                : old,
           );
         }
       },
@@ -1601,9 +1623,7 @@ export function ChatScreen(
     const rows = transcript();
     if (!localRows().length || ctrl.isRoom()) return rows;
     const first = ctrl.chunks()[0]?.order;
-    const cold =
-      !ctrl.historyLoaded() ||
-      ((props.bakaHome || previousProjection?.baka) && !baka() && !turns().some((t) => t.baka));
+    const cold = !ctrl.historyLoaded() || (localBaka() && !baka() && !turns().some((t) => t.baka));
     const cached = cold
       ? localRows()
       : ctrl.hasMoreBefore() && first
@@ -1631,7 +1651,7 @@ export function ChatScreen(
     );
   });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
-  const draft = () => getDraft(rootId, sessionId, localId());
+  const draft = ctrl.draft;
   const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
@@ -1639,11 +1659,7 @@ export function ChatScreen(
   const display = computed(() => sessionMentions(composerSource()));
   const composerText = () => display().text;
   const editComposer = (text: string) =>
-    sideDraft
-      ? sideDraft.text.set(text)
-      : localId()
-        ? editLocal(rootId, { id: localId()!, sessionId }, text)
-        : setDraft(rootId, sessionId, text);
+    sideDraft ? sideDraft.text.set(text) : ctrl.editText(text);
   let insertion: ReturnType<typeof insertMentionText>;
   const insertComposer = (range: Selection, text: string) => {
     if (!inputRef) return;
@@ -6023,12 +6039,7 @@ export function ChatScreen(
                 />
               </If>
               <If when={localFailed()}>
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  title={tr('Retry local storage')}
-                  onPress={retryStorage}
-                />
+                <ActionButton variant="quiet" compact title={tr('Retry')} onPress={retryStorage} />
               </If>
               <If when={searching() ? null : ctrl.roomWindow()?.page.before}>
                 {(id) => (
@@ -6226,8 +6237,12 @@ export function ChatScreen(
               const current = row();
               return current.kind === 'local' ? current.message : undefined;
             };
-            const rowGap = () =>
-              isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap();
+            const rowGap = () => {
+              const next = displayRows()[index() + 1];
+              return isBaka() && next?.kind === 'agent' && next.wake
+                ? 2
+                : transcriptGap - listGap();
+            };
             return (
               <View
                 testID={'chat-row:' + index() + ':' + row().key}
@@ -6414,20 +6429,18 @@ export function ChatScreen(
                   )}
                 </If>
                 <If when={localRow()}>
-                  {(message) => (
-                    <View
-                      style={{
-                        alignSelf: message().mine ? 'flex-end' : 'stretch',
-                        backgroundColor: message().mine ? token('inline-card') : undefined,
-                        padding: message().mine ? 12 : 0,
-                        borderRadius: spacing.groupRadius,
-                      }}
-                    >
+                  {(message) => {
+                    const body = () => (
                       <Text style={{ ...type.body, color: token('foreground') }}>
                         {message().text}
                       </Text>
-                    </View>
-                  )}
+                    );
+                    return (
+                      <If when={message().mine} else={body()}>
+                        <UserBubble>{body()}</UserBubble>
+                      </If>
+                    );
+                  }}
                 </If>
                 <If when={turnRow() ?? roomRow()}>
                   {(visible) => <MessageCaption row={visible()} />}

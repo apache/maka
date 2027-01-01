@@ -86,3 +86,40 @@ test('history updates replay only the changed suffix, including retractions', ()
   assert.deepEqual(retract?.start, rows[2].order);
   assert.deepEqual(retract?.rows, []);
 });
+
+test('paging 100 times sends 4000 bodies and never replaces the unchanged suffix', () => {
+  const rows = visibleHistory(
+    groupHistoryTurns(Array.from({ length: 4000 }, (_, i) => row(i + 1, String(i + 1)))),
+  );
+  let before: Projection | undefined;
+  let count = 0;
+  for (let start = 3960; start >= 0; start -= 40) {
+    const next: Projection = {
+      start: rows[start].order,
+      complete: start === 0,
+      baka: false,
+      rows: rows.slice(start),
+    };
+    const patch = historyPatch(before, next)!;
+    assert.deepEqual(patch.end, before?.rows[0].order);
+    count += patch.rows.length;
+    before = next;
+  }
+  assert.equal(count, 4000);
+});
+
+test('partial leading chunks and a concurrent edit do not discard or skip visible history', () => {
+  const rows = visibleHistory(
+    groupHistoryTurns([row(1, 'first'), row(2, 'second'), row(3, 'last')]),
+  );
+  const before: Projection = { rows: rows.slice(1), baka: false, complete: false };
+  const patch = historyPatch(before, { ...before, rows });
+  assert.deepEqual(patch?.rows, [rows[0]]);
+  assert.deepEqual(patch?.end, rows[1].order);
+  const edited = [rows[0], { ...rows[1], text: 'updated' }];
+  assert.deepEqual(historyPatch(before, { ...before, rows: edited, complete: true }), {
+    ...before,
+    rows: edited,
+    complete: true,
+  });
+});

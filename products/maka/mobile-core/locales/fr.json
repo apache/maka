@@ -1522,6 +1522,5 @@
   "This action cannot be undone.": "Cette action est irréversible.",
   "Could not delete note.": "Impossible de supprimer la note.",
   "Load latest": "Charger la dernière version",
-  "[Draft] {text}": "[Brouillon] {text}",
-  "Retry local storage": "Réessayer le stockage local"
+  "[Draft] {text}": "[Brouillon] {text}"
 }

@@ -2841,18 +2841,18 @@ export function ChatListScreen(props: {
           />
 
           <If when={offlineFailure() === 'index'}>
-            <ActionButton
-              variant="quiet"
-              title={tr('Retry local storage')}
-              onPress={() => void retryIndex()}
-            />
+            <ActionButton variant="quiet" title={tr('Retry')} onPress={() => void retryIndex()} />
           </If>
           <If when={offlineChats().length}>
             <InsetGroup>
               <Each of={offlineChats()} key={(entry) => entry.id + ':' + entry.chat.sessionId}>
                 {(entry, index) => (
                   <GroupRow
-                    title={entry().chat.baka ? 'Baka · ' + entry().name : entry().name}
+                    title={
+                      entry().chat.baka
+                        ? 'Baka · ' + entry().name
+                        : entry().chat.title || entry().name
+                    }
                     subtitle={
                       entry().chat.draft
                         ? tr('[Draft] {text}', { text: entry().chat.draft })

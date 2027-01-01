@@ -18,7 +18,7 @@
  */
 
 use super::{Bridge, State, error};
-use crate::offline::{self, Access, Owner, Routes, Task};
+use crate::offline::{Access, Owner, Routes, Task};
 use serde_json::Value;
 
 impl Bridge {
@@ -79,18 +79,19 @@ impl Bridge {
         } else {
             None
         };
-        let guard = self.offline_io.clone().lock_owned().await;
+        let mut guard = self.offline_io.clone().lock_owned().await;
         let (access, revision) = {
             let state = self.state.lock().await;
             (self.offline_access(&state), state.offline_revision)
         };
-        let path = self.profile_path.with_file_name("Offline-v1");
-        let result = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            offline::run(&path, keys, access, task)
-        })
-        .await
-        .map_err(error)??;
+        let path = self
+            .profile_path
+            .parent()
+            .expect("profile directory")
+            .to_owned();
+        let result = tokio::task::spawn_blocking(move || guard.run(&path, keys, access, task))
+            .await
+            .map_err(error)??;
         if self.state.lock().await.offline_revision != revision {
             return Err("Offline authorization changed".into());
         }

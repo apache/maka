@@ -37,8 +37,8 @@ fn query(id: &str) -> PasswordOptions {
 }
 
 impl DeviceKeys for IosPlatform {
-    fn protect(&self, dir: &Path) -> Result<(), String> {
-        protect_directory(dir, true)
+    fn protect(&self, dir: &Path, complete: bool) -> Result<(), String> {
+        protect_directory(dir, complete)
     }
 
     fn load(&self, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
