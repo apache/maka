@@ -1172,6 +1172,7 @@ impl Boundary {
                 }
                 tools.push(tool);
             }
+            let process_input = ("ProcessInput", "processes", "writeStdin", "json", "json");
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
                 (
@@ -1184,7 +1185,10 @@ impl Boundary {
                 ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
-            ] {
+            ]
+            .into_iter()
+            .chain(tool_discovery.then_some(process_input))
+            {
                 tools.push(json!({
                     "name":name, "description":name, "target":{"kind":"import","name":service},
                     "method":method, "input":input, "confirmation":"preapproved", "result":result, "nestable":true

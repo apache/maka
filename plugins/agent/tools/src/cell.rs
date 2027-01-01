@@ -149,7 +149,9 @@ pub(super) fn definition(language: CodeLanguage) -> ToolDefinition {
         freeform: Some(maka_agent_facts::tools::FreeformGrammar::Lark { definition: EXEC_GRAMMAR.into() }), output_schema: None, provider: None,
         name: "exec".into(),
         description: r#"Run JavaScript in a fresh V8 async ES module with top-level await. No top-level return, Node, filesystem, network, imports or console.
-Use raw source on freeform transports or the code field on JSON transports. Optional first line: // @exec: {"yield_time_ms": 30000, "max_output_tokens": 10000} (yield_time_ms up to 600000).
+Use raw source on freeform transports or the code field on JSON transports. Optional first line:
+// @exec: {"yield_time_ms": 30000, "max_output_tokens": 10000}
+yield_time_ms can be up to 600000.
 Call tools.<name>(input) using normalized JS names. Await every operation (including Promise.all/Promise.allSettled). Unawaited work is cancelled at module end; admitted Host effects still settle.
 - ALL_TOOLS: frozen {name, description} records with rendered parameter types for authorized nested tools, including deferred ones.
 - text(value) emits text or JSON.
@@ -249,4 +251,16 @@ pub(super) fn source(input: &Value, language: CodeLanguage) -> Result<CodeInput,
 
 pub(super) fn wait_input(input: &Value) -> Result<WaitInput, ToolRejection> {
     serde_json::from_value(input.clone()).map_err(|error| invalid(error.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn advertised_exec_pragma_parses() {
+    let language = CodeLanguage::JavaScript;
+    let desc = definition(language).description;
+    let pragma = desc.lines().find(|line| line.starts_with("// @exec:"));
+    let code = format!("{}\ntext('ok');", pragma.unwrap());
+    let input = source(&Value::String(code), language).unwrap();
+    assert_eq!(input.yield_time_ms, 30_000);
+    assert_eq!(input.max_output_tokens, 10_000);
 }

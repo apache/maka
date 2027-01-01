@@ -1127,8 +1127,10 @@ async fn discovered_code_mode_sends_the_budgeted_prefix_and_calls_deferred_goals
             &[
                 "Read",
                 "CreateGoal",
+                "GetGoal",
                 "GoalStatus",
                 "Shell",
+                "ProcessInput",
                 "ProcessStop",
                 "AskUserQuestion",
                 "mcp__fixture__list",
@@ -1136,6 +1138,11 @@ async fn discovered_code_mode_sends_the_budgeted_prefix_and_calls_deferred_goals
         )
         .await;
     let baka = super::super::baka::prompt_tests::open_baka_on(&fx).await;
+    fx.mutate(
+        "changeMemory",
+        json!({"kind": "create", "content": "Keep responses concise", "pinned": true}),
+    )
+    .await;
     let owner = &fx.owner;
     for (session, resources_only) in [(ordinary.as_str(), false), (baka.as_str(), true)] {
         let sent = fx
@@ -1183,8 +1190,33 @@ async fn discovered_code_mode_sends_the_budgeted_prefix_and_calls_deferred_goals
                 exec.contains("Read a Maka resource by URI") && exec.contains("Skill, SkillSearch")
             );
             assert_eq!(budget, json_tokens(&surface.tools));
+            let (mut basis, _) = owner.restored_data(&view).await.unwrap();
+            let memory = basis.memory.as_ref().unwrap();
+            let system = basis.behavior.as_ref().unwrap();
+            let messages = [
+                Message::System {
+                    content: system.text.clone(),
+                    provider_options: None,
+                },
+                Message::user(memory.active_memories_block().unwrap()),
+            ];
+            let limit = maka_agent_facts::context::measure::estimate(&messages) + budget;
+            basis.model.as_mut().unwrap().input_limit = Some(limit);
+            let error = owner.check_pinned_model(session, &basis).unwrap_err();
+            assert!(error.starts_with("active memory exceeds"), "{error}");
+            basis.model.as_mut().unwrap().input_limit = Some(limit + 1);
+            owner.check_pinned_model(session, &basis).unwrap();
         } else {
             assert!(exec.contains("Shell(input:") && !exec.contains("mcp__fixture__list"));
+            let deferred = exec
+                .lines()
+                .find(|line| line.starts_with("// Deferred tools"));
+            let (_, deferred) = deferred.unwrap().split_once(": ").unwrap();
+            for name in "CreateGoal GetGoal GoalStatus ProcessInput ProcessStop".split_whitespace()
+            {
+                assert!(!exec.contains(&format!("{name}(input:")), "{name}");
+                assert!(deferred.split(", ").any(|tool| tool == name), "{name}");
+            }
             let bare = maka_tools::CodeCells::initial_definitions(
                 &Default::default(),
                 Some(model.code_language),
