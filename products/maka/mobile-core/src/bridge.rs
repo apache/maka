@@ -101,6 +101,7 @@ enum LiveActivity {
         observed_at: f64,
         partial: bool,
         offline_waiting: bool,
+        avatar_source: Option<crate::platform::ActivityPortraitSource>,
         avatar_preset: Option<u8>,
         avatar_png: Option<Vec<u8>>,
     },
@@ -1058,6 +1059,7 @@ impl Bridge {
                         observed_at,
                         partial,
                         offline_waiting,
+                        avatar_source,
                         avatar_preset,
                         avatar_png,
                     } if running >= 0
@@ -1066,17 +1068,19 @@ impl Bridge {
                         && observed_at >= 0.0 =>
                     {
                         use crate::platform::ActivityPortrait;
-                        let portrait = match (avatar_preset, avatar_png.as_deref()) {
-                            (Some(id @ 1..=64), None) => Some(ActivityPortrait::Preset(id)),
-                            (None, Some(png))
+                        let portrait = match (avatar_source, avatar_preset, avatar_png.as_deref()) {
+                            (Some(source), Some(id @ 1..=64), None) => {
+                                Some(ActivityPortrait::Preset(id, source))
+                            }
+                            (Some(source), None, Some(png))
                                 if png.len() <= 2304
                                     && png.starts_with(
                                         b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x14\0\0\0\x14",
                                     ) =>
                             {
-                                Some(ActivityPortrait::Photo(png))
+                                Some(ActivityPortrait::Photo(png, source))
                             }
-                            (None, None) => None,
+                            (None, None, None) => None,
                             _ => return Err("invalid Live Activity portrait".into()),
                         };
                         platform.live_activity_update(

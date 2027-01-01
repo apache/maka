@@ -41,7 +41,8 @@ final class ActivityManager {
 
     @discardableResult
     func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false,
-                offlineWaiting: Bool = false, avatarPreset: UInt8? = nil, avatarPNG: Data? = nil) -> Task<Void, Never> {
+                offlineWaiting: Bool = false, devicePortrait: Bool = false,
+                avatarPreset: UInt8? = nil, avatarPNG: Data? = nil) -> Task<Void, Never> {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             let now = Date()
@@ -79,7 +80,7 @@ final class ActivityManager {
                     observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
                 }
             }
-            let showPortrait = running + waiting > 0 && !partial
+            let showPortrait = !idle && (!partial || devicePortrait)
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
                                                  finished: false, offlineWaiting: idle,
                                                  avatarPreset: showPortrait ? avatarPreset : nil, avatarPNG: showPortrait ? avatarPNG : nil)
@@ -205,16 +206,18 @@ final class ActivityManager {
     }
 }
 
-@_cdecl("maka_live_activity_update_portrait")
+@_cdecl("maka_live_activity_update_sourced_portrait")
 public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double,
-                                   _ partial: Bool, _ offlineWaiting: Bool, _ preset: UInt8,
+                                   _ partial: Bool, _ offlineWaiting: Bool, _ devicePortrait: Bool,
+                                   _ preset: UInt8,
                                    _ bytes: UnsafePointer<UInt8>?, _ length: Int) {
     let png = bytes.map { Data(bytes: $0, count: length) }
     guard #available(iOS 16.1, *) else { return }
     Task { @MainActor in
         ActivityManager.shared.update(
             running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt),
-            partial: partial, offlineWaiting: offlineWaiting, avatarPreset: preset == 0 ? nil : preset, avatarPNG: png
+            partial: partial, offlineWaiting: offlineWaiting, devicePortrait: devicePortrait,
+            avatarPreset: preset == 0 ? nil : preset, avatarPNG: png
         )
     }
 }

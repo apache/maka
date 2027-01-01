@@ -230,6 +230,7 @@ export type LiveActivityInput =
       observedAt: number;
       partial: boolean;
       offlineWaiting: boolean;
+      avatarSource?: 'device' | 'automatic';
       avatarPreset?: number;
       avatarPng?: number[];
     }

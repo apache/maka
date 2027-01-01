@@ -61,7 +61,8 @@ mod ios_platform {
             check_size, error,
         },
         platform::{
-            ActivityControl, ActivityPortrait, AttachmentPlatform, BoxFuture, MobilePlatform,
+            ActivityControl, ActivityPortrait, ActivityPortraitSource, AttachmentPlatform,
+            BoxFuture, MobilePlatform,
         },
     };
     use maka_remote_client::DeviceIdentity;
@@ -79,6 +80,7 @@ mod ios_platform {
             observed_at: f64,
             partial: bool,
             offline_waiting: bool,
+            device_portrait: bool,
             preset: u8,
             png: *const u8,
             len: usize,
@@ -175,10 +177,10 @@ mod ios_platform {
             offline_waiting: bool,
             portrait: Option<ActivityPortrait<'_>>,
         ) -> Result<(), String> {
-            let (preset, png): (u8, &[u8]) = match portrait {
-                Some(ActivityPortrait::Preset(id)) => (id, &[]),
-                Some(ActivityPortrait::Photo(bytes)) => (0, bytes),
-                None => (0, &[]),
+            let (source, preset, png): (_, u8, &[u8]) = match portrait {
+                Some(ActivityPortrait::Preset(id, source)) => (source, id, &[]),
+                Some(ActivityPortrait::Photo(bytes, source)) => (source, 0, bytes),
+                None => (ActivityPortraitSource::Automatic, 0, &[]),
             };
             // SAFETY: Native copies the borrowed bytes synchronously before dispatching.
             unsafe {
@@ -188,6 +190,7 @@ mod ios_platform {
                     observed_at,
                     partial,
                     offline_waiting,
+                    matches!(source, ActivityPortraitSource::Device),
                     preset,
                     png.as_ptr(),
                     png.len(),

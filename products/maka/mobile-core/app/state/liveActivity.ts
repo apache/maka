@@ -127,7 +127,7 @@ function publish(hosts = connected()) {
       ? {
           rootId: host.rootId,
           generation: host.generation,
-          kind: host.avatar.kind,
+          kind: host.avatar.kind === 'preset' ? 'preset' : 'custom',
           thumbnail: (state) => portrait(host.avatar, state, host),
         }
       : undefined;

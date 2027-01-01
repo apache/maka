@@ -41,9 +41,16 @@ pub enum ActivityControl {
     Clear,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityPortraitSource {
+    Automatic,
+    Device,
+}
+
 pub enum ActivityPortrait<'a> {
-    Preset(u8),
-    Photo(&'a [u8]),
+    Preset(u8, ActivityPortraitSource),
+    Photo(&'a [u8], ActivityPortraitSource),
 }
 
 pub trait MobilePlatform: Send + Sync + 'static {
