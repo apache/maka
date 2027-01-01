@@ -747,8 +747,9 @@ function CollapsibleActivity(props: {
 
   const lightweight = () =>
     platform.os === 'ios' &&
-    !props.history?.bakaTurn &&
-    (props.live?.lightweight || (!props.live && !!props.history));
+    (props.live
+      ? !props.history?.bakaTurn && props.live.lightweight
+      : !!props.history && (!props.history.bakaTurn || !expanded()));
   const elapsedText = () => {
     const start = props.live?.startedAt;
     const now = clock();
@@ -792,7 +793,7 @@ function CollapsibleActivity(props: {
                   : -2
                 : 0,
             paddingHorizontal: lightweight() ? 0 : 10,
-            paddingVertical: 5,
+            paddingVertical: !props.live && collapsedBaka() ? 2 : 5,
             borderRadius: 8,
             borderCurve: 'continuous',
             backgroundColor: lightweight() ? 'transparent' : token('inline-card'),
@@ -6128,9 +6129,12 @@ export function ChatScreen(
               const next = turns()[index() + 1];
               if (next?.wake) return 2;
               const current = turnRow();
-              if (platform.os === 'ios' && current && next) {
-                if (standaloneActivity(current)) return next.baka ? 0 : 6;
-                if (standaloneActivity(next)) return 4;
+              if (platform.os === 'ios' && current) {
+                if (standaloneActivity(current)) {
+                  if (next) return next.baka ? 0 : 6;
+                  if (!compact() && !expandedTurns().has(current.activityKey)) return 4;
+                }
+                if (next && standaloneActivity(next)) return 4;
               }
               return transcriptGap;
             };
