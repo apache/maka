@@ -149,9 +149,12 @@ export function SettingsRootScreen(props: {
   const duplicateIds = computed(() => duplicateHostIds(savedHosts()));
   const hostDescription = (host: SavedHostItem) => {
     const info = activeHostInfo(host.rootId);
-    const detail = info
-      ? (defaultModels()[host.rootId] ?? pathLabel(hostPath(host.rootId), info.transport))
-      : undefined;
+    const model = info && defaultModels()[host.rootId];
+    const detail =
+      model ??
+      (info && platform.os !== 'android'
+        ? pathLabel(hostPath(host.rootId), info.transport)
+        : undefined);
     return [
       duplicateIds().get(host.rootId),
       hostStatusText(host.rootId),
