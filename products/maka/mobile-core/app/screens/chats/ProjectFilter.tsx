@@ -259,7 +259,6 @@ export function ProjectFilter(props: {
               >
                 <CatalogSearch
                   style={{ position: 'absolute', width: 0, height: 0 }}
-                  initialQuery={query() ? undefined : ''}
                   placeholder={tr('Search…')}
                   onQuery={({ value }) => query.set(value)}
                 />
