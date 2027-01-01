@@ -88,7 +88,7 @@ struct ManagerScenario: App {
         await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
-            return state.running == 1 && state.waiting == 0 &&
+            return state.running == 1 && state.waiting == 0 && state.expiresAt <= mixed.expiresAt &&
                 activityMessages(state: state, historicalWaiting: false) == [.staleWaiting, .running(1)]
         }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }

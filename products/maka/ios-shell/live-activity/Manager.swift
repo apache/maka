@@ -66,15 +66,15 @@ final class ActivityManager {
             let historical = (partial && deadline > now) || offlineWaiting
             let activity = current.first
             var observation = observedAt
+            if partial && deadline > now && waiting == 0 {
+                observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
+            }
             if running == 0 && waiting == 0 {
                 guard historical, let activity else {
                     await Self.end(activities)
                     return
                 }
                 observation = min(observation, Self.state(activity).observedAt)
-                if !offlineWaiting {
-                    observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
-                }
             }
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
                                                  finished: false, offlineWaiting: historical)

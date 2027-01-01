@@ -115,7 +115,7 @@ test('complete multi-page snapshots count distinct hosts and exclude private or 
     kind: 'update',
     running: 0,
     waiting: 0,
-    observedAt: 104,
+    observedAt: 101,
     partial: true,
     offlineWaiting: true,
   });
@@ -151,7 +151,9 @@ test('late pages and old generations cannot overwrite a newer complete revision;
   const replaced = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [newer, b]))!;
   assert.deepEqual(replaced.stop, [ah]);
   assert.equal(model.current(fresh), false);
-  assert.deepEqual(model.publish([newer, b], undefined, 104), {
+  assert.equal(model.publish([newer, b], undefined, 104), undefined);
+  model.fail(replaced.start[0].host, 'watch');
+  assert.deepEqual(model.publish([newer, b], undefined, 105), {
     kind: 'update',
     running: 0,
     waiting: 0,
@@ -213,7 +215,8 @@ test('a quiet watch needs a real complete read to renew the same revision; idle 
       offlineWaiting: false,
     });
   }
-  assert.equal(model.publish([a, b], undefined, 760), undefined);
+  assert.deepEqual(model.publish([a, b], undefined, 760), { kind: 'clear' });
+  assert.equal(model.publish([a, b], undefined, 761), undefined);
 });
 
 test('same-generation watch recovery isolates waiting ownership and fences failed reads', () => {
@@ -222,6 +225,8 @@ test('same-generation watch recovery isolates waiting ownership and fences faile
   const waiting = catalogHead(page('w', [row('x', 'waiting')]));
   const empty = catalogHead(page('e', []));
   model.complete(model.receive(other)!, waiting, 90);
+  const confirmed = model.publish([a, b], undefined, 90);
+  assert.ok(confirmed?.kind === 'update' && confirmed.waiting === 1);
   const pending = model.receive(other)!;
   assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 1000 });
   assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 2000 });
@@ -257,6 +262,74 @@ test('same-generation watch recovery isolates waiting ownership and fences faile
     partial: true,
     offlineWaiting: false,
   });
+});
+
+test('a replacement watch preserves the activity until its first snapshot or failure', () => {
+  for (const next of [host('a', 2), b]) {
+    const model = liveActivityModel();
+    const saved = [a, b];
+    const [{ host: first }] = model.reconcile(environment(saved, [a]))!.start;
+    const work = catalogHead(page('w', [row('task', 'working')]));
+    model.complete(model.receive(first)!, work, 100);
+    assert.equal(model.publish([a], 'ready', 100)?.kind, 'update');
+    const plan = model.reconcile(environment(saved, [next]))!;
+    assert.equal(plan.clear, false);
+    const replacement = plan.start[0].host;
+    assert.equal(model.publish([next], 'ready', 101), undefined);
+    const request = model.receive(replacement)!;
+    assert.equal(model.publish([next], 'ready', 102), undefined);
+    model.complete(request, work, 103);
+    const update = model.publish([next], 'ready', 103);
+    assert.ok(update?.kind === 'update' && update.running === 1 && update.observedAt === 103);
+    model.fail(replacement, 'catalog');
+    assert.deepEqual(model.publish([next], 'ready', 104), { kind: 'clear' });
+  }
+});
+
+test('historical attention cannot borrow time from another worker or a newer untrusted inbox', () => {
+  for (const reconnect of [150, 500]) {
+    const model = liveActivityModel();
+    const saved = [a, b];
+    const [{ host: first }] = model.reconcile(environment(saved, [a]))!.start;
+    const waiting = catalogHead(page('q', [row('question', 'waiting')]));
+    model.complete(model.receive(first)!, waiting, 100);
+    assert.equal(model.publish([a], 'ready', 100)?.kind, 'update');
+    model.complete(model.receive(first)!, waiting, 101);
+    const untrusted = model.publish([{ ...a, pendingReady: false }], 'ready', 101);
+    assert.ok(
+      untrusted?.kind === 'update' && untrusted.waiting === 0 && untrusted.observedAt === 100,
+    );
+    assert.ok(model.reconcile(environment(saved, []))!.clear);
+    const [{ host: second }] = model.reconcile(environment(saved, [b]))!.start;
+    model.complete(
+      model.receive(second)!,
+      catalogHead(page('w', [row('job', 'working')])),
+      reconnect,
+    );
+    const active = model.publish([b], 'ready', reconnect);
+    assert.ok(active?.kind === 'update' && active.running === 1);
+    assert.equal(active.offlineWaiting, reconnect < 400);
+    assert.equal(active.observedAt, reconnect < 400 ? 100 : reconnect);
+    model.complete(model.receive(second)!, catalogHead(page('e', [])), reconnect + 10);
+    const idle = model.publish([b], 'ready', reconnect + 10);
+    assert.ok(idle?.kind === 'update' && idle.running === 0 && idle.waiting === 0);
+    assert.equal(idle.offlineWaiting, reconnect < 400);
+    assert.equal(idle.observedAt, reconnect < 400 ? 100 : reconnect + 10);
+    if (reconnect < 400) {
+      const expired = model.publish([b], 'ready', 400);
+      assert.ok(expired?.kind === 'update' && !expired.offlineWaiting);
+    }
+  }
+});
+
+test('an expired idle peer cannot keep a disconnected worker on screen', () => {
+  const model = liveActivityModel();
+  const [{ host: worker }, { host: idle }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  model.complete(model.receive(idle)!, catalogHead(page('e', [])), 100);
+  model.complete(model.receive(worker)!, catalogHead(page('w', [row('job', 'working')])), 250);
+  assert.equal(model.publish([a, b], 'ready', 250)?.kind, 'update');
+  assert.equal(model.reconcile(environment([a, b], [b]))!.clear, false);
+  assert.deepEqual(model.publish([b], 'ready', 410), { kind: 'clear' });
 });
 
 test('paging uses active non-root scope, detects invalid cursors, and extend advances only once', () => {
