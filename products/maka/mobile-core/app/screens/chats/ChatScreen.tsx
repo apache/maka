@@ -197,7 +197,7 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
-import { resolveChatSubtitleLine, showChatFilesEntry } from './chatWorkspaceChrome';
+import { chatHeaderMenu, resolveChatSubtitleLine, showChatFilesEntry } from './chatWorkspaceChrome';
 import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
@@ -4093,7 +4093,7 @@ export function ChatScreen(
     windowSize().height >= windowSize().width &&
     (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
 
-  const primaryItem = () => {
+  const primaryItem = computed(() => {
     if (props.bakaHome) return [pendingButton(props.bakaHome.pending)];
     if (ctrl.isRoom())
       return [
@@ -4121,7 +4121,7 @@ export function ChatScreen(
     return showChatFilesEntry({ isRoom: false, isBaka: bakaChrome() }).headerButton
       ? [{ key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles }]
       : [];
-  };
+  });
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
@@ -4139,13 +4139,12 @@ export function ChatScreen(
               transitionId: 'chats-overflow',
               symbol: 'ellipsis.circle',
               label: tr('More'),
-              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-                label,
-                symbol: icon ?? undefined,
-                disabled: Boolean(disabled),
-                destructive,
-                onSelect: () => selectNavigationAction(id),
-              })),
+              menu: chatHeaderMenu(
+                navigationMenu(),
+                primaryItem()[0]?.key,
+                selectNavigationAction,
+                tr,
+              ),
             },
             ...primaryItem(),
           ],
