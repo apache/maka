@@ -6552,8 +6552,7 @@ mod tests {
         fx.close().await;
     }
 
-    #[tokio::test]
-    async fn failed_steering_interrupt_handoff_recovers_after_later_completed_turn() {
+    async fn steering_handoff_reader(fx: &WakeFixture, baka: &str, worker: &str) -> (RunId, RunId) {
         use maka_agent_facts::{
             durable::FactId,
             input::{DeliveredMessage, MessageInput},
@@ -6564,25 +6563,21 @@ mod tests {
             QueueEdit,
         };
 
-        let fx = WakeFixture::open().await;
-        let gate = fx.owner.producer_gate.lock().await;
-        let baka = fx.open_baka().await;
-        let worker = fx.session_id("failed_interrupt_handoff");
-        fx.create_worker_from(&baka, &worker, "Interrupt handoff fail", Some(&baka))
+        fx.create_worker_from(baka, worker, "Interrupt handoff", Some(baka))
             .await;
-        fx.watch_worker(&worker, None).await;
+        fx.watch_worker(worker, None).await;
 
         let runs = fx.owner.runs.state().await;
-        let run = fx.admit_run(&worker, 100).await;
+        let run = fx.admit_run(worker, 100).await;
         fx.finish_run(run, Terminal::Completed, 101).await;
-        let comp_id = finished_run_identity(&worker, run);
+        let comp_id = finished_run_identity(worker, run);
         let reader = fx
-            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 102)
+            .admit_queued_message(baka, &comp_id, &format!("m_{comp_id}"), 102)
             .await;
         drop(runs);
         fx.owner
             .baka
-            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .mark_completion(worker, run, true, Some(Terminal::Completed))
             .await
             .unwrap();
 
@@ -6625,14 +6620,14 @@ mod tests {
             .owner
             .durable
             .queue()
-            .revision(baka.clone())
+            .revision(baka.to_owned())
             .await
             .unwrap();
         fx.store
             .data_writer()
             .unwrap()
             .write(PreparedEnqueue {
-                session: baka.clone(),
+                session: baka.to_owned(),
                 command: QueueCommand {
                     id: FactId::new(),
                     at: UnixMillis(105),
@@ -6663,7 +6658,11 @@ mod tests {
         let queue = fx.owner.durable.queue();
         assert!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .orphaned_worker_reports(
+                    baka.to_owned(),
+                    vec![(worker.to_owned(), run)],
+                    BTreeSet::new()
+                )
                 .await
                 .unwrap()
                 .is_empty(),
@@ -6671,19 +6670,19 @@ mod tests {
         );
 
         let handoff_run = {
-            let _ordered = fx.owner.runs.ordered(&baka).await;
+            let _ordered = fx.owner.runs.ordered(baka).await;
             let entry = queue
-                .entry(baka.clone(), handoff_req.clone())
+                .entry(baka.to_owned(), handoff_req.clone())
                 .await
                 .unwrap()
                 .expect("pending handoff");
-            let revision = queue.revision(baka.clone()).await.unwrap();
+            let revision = queue.revision(baka.to_owned()).await.unwrap();
             fx.owner
                 .durable
                 .admit(
                     Admission::new(entry.request.spec, UnixMillis(110), vec![]).with_queue(
                         maka_agent_state::queue::Consume {
-                            session: baka.clone(),
+                            session: baka.to_owned(),
                             requests: vec![handoff_req],
                             expected_revision: revision,
                         },
@@ -6694,6 +6693,83 @@ mod tests {
                 .facts[0]
                 .run
         };
+        (run, handoff_run)
+    }
+
+    #[tokio::test]
+    async fn replaced_steering_successor_allows_session_read_to_settle_the_report() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_steering_successor");
+        let (run, successor) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let later = fx.claimed_run(&baka, 130).await;
+        fx.finish_run(later.run(), Terminal::Completed, 131).await;
+        let reader = fx.claimed_run(&baka, 140).await;
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        fx.finish_run(reader.run(), Terminal::Completed, 141).await;
+
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn replaced_continuation_successor_redelivers_the_report_once() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_continuation_successor");
+        fx.create_worker_from(&baka, &worker, "Continuation", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let (run, reader) = fx
+            .setup_failed_completion_reader_with_reader(&baka, &worker, 100)
+            .await;
+        let successor = fx.admit_continuation_run(&baka, reader, 110).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        fx.owner.wake_baka_pass().await.unwrap();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake_request_id(&worker, run), 140)
+            .await;
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_steering_interrupt_handoff_recovers_after_later_completed_turn() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_interrupt_handoff");
+        let (run, handoff_run) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let queue = fx.owner.durable.queue();
         fx.finish_run(handoff_run, Terminal::Failed, 111).await;
         assert!(
             queue
