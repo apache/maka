@@ -19,7 +19,7 @@
 
 import { computed, token } from 'nsh';
 import { tr } from '../../locale';
-import { activeHostInfo, hostById } from '../../state/hostPool';
+import { activeHostInfo } from '../../state/hostPool';
 import { GroupRow, IconBadge, InsetGroup } from '../../ui';
 import { DeviceDetailScreen } from './DeviceDetailScreen';
 import { hostSettingGroups, type HostSettingDomain } from './hostSettingDomains';
@@ -31,12 +31,8 @@ export function ComputerSettingsScreen(props: {
   onOpenAutomations?: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
-  const connection = () => activeHostInfo(props.rootId);
   const groups = computed(() =>
-    hostSettingGroups(
-      connection()?.endpoints ?? hostById(props.rootId)?.endpoints ?? [],
-      !!props.onOpenAutomations,
-    ),
+    hostSettingGroups(activeHostInfo(props.rootId)?.endpoints ?? [], !!props.onOpenAutomations),
   );
 
   return (
@@ -59,12 +55,10 @@ export function ComputerSettingsScreen(props: {
                       />
                     }
                     title={tr(row().title)}
-                    disabled={!connection()}
                     multiline
-                    chevron={!!connection()}
+                    chevron
                     divider={index() < group().rows.length - 1}
                     onPress={() => {
-                      if (!connection()) return;
                       const { domain } = row();
                       if (domain === 'notes') props.onOpenNotes(props.rootId);
                       else if (domain === 'automations') props.onOpenAutomations?.(props.rootId);

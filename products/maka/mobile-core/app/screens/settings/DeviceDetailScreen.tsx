@@ -31,7 +31,6 @@ import {
   hostById,
   hostCheckMessage,
   hostConnectionState,
-  hostConnectionErrorDetail,
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
@@ -90,13 +89,16 @@ export function DeviceDetailScreen(props: {
     if (!hasNameEdit() || (await confirmDiscard())) props.onBack();
   };
   const conn = () => activeHostInfo(props.rootId);
-  const connState = () => hostConnectionState(props.rootId);
-  const reconnecting = () => hostReconnectNotice(props.rootId);
-  const connectionError = () => {
-    const state = connState();
-    return state.status === 'error' && !reconnecting()
-      ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
-      : undefined;
+  const reconnectLabel = () =>
+    operation() === 'reconnect' || hostConnectionProgress(props.rootId)
+      ? tr('Reconnecting…')
+      : tr('Reconnect');
+  const connectionDetail = () => {
+    const state = hostConnectionState(props.rootId);
+    if (state.status === 'connected') return host()?.platform;
+    const retry = hostReconnectNotice(props.rootId);
+    if (retry) return retry.error;
+    return state.status === 'error' && !state.serverConnectFailure ? state.error : undefined;
   };
 
   const connectionTitle = () => {
@@ -147,8 +149,13 @@ export function DeviceDetailScreen(props: {
     const unpair = kind === 'unpair';
     if (!current || (unpair && !canUnpair())) return;
     const name = current.hostName;
+    const directLabel = unpair && current.mirrored ? tr('Remove direct pairing') : undefined;
     const { action } = await AlertDialog.show({
-      title: unpair ? tr('Unpair {name}?', { name }) : tr('Disconnect from {name}?', { name }),
+      title: directLabel
+        ? [directLabel, name].join(' · ')
+        : unpair
+          ? tr('Unpair {name}?', { name })
+          : tr('Disconnect from {name}?', { name }),
       description: unpair
         ? current.mirrored
           ? tr('Only the direct pairing will be removed. Access through Maka Server will remain.')
@@ -158,7 +165,11 @@ export function DeviceDetailScreen(props: {
         : undefined,
       actions: [
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: kind, label: unpair ? tr('Unpair') : tr('Disconnect'), role: 'destructive' },
+        {
+          id: kind,
+          label: directLabel ?? (unpair ? tr('Unpair') : tr('Disconnect')),
+          role: 'destructive',
+        },
       ],
     });
     const latest = host();
@@ -232,13 +243,11 @@ export function DeviceDetailScreen(props: {
               <GroupRow
                 title={connectionTitle()}
                 accessible
-                accessibilityLabel={[connectionTitle(), hostStatusText(props.rootId)].join(' · ')}
                 multiline
                 subtitle={[
                   duplicateHostIds(savedHosts()).get(props.rootId),
-                  connectionError() ??
-                    reconnecting()?.error ??
-                    (conn() ? host()?.platform : undefined),
+                  hostStatusText(props.rootId),
+                  connectionDetail(),
                 ]
                   .filter(Boolean)
                   .join(' · ')}
@@ -251,18 +260,14 @@ export function DeviceDetailScreen(props: {
                   title={tr('Maka Server')}
                   subtitle={joinedServer()?.origin}
                   multiline
-                  value={!conn() ? tr('Reconnect') : undefined}
+                  value={!conn() ? reconnectLabel() : undefined}
                   disabled={!conn() && (busy() || !!hostConnectionProgress(props.rootId))}
                   onPress={!conn() ? () => void handleConnect() : undefined}
                 />
               </If>
               <If when={!conn() && !host()?.ephemeral && !host()?.mirrored}>
                 <GroupRow
-                  title={
-                    operation() === 'reconnect' || hostConnectionProgress(props.rootId)
-                      ? tr('Reconnecting…')
-                      : tr('Reconnect')
-                  }
+                  title={reconnectLabel()}
                   tone="primary"
                   disabled={busy() || !!hostConnectionProgress(props.rootId)}
                   divider

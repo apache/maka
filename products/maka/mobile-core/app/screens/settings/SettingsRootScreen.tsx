@@ -154,6 +154,7 @@ export function SettingsRootScreen(props: {
       : undefined;
     return [
       duplicateIds().get(host.rootId),
+      hostStatusText(host.rootId),
       ...hostSourceLabels(host).map((label) => tr(label)),
       host.platform,
       detail,
@@ -228,7 +229,6 @@ export function SettingsRootScreen(props: {
                   chevron
                   divider
                   accessibilityLabel={tr('Computer: {name}', { name: host().hostName })}
-                  accessibilityStatus={hostStatusText(host().rootId)}
                   onPress={() => props.onOpenComputer(host().rootId)}
                 />
               )}

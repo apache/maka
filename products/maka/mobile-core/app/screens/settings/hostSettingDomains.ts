@@ -116,7 +116,7 @@ const groups = [
     ],
   },
   {
-    header: 'Network & device',
+    header: 'Network',
     rows: [
       {
         domain: 'network',

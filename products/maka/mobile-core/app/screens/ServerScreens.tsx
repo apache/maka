@@ -159,8 +159,9 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     divider={index() < computers().length - 1}
                     title={host().hostName}
                     leading={<StatusDot kind={hostStatusKind(rootId)} />}
-                    accessibilityStatus={hostStatusText(rootId)}
-                    subtitle={duplicateIds().get(rootId)}
+                    subtitle={[duplicateIds().get(rootId), hostStatusText(rootId)]
+                      .filter(Boolean)
+                      .join(' · ')}
                     multiline
                     value={canRetry() ? tr('Retry') : undefined}
                     onPress={canRetry() ? () => void connectSavedHost(rootId) : undefined}
