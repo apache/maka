@@ -213,8 +213,8 @@ test('Baka only hides Add Computer while the empty directory can actually sync',
   assert.deepEqual(pool.directoryFeedback(), { status: undefined, canAddComputer: true });
 });
 
-test('a scoped refresh does not reconnect an already connected Host', async () => {
-  const { pool, connectCalls } = await startPool(() => Promise.resolve(snapshot()));
+test('directory retry refreshes an unavailable directory without redialing a connected mirror', async () => {
+  const { pool, connectCalls, refreshCalls } = await startPool(() => Promise.resolve(snapshot()));
   globalThis.__hostRetryTest.emit(
     snapshot(
       {
@@ -234,6 +234,11 @@ test('a scoped refresh does not reconnect an already connected Host', async () =
     ),
   );
   assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(connectCalls.length, 0);
+  assert.equal(refreshCalls.length, 0);
+  pool.retryDisconnectedHosts();
+  await flushMicrotasks();
+  assert.deepEqual(refreshCalls, [[7]]);
   assert.equal(connectCalls.length, 0);
 });
 
