@@ -796,6 +796,8 @@ export function serializeDocToMarkdown(doc: RichDocNode): string {
   const blocks = (dehydrated.content ?? [])
     .map((child) => serializeBlock(child))
     .filter((block, idx, arr) => block.length > 0 || (idx > 0 && idx < arr.length - 1));
+  // At the start of a note, --- can open YAML frontmatter on readback.
+  if (blocks[0] === '---') blocks[0] = '***';
   return blocks.join('\n\n') + (blocks.length > 0 ? '\n' : '');
 }
 
