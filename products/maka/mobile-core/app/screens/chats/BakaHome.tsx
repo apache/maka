@@ -150,6 +150,7 @@ export function BakaTitle(props: {
   portrait: ReturnType<typeof hostBakaAvatar>;
   status?: string | null;
   rightItems: number;
+  connectionInBody?: boolean;
   settings: () => void;
   choose: (id: string) => void;
 }) {
@@ -158,6 +159,7 @@ export function BakaTitle(props: {
   const multi = () => savedHosts().length > 1;
   const peek = () =>
     hasLiquidGlass &&
+    !props.connectionInBody &&
     (multi() || props.feedback !== 'online' || !!props.status) &&
     windowSize().height >= windowSize().width &&
     titleWidth() >= 104 &&
@@ -171,6 +173,10 @@ export function BakaTitle(props: {
   };
   const busyConnection = () => connecting(props.feedback);
   const label = () => connectionStatus(props.rootId, props.feedback);
+  const offlineDot = () =>
+    !props.connectionInBody && platform.os === 'ios' && props.feedback === 'offline';
+  const subtitleText = () =>
+    props.connectionInBody || offlineDot() ? undefined : (label() ?? props.status);
   const opacity = pulse(busyConnection, 0.35, motion.connectionPulse);
   const scale = createAnimatedValue(1);
   effect(() => {
@@ -289,13 +295,8 @@ export function BakaTitle(props: {
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
-              <If when={disconnected(props.feedback) || busyConnection()}>
-                <StatusDot
-                  kind={
-                    props.feedback === 'error' ? 'error' : busyConnection() ? 'working' : 'offline'
-                  }
-                  size={7}
-                />
+              <If when={offlineDot()}>
+                <StatusDot kind="offline" size={7} />
               </If>
               <If when={!hasLiquidGlass || titleWidth() >= 90 || !multi()}>
                 <View
@@ -324,14 +325,14 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <If when={props.status && !label()}>
+            <If when={subtitleText()}>
               <Text
                 maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
                 adjustsFontSizeToFit
                 minimumFontScale={0.75}
                 style={subtitle()}
               >
-                {props.status}
+                {subtitleText()}
               </Text>
             </If>
           </View>
@@ -413,7 +414,7 @@ export function BakaTitle(props: {
                     minimumFontScale={0.78}
                     style={{ ...subtitle(), flexShrink: 1 }}
                   >
-                    {connecting(phase)
+                    {connecting(phase) || phase === 'error'
                       ? phase === props.feedback
                         ? label()
                         : connectionLabel(phase)
@@ -503,8 +504,7 @@ export function BakaHome(props: {
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
-    if (props.feedback === 'error') return connectionStatus(id, props.feedback);
-    return opening() ? tr('Loading…') : undefined;
+    return connectionStatus(id, props.feedback) ?? (opening() ? tr('Loading…') : undefined);
   };
   return (
     <NavPage
@@ -517,6 +517,7 @@ export function BakaHome(props: {
         root() ? (
           <BakaTitle
             feedback={props.feedback}
+            connectionInBody
             rightItems={1}
             avatarState="idle"
             portrait={hostBakaAvatar(root()!)}
@@ -566,7 +567,7 @@ export function BakaHome(props: {
         </Text>
         <View
           style={{
-            height: unavailable() || openFailed() ? undefined : 22,
+            minHeight: 22,
             justifyContent: 'center',
             maxWidth: 308,
           }}
@@ -577,7 +578,6 @@ export function BakaHome(props: {
               ...type.subheadline,
               color: token('muted-foreground'),
               textAlign: 'center',
-              numberOfLines: unavailable() || openFailed() ? undefined : 1,
               opacity: status() ? 1 : 0,
             }}
           >

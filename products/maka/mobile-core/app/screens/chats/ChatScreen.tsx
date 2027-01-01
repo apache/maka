@@ -4484,7 +4484,7 @@ export function ChatScreen(
     const omitContextPill = () =>
       platform.os === 'ios' && !contextPins().items.length && !dropHint();
     const contextHeight = () =>
-      omitContextPill() || (platform.os === 'ios' && !showContext())
+      omitContextPill()
         ? 0
         : contextPins().items.length
           ? contextPageHeight(false) + 2 * spacing.hairline

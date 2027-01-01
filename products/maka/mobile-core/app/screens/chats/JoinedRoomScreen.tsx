@@ -109,6 +109,9 @@ export function JoinedRoomScreen(props: {
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
+  const headerInset = () => (useLiquidGlass() && !showSpace() ? insets().top : 0);
+  const fixedNotice = () =>
+    generation() === undefined || !!issue() || roomSpace.escapedFromPlugin();
   const link = signal<RoomLink | null>(null);
   const messages = () => page()?.items ?? [];
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
@@ -370,7 +373,7 @@ export function JoinedRoomScreen(props: {
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
-          paddingTop: useLiquidGlass() && !showSpace() ? insets().top : 0,
+          paddingTop: fixedNotice() ? headerInset() : 0,
         }}
       >
         <If
@@ -425,7 +428,12 @@ export function JoinedRoomScreen(props: {
                   keyExtractor={(message) => message.id}
                   estimatedItemSize={96}
                   style={{ flex: 1 }}
-                  contentStyle={{ padding: spacing.pageX, gap: 12 }}
+                  contentStyle={{
+                    paddingHorizontal: spacing.pageX,
+                    paddingTop: spacing.pageX + (fixedNotice() ? 0 : headerInset()),
+                    paddingBottom: spacing.pageX,
+                    gap: 12,
+                  }}
                   keyboardShouldPersistTaps="handled"
                   keyboardDismissMode="on-drag"
                   maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}

@@ -18,6 +18,7 @@
  */
 
 import { fontScale, platform, safeAreaInsets, Text, token, View, windowSize } from 'nsh';
+import { hasLiquidGlass } from 'nsh/mobile';
 import { hostStatusKind, hostStatusText, isHostConnected } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { StatusDot } from '../../ui';
@@ -48,16 +49,12 @@ export function ChatTitle(props: {
         .filter(Boolean)
         .join(' · ')}
       style={{
-        width:
-          platform.os === 'ios'
-            ? Math.min(
-                320,
-                chatTitleWidth(
-                  windowSize().width - insets().left - insets().right,
-                  props.rightItems,
-                ),
-              )
-            : undefined,
+        width: hasLiquidGlass
+          ? Math.min(
+              320,
+              chatTitleWidth(windowSize().width - insets().left - insets().right, props.rightItems),
+            )
+          : undefined,
         flexShrink: 1,
         minWidth: 0,
       }}
@@ -69,6 +66,7 @@ export function ChatTitle(props: {
           <StatusDot kind={hostStatusKind(props.rootId)} size={7} />
         </If>
         <Text
+          maxFontSizeMultiplier={hasLiquidGlass ? 1.3 : undefined}
           style={{
             ...type.headline,
             color: token('glass-foreground'),
@@ -82,6 +80,7 @@ export function ChatTitle(props: {
       </View>
       <If when={props.detail}>
         <Text
+          maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
           style={{
             ...type.caption,
             color: token('glass-muted'),

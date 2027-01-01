@@ -93,15 +93,18 @@ export function OfflineComputer(props: { compact?: boolean; rootId: string; sour
   };
   if (props.compact)
     return (
-      <View style={{ alignItems: 'center' }}>
-        <If when={progress() ? undefined : detail()}>
-          {(message) => <BannerNotice tone="destructive" title={message()} />}
+      <View>
+        <If when={progress() ?? detail()}>
+          {(message) => (
+            <BannerNotice tone={progress() ? 'info' : 'destructive'} title={message()} />
+          )}
         </If>
         <If when={retryable()}>
           <ActionButton
             title={tr('Reconnect')}
             variant="quiet"
             compact
+            minHeight={spacing.rowMinHeight}
             onPress={() => void reconnect()}
           />
         </If>
