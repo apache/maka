@@ -147,6 +147,8 @@ export function ConversationSheet(props: {
             <NavPage
               title={props.title}
               style={{
+                paddingLeft: 'env(safe-area-inset-left)',
+                paddingRight: 'env(safe-area-inset-right)',
                 flex: 1,
                 backgroundColor: token('grouped-bg'),
                 paddingBottom: 'env(keyboard-inset-height)',
