@@ -45,7 +45,8 @@ import {
 } from '../../state/settings/channels';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, Button, GroupRow, Icon, ScreenHeader } from '../../ui';
+import type { AccountTarget } from '../../state/settings/channelAccount';
 import type { SettingsPageProps } from './SettingsForm';
 
 // The Host accepts opaque provider IDs. A formatting control must not reorder the confirmation.
@@ -55,7 +56,9 @@ function identity(id: string) {
 
 type Snapshot = Awaited<ReturnType<typeof readChannels>>;
 
-export function ChannelsSettingsScreen(props: SettingsPageProps) {
+export function ChannelsSettingsScreen(
+  props: SettingsPageProps & { open: (target: AccountTarget) => void },
+) {
   const { rootId } = props;
   const insets = safeAreaInsets();
   const work = settingsWork(rootId, props.active);
@@ -93,6 +96,28 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
     }
   });
 
+  const edit = (target: Omit<AccountTarget, 'source'>) => {
+    const data = visible();
+    if (data && !work.busy() && !work.error()) props.open({ ...target, source: data.source });
+  };
+  const cannotAdd = () => !visible()?.available.length || work.busy() || !!work.error();
+  const addAccount = async () => {
+    const data = visible();
+    if (!data || work.busy() || work.error()) return;
+    const { action } = await AlertDialog.show({
+      presentation: 'actionSheet',
+      title: tr('Add account'),
+      actions: [
+        ...data.available.map(({ providerPackage, title }) => ({
+          id: providerPackage,
+          label: resolveDisplayText(title, currentLocale()),
+        })),
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      ],
+    });
+    const choice = data.available.find((target) => target.providerPackage === action);
+    if (choice && data === visible()) edit(choice);
+  };
   const openChat = (chat: BotChat) => {
     const data = visible();
     if (!data || work.error() || lifecycle() !== 'active') return;
@@ -146,6 +171,13 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
       ios={{
         headerRightItems: [
           {
+            key: 'add',
+            systemItem: 'add',
+            label: tr('Add account'),
+            disabled: cannotAdd(),
+            onPress: () => void addAccount(),
+          },
+          {
             key: 'refresh',
             label: tr('Refresh'),
             disabled: !activeHostInfo(rootId) || work.busy(),
@@ -155,14 +187,29 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
       }}
       headerRight={
         platform.os === 'android' ? (
-          <ActionButton
-            title={tr('Refresh')}
-            variant="quiet"
-            compact
-            minHeight={spacing.rowMinHeight}
-            disabled={!activeHostInfo(rootId) || work.busy()}
-            onPress={reload}
-          />
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Button
+              accessibilityLabel={tr('Add account')}
+              disabled={cannotAdd()}
+              onPress={() => void addAccount()}
+              style={{
+                minWidth: 48,
+                minHeight: 48,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="plus" color={token('primary')} size={22} />
+            </Button>
+            <ActionButton
+              title={tr('Refresh')}
+              variant="quiet"
+              compact
+              minHeight={spacing.rowMinHeight}
+              disabled={!activeHostInfo(rootId) || work.busy()}
+              onPress={reload}
+            />
+          </View>
         ) : undefined
       }
       header={
@@ -224,6 +271,7 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
                         {(account) => (
                           <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
                             {[
+                              account().label,
                               account().bot,
                               tr('Account ID: {id}', { id: account().id }),
                               tr('Pending') + ': ' + formatCount(account().pending),
@@ -234,6 +282,17 @@ export function ChannelsSettingsScreen(props: SettingsPageProps) {
                         )}
                       </If>
                     </View>
+                  )}
+                </If>
+                <If when={summary()?.target}>
+                  {(target) => (
+                    <GroupRow
+                      title={tr('Edit account')}
+                      divider={!!summary()?.account?.chat}
+                      chevron
+                      disabled={work.busy() || !!work.error()}
+                      onPress={() => edit(target())}
+                    />
                   )}
                 </If>
                 <If when={summary()?.account?.chat}>

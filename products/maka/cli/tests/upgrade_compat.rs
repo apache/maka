@@ -7552,11 +7552,38 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
             assert_eq!(
                 compat_settings
+                    .channel_admit(
+                        dep,
+                        provider.clone(),
+                        ch_id,
+                        1,
+                        Incoming {
+                            conversation_id: "compat-pending".into(),
+                            sender_id: "pending-sender".into(),
+                            external_message_id: "compat-pending-1".into(),
+                            text: "hello".into(),
+                            attachments: Vec::new(),
+                            reply_target: json!({}),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                Admission::PairingRequired
+            );
+            assert_eq!(
+                compat_settings
                     .bump_channel_generation(dep, BumpGeneration { id: ch_id, expected_revision: 2 })
                     .await
                     .unwrap(),
                 Updated::Applied { revision: 3, generation: 2 }
             );
+            let accounts = compat_settings.channels(dep, Some("compat_loopback".into())).await.unwrap();
+            let account = accounts.iter().find(|account| account.id == ch_id).unwrap();
+            assert!(account.pairings.iter().any(|pairing| {
+                pairing.sender_id == "pending-sender"
+                    && pairing.decision == PairingDecision::Pending
+                    && pairing.generation == account.generation
+            }));
             assert_eq!(
                 compat_settings.channel_credential_read(dep, provider.clone(), ch_id, 1).await.unwrap(),
                 CredentialReadResult::StaleGeneration

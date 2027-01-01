@@ -24,6 +24,7 @@ import type {
   UiText,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { MessageKey } from '../../locale';
+import { providerKind, type AccountTarget } from './channelAccount';
 import { readPlugins } from './plugins';
 import { LocalizedSettingsError, type SettingsRpc } from './rpc';
 
@@ -66,11 +67,13 @@ export type ChannelRow = { key: string; title: UiText } & (
   | {
       request?: never;
       status: MessageKey;
-      account?: { id: string; bot?: string; pending: number; chat?: BotChat };
+      target?: Omit<AccountTarget, 'source'>;
+
+      account?: { label?: string; id: string; bot?: string; pending: number; chat?: BotChat };
     }
 );
 
-function accountStatus(account: Account): MessageKey {
+export function accountStatus(account: Account): MessageKey {
   if (!account.enabled) return 'Disabled';
   switch (account.status) {
     case 'connected':
@@ -119,8 +122,16 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
   }
 
   const rows: ChannelRow[] = [];
+  const requests: ChannelRow[] = [];
+  const available: Omit<AccountTarget, 'source'>[] = [];
   for (const [providerPackage, { title, accounts }] of providers) {
     const active = hosts.has(providerPackage);
+    const kind = active ? providerKind(providerPackage) : undefined;
+    const add =
+      kind && kind !== 'wechat.ilink' && data.installations.length
+        ? { kind, providerPackage, title }
+        : undefined;
+    if (add) available.push(add);
     if (!accounts.length)
       rows.push({
         key: 'provider:' + providerPackage,
@@ -136,8 +147,17 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
       rows.push({
         key: id,
         title,
+        target:
+          kind && kind === channel.channelKind ? { kind, providerPackage, id, title } : undefined,
         status: active && bot ? accountStatus(channel) : 'Unavailable',
         account: {
+          label:
+            channel.config &&
+            typeof channel.config === 'object' &&
+            'label' in channel.config &&
+            typeof channel.config.label === 'string'
+              ? channel.config.label
+              : undefined,
           id,
           bot,
           pending: pending.length,
@@ -146,7 +166,7 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
       });
       if (!active || !channel.enabled || !bot) continue;
       for (const { senderId, conversationId, updatedAt } of pending) {
-        rows.push({
+        requests.push({
           key: JSON.stringify([id, conversationId, senderId]),
           title,
           request: {
@@ -163,7 +183,7 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
       }
     }
   }
-  return rows;
+  return { rows: [...requests, ...rows], available };
 }
 
 export async function readChannels(rpc: SettingsRpc) {
@@ -171,7 +191,7 @@ export async function readChannels(rpc: SettingsRpc) {
     readPlugins(rpc),
     rpc.query('settings', 'channelQuery', {}),
   ]);
-  return { source: inventory.source, rows: channelRows(inventory.rows, data) };
+  return { source: inventory.source, ...channelRows(inventory.rows, data) };
 }
 
 async function currentAccount(rpc: SettingsRpc, expected: DeploymentRef, id: string) {

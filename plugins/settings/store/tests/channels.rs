@@ -943,6 +943,201 @@ async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
 }
 
 #[tokio::test]
+async fn pending_pairings_follow_account_edits_but_not_destination_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch) = (Uuid::new_v4(), Uuid::new_v4());
+    let save = |rev| save_req(ch, InstanceId(vec![dep]), rev, CredentialAction::Keep);
+    assert_eq!(
+        store.save_channel(dep, save(0), None).await.unwrap(),
+        Updated::Applied {
+            revision: 1,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("pending", "hi"))
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+    let mut rename = save(1);
+    rename.config["label"] = json!("renamed");
+    assert_eq!(
+        store.save_channel(dep, rename, None).await.unwrap(),
+        Updated::Applied {
+            revision: 2,
+            generation: 2
+        }
+    );
+    let account = store.channels(dep, None).await.unwrap().pop().unwrap();
+    assert_eq!(account.pairings[0].generation, account.generation);
+    assert_eq!(account.pairings[0].decision, PairingDecision::Pending);
+    assert_eq!(
+        store
+            .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Conflict
+    );
+    assert_eq!(
+        store
+            .bump_channel_generation(
+                dep,
+                BumpGeneration {
+                    id: ch,
+                    expected_revision: 2
+                }
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 3,
+            generation: 3
+        }
+    );
+    assert_eq!(
+        store.channels(dep, None).await.unwrap()[0].pairings[0].generation,
+        3
+    );
+    let mut reset = save(3);
+    reset.reset_pairings = true;
+    assert_eq!(
+        store.save_channel(dep, reset, None).await.unwrap(),
+        Updated::Applied {
+            revision: 4,
+            generation: 4
+        }
+    );
+    assert!(
+        store.channels(dep, None).await.unwrap()[0]
+            .pairings
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 4, msg("new", "hi"))
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+}
+
+#[tokio::test]
+async fn telegram_bot_change_revokes_pairings_and_closes_the_previous_bots_outbox() {
+    const PROVIDER: &str = "maka.channel.telegram";
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch) = (Uuid::new_v4(), Uuid::new_v4());
+    let save = |rev, token: &str| {
+        let mut input = save_req_for(
+            ch,
+            InstanceId(vec![dep]),
+            PROVIDER,
+            rev,
+            CredentialAction::Replace,
+        );
+        input.channel_kind = "telegram".into();
+        input.config = json!({"chatScope":"private"});
+        input.reset_generation = true;
+        store.save_channel(dep, input, Some(json!({"v":1,"token":token}).to_string()))
+    };
+    let Updated::Applied {
+        revision,
+        generation,
+    } = save(0, "111:synthetic_token_A").await.unwrap()
+    else {
+        panic!("create")
+    };
+    let revision = opt_in(&store, dep, ch, revision, "conv-1", "sender-1", true).await;
+    let Admission::Accepted { sequence, .. } = store
+        .channel_admit(dep, PROVIDER.into(), ch, generation, msg("original", "hi"))
+        .await
+        .unwrap()
+    else {
+        panic!("approved")
+    };
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                sequence,
+                1,
+                "old reply".into(),
+                Vec::new()
+            )
+            .await
+            .unwrap()
+    );
+
+    let Updated::Applied {
+        revision,
+        generation,
+    } = save(revision, "111:synthetic_token_B").await.unwrap()
+    else {
+        panic!("rotate")
+    };
+    let pull = |generation| store.channel_outbox_pull(dep, PROVIDER.into(), ch, generation, 20);
+    assert!(
+        matches!(pull(generation).await.unwrap(), OutboxPullResult::Ready { items, .. } if items.len() == 1)
+    );
+    assert!(store.channels(dep, None).await.unwrap()[0].pairings[0].proactive_enabled);
+
+    assert!(matches!(
+        store
+            .channel_credential_write(
+                dep,
+                PROVIDER.into(),
+                ch,
+                generation,
+                Some(json!({"v":1, "token":"222:synthetic_token_C"}).to_string())
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    let Updated::Applied {
+        revision,
+        generation: next,
+    } = save(revision, "222:synthetic_token_C").await.unwrap()
+    else {
+        panic!("switch bot")
+    };
+    assert_eq!(
+        pull(generation).await.unwrap(),
+        OutboxPullResult::StaleGeneration
+    );
+    assert!(
+        store.channels(dep, None).await.unwrap()[0]
+            .pairings
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .channel_admit(dep, PROVIDER.into(), ch, next, msg("after", "hi"))
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+    assert!(matches!(
+        store
+            .pair_channel(dep, pair_req(ch, revision, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+    assert!(
+        matches!(pull(next).await.unwrap(), OutboxPullResult::Ready { items, .. } if items.is_empty())
+    );
+}
+
+#[tokio::test]
 async fn reset_pairings_closes_pending_outbox_and_prevents_resurrection() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
