@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, token } from 'nsh';
+import { type InputRef, platform, signal, Text, View, token } from 'nsh';
 import { Input, Presence } from 'nsh/base';
 import { tr } from '../locale';
 import { motion, spacing, type } from '../theme/tokens';
@@ -30,11 +30,17 @@ export function SearchField(props: {
   onChange: (value: string) => void;
   accessibilityLabel?: string;
 }) {
-  return (
+  const ios = platform.os === 'ios';
+  let field: InputRef | undefined;
+  const focused = signal(false);
+  const clear = () => {
+    if (ios) field?.commitComposition();
+    props.onChange('');
+  };
+  const search = () => (
     <View
       style={{
-        marginHorizontal: spacing.pageX,
-        marginBottom: 12,
+        ...(ios ? { flex: 1, minWidth: 0 } : { marginHorizontal: spacing.pageX, marginBottom: 12 }),
         minHeight: 38,
         paddingHorizontal: 10,
         borderRadius: 10,
@@ -47,6 +53,12 @@ export function SearchField(props: {
     >
       <Icon name="search" color={token('muted-foreground')} size={16} />
       <Input
+        ref={(ref) => (field = ref)}
+        onFocus={ios ? () => focused.set(true) : undefined}
+        onBlur={ios ? () => focused.set(false) : undefined}
+        autoCapitalize={ios ? 'none' : undefined}
+        autoCorrect={ios ? false : undefined}
+        returnKeyType={ios ? 'search' : undefined}
         accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
         value={props.value}
         placeholder={props.placeholder}
@@ -71,7 +83,8 @@ export function SearchField(props: {
           accessibilityLabel={tr('Clear search')}
           disabled={props.value.length === 0}
           onPress={() => {
-            if (props.value.length > 0) props.onChange('');
+            if (props.value.length > 0) clear();
+            if (ios) field?.focus();
           }}
           hitSlop={8}
           style={{
@@ -82,9 +95,49 @@ export function SearchField(props: {
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" color={token('muted-foreground')} size={15} />
+          <If when={ios} else={<Icon name="close" color={token('muted-foreground')} size={15} />}>
+            <View
+              style={{
+                width: 18,
+                height: 18,
+                borderRadius: 9,
+                backgroundColor: token('muted-foreground'),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="close" color={token('surface-muted')} size={12} />
+            </View>
+          </If>
         </Button>
       </Presence>
+    </View>
+  );
+  if (!ios) return search();
+  return (
+    <View
+      style={{
+        marginHorizontal: spacing.pageX,
+        marginBottom: 9,
+        minHeight: spacing.rowMinHeight,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+      }}
+    >
+      {search()}
+      <If when={focused()}>
+        <Button
+          accessibilityLabel={tr('Cancel')}
+          onPress={() => {
+            clear();
+            field?.blur();
+          }}
+          style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center', maxWidth: '40%' }}
+        >
+          <Text style={{ ...type.body, color: token('primary') }}>{tr('Cancel')}</Text>
+        </Button>
+      </If>
     </View>
   );
 }
