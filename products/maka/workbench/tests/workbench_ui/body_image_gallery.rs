@@ -444,6 +444,54 @@ fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action()
         Duration::from_secs(2),
     )
     .unwrap();
+
+    // Reopening the same failed remote image in a new viewer instance must advance
+    // the retry token monotonically (#retry=2, never reusing #retry=1).
+    app.send_host_event("fail-next-remote-resolves", serde_json::json!(1))
+        .unwrap();
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("https://cdn.example.com/remote-chart.png"),
+    )
+    .unwrap();
+    app.wait_for("text:transient proxy timeout").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart")
+        .unwrap();
+    app.press("role:button[Retry image]").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart#retry=2")
+        .unwrap();
+    dispatch_image_load(&mut app, "remote-chart.png", 800, 600);
+    wait_for_viewer_meta(&mut app, "cdn.example.com · 800 × 600");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+
+    // Retrying image A inside a multi-image gallery must not leak A's #retry=<n> token to image B.
+    app.send_host_event("fail-next-remote-resolves", serde_json::json!(1))
+        .unwrap();
+    app.send_host_event("open-remote-gallery", serde_json::json!(null))
+        .unwrap();
+    app.wait_for("text:transient proxy timeout").unwrap();
+    app.press("role:button[Retry image]").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart#retry=3")
+        .unwrap();
+    dispatch_image_load(&mut app, "remote-chart.png", 800, 600);
+    wait_for_viewer_meta(&mut app, "1 / 2 · cdn.example.com · 800 × 600");
+
+    app.press_key("right").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart-b")
+        .unwrap();
+    dispatch_image_load(&mut app, "remote-chart-b.png", 640, 480);
+    wait_for_viewer_meta(&mut app, "2 / 2 · cdn.example.com · 640 × 480");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
 }
 
 #[test]

@@ -102,6 +102,8 @@ const ZOOM_STEP = 1.25;
 const MIN_ZOOM_FLOOR = 0.1;
 const MAX_ZOOM_CEIL = 12;
 const KEY_PAN_STEP = 32;
+// Monotonic across viewer instances so reopening a failed image never reuses a cached #retry=<n> URI.
+let nextRetryToken = 0;
 
 // The viewer is dark in every appearance, so its controls take the dark colors.
 const DARK = defaultPaletteColors(true);
@@ -544,10 +546,14 @@ export function ImageViewer(props: {
   };
   const host = useOptionalHost();
   const error = createText();
-  const attempt = signal(0);
+  const retryTokens = signal<ReadonlyMap<string, number>>(new Map());
+  const attempt = () => retryTokens().get(galleryResourceKey(image())) ?? 0;
   const retry = () => {
+    const key = galleryResourceKey(untracked(image));
     error.set('');
-    attempt.set(untracked(attempt) + 1);
+    const next = new Map(untracked(retryTokens));
+    next.set(key, ++nextRetryToken);
+    retryTokens.set(next);
   };
   const openExternal = (): (() => void) | undefined => {
     const item = image();

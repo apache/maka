@@ -275,12 +275,15 @@ function createFixtureHost(counters: FixtureCounters): Host {
     },
     resolveImageUri: async (uri: string) => {
       const normalized = uri.replace(/#retry=\d+$/, '');
-      if (normalized === 'asset:/remote-image/remote-chart') {
+      if (
+        normalized === 'asset:/remote-image/remote-chart' ||
+        normalized === 'asset:/remote-image/remote-chart-b'
+      ) {
         counters.onRemoteResolve(uri);
         if (counters.failNextRemoteResolve()) {
           throw new Error('transient proxy timeout');
         }
-        return PNGS.bakaMd;
+        return normalized.endsWith('-b') ? PNGS.userAtt : PNGS.bakaMd;
       }
       return uri;
     },
@@ -834,6 +837,41 @@ function Harness() {
       uri: 'asset:/ui-image/desktop-retry-selector',
       title: 'desktop-asset.png',
       version: 'v1',
+    });
+  });
+  fixture.on('open-remote-gallery', () => {
+    const galleryImages: readonly GalleryImage[] = [
+      {
+        id: 'remote-a',
+        uri: 'asset:/remote-image/remote-chart',
+        title: 'remote-chart.png',
+        externalUrl: 'https://cdn.example.com/remote-chart.png',
+        hostname: 'cdn.example.com',
+      },
+      {
+        id: 'remote-b',
+        uri: 'asset:/remote-image/remote-chart-b',
+        title: 'remote-chart-b.png',
+        externalUrl: 'https://cdn.example.com/remote-chart-b.png',
+        hostname: 'cdn.example.com',
+      },
+    ];
+    resources.openImage({
+      uri: 'asset:/remote-image/remote-chart',
+      title: 'remote-chart.png',
+      source: {
+        kind: 'attachment',
+        read: {
+          sessionId: SESSION_ID,
+          offset: 0,
+          source: { kind: 'history', through: 1, position: userPosition, attachmentIndex: 0 },
+        },
+      },
+      resolveGallery: () => ({
+        start: 'remote-a',
+        images: () => galleryImages,
+        release: () => {},
+      }),
     });
   });
 
