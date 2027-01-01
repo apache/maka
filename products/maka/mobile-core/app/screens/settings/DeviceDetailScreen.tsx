@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import { effect, platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -75,20 +75,29 @@ export function DeviceDetailScreen(props: {
   const host = () => hostById(props.rootId);
   const relays = () => host()?.relays ?? [];
   const computerName = () => editedName() ?? host()?.hostName ?? '';
-  const canRename = () => {
+  const editableHost = () => {
     const current = host();
     return current !== undefined && !current.ephemeral && !current.mirrored;
   };
   const canUnpair = () => host()?.paired && !host()?.ephemeral;
   const hasNameEdit = () => {
     const draft = editedName();
-    return canRename() && draft !== null && draft.trim() !== host()!.hostName.trim();
-  };
-  const back = async () => {
-    if (savingName()) return;
-    if (!hasNameEdit() || (await confirmDiscard())) props.onBack();
+    return editableHost() && draft !== null && draft.trim() !== host()!.hostName.trim();
   };
   const conn = () => activeHostInfo(props.rootId);
+  const canUseRelay = () => editableHost() && !conn();
+  effect(() => {
+    if (canUseRelay()) return;
+    relayUrl.set('');
+    relayToken.set('');
+    showRelayAuth.set(false);
+  });
+  const dirty = () =>
+    hasNameEdit() || (canUseRelay() && (!!relayUrl().trim() || !!relayToken().trim()));
+  const back = async () => {
+    if (savingName()) return;
+    if (!dirty() || (await confirmDiscard())) props.onBack();
+  };
   const reconnectLabel = () =>
     operation() === 'reconnect' || hostConnectionProgress(props.rootId)
       ? tr('Reconnecting…')
@@ -126,15 +135,11 @@ export function DeviceDetailScreen(props: {
     run('reconnect', async () => {
       if (hostConnectionProgress(props.rootId)) return;
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
-      const ok = await connectSavedHost(
+      await connectSavedHost(
         props.rootId,
         withRelayToken ? resolvedRelayUrl : undefined,
         withRelayToken ? relayToken() : undefined,
       );
-      if (ok && withRelayToken) {
-        relayToken.set('');
-        showRelayAuth.set(false);
-      }
     });
 
   const handleRename = () => {
@@ -195,15 +200,16 @@ export function DeviceDetailScreen(props: {
       headerBackTitle={host()?.hostName}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      popOnBack={!hasNameEdit() && !savingName()}
+      popOnBack={!dirty() && !savingName()}
       onBackPress={() => {
-        if (hasNameEdit()) void back();
+        if (dirty()) void back();
       }}
       ios={{
         headerRightItems: hasNameEdit()
           ? [
               {
                 key: 'save',
+                systemItem: 'save',
                 label: tr('Save'),
                 disabled: busy(),
                 onPress: () => void handleRename(),
@@ -265,7 +271,7 @@ export function DeviceDetailScreen(props: {
                   onPress={!conn() ? () => void handleConnect() : undefined}
                 />
               </If>
-              <If when={!conn() && !host()?.ephemeral && !host()?.mirrored}>
+              <If when={canUseRelay()}>
                 <GroupRow
                   title={reconnectLabel()}
                   tone="primary"
@@ -295,6 +301,7 @@ export function DeviceDetailScreen(props: {
                       <Input
                         accessibilityLabel={tr('Saved Host relay URL')}
                         value={relayUrl()}
+                        disabled={busy()}
                         placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
                         onChange={({ value }) => relayUrl.set(value)}
                         style={{
@@ -314,6 +321,7 @@ export function DeviceDetailScreen(props: {
                       <Input
                         accessibilityLabel={tr('Saved Host relay Bearer token')}
                         value={relayToken()}
+                        disabled={busy()}
                         placeholder={tr('Paste relay token')}
                         masked
                         autoComplete="off"
@@ -344,7 +352,7 @@ export function DeviceDetailScreen(props: {
               </If>
             </InsetGroup>
             {props.settings}
-            <If when={canRename()}>
+            <If when={editableHost()}>
               <InsetGroup header={tr('Computer name')}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 }}>
                   <Input
