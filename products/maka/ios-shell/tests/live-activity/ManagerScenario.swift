@@ -108,10 +108,17 @@ struct ManagerScenario: App {
                 state.expiresAt == freshWork.addingTimeInterval(MakaActivity.freshness) &&
                 activityMessages(state: state, historicalWaiting: false) == [.running(1)]
         }
-        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true).value
+        await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true,
+                             devicePortrait: true, avatarPreset: 29).value
+        try await eventually(.notUpdated) {
+            waiting.contentState.presetResource == "Baka-29-working" && waiting.contentState.observedAt == freshWork
+        }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true,
+                             devicePortrait: true, avatarPreset: 29).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
             return state.historicalOnly && state.publicPresetResource == nil && state.expiresAt == mixed.expiresAt &&
+                state.avatarPreset == nil && state.avatarPNG == nil &&
                 activityMessages(state: state, historicalWaiting: false) == [.staleWaiting]
         }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }
@@ -141,6 +148,13 @@ struct ManagerScenario: App {
         }
         await manager.update(running: 3, waiting: 0, observedAt: observedAt, avatarPNG: png).value
         try await eventually(.notUpdated) { online.contentState.avatarPNG == png && online.contentState.avatarPreset == nil }
+        await manager.update(running: 3, waiting: 0, observedAt: observedAt, partial: true, avatarPNG: png).value
+        try await eventually(.notUpdated) { online.contentState.avatarPNG == nil }
+        await manager.update(running: 3, waiting: 0, observedAt: observedAt, partial: true,
+                             devicePortrait: true, avatarPNG: png).value
+        try await eventually(.notUpdated) {
+            online.contentState.avatarPNG == png && online.contentState.observedAt == observedAt
+        }
         await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true, offlineWaiting: true).value
         try await eventually(.lostWaiting) {
             let state = online.contentState

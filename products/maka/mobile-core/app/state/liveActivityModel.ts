@@ -141,6 +141,7 @@ export function liveActivityModel() {
       owner = undefined;
       if (!connected.length) return;
       let contributors = 0;
+      let trustedWork = false;
       let candidate: Connected | undefined;
       const missing = new Set(saved?.keys());
       let initializing = false;
@@ -148,7 +149,8 @@ export function liveActivityModel() {
       let waiting = 0;
       let oldestActive = Infinity;
       let latest = -Infinity;
-      let partial = directory != null && directory !== 'ready';
+      const directoryReady = directory == null || directory === 'ready';
+      let partial = !directoryReady;
       for (const { rootId, generation, pendingReady } of connected) {
         const entry = hosts.get(rootId);
         const snapshot = entry?.generation === generation ? entry.snapshot : 'failed';
@@ -159,7 +161,12 @@ export function liveActivityModel() {
         }
         if (!pendingReady && snapshot.waiting) {
           partial = true;
-        } else if (!missing.delete(rootId)) partial = true;
+        } else if (!missing.delete(rootId)) {
+          partial = true;
+        } else if (snapshot.running || snapshot.waiting) {
+          trustedWork ||=
+            directoryReady || (directory !== 'accessDenied' && saved?.get(rootId) === false);
+        }
         running += snapshot.running;
         if (pendingReady && snapshot.waiting) {
           waiting += snapshot.waiting;
@@ -196,8 +203,9 @@ export function liveActivityModel() {
       const offlineWaiting = !active && Number.isFinite(historical);
       const observedAt = active ? oldestActive : offlineWaiting ? historical : latest;
       if (!partial && contributors === 1) owner = candidate;
+      const device = avatar?.kind === 'device';
       const eligible =
-        avatar?.kind === 'device' ||
+        device ||
         (owner &&
           avatar &&
           owner.rootId === avatar.rootId &&
@@ -205,8 +213,11 @@ export function liveActivityModel() {
           (connected.length === 1 || avatar.kind === 'preset'));
       const thumbnail = eligible ? avatar?.thumbnail : publicDefault;
       const portrait =
-        contributors && !partial ? thumbnail?.(waiting ? 'waiting' : 'working') : undefined;
-      const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}`;
+        trustedWork && (device || !partial)
+          ? thumbnail?.(waiting ? 'waiting' : 'working')
+          : undefined;
+      const source = portrait === undefined ? undefined : device ? 'device' : 'automatic';
+      const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}:${source}`;
       if (lastPublished?.key === key && lastPublished.portrait === portrait) return;
       lastPublished = { key, portrait };
       return {
@@ -216,6 +227,7 @@ export function liveActivityModel() {
         observedAt,
         partial,
         offlineWaiting,
+        ...(source && { avatarSource: source }),
         ...(typeof portrait === 'number'
           ? { avatarPreset: portrait }
           : portrait && { avatarPng: portrait }),

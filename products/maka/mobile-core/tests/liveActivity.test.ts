@@ -566,7 +566,7 @@ test('a lost inbox, generation, connection or authorization removes portraits wi
   }
 });
 
-test('an offline peer leaves only live public counts, never a device or computer portrait', () => {
+test('an offline peer permits a saved device portrait but never a computer portrait', () => {
   const model = liveActivityModel();
   const [{ host: first }] = model.reconcile(environment([a, b], [a]))!.start;
   const hidden = [
@@ -582,7 +582,10 @@ test('an offline peer leaves only live public counts, never a device or computer
     catalogHead(page('1', [row('task', 'working'), ...hidden])),
     100,
   );
-  assert.deepEqual(model.publish([a], 'ready', 101, device), {
+  const pinned = { kind: 'device' as const, thumbnail: () => 29 };
+  assert.deepEqual(model.publish([a], 'ready', 101, pinned), {
+    avatarSource: 'device',
+    avatarPreset: 29,
     kind: 'update',
     running: 1,
     waiting: 0,
@@ -592,12 +595,17 @@ test('an offline peer leaves only live public counts, never a device or computer
   });
   assert.equal(model.owner(), undefined);
   const computer = { ...a, kind: 'preset' as const, thumbnail: () => 29 };
-  assert.equal(model.publish([a], 'ready', 102, computer), undefined);
+  const automatic = model.publish([a], 'ready', 102, computer);
+  assert.equal(automatic?.kind, 'update');
+  assert.equal(automatic.avatarSource, undefined);
+  assert.equal(automatic.avatarPreset, undefined);
+  assert.equal(automatic.avatarPng, undefined);
   const [{ host: peer }] = model.reconcile(environment([a, b], [a, b]))!.start;
   model.complete(model.receive(peer)!, catalogHead(page('2', [])), 103);
   const complete = model.publish([a, b], 'ready', 103, computer);
   assert.equal(complete?.kind, 'update');
   assert.equal(complete.avatarPreset, 29);
+  assert.equal(complete.avatarSource, 'automatic');
   assert.equal(complete.observedAt, 100);
   model.complete(model.receive(first)!, catalogHead(page('3', hidden)), 104);
   const idle = model.publish([a, b], 'ready', 104, device);
@@ -605,4 +613,102 @@ test('an offline peer leaves only live public counts, never a device or computer
   assert.equal(idle.running + idle.waiting, 0);
   assert.equal(idle.avatarPreset, undefined);
   assert.equal(idle.avatarPng, undefined);
+});
+
+test('changing a pinned photo on a partial card does not renew it or expose automatic artwork', () => {
+  const model = liveActivityModel();
+  const [{ host: first }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  model.complete(model.receive(first)!, catalogHead(page('1', [row('ask', 'waiting')])), 100);
+  const photo = { kind: 'device' as const, thumbnail: () => [7, 8] };
+  const preset = { kind: 'device' as const, thumbnail: () => 64 };
+  const card = model.publish([a, b], 'ready', 101, preset);
+  assert.equal(card?.kind, 'update');
+  assert.equal(card.avatarPreset, 64);
+  assert.equal(card.avatarSource, 'device');
+  const render = model.publish([a, b], 'ready', 102, {
+    kind: 'device',
+    thumbnail: () => undefined,
+  });
+  assert.equal(render?.kind, 'update');
+  assert.equal(render.avatarPreset, undefined);
+  assert.equal(render.avatarSource, undefined);
+  const updated = model.publish([a, b], 'ready', 103, photo);
+  assert.deepEqual(updated, {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    partial: true,
+    offlineWaiting: false,
+    observedAt: 100,
+    avatarSource: 'device',
+    avatarPng: [7, 8],
+  });
+  const forbidden = () => assert.fail('automatic artwork requested');
+  const reset = model.publish(
+    [a, b],
+    'ready',
+    104,
+    { ...a, kind: 'custom', thumbnail: forbidden },
+    forbidden,
+  );
+  assert.equal(reset?.kind, 'update');
+  assert.equal(reset.avatarSource, undefined);
+  assert.equal(reset.avatarPng, undefined);
+  assert.equal(reset.avatarPreset, undefined);
+  assert.equal(reset.observedAt, 100);
+  assert.deepEqual(model.publish([a, b], 'ready', 105, photo), updated);
+  model.reconcile(environment([a, b], [b]));
+  const hidden = {
+    kind: 'device' as const,
+    thumbnail: () => assert.fail('read without fresh work'),
+  };
+  assert.deepEqual(model.publish([b], 'ready', 106, hidden), { kind: 'hidePortrait' });
+  assert.ok(model.reconcile(environment([a, b], [b], 'accessDenied', true))!.clear);
+  assert.equal(model.publish([b], 'accessDenied', 107, hidden), undefined);
+});
+
+test('only fresh, non-private work can reveal device artwork beside an unsynced peer', () => {
+  const model = liveActivityModel();
+  const [{ host: first }, { host: peer }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  model.complete(model.receive(first)!, catalogHead(page('1', [row('task', 'working')])), 100);
+  model.complete(
+    model.receive(peer)!,
+    catalogHead(
+      page('2', [row('private', 'working', { incognito: true }), row('approval', 'waiting')]),
+    ),
+    150,
+  );
+  const peers = [a, { ...b, pendingReady: false }];
+  const pinned = { kind: 'device' as const, thumbnail: () => [42] };
+  const card = model.publish(peers, 'ready', 399, pinned);
+  assert.equal(card?.kind, 'update');
+  assert.deepEqual(card.avatarPng, [42]);
+  assert.equal(card.waiting, 0);
+  const hidden = {
+    kind: 'device' as const,
+    thumbnail: () => assert.fail('expired or unverified source'),
+  };
+  const expired = model.publish(peers, 'ready', 400, hidden);
+  assert.equal(expired?.kind, 'update');
+  assert.equal(expired.running + expired.waiting, 0);
+  assert.equal(expired.avatarPng, undefined);
+  assert.deepEqual(model.publish(peers, 'ready', 450, hidden), { kind: 'clear' });
+});
+
+test('an unverified directory cannot vouch for mirrored work or reveal a saved photo', () => {
+  const model = liveActivityModel();
+  const [{ host: first }] = model.reconcile(
+    environment([{ ...a, mirrored: true }, b], [a], 'loading'),
+  )!.start;
+  model.complete(model.receive(first)!, catalogHead(page('1', [row('task', 'working')])), 100);
+  const hidden = { kind: 'device' as const, thumbnail: () => assert.fail('unverified directory') };
+  const pending = model.publish([a], 'loading', 101, hidden);
+  assert.equal(pending?.kind, 'update');
+  assert.equal(pending.avatarSource, undefined);
+  assert.equal(model.publish([a], 'unavailable', 102, hidden), undefined);
+  const verified = model.publish([a], 'ready', 103, { kind: 'device', thumbnail: () => [1] });
+  assert.equal(verified?.kind, 'update');
+  assert.equal(verified.partial, true);
+  assert.deepEqual(verified.avatarPng, [1]);
+  assert.equal(verified.observedAt, 100);
 });
