@@ -80,6 +80,8 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
     void work.run(async () => {
       const current = account();
       const draft = value();
+      const secret =
+        token() || appToken() ? () => credential(kind, token(), appToken()) : undefined;
       const bot = installation()!;
       if (
         !(await confirmSettingAction(
@@ -101,7 +103,6 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
         return;
       }
       if (!work.canWrite()) return;
-      const secret = credential(kind, token(), appToken());
       await submitAccount(rpc, target, current, { id, installationId: bot.id, draft, secret });
       if (!work.canWrite()) return;
       clear();

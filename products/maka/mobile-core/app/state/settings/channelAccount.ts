@@ -165,7 +165,12 @@ export async function submitAccount(
   rpc: SettingsRpc,
   target: AccountTarget,
   account: Account | undefined,
-  change: { id: string; installationId: string[]; draft: AccountDraft; secret?: string } | null,
+  change: {
+    id: string;
+    installationId: string[];
+    draft: AccountDraft;
+    secret?: () => string | undefined;
+  } | null,
 ) {
   const current = await readTarget(rpc, target);
   if (
@@ -175,7 +180,10 @@ export async function submitAccount(
     throw new LocalizedSettingsError('Refresh and try again.');
   let result;
   if (change) {
-    const { draft, secret, installationId, id } = change;
+    const { draft, installationId, id } = change;
+    const secret = change.secret?.();
+    if (change.secret && !secret)
+      throw new LocalizedSettingsError('Enter new credentials for this destination.');
     if (!current.installations.some((i) => JSON.stringify(i.id) === JSON.stringify(installationId)))
       throw new LocalizedSettingsError('Refresh and try again.');
     const kind = target.kind;
