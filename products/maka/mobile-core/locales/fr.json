@@ -1330,6 +1330,7 @@
   "turn.agent_messages_count": "{count, plural, one {# message d’agent} other {# messages d’agent}}",
   "turn.thoughts_count": "{count, plural, one {# réflexion} other {# réflexions}}",
   "turn.quiet_step_index": "Mise à jour n° {index}",
+  "Processing steps": "Étapes du traitement",
   "Activity": "Activité",
   "Running tool": "Exécution de l’outil",
   "Preparing tool": "Préparation de l’outil",

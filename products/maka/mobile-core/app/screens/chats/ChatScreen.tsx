@@ -781,7 +781,7 @@ function CollapsibleActivity(props: {
       if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
       return tr(status);
     }
-    if (props.history?.bakaTurn) return tr('Activity');
+    if (turn) return platform.os === 'ios' ? tr('Processing steps') : tr('Activity');
     const counts = summary();
     if (!counts?.tools) return platform.os === 'ios' ? tr('Activity') : tr('Thought process');
     return platform.os !== 'ios' && counts.thoughts
@@ -817,9 +817,7 @@ function CollapsibleActivity(props: {
   });
   const lightweight = () =>
     platform.os === 'ios' &&
-    (props.live
-      ? !props.history?.bakaTurn && props.live.lightweight
-      : !!props.history && (!props.history.bakaTurn || !expanded() || !!wakeRow()));
+    (props.live ? !props.history?.bakaTurn && props.live.lightweight : !!props.history);
   const elapsedText = () => {
     const start = props.live?.startedAt;
     const now = clock();
