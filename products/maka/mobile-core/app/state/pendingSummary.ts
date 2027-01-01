@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import type { HostStateSnapshot, SavedHostItem } from '../bridge';
+
 export type PendingHost =
   | { kind: 'unknown' }
   | { kind: 'failed' | 'refreshing'; cached: number }
@@ -41,6 +43,22 @@ export function summarizePending(hosts: readonly PendingHost[], directoryReady: 
   if (failed) return { kind: 'failed', count, cached, ready, unsynced } as const;
   if (ready) return { kind: 'partial', count, cached, ready, unsynced } as const;
   return { kind: 'unknown', count, cached, ready, unsynced } as const;
+}
+
+type PendingSource = Pick<SavedHostItem, 'rootId' | 'paired' | 'mirrored'>;
+
+export function pendingDirectoryNotice(
+  sync: NonNullable<HostStateSnapshot['server']>['sync'] | undefined,
+  hosts: readonly PendingSource[],
+  unsynced: readonly PendingSource[],
+) {
+  if (sync !== 'unavailable' && sync !== 'accessDenied') return;
+  if (hosts.length === unsynced.length) return 'blocking';
+  if (sync === 'accessDenied' || unsynced.some((host) => host.mirrored && !host.paired))
+    return 'source';
+  const missing = new Set(unsynced.map((host) => host.rootId));
+  if (!hosts.some((host) => (host.paired || !host.mirrored) && !missing.has(host.rootId)))
+    return 'source';
 }
 
 export function pendingBadgeText(

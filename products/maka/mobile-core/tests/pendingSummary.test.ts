@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pendingBadgeText, pendingRows, summarizePending } from '../app/state/pendingSummary.ts';
+import {
+  pendingDirectoryNotice,
+  pendingBadgeText,
+  pendingRows,
+  summarizePending,
+} from '../app/state/pendingSummary.ts';
 
 test('only a complete directory and synced computers can confirm zero', () => {
   const empty = { kind: 'ready', count: 0 } as const;
@@ -72,4 +77,30 @@ test('offline and failed rows stay read-only until recovery and retain chronolog
   });
   assert.deepEqual(pendingRows(items, items), { live: [], cached: items });
   assert.deepEqual(pendingRows(items, []), { live: items, cached: [] });
+});
+
+test('a paired computer does not require the directory, including a dual-source root', () => {
+  const paired = { rootId: 'mac', paired: true };
+  for (const host of [paired, { ...paired, mirrored: true }]) {
+    assert.equal(pendingDirectoryNotice('unavailable', [host], []), undefined);
+    assert.equal(pendingDirectoryNotice('unavailable', [host], [host]), 'blocking');
+    assert.equal(pendingDirectoryNotice('accessDenied', [host], []), 'source');
+  }
+  const summary = summarizePending([{ kind: 'ready', count: 0 }], false);
+  assert.equal(summary.kind, 'partial');
+  assert.equal(pendingBadgeText(summary, String), undefined);
+});
+
+test('a missing server-only computer keeps a scoped retry alongside live paired requests', () => {
+  const direct = { rootId: 'mac', paired: true };
+  const server = { rootId: 'pc', paired: false, mirrored: true };
+  const both = [direct, server];
+  assert.equal(pendingDirectoryNotice('unavailable', [], []), 'blocking');
+  assert.equal(pendingDirectoryNotice('unavailable', [server], [server]), 'blocking');
+  assert.equal(pendingDirectoryNotice('unavailable', [server], []), 'source');
+  assert.equal(pendingDirectoryNotice('unavailable', both, [server]), 'source');
+  assert.equal(pendingDirectoryNotice('unavailable', both, [direct]), 'source');
+  assert.equal(pendingDirectoryNotice('unavailable', both, []), undefined);
+  for (const sync of [undefined, 'loading', 'ready'] as const)
+    assert.equal(pendingDirectoryNotice(sync, both, [server]), undefined);
 });

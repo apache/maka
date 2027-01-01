@@ -72,7 +72,7 @@ import {
   type InboxItem,
 } from '../../state/inbox';
 import { hapticSelection } from '../../state/preferences';
-import { pendingRows } from '../../state/pendingSummary';
+import { pendingDirectoryNotice, pendingRows } from '../../state/pendingSummary';
 import { spacing } from '../../theme/tokens';
 import {
   ActionButton,
@@ -149,6 +149,9 @@ export function InboxScreen(props: {
   const expandedHosts = signal(false);
   const unsynced = computed(() =>
     savedHosts().filter(({ rootId }) => pendingForHost(rootId).kind !== 'ready'),
+  );
+  const directoryNotice = computed(() =>
+    pendingDirectoryNotice(joinedServer()?.sync, savedHosts(), unsynced()),
   );
   const requests = computed(() => pendingRows(allInboxItems(), unsynced()));
   const retryable = computed(() =>
@@ -297,12 +300,25 @@ export function InboxScreen(props: {
             </View>
           </If>
           <If when={network().online && !initialLoading() && !pullRefreshing()}>
-            <If when={directoryStatus() && joinedServer()?.sync !== 'loading'}>
+            <If when={directoryNotice() === 'blocking'}>
               <BannerNotice
                 title={directoryStatus()!}
                 actionLabel={tr('Retry')}
                 onAction={handleRefresh}
               />
+            </If>
+            <If when={directoryNotice() === 'source'}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Maka Server')}
+                  subtitle={
+                    joinedServer()?.sync === 'accessDenied' ? directoryStatus() : tr('Not synced')
+                  }
+                  value={tr('Retry')}
+                  multiline
+                  onPress={handleRefresh}
+                />
+              </InsetGroup>
             </If>
             <If when={unsynced().length > 1}>
               <If when={!expandedHosts() && retryable().length > 0}>
