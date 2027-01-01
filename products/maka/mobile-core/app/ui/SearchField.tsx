@@ -129,13 +129,23 @@ export function SearchField(props: {
       <If when={focused()}>
         <Button
           accessibilityLabel={tr('Cancel')}
+          activeStyle={{ opacity: 0.5 }}
           onPress={() => {
             clear();
             field?.blur();
           }}
           style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center', maxWidth: '40%' }}
         >
-          <Text style={{ ...type.body, color: token('primary') }}>{tr('Cancel')}</Text>
+          <Text
+            style={{
+              ...type.body,
+              color: token('primary'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {tr('Cancel')}
+          </Text>
         </Button>
       </If>
     </View>
