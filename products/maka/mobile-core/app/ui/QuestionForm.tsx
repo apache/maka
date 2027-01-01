@@ -138,10 +138,13 @@ export function QuestionFields(props: {
             </View>
             <GroupDivider inset={spacing.pageX} />
             <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 12, gap: 6 }}>
-              <Text style={{ ...type.footnote, color: token('glass-muted') }}>
-                {tr('Write your own answer')}
-              </Text>
+              <If when={platform.os !== 'ios'}>
+                <Text style={{ ...type.footnote, color: token('glass-muted') }}>
+                  {tr('Write your own answer')}
+                </Text>
+              </If>
               <Input
+                placeholder={platform.os === 'ios' ? tr('Write your own answer') : undefined}
                 accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
                 value={props.draft.answers()[index()] ?? ''}
                 multiline
@@ -156,7 +159,12 @@ export function QuestionFields(props: {
                   ...type.body,
                   color: token('foreground'),
                   ...(platform.os === 'ios'
-                    ? { minHeight: 96, maxHeight: 220, backgroundColor: 'transparent' }
+                    ? {
+                        minHeight: spacing.rowMinHeight,
+                        maxHeight: 220,
+                        backgroundColor: 'transparent',
+                        placeholderColor: token('muted-foreground'),
+                      }
                     : {
                         minHeight: spacing.rowMinHeight,
                         backgroundColor: token(grouped() ? 'grouped-bg' : 'inline-command'),

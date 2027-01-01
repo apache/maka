@@ -32,6 +32,7 @@ import {
   token,
   View,
   windowSize,
+  type InputRef,
   type ListRef,
 } from 'nsh';
 import { Input, MenuButton, NavPage } from 'nsh/base';
@@ -114,8 +115,6 @@ export function JoinedRoomScreen(props: {
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
   const byId = computed(() => new Map(messages().map((message, index) => [message.id, index])));
   const reply = signal<RoomReply | undefined>(undefined);
-  const ios = platform.os === 'ios';
-  const composing = signal(false);
   const draft = () => getDraft(rootId, draftSessionId).input;
   let list: ListRef | undefined;
   let opened = false;
@@ -249,8 +248,6 @@ export function JoinedRoomScreen(props: {
       return roomOwnerLabel(members().get('human')?.title, hostName || tr('Room owner'));
     return members().get(id)?.title ?? tr('Unknown');
   };
-  const sendDisabled = () =>
-    generation() === undefined || work.busy() || (ios && composing()) || !draft().text.trim();
   const post = () =>
     work.run(async () => {
       const submitted = draft();
@@ -266,6 +263,106 @@ export function JoinedRoomScreen(props: {
       reply.set(undefined);
       list?.scrollToEnd({ animated: false });
     });
+  const composer = () => {
+    const ios = platform.os === 'ios';
+    const composing = signal(false);
+    let field: InputRef | undefined;
+    const sendDisabled = () =>
+      generation() === undefined || work.busy() || composing() || !draft().text.trim();
+    return (
+      <View
+        accessible={ios ? false : undefined}
+        onPress={ios && !work.busy() ? () => field?.focus() : undefined}
+        style={{
+          flexDirection: 'row',
+          gap: 8,
+          ...(ios
+            ? {
+                ...glassSurfaceStyle(22),
+                alignItems: 'flex-end',
+                paddingLeft: 16,
+                paddingRight: 4,
+                paddingVertical: 4,
+              }
+            : { alignItems: 'center' }),
+        }}
+      >
+        <Input
+          multiline
+          ref={(ref) => (field = ref)}
+          onCompositionChange={ios ? ({ composing: active }) => composing.set(active) : undefined}
+          value={draft().text}
+          placeholder={tr('Message…')}
+          accessibilityLabel={tr('Message composer')}
+          disabled={work.busy()}
+          onChange={({ value }) => {
+            if (sameComputer()) setDraft(rootId, draftSessionId, value);
+          }}
+          style={{
+            ...type.body,
+            flex: 1,
+            minHeight: ios ? 36 : 44,
+            ...(ios
+              ? {
+                  minWidth: 0,
+                  color: token('glass-foreground'),
+                  placeholderColor: token('glass-muted'),
+                  backgroundColor: 'transparent',
+                  alignSelf: 'center',
+                  maxHeight: Math.max(
+                    windowSize().height - keyboardFrame().height < 320 ? 72 : 116,
+                    type.body.lineHeight * fontScale() + 8,
+                  ),
+                }
+              : {
+                  color: token('foreground'),
+                  backgroundColor: token('inline-card'),
+                  borderRadius: spacing.groupRadius,
+                  maxHeight: 140,
+                  padding: 12,
+                }),
+          }}
+        />
+        <If
+          when={ios}
+          else={
+            <ActionButton
+              pill
+              compact
+              minHeight={44}
+              title={tr('Send')}
+              disabled={sendDisabled()}
+              onPress={() => void post()}
+            />
+          }
+        >
+          <Button
+            accessibilityLabel={tr('Send')}
+            disabled={sendDisabled()}
+            ios={{ largeContentSymbol: 'arrow.up' }}
+            activeStyle={{ backgroundColor: token('glass-primary-pressed-bg') }}
+            onPress={() => void post()}
+            hitSlop={4}
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: 18,
+              backgroundColor: token(sendDisabled() ? 'surface-muted' : 'glass-accent'),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon
+              name="send"
+              color={token(sendDisabled() ? 'glass-muted' : 'glass-primary-fg')}
+              size={18}
+              strokeWidth={2.3}
+            />
+          </Button>
+        </If>
+      </View>
+    );
+  };
   const openInfo = () => info.set(true);
   const linkLabel = () => {
     const current = link();
@@ -504,91 +601,7 @@ export function JoinedRoomScreen(props: {
                       />
                     )}
                   </If>
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      gap: 8,
-                      ...(ios
-                        ? {
-                            ...glassSurfaceStyle(22),
-                            alignItems: 'flex-end',
-                            paddingLeft: 16,
-                            paddingRight: 4,
-                          }
-                        : { alignItems: 'center' }),
-                    }}
-                  >
-                    <Input
-                      multiline
-                      scrollbar={ios ? true : undefined}
-                      onCompositionChange={({ composing: active }) => composing.set(active)}
-                      value={draft().text}
-                      placeholder={tr('Message…')}
-                      accessibilityLabel={tr('Message composer')}
-                      disabled={work.busy()}
-                      onChange={({ value }) => {
-                        if (sameComputer()) setDraft(rootId, draftSessionId, value);
-                      }}
-                      style={{
-                        ...type.body,
-                        flex: 1,
-                        minHeight: 44,
-                        ...(ios
-                          ? {
-                              minWidth: 0,
-                              color: token('glass-foreground'),
-                              placeholderColor: token('glass-muted'),
-                              backgroundColor: 'transparent',
-                              maxHeight: Math.max(116, type.body.lineHeight * fontScale() + 22),
-                              paddingVertical: 11,
-                            }
-                          : {
-                              color: token('foreground'),
-                              backgroundColor: token('inline-card'),
-                              borderRadius: spacing.groupRadius,
-                              maxHeight: 140,
-                              padding: 12,
-                            }),
-                      }}
-                    />
-                    <If
-                      when={ios}
-                      else={
-                        <ActionButton
-                          pill
-                          compact
-                          minHeight={44}
-                          title={tr('Send')}
-                          disabled={sendDisabled()}
-                          onPress={() => void post()}
-                        />
-                      }
-                    >
-                      <Button
-                        accessibilityLabel={tr('Send')}
-                        disabled={sendDisabled()}
-                        disabledStyle={{ opacity: 0.35 }}
-                        onPress={() => void post()}
-                        hitSlop={4}
-                        style={{
-                          width: 36,
-                          height: 36,
-                          marginVertical: 4,
-                          borderRadius: 18,
-                          backgroundColor: token('glass-accent'),
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <Icon
-                          name="send"
-                          color={token('glass-primary-fg')}
-                          size={18}
-                          strokeWidth={2.3}
-                        />
-                      </Button>
-                    </If>
-                  </View>
+                  {composer()}
                 </View>
               </View>
             }
