@@ -319,6 +319,21 @@ export function hostStatusText(rootId: string): string {
   }
 }
 
+export function hostListConnectionNotice(rootId: string, showOffline: boolean) {
+  if (hostConnectionProgress(rootId))
+    return { kind: 'progress', title: hostStatusText(rootId) } as const;
+  const state = hostConnectionState(rootId);
+  if (state.status !== 'offline' && state.status !== 'error') return;
+  if (!showOffline && state.autoReconnect !== false) return;
+  return {
+    kind: 'offline',
+    detail:
+      state.status === 'error' && state.serverConnectFailure != null
+        ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+        : tr('Check the connection and try again.'),
+  } as const;
+}
+
 export const connectedHosts = computed<{ host: SavedHostItem; connection: ActiveHostInfo }[]>(
   () => {
     const out: { host: SavedHostItem; connection: ActiveHostInfo }[] = [];

@@ -24,10 +24,8 @@ import type { HostSyncStatus } from '../state/hostNotices';
 import {
   activeHostInfo,
   connectSavedHost,
-  hostConnectionProgress,
-  hostStatusText,
+  hostListConnectionNotice,
   isHostConnected,
-  manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
 import { BannerNotice, type NoticeTone } from './BannerNotice';
@@ -36,10 +34,9 @@ import { ShimmerText } from './ThinkingMark';
 type Notice = {
   title: string;
   source?: string;
-  detail: string;
+  detail?: string;
   tone: NoticeTone;
   actionLabel?: string;
-  actionDisabled?: boolean;
   onAction?: () => void;
 };
 
@@ -47,6 +44,8 @@ export function HostListNotices(props: {
   hosts: SavedHostItem[];
   sync: (rootId: string) => HostSyncStatus;
   syncErrorTitle: string;
+  syncErrorDetail?: (rootId: string) => string | undefined;
+  showOffline?: boolean;
   onRetry: (rootId: string) => void;
   showSyncProgress: boolean;
 }) {
@@ -57,19 +56,16 @@ export function HostListNotices(props: {
         const name = () => (props.hosts.length > 1 ? host().hostName : undefined);
         const reconnect = () => void connectSavedHost(rootId);
         const notice = (): Notice | undefined => {
-          const progress = hostConnectionProgress(rootId);
-          if (progress || manualHostConnection(rootId)) {
+          const connection = hostListConnectionNotice(rootId, !!props.showOffline);
+          if (connection?.kind === 'progress') {
+            return { title: connection.title, source: name(), tone: 'info' };
+          }
+          if (connection?.kind === 'offline') {
             return {
-              title: progress
-                ? hostStatusText(rootId)
-                : tr('{name} is offline', { name: host().hostName }),
-              source: name(),
-              detail: progress
-                ? tr('Previously loaded chats remain visible.')
-                : tr('Check the connection and try again.'),
+              title: tr('{name} is offline', { name: host().hostName }),
+              detail: connection.detail,
               tone: 'warning',
-              actionLabel: progress ? tr('Reconnecting…') : tr('Connect'),
-              actionDisabled: !!progress,
+              actionLabel: tr('Connect'),
               onAction: reconnect,
             };
           }
@@ -78,7 +74,7 @@ export function HostListNotices(props: {
             return {
               title: props.syncErrorTitle,
               source: name(),
-              detail: tr('Previously loaded chats remain visible.'),
+              detail: props.syncErrorDetail?.(rootId),
               tone: 'warning',
               actionLabel: tr('Retry'),
               onAction: () => props.onRetry(rootId),
@@ -104,7 +100,6 @@ export function HostListNotices(props: {
                   source={current().source}
                   detail={current().detail}
                   actionLabel={current().actionLabel}
-                  actionDisabled={current().actionDisabled}
                   onAction={current().onAction}
                 />
               )}

@@ -50,12 +50,9 @@ import { questionDraft, QuestionForm } from '../../ui/QuestionForm';
 import { BannerNotice } from '../../ui/BannerNotice';
 import {
   activeHostInfo,
-  connectSavedHost,
   hasOfflineMirror,
   hostById,
   hostConnectionProgress,
-  hostStatusText,
-  manualHostConnection,
   openAddComputerFlow,
   savedHosts,
 } from '../../state/hostPool';
@@ -284,22 +281,8 @@ export function InboxScreen(props: {
             />
           </If>
           <If when={network().online} else={<BannerNotice title={tr('Offline')} />}>
-            <Each of={savedHosts()} key={(host) => host.rootId}>
-              {(host) => (
-                <If when={!activeHostInfo(host().rootId) && !manualHostConnection(host().rootId)}>
-                  <BannerNotice
-                    source={host().hostName}
-                    title={hostStatusText(host().rootId)}
-                    actionLabel={
-                      hostConnectionProgress(host().rootId) ? tr('Reconnecting…') : tr('Connect')
-                    }
-                    actionDisabled={!!hostConnectionProgress(host().rootId)}
-                    onAction={() => void connectSavedHost(host().rootId)}
-                  />
-                </If>
-              )}
-            </Each>
             <HostListNotices
+              showOffline
               hosts={savedHosts()}
               sync={hostInboxSync}
               syncErrorTitle={tr('Could not sync Pending')}
