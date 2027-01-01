@@ -24,6 +24,91 @@ use crate::{
 };
 use maka_remote_pairing::{RelayEndpoint, SignedPairingTicket, parse_peer_id};
 use maka_remote_transport::{PeerEndpoint, Relay};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+    time::SystemTime,
+};
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Route {
+    url: String,
+    quic_port: Option<u16>,
+    pin: Option<[u8; 32]>,
+    bearer_digest: Option<[u8; 32]>,
+}
+
+type Slot = tokio::sync::Mutex<Weak<PeerEndpoint>>;
+
+struct Binding {
+    endpoint: Arc<PeerEndpoint>,
+    reused: bool,
+}
+
+pub struct PairingDevice {
+    identity: DeviceIdentity,
+    endpoints: Mutex<BTreeMap<Route, Arc<Slot>>>,
+}
+
+impl PairingDevice {
+    pub fn new(identity: DeviceIdentity) -> Self {
+        Self {
+            identity,
+            endpoints: Mutex::default(),
+        }
+    }
+
+    pub fn identity(&self) -> &DeviceIdentity {
+        &self.identity
+    }
+
+    async fn endpoint(&self, relays: &[Relay]) -> Result<Binding, RemoteClientError> {
+        let bind = async {
+            PeerEndpoint::bind(&self.identity, relays, false)
+                .await
+                .map(|peer| Binding {
+                    endpoint: Arc::new(peer),
+                    reused: false,
+                })
+                .map_err(RemoteClientError::Transport)
+        };
+        // iroh deactivates the previous registration for the same EndpointId.
+        // Multi-relay dials temporarily remove rejected routes and require exclusive ownership.
+        let [relay] = relays else { return bind.await };
+        let route = relay.endpoint().validate()?;
+        let key = Route {
+            url: route.url.into(),
+            quic_port: route.quic_port,
+            pin: route.cert_sha256,
+            bearer_digest: relay.relay_secret().map(|secret| *secret.root_digest()),
+        };
+        let slot = {
+            let mut endpoints = self.endpoints.lock().unwrap();
+            endpoints.retain(|_, slot| {
+                Arc::get_mut(slot).is_none_or(|slot| slot.get_mut().strong_count() > 0)
+            });
+            endpoints.entry(key).or_default().clone()
+        };
+        let mut cached = slot.lock().await;
+        if let Some(peer) = cached.upgrade()
+            && !peer.is_closed()
+            && !peer.has_relay_auth_denied()
+            && relay.grant_exp_unix_secs().is_none_or(|exp| {
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_secs() <= exp)
+            })
+        {
+            return Ok(Binding {
+                endpoint: peer,
+                reused: true,
+            });
+        }
+        let binding = bind.await?;
+        *cached = Arc::downgrade(&binding.endpoint);
+        Ok(binding)
+    }
+}
 
 /// A Bearer scoped to a single signed relay URL. Never serialized into the
 /// profile or forwarded to other relays.
@@ -44,7 +129,7 @@ impl PendingPairing {
     /// Verify the ticket and establish authenticated QUIC. Does not disclose
     /// the invitation secret to the Host until confirmation.
     pub async fn begin(
-        identity: &DeviceIdentity,
+        device: &PairingDevice,
         uri: &str,
         now_ms: u64,
         authorization: Option<RelayAuthorization<'_>>,
@@ -55,7 +140,7 @@ impl PendingPairing {
         let mut profile = HostProfile::from_ticket(payload);
         saved.check_host_key(&profile)?;
         crate::DialStage::Endpoint.enter();
-        let endpoint = bind(identity, &payload.relays, authorization).await?;
+        let endpoint = bind(device, &payload.relays, authorization).await?.endpoint;
         crate::DialStage::enter_route(&endpoint, profile.host_peer_id());
         let connection = endpoint
             .connect_ticket(&ticket)
@@ -75,7 +160,7 @@ impl PendingPairing {
             ticket,
             profile,
             link,
-            local_peer_id: identity.public_key().to_string(),
+            local_peer_id: device.identity.public_key().to_string(),
             sas,
         })
     }
@@ -178,13 +263,18 @@ impl HostProfile {
     /// their last observed event cursor rather than replaying transport bytes.
     pub async fn reconnect(
         &self,
-        identity: &DeviceIdentity,
+        device: &PairingDevice,
         authorization: Option<RelayAuthorization<'_>>,
     ) -> Result<RemoteHostConnection, RemoteClientError> {
         let host_key = parse_peer_id(self.host_peer_id())?;
-        let endpoint = bind(identity, self.relays(), authorization).await?;
+        let Binding { endpoint, reused } = bind(device, self.relays(), authorization).await?;
         crate::DialStage::enter_route(&endpoint, self.host_peer_id());
-        let connection = endpoint.connect(&host_key).await.map_err(|cause| {
+        let dial = if reused {
+            endpoint.connect_shared(&host_key).await
+        } else {
+            endpoint.connect(&host_key).await
+        };
+        let connection = dial.map_err(|cause| {
             if cause.is::<maka_remote_transport::PeerAccessRevoked>() {
                 return RemoteClientError::PeerAccessRevoked;
             }
@@ -196,17 +286,17 @@ impl HostProfile {
         RemoteHostConnection::connect(
             Link::peer(endpoint, connection),
             self.root_id(),
-            identity.public_key().to_string().into(),
+            device.identity.public_key().to_string().into(),
         )
         .await
     }
 }
 
 async fn bind(
-    identity: &DeviceIdentity,
+    device: &PairingDevice,
     routes: &[RelayEndpoint],
     authorization: Option<RelayAuthorization<'_>>,
-) -> Result<PeerEndpoint, RemoteClientError> {
+) -> Result<Binding, RemoteClientError> {
     if routes.is_empty() {
         return Err(RemoteClientError::NoNativeRoute);
     }
@@ -240,7 +330,5 @@ async fn bind(
             "relay authorization has no matching route".into(),
         ));
     }
-    PeerEndpoint::bind(identity, &relays, false)
-        .await
-        .map_err(RemoteClientError::Transport)
+    device.endpoint(&relays).await
 }

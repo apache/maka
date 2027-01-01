@@ -192,7 +192,7 @@ impl Bridge {
             (server.clone(), state.grants[root].scope.clone())
         };
         let snapshot = server.snapshot().await.map_err(|_| "unavailable")?;
-        let peer = self.identity.public_key().to_string();
+        let peer = self.device.identity().public_key().to_string();
         if snapshot.revoked_peers.iter().any(|id| id.as_str() == peer)
             || !snapshot
                 .devices
