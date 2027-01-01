@@ -408,6 +408,7 @@ function CatalogSearchBridge(props: { search: Signal<string>; onChange: (value: 
       initialQuery={initialQuery()}
       placeholder={tr('Search notes')}
       onQuery={({ value }) => {
+        if (value === props.search()) return;
         if (value) initialQuery.set(undefined);
         props.onChange(value);
       }}
