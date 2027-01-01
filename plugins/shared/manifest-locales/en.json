@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "ACP agents",
   "pkg.maka.agent.agent.description": "Run conversations, execute tasks, and manage agent state.",
   "pkg.maka.agent.agent.displayName": "Agent runtime",
+  "pkg.maka.agent.channel-access.description": "Test saved channel accounts and sign in to WeChat.",
+  "pkg.maka.agent.channel-access.displayName": "Channel access",
   "pkg.maka.agent.deployment-gateway.description": "Connect plugin settings to the host’s plugin manager.",
   "pkg.maka.agent.deployment-gateway.displayName": "Plugin management access",
   "pkg.maka.agent.forms.description": "Collect structured answers during an assistant task.",

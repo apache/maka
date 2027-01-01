@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "ACP エージェント",
   "pkg.maka.agent.agent.description": "会話の実行、タスクの処理、エージェントの状態管理を行います。",
   "pkg.maka.agent.agent.displayName": "エージェントランタイム",
+  "pkg.maka.agent.channel-access.description": "保存済みのチャンネルアカウントをテストし、WeChat にログインします。",
+  "pkg.maka.agent.channel-access.displayName": "チャンネルへのアクセス",
   "pkg.maka.agent.deployment-gateway.description": "プラグイン設定をホストのプラグインマネージャーに接続します。",
   "pkg.maka.agent.deployment-gateway.displayName": "プラグイン管理アクセス",
   "pkg.maka.agent.forms.description": "アシスタントタスクの実行中に構造化された回答を収集します。",

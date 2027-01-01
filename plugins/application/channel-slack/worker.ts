@@ -1232,7 +1232,10 @@ export class SlackRuntimeCoordinator {
         };
       }
       const accounts = await this.runtime.listWorkerAccounts(SLACK_CHANNEL_KIND);
-      const existing = accounts.find((acc) => acc.id === accountId);
+      const existing = accounts.find(
+        (acc) =>
+          acc.id === accountId && (input.generation == null || acc.generation === input.generation),
+      );
       if (!existing) {
         return {
           ok: false,

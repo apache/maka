@@ -8,6 +8,7 @@
   "quick-qa": "plugins/application/quick-qa",
   "notes": "plugins/application/notes",
   "stage-browser": "plugins/application/stage-browser",
+  "channel-access": "plugins/application/channel-access",
   "channel-discord": "plugins/application/channel-discord",
   "channel-wechat": "plugins/application/channel-wechat",
   "channel-telegram": "plugins/application/channel-telegram",

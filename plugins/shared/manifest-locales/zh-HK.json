@@ -1,5 +1,6 @@
 {
   "pkg.maka.agent.agent.displayName": "Agent 執行環境",
+  "pkg.maka.agent.channel-access.description": "測試已儲存的頻道帳戶並登入微信。",
   "pkg.maka.agent.deployment-gateway.description": "將插件設定連接到主機的插件管理員。",
   "pkg.maka.agent.deployment-gateway.displayName": "插件管理連接",
   "pkg.maka.agent.forms.description": "在 Agent 任務期間收集結構化回答。",

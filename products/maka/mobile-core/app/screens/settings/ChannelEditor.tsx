@@ -18,6 +18,8 @@
  */
 
 import { effect, signal, untracked } from 'nsh';
+import { activeHostInfo, showToast } from '../../state/hostPool';
+import { hostQuery } from '../../bridge';
 import { accountStatus } from '../../state/settings/channels';
 import { resolveDisplayText } from '../../../../../../packages/plugin-sdk/src/index.js';
 import { currentLocale, tr } from '../../locale';
@@ -119,6 +121,26 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
       clear();
       props.onBack();
     }, tr('Check the channel settings and credentials.'));
+  const testSaved = () =>
+    void work.run(async () => {
+      const current = account();
+      if (
+        !current?.credentialConfigured ||
+        !current.enabled ||
+        dirty() ||
+        kind === 'wechat.ilink' ||
+        !work.canWrite()
+      )
+        return;
+      const { ok } = await hostQuery<{ ok: boolean }>(
+        'channelAccess',
+        'testSaved',
+        { provider: kind, accountId: current.id, generation: current.generation },
+        props.rootId,
+        work.writeGeneration(),
+      );
+      if (work.canWrite()) showToast(tr(ok ? 'Connected' : 'Connection failed'));
+    }, tr('Connection failed'));
   const remove = () =>
     void work.run(async () => {
       if (
@@ -267,6 +289,23 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
               disabled={work.busy()}
             />
           </If>
+        </InsetGroup>
+      </If>
+      <If
+        when={
+          kind !== 'wechat.ilink' &&
+          account()?.enabled &&
+          account()?.credentialConfigured &&
+          activeHostInfo(props.rootId)?.endpoints.includes('channelAccess')
+        }
+      >
+        <InsetGroup>
+          <GroupRow
+            title={tr('Test connection')}
+            tone="primary"
+            disabled={work.busy() || dirty()}
+            onPress={testSaved}
+          />
         </InsetGroup>
       </If>
       <If when={!!target.id}>

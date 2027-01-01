@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "Агенты ACP",
   "pkg.maka.agent.agent.description": "Ведение диалогов, выполнение задач и управление состоянием агента.",
   "pkg.maka.agent.agent.displayName": "Среда выполнения агента",
+  "pkg.maka.agent.channel-access.description": "Проверка сохранённых аккаунтов каналов и вход в WeChat.",
+  "pkg.maka.agent.channel-access.displayName": "Доступ к каналам",
   "pkg.maka.agent.deployment-gateway.description": "Подключение настроек плагинов к менеджеру плагинов на хосте.",
   "pkg.maka.agent.deployment-gateway.displayName": "Доступ к управлению плагинами",
   "pkg.maka.agent.forms.description": "Сбор структурированных ответов во время выполнения задачи ассистента.",
