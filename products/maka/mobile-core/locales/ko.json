@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "상위 플러그인을 먼저 활성화하세요.",
   "Enable web search": "웹 검색 사용",
   "Enabled": "활성화됨",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "새 엔드포인트 URL을 입력하거나 컴퓨터에서 저장된 URL과 API 키를 관리하세요.",
   "Endpoint URL": "엔드포인트 URL",
   "Endpoints": "엔드포인트",
   "Enter a JSON object.": "JSON 객체를 입력하세요.",

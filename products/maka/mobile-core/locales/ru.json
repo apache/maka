@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "Сначала включите родительский плагин.",
   "Enable web search": "Включить поиск в интернете",
   "Enabled": "Включено",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "Введите новый URL конечной точки или управляйте сохранённым URL и его ключом API на компьютере.",
   "Endpoint URL": "URL конечной точки",
   "Endpoints": "Конечные точки",
   "Enter a JSON object.": "Введите объект JSON.",

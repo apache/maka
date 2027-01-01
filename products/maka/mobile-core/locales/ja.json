@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "先に親プラグインを有効にしてください。",
   "Enable web search": "ウェブ検索を有効にする",
   "Enabled": "有効",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "新しいエンドポイント URL を入力するか、保存済みの URL と API キーをパソコンで管理してください。",
   "Endpoint URL": "エンドポイント URL",
   "Endpoints": "エンドポイント",
   "Enter a JSON object.": "JSON オブジェクトを入力してください。",

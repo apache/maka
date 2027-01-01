@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "请先启用上级插件。",
   "Enable web search": "启用联网搜索",
   "Enabled": "已启用",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "请输入新的端点网址，或在电脑上管理已保存的网址和 API 密钥。",
   "Endpoint URL": "端点地址",
   "Endpoints": "可用端点",
   "Enter a JSON object.": "请输入一个 JSON 对象。",

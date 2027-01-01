@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "請先啟用上層外掛。",
   "Enable web search": "啟用網路搜尋",
   "Enabled": "已啟用",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "請輸入新的端點網址，或在電腦上管理已儲存的網址和 API 金鑰。",
   "Endpoint URL": "端點網址",
   "Endpoints": "可用端點",
   "Enter a JSON object.": "請輸入 JSON 物件。",

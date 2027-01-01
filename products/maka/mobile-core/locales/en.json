@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "Enable the parent plugin first.",
   "Enable web search": "Enable web search",
   "Enabled": "Enabled",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.",
   "Endpoint URL": "Endpoint URL",
   "Endpoints": "Endpoints",
   "Enter a JSON object.": "Enter a JSON object.",

@@ -55,6 +55,7 @@ export function DecisionScreen(props: SettingsPageProps) {
     const current = loaded();
     return current && current.generation === generation() ? current.snapshot : null;
   };
+  const needsEndpoint = () => saved()?.settings.url === '';
   const draft = signal<DecisionsSettings | null>(null);
   const key = work.secret('decisions_api');
   const timeout = signal('');
@@ -64,13 +65,12 @@ export function DecisionScreen(props: SettingsPageProps) {
     if (connected === undefined || connected !== generation()) return;
     key.set('');
     const url = snapshot.settings.url;
-    if (
-      /#|^https?:\/\/[^/]*@/i.test(url) ||
-      (url.includes('?') && !/^[^?]+\?api-version=\d{4}-\d{2}-\d{2}(-preview)?$/.test(url))
-    ) {
+    if (/#|^https?:\/\/[^/?]*@/i.test(url)) {
       loaded.set(null);
       throw new LocalizedSettingsError('Check the endpoint, model and timeout.');
     }
+    if (url.includes('?') && !/^[^?]+\?api-version=\d{4}-\d{2}-\d{2}(-preview)?$/.test(url))
+      snapshot = { ...snapshot, settings: { ...snapshot.settings, url: '' } };
     draft.set(snapshot.settings);
     timeout.set(String(snapshot.settings.timeoutMs));
     loaded.set({ generation: connected, snapshot });
@@ -93,9 +93,10 @@ export function DecisionScreen(props: SettingsPageProps) {
     requested = connected;
     untracked(reload);
   });
+  const editingEndpoint = () => !!draft()?.enabled || needsEndpoint();
   const settingsDirty = () =>
     !!saved() &&
-    (value().enabled
+    (editingEndpoint()
       ? (value() !== saved()!.settings &&
           JSON.stringify(value()) !== JSON.stringify(saved()!.settings)) ||
         timeout().trim() !== String(saved()!.settings.timeoutMs)
@@ -107,8 +108,8 @@ export function DecisionScreen(props: SettingsPageProps) {
   const save = () =>
     void work.run(async () => {
       const current = saved();
-      if (!current || !settingsDirty()) return;
-      const settings = !value().enabled
+      if (!current || !settingsDirty() || (editingEndpoint() && !value().url.trim())) return;
+      const settings = !editingEndpoint()
         ? { ...current.settings, enabled: false }
         : {
             ...value(),
@@ -127,7 +128,7 @@ export function DecisionScreen(props: SettingsPageProps) {
   const replace = () =>
     void work.run(async () => {
       const current = saved();
-      if (!current || !value().enabled || settingsDirty() || !key().trim()) return;
+      if (!current?.settings.url || !value().enabled || settingsDirty() || !key().trim()) return;
       const confirmed = await confirmSettingAction(
         tr('Save API key'),
         tr('Save'),
@@ -159,7 +160,7 @@ export function DecisionScreen(props: SettingsPageProps) {
   const remove = () =>
     void work.run(async () => {
       const current = saved();
-      if (!current?.apiKeyConfigured || settingsDirty() || key()) return;
+      if (!current?.settings.url || !current.apiKeyConfigured || settingsDirty() || key()) return;
       if (
         !(await confirmSettingAction(
           tr('Delete API key'),
@@ -194,7 +195,7 @@ export function DecisionScreen(props: SettingsPageProps) {
       save={save}
       saveDisabled={
         !settingsDirty() ||
-        (!!draft()?.enabled &&
+        (editingEndpoint() &&
           (!/^\d+$/.test(timeout().trim()) ||
             !Number.isSafeInteger(Number(timeout())) ||
             Number(timeout()) <= 0 ||
@@ -202,7 +203,15 @@ export function DecisionScreen(props: SettingsPageProps) {
             !value().url.trim()))
       }
     >
-      <InsetGroup>
+      <InsetGroup
+        footer={
+          needsEndpoint()
+            ? tr(
+                'Enter a new endpoint URL, or manage the saved URL and its API key on your computer.',
+              )
+            : undefined
+        }
+      >
         <SettingSwitch
           title={tr('Enable decision model')}
           checked={value().enabled}
@@ -211,11 +220,11 @@ export function DecisionScreen(props: SettingsPageProps) {
         />
       </InsetGroup>
       <Presence
-        when={value().enabled}
+        when={editingEndpoint()}
         class="transition-opacity duration-200 ease-out motion-reduce:transition-none"
         startingClass="opacity-0"
         endingClass="opacity-0"
-        style={{ pointerEvents: value().enabled ? 'auto' : 'none' }}
+        style={{ pointerEvents: editingEndpoint() ? 'auto' : 'none' }}
       >
         <InsetGroup>
           <SettingChoice
@@ -224,7 +233,10 @@ export function DecisionScreen(props: SettingsPageProps) {
             options={DECISION_PROTOCOL_PRESETS.map((p) => ({ id: p.protocol, label: p.label }))}
             value={value().protocol}
             disabled={work.busy()}
-            change={(p) => edit(selectProtocol(value(), p))}
+            change={(protocol) => {
+              const next = selectProtocol(value(), protocol);
+              edit(needsEndpoint() && !value().url.trim() ? { ...next, url: '' } : next);
+            }}
             divider
           />
           <SettingField
@@ -254,7 +266,7 @@ export function DecisionScreen(props: SettingsPageProps) {
           />
         </InsetGroup>
       </Presence>
-      <If when={value().enabled || saved()?.apiKeyConfigured}>
+      <If when={!needsEndpoint() && (value().enabled || saved()?.apiKeyConfigured)}>
         <InsetGroup
           header={tr('API key')}
           footer={

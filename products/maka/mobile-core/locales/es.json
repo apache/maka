@@ -335,6 +335,7 @@
   "Enable the parent plugin first.": "Activa primero el plugin principal.",
   "Enable web search": "Activar búsqueda web",
   "Enabled": "Activado",
+  "Enter a new endpoint URL, or manage the saved URL and its API key on your computer.": "Introduce una nueva URL de destino o gestiona la URL guardada y su clave de API en el ordenador.",
   "Endpoint URL": "URL del punto de conexión",
   "Endpoints": "Puntos de conexión",
   "Enter a JSON object.": "Introduce un objeto JSON.",
