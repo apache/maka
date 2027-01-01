@@ -109,8 +109,9 @@ export function SettingsForm(
           ? [
               {
                 key: 'save',
-                systemItem: workingInBar() ? undefined : 'save',
-                label: workingInBar() ? tr('Working…') : tr('Save'),
+                ...(workingInBar()
+                  ? { label: tr('Working…') }
+                  : { systemItem: 'save', label: tr('Save') }),
                 disabled: saveDisabled(),
                 onPress: props.save,
               },
