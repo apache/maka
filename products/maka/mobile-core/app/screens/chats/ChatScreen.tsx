@@ -5028,12 +5028,17 @@ export function ChatScreen(
       let publication: string | undefined;
       if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
-        findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
+        findSource = () =>
+          displayRows().findLastIndex(
+            (row) => row.kind === 'agent' && row.key === target.workerKey,
+          );
       } else if ('requestId' in target) {
         matches = (row) =>
           row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
         findSource = () =>
-          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
+          displayRows().findLastIndex(
+            (row) => row.kind === 'agent' && row.role === 'user' && matches(row.first),
+          );
       } else {
         const quote: SentQuote =
           'quote' in target
@@ -5068,7 +5073,7 @@ export function ChatScreen(
           if (!source) return unavailable();
           matches = (row) => source(row) && before(row);
         }
-        findSource = () => quoteTurnIndex(turns(), matches, publication);
+        findSource = () => quoteTurnIndex(displayRows(), matches, publication);
       }
       closeSearch();
       clearHighlight();
@@ -5084,11 +5089,14 @@ export function ChatScreen(
       sectionRequest++;
       quoteJump.set(pending);
       try {
-        const rows = turns();
+        const rows = displayRows();
         const position = keepOrigin ? await list.measureScrollPosition() : null;
         if (!current()) return;
         const origin = position && rows[position.index];
-        if (keepOrigin && (!position || !origin || origin.key !== turns()[position.index]?.key))
+        if (
+          keepOrigin &&
+          (!position || !origin || origin.key !== displayRows()[position.index]?.key)
+        )
           return unavailable();
 
         // Older pages can extend the first turn above its existing text.
@@ -5127,7 +5135,7 @@ export function ChatScreen(
         }
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
-        highlighted.set(turns()[index].key);
+        highlighted.set(displayRows()[index].key);
         if (platform.os === 'ios') {
           if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
           else if ('quote' in target) {
@@ -5157,7 +5165,7 @@ export function ChatScreen(
       const jump = quoteJump();
       cancelJump();
       if (!jump || jump.kind === 'seeking') return;
-      const index = turns().findIndex((turn) => turn.key === jump.key);
+      const index = displayRows().findIndex((row) => row.key === jump.key);
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
       followLatest.set(!ctrl.loadingEarlier());

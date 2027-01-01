@@ -239,6 +239,27 @@ test('publication source survives reconnect and prepend without selecting anothe
   }
 });
 
+test('quote jumps use list coordinates and never target a cached preview', () => {
+  const cached = { kind: 'local' as const, key: 'publication/20', message: { text: 'same' } };
+  const source = answer('original', 3);
+  const publications = bakaRows(7, [{ sequence: 20, at: 4, turnId: 'turn', text: 'same' }]);
+  const live = groupHistoryTurns([source], publications);
+  const matches = sentQuoteSource(
+    { sourceMessageId: 'original', text: 'same', truncated: false },
+    'main',
+  )!;
+  for (const prefix of [[], [cached]]) {
+    const rows = [...prefix, ...live];
+    assert.equal(rows[quoteTurnIndex(rows, matches)]?.key, source.key);
+    assert.equal(rows[quoteTurnIndex(rows, () => true, 'baka/20')]?.key, 'baka/7/20');
+  }
+  assert.equal(quoteTurnIndex([cached], matches), -1);
+  assert.equal(
+    quoteTurnIndex([cached], () => true, 'baka/20'),
+    -1,
+  );
+});
+
 test('turn-only history still jumps even when the quoted passage cannot be attributed', () => {
   const quote = { text: 'same', sourceTurnId: 'turn', truncated: false };
   const turns = groupHistoryTurns([answer('one', 1), answer('two', 2)]);
