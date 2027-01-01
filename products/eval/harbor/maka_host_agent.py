@@ -277,7 +277,8 @@ class MakaHostAgent(BaseAgent):
             # Sync, validate, and populate AgentContext inside run() so artifact errors raise
             # MakaInfraError before verifier grading (SingleStepTrial._recover_outputs re-enters
             # populate_context_post_run even on failed runs).
-            if environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
+            mounted = environment.is_path_mounted(self.environment_logs_dir, self.logs_dir)
+            if mounted:
                 await environment.prepare_logs_for_host()
             else:
                 for artifact_name in _REQUIRED_ARTIFACTS:
@@ -306,6 +307,30 @@ class MakaHostAgent(BaseAgent):
                 ) from exc
 
             _populate_agent_context(context, payload)
+            trajectory = self.logs_dir / "trajectory.json"
+            try:
+                if mounted:
+                    if (source := maka_logs / trajectory.name).is_file():
+                        source.replace(trajectory)
+                else:
+                    remote = f"{remote_maka_logs}/{trajectory.name}"
+                    check = await environment.exec(
+                        f"test -f {shlex.quote(remote)}", user="root", timeout_sec=5
+                    )
+                    if check.return_code == 0:
+                        tmp = trajectory.with_name(".trajectory.json.tmp")
+                        try:
+                            await environment.download_file(remote, tmp)
+                            tmp.replace(trajectory)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                    elif check.return_code != 1:
+                        self.logger.warning(
+                            "failed checking %s (exit %s): %s",
+                            remote, check.return_code, check.stderr or check.stdout,
+                        )
+            except Exception as exc:
+                self.logger.warning("failed to collect optional %s: %s", trajectory.name, exc)
         except MakaInfraError:
             raise
         except Exception as exc:

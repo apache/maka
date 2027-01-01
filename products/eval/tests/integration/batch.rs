@@ -221,6 +221,11 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     write_json(&env.base.join("subjects.json"), &subjects);
     let mut maka = scored_maka();
     maka["concurrentPeers"] = json!(2);
+    maka["trajectory"] = json!({
+        "schema_version": "ATIF-v1.8", "agent": {"name": "maka-host", "version": "0.4.0"},
+        "steps": [{"step_id": 1, "source": "agent", "message": "done"}],
+        "final_metrics": {"total_cost_usd": 0.75, "total_steps": 1}
+    });
     let mut failed = trial(10);
     failed["agent_execution"] = Value::Null;
     failed["exception_info"] =
@@ -309,27 +314,18 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     for entry in &invocations {
         assert_eq!(entry["verifierEnv"], json!(["JUDGE_KEY=${JUDGE_KEY}"]));
     }
-    for (subject, attempt, field, absent, suffix) in [
-        (
-            "maka",
-            1,
-            "transcriptPath",
-            "trajectoryPath",
-            "agent/maka/transcript.json",
-        ),
-        (
-            "pi",
-            2,
-            "trajectoryPath",
-            "transcriptPath",
-            "agent/trajectory.json",
-        ),
+    for (subject, attempt, field, suffix) in [
+        ("maka", 1, "transcriptPath", "agent/maka/transcript.json"),
+        ("maka", 1, "trajectoryPath", "agent/trajectory.json"),
+        ("pi", 2, "trajectoryPath", "agent/trajectory.json"),
     ] {
         let cell = read_json(&cell_dir(subject).join("cell.json"));
         assert_cell(&cell, attempt, "scored");
-        assert!(cell.get(absent).is_none());
         let path = Path::new(cell[field].as_str().unwrap());
         assert!(path.ends_with(suffix) && out.join(path).is_file());
+        if subject == "pi" {
+            assert!(cell.get("transcriptPath").is_none());
+        }
     }
     let summary = read_json(&summary_path);
     assert_fields(

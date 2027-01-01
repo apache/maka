@@ -1083,6 +1083,8 @@ pub(crate) fn run_trial(
         .ok_or("trial result.json has no parent directory")?
         .join("agent");
     run.timings = extract_phase_timings(&trial);
+    let trajectory = agent_dir.join("trajectory.json");
+    run.trajectory_path = trajectory.is_file().then_some(trajectory);
     let outcome = match subject {
         SubjectConfig::Maka(_) => {
             let maka = agent_dir.join("maka");
@@ -1115,8 +1117,6 @@ pub(crate) fn run_trial(
             )
         }
         SubjectConfig::Harbor(hb) => {
-            let trajectory = agent_dir.join("trajectory.json");
-            run.trajectory_path = trajectory.is_file().then_some(trajectory);
             let trajectory = run.trajectory_path.as_deref();
             grade_harbor_native(status, &trial).and_then(|grade| {
                 let evidence = parse_artifacts(

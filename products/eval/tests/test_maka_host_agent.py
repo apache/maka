@@ -101,6 +101,8 @@ class _FakeEnvironment:
             raise self.setup_error
         if command == "id -u && id -g":
             return _ExecResult(stdout="1000\n1000\n")
+        if command.startswith("test -f "):
+            return _ExecResult(return_code=0 if "trajectory.json" in (self.downloads or {}) else 1)
         if "guest-run" in command and self.guest is not None:
             if isinstance(self.guest, BaseException):
                 raise self.guest
@@ -118,7 +120,7 @@ class _FakeEnvironment:
         self.downloaded_files.append(dst.name)
         if isinstance(self.downloads, Exception):
             raise self.downloads
-        dst.write_bytes(self.downloads[dst.name])
+        dst.write_bytes(self.downloads[Path(source_path).name])
 
     def is_path_mounted(self, _container_path, _host_path):
         return self.mounted
@@ -245,24 +247,63 @@ class MakaHostAgentTests(unittest.TestCase):
     def test_run_populates_context_for_mounted_and_unmounted_artifacts(self):
         env = _FakeEnvironment()
         self._write_artifacts(_completed((120, 40, 25), cost=0.00125))
+        trajectory = self.logs_dir / "trajectory.json"
+        mounted_source = self.logs_dir / "maka" / trajectory.name
+        mounted_source.write_bytes(b'{"session_id": "mounted"}\n')
         self.assertEqual(self._run_agent(env), _StubAgentContext(120, 40, 25, 0.00125))
         self.assertTrue(env.prepared_logs)
+        self.assertEqual(trajectory.read_bytes(), b'{"session_id": "mounted"}\n')
+        self.assertFalse(mounted_source.exists())
 
         files = {
             "guest-result.json": json.dumps(_completed((50, 0, 10), cost=None)).encode(),
             "transcript.json": b'{"pages": []}\n',
+            "trajectory.json": b'{"session_id": "unmounted"}\n',
         }
         env = _FakeEnvironment(mounted=False, downloads=files)
         (self.logs_dir / "maka" / "guest-result.json").unlink()
         (self.logs_dir / "maka" / "transcript.json").unlink()
         self.assertEqual(self._run_agent(env), _StubAgentContext(50, 0, 10, None))
-        self.assertCountEqual(env.downloaded_files, list(files))
+        tmp = trajectory.with_name(".trajectory.json.tmp")
+        self.assertCountEqual(env.downloaded_files, ["guest-result.json", "transcript.json", tmp.name])
+        self.assertEqual(trajectory.read_bytes(), files[trajectory.name])
 
         self._write_artifacts({"subjectStopped": {
             "stopReason": "exceeded maxSteps (1)",
             "settlement": {"metering": "lower_bound"},
         }})
+        trajectory.unlink()
         self.assertEqual(self._run_agent(_FakeEnvironment()), _StubAgentContext())
+        self.assertFalse(trajectory.exists())
+
+        trajectory.mkdir()
+        mounted_source.write_bytes(files[trajectory.name])
+        for mounted, expected in [(True, _StubAgentContext()), (False, _StubAgentContext(50, 0, 10, None))]:
+            with self.subTest(mounted=mounted), self.assertLogs("test.maka_host_agent", "WARNING") as logs:
+                self.assertEqual(self._run_agent(_FakeEnvironment(mounted=mounted, downloads=files)), expected)
+                self.assertIn("failed to collect optional trajectory.json", logs.output[0])
+                self.assertTrue(trajectory.is_dir())
+        trajectory.rmdir()
+        env = _FakeEnvironment(mounted=False, downloads=files)
+        download = env.download_file
+
+        async def interrupted_download(source, target):
+            if source.endswith("/trajectory.json"):
+                target.write_bytes(b'{"message":"\xe2\x82')
+                raise OSError("interrupted trajectory download")
+            await download(source, target)
+
+        with mock.patch.object(env, "download_file", interrupted_download):
+            with self.assertLogs("test.maka_host_agent", "WARNING") as logs:
+                self.assertEqual(self._run_agent(env), _StubAgentContext(50, 0, 10, None))
+                self.assertIn("interrupted trajectory download", logs.output[0])
+        self.assertFalse(trajectory.exists())
+        self.assertFalse(tmp.exists())
+
+        del files["trajectory.json"]
+        self.assertEqual(self._run_agent(_FakeEnvironment(mounted=False, downloads=files)),
+                         _StubAgentContext(50, 0, 10, None))
+        self.assertFalse(trajectory.exists())
 
     def test_run_deducts_setup_elapsed_and_fails_when_budget_exhausted(self):
         self._write_artifacts(_completed())
