@@ -2532,16 +2532,13 @@ export function ChatScreen(
   });
 
   type SentTarget = { quote: SentQuote; from: AgentHistoryChunk };
-  type QuoteJump =
-    | { kind: 'seeking'; draftId?: number; generation: number | undefined }
-    | {
-        kind: 'position';
-        key: string;
-        offset: number;
-        fromEnd: boolean;
-        prompt?: { selectedKey?: string };
-        generation: number | undefined;
-      };
+  type QuoteJump = {
+    generation: number | undefined;
+    prompt?: { selectedKey?: string };
+  } & (
+    | { kind: 'seeking'; draftId?: number }
+    | { kind: 'position'; key: string; offset: number; fromEnd: boolean }
+  );
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
@@ -4808,7 +4805,8 @@ export function ChatScreen(
         | { promptKey: string },
     ) => {
       const list = transcriptRef();
-      if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      const previous = quoteJump();
+      if (!props.active() || !list || previous?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
       const draft = 'reference' in target ? target : undefined;
       const anchor = draft?.anchor;
@@ -4869,7 +4867,12 @@ export function ChatScreen(
       }
       closeSearch();
       clearHighlight();
-      const pending = { kind: 'seeking', draftId: draft?.id, generation: generation() } as const;
+      const pending = {
+        kind: 'seeking',
+        draftId: draft?.id,
+        generation: generation(),
+        prompt: 'promptKey' in target ? previous?.prompt : undefined,
+      } as const;
       const current = () =>
         quoteJump() === pending &&
         generation() === pending.generation &&
@@ -4954,7 +4957,10 @@ export function ChatScreen(
       } catch (cause) {
         if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        if (quoteJump() === pending) cancelJump();
+        if (quoteJump() === pending) {
+          if (pending.prompt && current()) quoteJump.set(previous);
+          else cancelJump();
+        }
       }
     };
     const jumpToPrompt = (promptKey: string) => void locateQuote({ promptKey });
@@ -5111,12 +5117,7 @@ export function ChatScreen(
       pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     const promptRow = () => {
-      const jump = quoteJump();
-      const target = screenReaderEnabled()
-        ? jump?.kind === 'position'
-          ? jump.prompt?.selectedKey
-          : undefined
-        : highlighted();
+      const target = screenReaderEnabled() ? quoteJump()?.prompt?.selectedKey : highlighted();
       return promptReadingRow(visibleRows(), target);
     };
     const railHeight = () => Math.max(0, pageHeight() - transcriptTop() - transcriptBottom() - 40);
