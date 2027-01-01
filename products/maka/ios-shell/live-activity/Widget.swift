@@ -27,8 +27,7 @@ struct MakaLiveWidget: Widget {
         ActivityConfiguration(for: MakaActivity.self) { context in
             Group {
                 if isVisible(context) {
-                    ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
-                                 historicalWaiting: historicalWaiting(context))
+                    ActivityCard(state: context.state, historicalWaiting: historicalWaiting(context))
                 } else {
                     RestingMark(size: 28).frame(maxWidth: .infinity).padding()
                 }
@@ -109,39 +108,23 @@ private func isVisible(_ context: ActivityViewContext<MakaActivity>) -> Bool {
 }
 
 private struct ActivityCard: View {
-    @Environment(\.isLuminanceReduced) private var dimmed
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let state: MakaActivity.ContentState
-    let startedAt: Date
     let historicalWaiting: Bool
 
     var body: some View {
         let phase = ActivityPhase(state)
         let fresh = !historicalWaiting
-        let tint = phase.tint(fresh: fresh)
-        let expires = state.expiresAt
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    MakaSignature(phase: phase)
-                    if #available(iOS 16.2, *), fresh, !state.finished, !dimmed,
-                       !reduceMotion, startedAt < expires {
-                        Text(timerInterval: startedAt...expires, countsDown: false)
-                            .font(.subheadline.monospacedDigit().weight(.medium))
-                            .foregroundStyle(tint)
-                            .privacySensitive()
-                    }
-                }
-                ActivityDetails(state: state, historicalWaiting: historicalWaiting)
-            }
-            Spacer(minLength: 0)
+            MakaSignature(phase: phase)
+            ActivityDetails(state: state, historicalWaiting: historicalWaiting)
+                .frame(maxWidth: .infinity, alignment: .leading)
             ActivityAvatar(state: state, fresh: fresh, placement: .large)
                 .frame(width: 44, height: 44).privacySensitive()
         }
         .padding()
         .foregroundStyle(.white)
         .background(alignment: .trailing) {
-            MakaGlow(tint: tint).privacySensitive()
+            MakaGlow(tint: phase.tint(fresh: fresh)).privacySensitive()
         }
         .clipped()
     }
@@ -253,20 +236,18 @@ private struct MakaSignature: View {
     let phase: ActivityPhase
 
     var body: some View {
-        HStack(spacing: 5) {
-            ZStack {
-                ForEach(0..<5) { index in
-                    MakaMarkStroke(index: index)
-                        .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                        .id(phase)
-                        .transition(motion ? .opacity.combined(with: .move(edge: .leading)) : .identity)
-                        .animation(motion ? .easeOut(duration: 0.25).delay(Double(index) * 0.04) : nil, value: phase)
-                }
+        ZStack {
+            ForEach(0..<5) { index in
+                MakaMarkStroke(index: index)
+                    .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                    .id(phase)
+                    .transition(motion ? .opacity.combined(with: .move(edge: .leading)) : .identity)
+                    .animation(motion ? .easeOut(duration: 0.25).delay(Double(index) * 0.04) : nil, value: phase)
             }
-            .frame(width: 16, height: 16)
-            Text("Maka").font(.headline)
         }
-        .accessibilityElement(children: .combine)
+        .frame(width: 16, height: 16)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "Maka"))
     }
 
     private var motion: Bool {
