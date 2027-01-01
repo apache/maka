@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { cleanup, computed, Scroll, signal, Text, token, View } from 'nsh';
-import { Sheet } from 'nsh/base';
+import { cleanup, computed, platform, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
 import { hostQuery } from '../../bridge';
 import {
   filterTemplates,
@@ -29,7 +29,14 @@ import {
 } from '../../state/promptTemplates';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, InsetGroup, SearchField } from '../../ui';
+import {
+  ActionButton,
+  BannerNotice,
+  CatalogSearch,
+  GroupRow,
+  InsetGroup,
+  SearchField,
+} from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { ListSkeleton } from '../../ui/Skeleton';
 
@@ -55,7 +62,8 @@ export function PromptTemplateSheet(props: {
 }) {
   const layout = sheetInsets();
   const query = signal('');
-  const selected = signal<PromptTemplate | null>(props.preview ?? null);
+  const ios = platform.os === 'ios';
+  const nav = createNavStack<'list' | PromptTemplate>([props.preview ?? 'list']);
   const templates = signal<readonly PromptTemplate[] | 'loading' | Error>('loading');
   let closed = false;
   cleanup(() => {
@@ -96,13 +104,155 @@ export function PromptTemplateSheet(props: {
               accessibilityLabel={tr('Preview {name}', { name: templateLabel(item()) })}
               chevron
               divider={index() + 1 < items().length}
-              onPress={() => selected.set(item())}
+              onPress={() => nav.push(item())}
             />
           )}
         </Each>
       </InsetGroup>
     </If>
   );
+  const list = () => (
+    <Scroll
+      style={{ flex: 1 }}
+      contentStyle={{
+        paddingTop: ios ? 12 : 0,
+        paddingBottom: ios ? 'env(safe-area-inset-bottom)' : layout.bottomPadding(),
+      }}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
+    >
+      <If when={templates() === 'loading'}>
+        <ListSkeleton />
+      </If>
+      <If when={templates() instanceof Error}>
+        <View style={{ marginHorizontal: spacing.pageX }}>
+          <BannerNotice
+            tone="warning"
+            title={tr('Could not load prompt templates.')}
+            detail={String(templates())}
+            actionLabel={tr('Retry')}
+            onAction={() => void load()}
+          />
+        </View>
+      </If>
+      <If when={matches()}>
+        {(groups) => (
+          <>
+            <If when={!groups().pinned.length && !groups().others.length}>
+              <Text
+                style={{
+                  ...type.body,
+                  color: token('muted-foreground'),
+                  marginHorizontal: spacing.pageX,
+                }}
+              >
+                {tr(groups().total ? 'No matching prompt templates.' : 'No prompt templates yet.')}
+              </Text>
+            </If>
+            {rows(() => groups().pinned, tr('Pinned'))}
+            {rows(() => groups().others)}
+          </>
+        )}
+      </If>
+    </Scroll>
+  );
+  const preview = (item: PromptTemplate) => (
+    <>
+      <Scroll
+        style={{ flex: 1 }}
+        contentStyle={{
+          paddingHorizontal: spacing.pageX,
+          paddingBottom: spacing.pageX,
+          paddingTop: ios ? 12 : 0,
+          gap: 8,
+        }}
+      >
+        <If when={!ios}>
+          <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
+            {templateLabel(item)}
+          </Text>
+        </If>
+        <If when={item.title}>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+            {'/' + item.name}
+          </Text>
+        </If>
+        <Text style={{ ...type.body, color: token('foreground') }}>{item.content}</Text>
+      </Scroll>
+      <View
+        style={{
+          paddingHorizontal: spacing.pageX,
+          paddingBottom: ios ? 'calc(env(safe-area-inset-bottom) + 12px)' : layout.bottomPadding(),
+          gap: 8,
+        }}
+      >
+        <ActionButton
+          title={tr('Insert into input')}
+          variant={item.pinAction === 'send' ? 'secondary' : 'primary'}
+          onPress={() => props.onInsert(item.content)}
+        />
+        <If when={item.pinAction === 'send'}>
+          <ActionButton
+            title={tr('Send template only')}
+            disabled={!props.canSend}
+            onPress={() => {
+              if (props.canSend) props.onSend(item.content);
+            }}
+          />
+        </If>
+      </View>
+    </>
+  );
+  if (ios) {
+    return (
+      <Dialog
+        open
+        presentation="pageSheet"
+        detents={['large']}
+        animation={reduceMotion() ? 'none' : 'slide'}
+        accessibilityLabel={tr('Prompt templates')}
+        onOpenChange={({ open }) => {
+          if (!open) props.onClose();
+        }}
+        style={{ flex: 1 }}
+      >
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {(route) => (
+            <NavPage
+              title={route === 'list' ? tr('Prompt templates') : templateLabel(route)}
+              style={{
+                flex: 1,
+                backgroundColor: token('grouped-bg'),
+                paddingBottom: route === 'list' ? 'env(keyboard-inset-height)' : undefined,
+              }}
+              ios={{
+                headerRightItems: [
+                  { key: 'done', systemItem: 'done', label: tr('Done'), onPress: props.onClose },
+                ],
+              }}
+            >
+              {route === 'list' ? (
+                <>
+                  <CatalogSearch
+                    style={{ position: 'absolute', width: 0, height: 0 }}
+                    placeholder={tr('Search prompt templates…')}
+                    onQuery={({ value }) => query.set(value)}
+                  />
+                  {list()}
+                </>
+              ) : (
+                preview(route)
+              )}
+            </NavPage>
+          )}
+        </NavStack>
+      </Dialog>
+    );
+  }
+  const selected = () => {
+    const current = nav.routes().at(-1);
+    return current === 'list' ? undefined : current;
+  };
   return (
     <Sheet
       open
@@ -126,48 +276,7 @@ export function PromptTemplateSheet(props: {
           placeholder={tr('Search prompt templates…')}
           onChange={(value) => query.set(value)}
         />
-        <Scroll
-          style={{ flex: 1 }}
-          contentStyle={{ paddingBottom: layout.bottomPadding() }}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-        >
-          <If when={templates() === 'loading'}>
-            <ListSkeleton />
-          </If>
-          <If when={templates() instanceof Error}>
-            <View style={{ marginHorizontal: spacing.pageX }}>
-              <BannerNotice
-                tone="warning"
-                title={tr('Could not load prompt templates.')}
-                detail={String(templates())}
-                actionLabel={tr('Retry')}
-                onAction={() => void load()}
-              />
-            </View>
-          </If>
-          <If when={matches()}>
-            {(groups) => (
-              <>
-                <If when={!groups().pinned.length && !groups().others.length}>
-                  <Text
-                    style={{
-                      ...type.body,
-                      color: token('muted-foreground'),
-                      marginHorizontal: spacing.pageX,
-                    }}
-                  >
-                    {tr(
-                      groups().total ? 'No matching prompt templates.' : 'No prompt templates yet.',
-                    )}
-                  </Text>
-                </If>
-                {rows(() => groups().pinned, tr('Pinned'))}
-                {rows(() => groups().others)}
-              </>
-            )}
-          </If>
-        </Scroll>
+        {list()}
       </If>
       <If when={selected()}>
         {(item) => (
@@ -175,48 +284,9 @@ export function PromptTemplateSheet(props: {
             <SheetHeader
               title={tr('Prompt templates')}
               action={props.preview ? tr('Cancel') : tr('Back')}
-              onPress={() => (props.preview ? props.onClose() : selected.set(null))}
+              onPress={() => (props.preview ? props.onClose() : nav.pop())}
             />
-            <Scroll
-              style={{ flex: 1 }}
-              contentStyle={{
-                paddingHorizontal: spacing.pageX,
-                paddingBottom: spacing.pageX,
-                gap: 8,
-              }}
-            >
-              <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
-                {templateLabel(item())}
-              </Text>
-              <If when={item().title}>
-                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                  {'/' + item().name}
-                </Text>
-              </If>
-              <Text style={{ ...type.body, color: token('foreground') }}>{item().content}</Text>
-            </Scroll>
-            <View
-              style={{
-                paddingHorizontal: spacing.pageX,
-                paddingBottom: layout.bottomPadding(),
-                gap: 8,
-              }}
-            >
-              <ActionButton
-                title={tr('Insert into input')}
-                variant={item().pinAction === 'send' ? 'secondary' : 'primary'}
-                onPress={() => props.onInsert(item().content)}
-              />
-              <If when={item().pinAction === 'send'}>
-                <ActionButton
-                  title={tr('Send template only')}
-                  disabled={!props.canSend}
-                  onPress={() => {
-                    if (props.canSend) props.onSend(item().content);
-                  }}
-                />
-              </If>
-            </View>
+            {preview(item())}
           </View>
         )}
       </If>
