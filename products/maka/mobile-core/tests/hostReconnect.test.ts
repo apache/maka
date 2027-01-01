@@ -42,6 +42,7 @@ const nshStub = `
   export const platform = { os: 'ios' };
   export const openUrl = () => Promise.resolve();
   export const UrlScheme = { on: () => {} };
+  export const host = { call: (name) => Promise.reject(new Error('Unexpected host call: ' + name)) };
   export const Storage = {
     getItem: () => Promise.resolve(null),
     setItem: () => Promise.resolve(),
