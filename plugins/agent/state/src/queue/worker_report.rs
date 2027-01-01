@@ -20,8 +20,8 @@ use super::{EXECUTOR_REPLACED, RequestId, RunId, STEERING_INTERRUPT, sql::id};
 use crate::store::invalid;
 use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
 use maka_event_log::StoreError;
-use rusqlite::{Connection, Statement, params};
-use std::collections::{BTreeMap, BTreeSet};
+use rusqlite::{CachedStatement, Connection, params};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 // SQLite STAT4 can recompile the recursive query on each binding of a bare
 // indexed parameter. Cast the bound values, keeping the indexed columns bare.
@@ -53,11 +53,6 @@ SELECT r.wake, CASE
     WHEN r.entry IS NOT NULL THEN r.entry
     WHEN a.run IS NULL THEN 'occupied'
     WHEN a.terminal=json_quote('completed') AND s.run IS NULL THEN 'consumed'
-    WHEN r.run IN (
-        SELECT h.interrupted_run FROM agent_queue_items h
-        WHERE h.session=CAST(?1 AS TEXT) AND h.state='pending' AND h.accepted_run IS NULL
-          AND h.interrupted_run IS NOT NULL
-    ) THEN 'occupied'
     WHEN s.run IS NOT NULL OR EXISTS(
         SELECT 1 FROM agent_queue_items h
         WHERE h.session=CAST(?1 AS TEXT) AND h.interrupted_run=r.run AND h.accepted_run IS NOT NULL
@@ -73,10 +68,14 @@ SELECT r.wake, CASE
     WHEN a.terminal=json_quote('failed') THEN 'failed'
     WHEN a.terminal=json_quote('cancelled') THEN 'cancelled'
     ELSE 'occupied'
-END, a.admission_sequence
+END, a.admission_sequence, r.run
 FROM recipients r
 LEFT JOIN agent_runs a ON a.run=r.run AND a.session=CAST(?1 AS TEXT)
 LEFT JOIN agent_continuation_successors s ON s.source_run=r.run";
+
+const PENDING_HANDOFFS_SQL: &str = "SELECT interrupted_run FROM agent_queue_items
+    WHERE session=CAST(?1 AS TEXT) AND state='pending' AND accepted_run IS NULL
+      AND interrupted_run IS NOT NULL";
 
 const SUPERSEDED_SQL: &str = "SELECT EXISTS(
     SELECT 1 FROM agent_runs later
@@ -176,41 +175,96 @@ enum WorkerReport {
     },
 }
 
-fn report(
-    query: &mut Statement<'_>,
-    session: &str,
-    completion: &RequestId,
-    wake: Option<&RequestId>,
-) -> Result<WorkerReport, StoreError> {
-    let mut rows = query.query(params![
-        session,
-        completion.0,
-        wake.map(|id| id.0.as_str()),
-        STEERING_INTERRUPT,
-        EXECUTOR_REPLACED
-    ])?;
-    let mut completion = ReportEntry::Unused;
-    let mut wake = ReportEntry::Unused;
-    while let Some(row) = rows.next()? {
-        let fact = match row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)? {
-            "consumed" => return Ok(WorkerReport::Consumed),
-            "pending" => ReportEntry::Pending,
-            "orphan" => ReportEntry::SteeringOrphan,
-            "forwarded" => ReportEntry::Forwarded,
-            "replaced" => ReportEntry::Replaced,
-            "failed" => ReportEntry::Failed(row.get(2)?),
-            "cancelled" => ReportEntry::Cancelled,
-            "occupied" => ReportEntry::Occupied,
-            _ => return Err(invalid("invalid worker report recipient")),
-        };
-        let entry = if row.get::<_, bool>(0)? {
-            &mut wake
-        } else {
-            &mut completion
-        };
-        *entry = entry.combine(fact);
+struct ReportReader<'a> {
+    c: &'a Connection,
+    session: &'a str,
+    recipients: CachedStatement<'a>,
+    pending_handoffs: Option<HashSet<String>>,
+}
+
+impl<'a> ReportReader<'a> {
+    fn new(c: &'a Connection, session: &'a str) -> Result<Self, StoreError> {
+        Ok(Self {
+            c,
+            session,
+            recipients: c.prepare_cached(RECIPIENTS_SQL)?,
+            pending_handoffs: None,
+        })
     }
-    Ok(WorkerReport::Open { completion, wake })
+
+    fn report(
+        &mut self,
+        completion: &RequestId,
+        wake: Option<&RequestId>,
+    ) -> Result<WorkerReport, StoreError> {
+        let mut rows = self.recipients.query(params![
+            self.session,
+            completion.0,
+            wake.map(|id| id.0.as_str()),
+            STEERING_INTERRUPT,
+            EXECUTOR_REPLACED
+        ])?;
+        let mut completion = ReportEntry::Unused;
+        let mut wake = ReportEntry::Unused;
+        while let Some(row) = rows.next()? {
+            let mut fact = match row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)? {
+                "consumed" => return Ok(WorkerReport::Consumed),
+                "pending" => ReportEntry::Pending,
+                "orphan" => ReportEntry::SteeringOrphan,
+                "forwarded" => ReportEntry::Forwarded,
+                "replaced" => ReportEntry::Replaced,
+                "failed" => ReportEntry::Failed(row.get(2)?),
+                "cancelled" => ReportEntry::Cancelled,
+                "occupied" => ReportEntry::Occupied,
+                _ => return Err(invalid("invalid worker report recipient")),
+            };
+            if matches!(
+                fact,
+                ReportEntry::Forwarded
+                    | ReportEntry::Replaced
+                    | ReportEntry::Failed(_)
+                    | ReportEntry::Cancelled
+            ) {
+                let pending = match &mut self.pending_handoffs {
+                    Some(runs) => runs,
+                    None => self.pending_handoffs.insert(
+                        self.c
+                            .prepare_cached(PENDING_HANDOFFS_SQL)?
+                            .query_map([self.session], |row| row.get(0))?
+                            .collect::<Result<_, _>>()?,
+                    ),
+                };
+                let run = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+                if pending.contains(run) {
+                    fact = ReportEntry::Occupied;
+                }
+            }
+            let entry = if row.get::<_, bool>(0)? {
+                &mut wake
+            } else {
+                &mut completion
+            };
+            *entry = entry.combine(fact);
+        }
+        Ok(WorkerReport::Open { completion, wake })
+    }
+
+    fn for_run(
+        &mut self,
+        worker: &str,
+        run: RunId,
+        older_review: bool,
+    ) -> Result<Decision, StoreError> {
+        let completion = RequestId(finished_run_identity(worker, run));
+        let wake = RequestId(worker_wake_identity(worker, run));
+        self.report(&completion, Some(&wake))?.decide(
+            self.c,
+            self.session,
+            completion,
+            wake,
+            Purpose::wake(older_review),
+        )
+    }
 }
 
 fn single_entry(
@@ -219,8 +273,7 @@ fn single_entry(
     request: &RequestId,
     purpose: Purpose,
 ) -> Result<Disposition, StoreError> {
-    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
-    match report(&mut query, session, request, None)? {
+    match ReportReader::new(c, session)?.report(request, None)? {
         WorkerReport::Consumed => Ok(Disposition::Occupied),
         WorkerReport::Open { completion, .. } => completion.disposition(c, session, purpose),
     }
@@ -293,25 +346,6 @@ impl WorkerReport {
     }
 }
 
-fn for_run(
-    c: &Connection,
-    query: &mut Statement<'_>,
-    session: &str,
-    worker: &str,
-    run: RunId,
-    older_review: bool,
-) -> Result<Decision, StoreError> {
-    let completion = RequestId(finished_run_identity(worker, run));
-    let wake = RequestId(worker_wake_identity(worker, run));
-    report(query, session, &completion, Some(&wake))?.decide(
-        c,
-        session,
-        completion,
-        wake,
-        Purpose::wake(older_review),
-    )
-}
-
 pub(super) fn worker_report_delivery(
     c: &Connection,
     session: &str,
@@ -319,9 +353,8 @@ pub(super) fn worker_report_delivery(
     run: RunId,
     older_review: bool,
 ) -> Result<Option<RequestId>, StoreError> {
-    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
     Ok(
-        match for_run(c, &mut query, session, worker, run, older_review)? {
+        match ReportReader::new(c, session)?.for_run(worker, run, older_review)? {
             Decision::New(id) | Decision::Recover { retry: id, .. } => Some(id),
             _ => None,
         },
@@ -341,15 +374,11 @@ pub(super) fn claimable_completion(
         )
         .then_some(request));
     };
-    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
     Ok(
-        match report(&mut query, session, &request, Some(&wake))?.decide(
-            c,
-            session,
-            request,
-            wake,
-            Purpose::Claim,
-        )? {
+        match ReportReader::new(c, session)?
+            .report(&request, Some(&wake))?
+            .decide(c, session, request, wake, Purpose::Claim)?
+        {
             Decision::Recover { claim, .. } => claim,
             Decision::Claim(id) => Some(id),
             _ => None,
@@ -385,17 +414,10 @@ pub(super) fn worker_reports(
     older_reviews: &BTreeSet<RunId>,
 ) -> Result<BTreeMap<RunId, WorkerReportStatus>, StoreError> {
     id(session)?;
-    let mut query = c.prepare_cached(RECIPIENTS_SQL)?;
+    let mut reader = ReportReader::new(c, session)?;
     let mut reports = BTreeMap::new();
     for (worker, run) in workers {
-        let state = match for_run(
-            c,
-            &mut query,
-            session,
-            &worker,
-            run,
-            older_reviews.contains(&run),
-        )? {
+        let state = match reader.for_run(&worker, run, older_reviews.contains(&run))? {
             Decision::Consumed => WorkerReportStatus::Consumed,
             Decision::Recover { .. } => WorkerReportStatus::Recoverable,
             Decision::New(_) | Decision::Claim(_) | Decision::Wait => WorkerReportStatus::Waiting,
@@ -422,12 +444,77 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_settlement_scales_linearly_with_reports_and_pending_entries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = database();
+        db.execute_batch(
+            "INSERT INTO contents(content_sha256,payload) VALUES('fixture',x'7B7D');
+             INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id)
+                SELECT 'source',1,'owner','baka',id FROM contents WHERE content_sha256='fixture'
+                UNION ALL SELECT 'successor',1,'owner','baka',id FROM contents WHERE content_sha256='fixture';
+             INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,
+                revision,control_version,stopped,terminal,tokens,retries,cancelled_by_risk,replans)
+                SELECT run,1,owner,session,rowid,1,1,0,0,json_quote('completed'),0,0,0,'[]'
+                FROM agent_run_specs WHERE session='baka';
+             INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id)
+                SELECT 'admission',run,1,1,1,spec_content_id FROM agent_run_specs WHERE run='successor';
+             INSERT INTO agent_continuation_successors(source_run,run,admission)
+                VALUES('source','successor','admission');",
+        )
+        .unwrap();
+
+        let mut workers = Vec::new();
+        let mut measure = |size: usize| {
+            for i in workers.len()..size {
+                let worker = format!("worker-{i}");
+                let run = RunId::new();
+                db.execute(
+                    "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,accepted_run,entry_json)
+                     VALUES('baka',?1,?1,'owner',?2,'followup','delivered','source','{}'),
+                           ('baka',?3,?3,'owner',?2,'followup','pending',NULL,'{}')",
+                    params![finished_run_identity(&worker, run), i, format!("pending-{i}")],
+                ).unwrap();
+                workers.push((worker, run));
+            }
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&ticks);
+            db.progress_handler(
+                100,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let reports = worker_reports(&db, "baka", workers.clone(), &BTreeSet::new()).unwrap();
+            db.progress_handler(0, None::<fn() -> bool>).unwrap();
+            assert_eq!(reports.len(), size);
+            assert!(
+                reports
+                    .values()
+                    .all(|status| *status == WorkerReportStatus::Consumed)
+            );
+            ticks.load(Ordering::Relaxed)
+        };
+        let small = measure(128);
+        let large = measure(256);
+        assert!(
+            small > 0 && large < 3 * small,
+            "doubling the batch took {small} -> {large} SQLite progress callbacks"
+        );
+    }
+
+    #[test]
     fn report_queries_reuse_their_plans_across_bindings() {
         let db = database();
         let mut recipients = db.prepare_cached(RECIPIENTS_SQL).unwrap();
         let mut superseded = db.prepare_cached(SUPERSEDED_SQL).unwrap();
+        let mut pending = db.prepare_cached(PENDING_HANDOFFS_SQL).unwrap();
         for i in 1..=3 {
             let session = format!("baka-{i}");
+            assert!(!pending.exists([&session]).unwrap());
             assert!(
                 !recipients
                     .exists(params![
@@ -445,7 +532,7 @@ mod tests {
                     .unwrap()
             );
         }
-        for query in [&recipients, &superseded] {
+        for query in [&recipients, &superseded, &pending] {
             assert_eq!(query.get_status(rusqlite::StatementStatus::RePrepare), 0);
         }
     }
@@ -472,7 +559,13 @@ mod tests {
             ],
         );
         let superseded = explain(SUPERSEDED_SQL, params!["baka", 1, false]);
-        for plan in [&recipients, &superseded] {
+        let pending = explain(PENDING_HANDOFFS_SQL, params!["baka"]);
+        assert!(
+            pending.contains("agent_queue_pending (session=? AND state=?"),
+            "{pending}"
+        );
+        assert!(!recipients.contains("agent_queue_pending"), "{recipients}");
+        for plan in [&recipients, &superseded, &pending] {
             for bad in ["SCAN agent_", "TEMP B-TREE", "AUTOMATIC"] {
                 assert!(!plan.contains(bad), "unexpected {bad} in:\n{plan}");
             }
@@ -512,7 +605,6 @@ mod tests {
         let (plan, superseded) = plan(Some("wake"));
         for expected in [
             "agent_queue_items_interrupted_run",
-            "agent_queue_pending",
             "sqlite_autoindex_agent_runs_1",
             "sqlite_autoindex_agent_continuation_successors_1",
             "sqlite_autoindex_agent_facts_1",
