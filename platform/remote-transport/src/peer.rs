@@ -116,6 +116,10 @@ impl Relay {
         &self.public.url
     }
 
+    pub fn dial_url(&self) -> &RelayUrl {
+        &self.config.url
+    }
+
     pub fn endpoint(&self) -> &RelayEndpoint {
         &self.public
     }

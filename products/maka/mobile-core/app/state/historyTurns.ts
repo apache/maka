@@ -23,6 +23,8 @@ import {
   type QuietRunStats,
   type QuietTurnMetric,
 } from '../../../workbench/app/bakaQuietRuns.ts';
+import { bakaChatHidesRow } from '../../../workbench/app/bakaTranscriptCore.ts';
+import { isInternalControlOrigin } from '../../../workbench/app/history.ts';
 import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
 import type { BakaPublication } from '../screens/chats/bakaTranscript';
 import type { HistoryRow } from './chat';
@@ -65,9 +67,17 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
   );
 }
 
+export function activityIncludesBodyRow(
+  row: Pick<HistoryRow, 'first'>,
+  bakaChat: boolean,
+): boolean {
+  return !bakaChat || row.first.role !== 'user' || !isInternalControlOrigin(row.first.origin);
+}
+
 export function groupHistoryTurns(
   rows: readonly HistoryRow[],
   replies?: ReadonlyMap<string, readonly BakaPublication[]>,
+  options?: { bakaChat?: boolean },
 ): DisplayTurn[] {
   const turns: DisplayTurn[] = [];
   let lastTurn: string | null = null;
@@ -78,7 +88,9 @@ export function groupHistoryTurns(
     if (user) {
       const origin = row.first.origin;
       const goal = origin?.kind === 'goal' ? origin : null;
+      const hiddenInBaka = Boolean(options?.bakaChat && bakaChatHidesRow(ch));
       if (
+        !hiddenInBaka &&
         origin?.kind !== 'work_facts_delta' &&
         (goal || row.text || ch.quotes?.length || ch.attachments?.length)
       ) {
@@ -195,7 +207,7 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
   const cache = timing?.promptCache;
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
-  return { timestamp: last.timestamp, name, elapsed, usage, rate };
+  return { timestamp: row.baka ? row.baka.at : last.timestamp, name, elapsed, usage, rate };
 }
 
 const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;

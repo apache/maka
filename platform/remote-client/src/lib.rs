@@ -35,7 +35,7 @@ pub use client::{
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
-pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
+pub use pairing::{PairingDevice, PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use progress::DialStage;
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{

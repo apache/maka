@@ -109,6 +109,7 @@ async function loadHostPool() {
           connectSavedHost,
           retryDisconnectedHosts,
           currentToastMessage,
+          directoryFeedback,
           hostConnectionErrorDetail,
           hostConnectionProgress,
           hostListConnectionNotice,
@@ -191,6 +192,27 @@ async function startPool(connectHost: (...args: unknown[]) => Promise<unknown>) 
   refreshCalls.length = 0;
   return { pool, connectCalls, refreshCalls };
 }
+
+test('Baka only hides Add Computer while the empty directory can actually sync', async () => {
+  const { pool } = await startPool(() => Promise.resolve(snapshot()));
+  const device = globalThis.__hostRetryTest;
+  const empty = { ...snapshot(undefined, 3), hosts: [], connections: {} };
+  device.network = { online: false };
+  device.emit({ ...empty, server: { ...empty.server, sync: 'loading' } });
+  assert.deepEqual(pool.directoryFeedback(), {
+    status: 'Can’t reach Maka Server',
+    canAddComputer: true,
+  });
+
+  device.network = { online: true };
+  assert.deepEqual(pool.directoryFeedback(), {
+    status: 'Syncing computers…',
+    canAddComputer: false,
+  });
+
+  device.emit({ ...empty, revision: 4, server: { ...empty.server, sync: 'ready' } });
+  assert.deepEqual(pool.directoryFeedback(), { status: undefined, canAddComputer: true });
+});
 
 test('a scoped refresh does not reconnect an already connected Host', async () => {
   const { pool, connectCalls } = await startPool(() => Promise.resolve(snapshot()));
