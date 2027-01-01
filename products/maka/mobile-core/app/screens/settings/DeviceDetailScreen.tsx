@@ -82,6 +82,7 @@ export function DeviceDetailScreen(props: {
   const operation = signal<Operation | null>(null);
   const busy = () => operation() !== null;
   const editedName = signal<string | null>(null);
+  const nameComposing = signal(false);
   const savingName = () => operation() === 'rename';
 
   const host = () => hostById(props.rootId);
@@ -146,7 +147,7 @@ export function DeviceDetailScreen(props: {
     });
 
   const handleRename = () => {
-    if (!hasNameEdit()) return;
+    if (nameComposing() || !hasNameEdit()) return;
     return run('rename', async () => {
       if (await renameSavedHost(props.rootId, computerName())) editedName.set(null);
     });
@@ -196,7 +197,7 @@ export function DeviceDetailScreen(props: {
               {
                 key: 'save',
                 label: tr('Save'),
-                disabled: busy(),
+                disabled: busy() || nameComposing(),
                 onPress: () => void handleRename(),
               },
             ]
@@ -386,6 +387,11 @@ export function DeviceDetailScreen(props: {
                     value={computerName()}
                     disabled={busy()}
                     returnKeyType="done"
+                    onCompositionChange={
+                      platform.os === 'ios'
+                        ? ({ composing }) => nameComposing.set(composing)
+                        : undefined
+                    }
                     onChange={({ value }) => editedName.set(value)}
                     onSubmit={() => void handleRename()}
                     style={{
