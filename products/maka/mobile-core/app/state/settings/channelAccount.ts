@@ -126,6 +126,20 @@ function endpoint(kind: Kind, draft: AccountDraft) {
   }[kind](url);
 }
 
+function savedEndpoint(kind: Kind, draft: AccountDraft) {
+  try {
+    return endpoint(kind, draft);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'kind' in error &&
+      (error.kind === 'invalid_endpoint' || error.kind === 'invalid_config')
+    )
+      return undefined;
+    throw error;
+  }
+}
+
 function publicConfig(kind: Kind, draft: AccountDraft, url: string, account?: Account) {
   const label = draft.label.trim();
   const config: Record<string, string> = {};
@@ -163,7 +177,7 @@ export function prepareAccount(
   const config = publicConfig(kind, draft, url, account);
   const old = account && accountDraft(kind, account);
   const resetPairings =
-    !!old && (old.identity.trim() !== draft.identity.trim() || endpoint(kind, old) !== url);
+    !!old && (old.identity.trim() !== draft.identity.trim() || savedEndpoint(kind, old) !== url);
   if (kind !== 'wechat.ilink' && !secret && (!account?.credentialConfigured || resetPairings))
     throw new LocalizedSettingsError('Enter new credentials for this destination.');
   return { config, enabled: draft.enabled, resetPairings, secret };
