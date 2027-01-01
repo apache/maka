@@ -201,6 +201,8 @@
   "Connecting…": "연결 중…",
   "Contacting Maka Server…": "Maka Server에 연결하는 중…",
   "Could not reconnect to {name}. {reason}": "{name}에 다시 연결할 수 없습니다. {reason}",
+  "Check the connection and try again.": "연결을 확인한 후 다시 시도하세요.",
+  "Previously loaded chats remain visible.": "이미 불러온 채팅은 계속 표시됩니다.",
   "{name} disconnected. History and drafts are preserved.": "{name} 연결이 끊어졌습니다. 기록과 임시 저장 내용은 유지됩니다.",
   "You’re offline. Connect to a network and try again.": "오프라인 상태입니다. 네트워크에 연결한 후 다시 시도하세요.",
   "Connection": "연결",

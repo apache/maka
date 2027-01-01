@@ -201,6 +201,8 @@
   "Connecting…": "正在連接…",
   "Contacting Maka Server…": "正在聯絡 Maka Server…",
   "Could not reconnect to {name}. {reason}": "無法重新連線至 {name}。{reason}",
+  "Check the connection and try again.": "請檢查連線後再試。",
+  "Previously loaded chats remain visible.": "已載入的對話會繼續顯示。",
   "{name} disconnected. History and drafts are preserved.": "{name} 已中斷連線，歷史與草稿已保留。",
   "You’re offline. Connect to a network and try again.": "目前已離線。請連線至網路後再試。",
   "Connection": "連線",

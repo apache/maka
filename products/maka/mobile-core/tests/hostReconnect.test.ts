@@ -110,6 +110,7 @@ async function loadHostPool() {
           currentToastMessage,
           hostConnectionErrorDetail,
           hostConnectionProgress,
+          hostListConnectionNotice,
           hostReconnectNotice,
           hostStatusText
         } from ${JSON.stringify(entry)};
@@ -347,5 +348,37 @@ test('unrecognized serverConnectFailure values never leak raw error strings', as
     assert.equal(await pool.connectSavedHost('mac'), false);
     assert.equal(pool.hostStatusText('mac'), failure ? 'Could not connect.' : 'Connection error');
     assert.equal(pool.currentToastMessage(), 'Could not reconnect to Mac. Could not connect.');
+  }
+});
+
+test('list notices distinguish connection progress, offline actions, and safe access guidance', async () => {
+  const { pool } = await startPool(() => Promise.reject(new Error('unexpected dial')));
+  assert.equal(pool.hostListConnectionNotice('mac', false), undefined);
+  assert.equal(pool.hostListConnectionNotice('mac', true).kind, 'offline');
+  globalThis.__hostRetryTest.emit(snapshot({ status: 'connecting' }, 3));
+  assert.deepEqual(pool.hostListConnectionNotice('mac', true), {
+    kind: 'progress',
+    title: 'Connecting…',
+  });
+  let revision = 3;
+  for (const [serverConnectFailure, detail] of [
+    ['localAccessBlocked', 'This computer has blocked this device.'],
+    ['accessDenied', 'Access denied.'],
+    ['serverRevoked', 'Server revoked access.'],
+    ['serverNotAuthorized', 'This device is not authorized by Server.'],
+    [undefined, 'Check the connection and try again.'],
+  ]) {
+    globalThis.__hostRetryTest.emit(
+      snapshot(
+        {
+          status: 'error',
+          autoReconnect: false,
+          error: 'nsh/host: ios.hostQuery timed out',
+          serverConnectFailure,
+        },
+        ++revision,
+      ),
+    );
+    assert.deepEqual(pool.hostListConnectionNotice('mac', false), { kind: 'offline', detail });
   }
 });

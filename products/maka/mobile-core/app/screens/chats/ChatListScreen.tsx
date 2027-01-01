@@ -65,7 +65,6 @@ import {
   hostStatusKind,
   hostStatusText,
   hostConnectionProgress,
-  manualHostConnection,
   retryDisconnectedHosts,
   joinedServer,
   openAddComputerFlow,
@@ -76,6 +75,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
+import { mergeHostSyncError, retryHostNotice } from '../../state/hostNotices';
 import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
 import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
@@ -99,6 +99,7 @@ import {
   togglePinSession,
   filteredSessions,
   findRoomAgents,
+  refreshJoinedRooms,
   scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
@@ -122,7 +123,6 @@ import {
 import { motion, spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
-  BannerNotice,
   Button,
   EmptyState,
   glassSurfaceStyle,
@@ -1494,25 +1494,53 @@ export function ChatListScreen(props: {
         hosts: scopedHosts().filter(({ rootId }) => hasAgentEndpoint(activeHostInfo(rootId))),
       };
     },
-    async ({ query, hosts }) =>
-      (
-        await Promise.all(
-          hosts.map(async ({ rootId, hostName }) => {
+    async ({ query, hosts }) => {
+      const results = await Promise.all(
+        hosts.map(async ({ rootId, hostName }) => {
+          try {
             const sessions = await findRoomAgents(
               rootId,
               query,
               activeHostInfo(rootId)!.generation,
             );
-            return sessions.map((session) => ({
+            return {
               rootId,
-              hostName,
-              session,
-              key: rootId + '::' + session.id,
-            }));
-          }),
-        )
-      ).flat(),
+              error: undefined,
+              rows: sessions.map((session) => ({
+                rootId,
+                hostName,
+                session,
+                key: rootId + '::' + session.id,
+              })),
+            };
+          } catch (cause) {
+            return {
+              rootId,
+              error: cause instanceof Error ? cause.message : String(cause),
+              rows: [],
+            };
+          }
+        }),
+      );
+      return {
+        rows: results.flatMap(({ rows }) => rows),
+        errors: Object.fromEntries(
+          results.flatMap(({ rootId, error }) => (error === undefined ? [] : [[rootId, error]])),
+        ),
+      };
+    },
   );
+  const noticeErrors = (rootId: string) => {
+    const searchError =
+      sessionSearchQuery().trim() && matches.state() === 'ready'
+        ? matches()!.errors[rootId]
+        : undefined;
+    const room = scopedJoinedRooms().find((group) => group.rootId === rootId);
+    return {
+      joinedRooms: room && 'error' in room ? room.error : undefined,
+      search: searchError,
+    };
+  };
   const filtered = computed(() => {
     const rows = filteredSessions(inbox.rows(), (item) => {
       const group = projects.projectFor(item.session);
@@ -1521,7 +1549,7 @@ export function ChatListScreen(props: {
     if (showingArchivedSessions()) return rows;
     const agents = sessionSearchQuery().trim()
       ? matches.state() === 'ready'
-        ? matches()!
+        ? matches()!.rows
         : []
       : scopedHosts().flatMap(({ rootId, hostName }) =>
           waitingRoomAgents(rootId).map((session) => ({
@@ -1605,6 +1633,11 @@ export function ChatListScreen(props: {
       hasRunning: (key) => sections().working.some((item) => item.key === key),
     }),
   );
+  const visibleRoots = computed(() => {
+    const roots = new Set<string>();
+    for (const row of visibleRows()) roots.add(row.rootId);
+    return roots;
+  });
   const visibleKeys = computed(() => Array.from(visibleRows(), ({ key }) => key));
   const choices = (limit?: number) => {
     const generations = new Map(
@@ -2378,9 +2411,6 @@ export function ChatListScreen(props: {
               />
             </If>
 
-            <If when={matches.error()}>
-              <BannerNotice tone="destructive" title={String(matches.error())} />
-            </If>
             <ChatTabs
               scroll={catalogOffset}
               onHeight={stickyTabsHeight.set}
@@ -2635,43 +2665,39 @@ export function ChatListScreen(props: {
 
           <HostListNotices
             hosts={scopedHosts()}
-            sync={unreadView() ? inbox.sync : hostSessionSync}
-            syncErrorTitle={tr('Could not sync chats')}
-            onRetry={unreadView() ? inbox.retry : retryHostSessions}
-            showSyncProgress={
-              !pullRefreshing() &&
-              (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)
-            }
-          />
-
-          <If
-            when={
+            sync={(rootId) => {
+              if (unreadView()) return inbox.sync(rootId);
+              const sync = hostSessionSync(rootId);
+              const errors = noticeErrors(rootId);
+              return mergeHostSyncError(sync, errors.joinedRooms, errors.search);
+            }}
+            showOffline={
               unreadView() &&
               (hasAnySessions() ||
                 canCompose() ||
                 listStatus() === 'connecting' ||
                 scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId)))
             }
-          >
-            <Each
-              of={scopedHosts().filter(
-                ({ rootId }) => !activeHostInfo(rootId) && !manualHostConnection(rootId),
-              )}
-              key={(host) => host.rootId}
-            >
-              {(host) => (
-                <BannerNotice
-                  title={host().hostName}
-                  detail={hostStatusText(host().rootId)}
-                  actionLabel={
-                    hostConnectionProgress(host().rootId) ? tr('Reconnecting…') : tr('Connect')
-                  }
-                  actionDisabled={!!hostConnectionProgress(host().rootId)}
-                  onAction={() => void connectSavedHost(host().rootId)}
-                />
-              )}
-            </Each>
-          </If>
+            syncErrorTitle={tr('Could not sync chats')}
+            syncErrorDetail={(rootId) =>
+              !unreadView() && visibleRoots().has(rootId)
+                ? tr('Previously loaded chats remain visible.')
+                : undefined
+            }
+            onRetry={(rootId) => {
+              if (unreadView()) return inbox.retry(rootId);
+              retryHostNotice(rootId, noticeErrors(rootId), {
+                sessions: retryHostSessions,
+                joinedRooms: refreshJoinedRooms,
+                search: () => matches.refetch(),
+              });
+            }}
+            showSyncProgress={
+              !pullRefreshing() &&
+              (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)
+            }
+          />
+
           <SessionSection
             highlighted={highlighted}
             selection={selection}
@@ -2705,21 +2731,6 @@ export function ChatListScreen(props: {
             onDelete={onDelete}
             onRequestRename={openRename}
           />
-          <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
-            {(group) => {
-              const problem = () => {
-                const current = group();
-                return 'error' in current ? current.error : undefined;
-              };
-              return (
-                <If when={problem()}>
-                  {(message) => (
-                    <BannerNotice tone="destructive" title={message()} source={group().hostName} />
-                  )}
-                </If>
-              );
-            }}
-          </Each>
           <If when={joinedRows().length}>
             <InsetGroup header={tr('Joined Rooms')}>
               <Each

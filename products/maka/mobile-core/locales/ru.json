@@ -201,6 +201,8 @@
   "Connecting…": "Подключение…",
   "Contacting Maka Server…": "Связь с Maka Server…",
   "Could not reconnect to {name}. {reason}": "Не удалось повторно подключиться к {name}. {reason}",
+  "Check the connection and try again.": "Проверьте подключение и повторите попытку.",
+  "Previously loaded chats remain visible.": "Ранее загруженные чаты останутся видимыми.",
   "{name} disconnected. History and drafts are preserved.": "{name} отключен. История и черновики сохранены.",
   "You’re offline. Connect to a network and try again.": "Вы офлайн. Подключитесь к сети и повторите попытку.",
   "Connection": "Подключение",

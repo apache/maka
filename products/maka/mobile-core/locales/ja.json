@@ -201,6 +201,8 @@
   "Connecting…": "接続中…",
   "Contacting Maka Server…": "Maka Server に接続しています…",
   "Could not reconnect to {name}. {reason}": "{name} を再接続できませんでした。{reason}",
+  "Check the connection and try again.": "接続を確認してもう一度お試しください。",
+  "Previously loaded chats remain visible.": "読み込み済みのチャットは表示されたままです。",
   "{name} disconnected. History and drafts are preserved.": "{name} が切断されました。履歴と下書きは保持されています。",
   "You’re offline. Connect to a network and try again.": "オフラインです。ネットワークに接続してからもう一度お試しください。",
   "Connection": "接続",
