@@ -943,6 +943,90 @@ async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
 }
 
 #[tokio::test]
+async fn pending_pairings_follow_account_edits_but_not_destination_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch) = (Uuid::new_v4(), Uuid::new_v4());
+    let save = |rev| save_req(ch, InstanceId(vec![dep]), rev, CredentialAction::Keep);
+    assert_eq!(
+        store.save_channel(dep, save(0), None).await.unwrap(),
+        Updated::Applied {
+            revision: 1,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("pending", "hi"))
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+    let mut rename = save(1);
+    rename.config["label"] = json!("renamed");
+    assert_eq!(
+        store.save_channel(dep, rename, None).await.unwrap(),
+        Updated::Applied {
+            revision: 2,
+            generation: 2
+        }
+    );
+    let account = store.channels(dep, None).await.unwrap().pop().unwrap();
+    assert_eq!(account.pairings[0].generation, account.generation);
+    assert_eq!(account.pairings[0].decision, PairingDecision::Pending);
+    assert_eq!(
+        store
+            .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Conflict
+    );
+    assert_eq!(
+        store
+            .bump_channel_generation(
+                dep,
+                BumpGeneration {
+                    id: ch,
+                    expected_revision: 2
+                }
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 3,
+            generation: 3
+        }
+    );
+    assert_eq!(
+        store.channels(dep, None).await.unwrap()[0].pairings[0].generation,
+        3
+    );
+    let mut reset = save(3);
+    reset.reset_pairings = true;
+    assert_eq!(
+        store.save_channel(dep, reset, None).await.unwrap(),
+        Updated::Applied {
+            revision: 4,
+            generation: 4
+        }
+    );
+    assert!(
+        store.channels(dep, None).await.unwrap()[0]
+            .pairings
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 4, msg("new", "hi"))
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+}
+
+#[tokio::test]
 async fn reset_pairings_closes_pending_outbox_and_prevents_resurrection() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))

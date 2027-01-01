@@ -877,6 +877,15 @@ fn prune_terminal_history(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
     prune_terminal_inbox(tx, id, now)
 }
 
+fn advance_pending_pairings(tx: &Connection, account: &str, generation: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE channel_pairings SET generation = ?1
+         WHERE account_id = ?2 AND decision = 'pending' AND generation = ?1 - 1",
+        params![generation as i64, account],
+    )?;
+    Ok(())
+}
+
 fn close_pending(tx: &Connection, id: Uuid, now: i64) -> Result<Vec<Uuid>> {
     let id_str = id.to_string();
     let mut media_ids = collect_media_ids_from_query(
@@ -1342,6 +1351,7 @@ impl ConfigurationStore {
                 deleted_media.extend(close_pending(tx, input.id, now)?);
             }
             if bump {
+                advance_pending_pairings(tx, &id_str, next_gen)?;
                 strip_stale_generation_attachments(tx, &id_str, next_gen, now)?;
                 deleted_media.extend(delete_stale_generation_media(tx, &id_str, next_gen)?);
                 prune_terminal_history(tx, input.id, now)?;
@@ -1396,6 +1406,7 @@ impl ConfigurationStore {
                         deployment.to_string()
                     ],
                 )?;
+                advance_pending_pairings(tx, &id_str, next_gen)?;
                 strip_stale_generation_attachments(tx, &id_str, next_gen, now)?;
                 let deleted_media = delete_stale_generation_media(tx, &id_str, next_gen)?;
                 prune_terminal_history(tx, input.id, now)?;
@@ -1792,19 +1803,28 @@ impl ConfigurationStore {
                         return Ok((Admission::Denied, deleted));
                     }
                     _ => {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO channel_pairings(account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at)
-                             SELECT ?, ?, ?, 'pending', ?, 0, ? WHERE (SELECT COUNT(*) FROM channel_pairings WHERE account_id = ?) < ?",
-                            params![
-                                &id_str,
-                                &input.conversation_id,
-                                &input.sender_id,
-                                generation as i64,
-                                now,
-                                &id_str,
-                                MAX_PAIRINGS_PER_ACCOUNT
-                            ],
-                        )?;
+                        if decision.is_some() {
+                            tx.execute(
+                                "UPDATE channel_pairings SET generation = ?, updated_at = ?
+                                 WHERE account_id = ? AND conversation_id = ? AND sender_id = ?
+                                   AND decision = 'pending' AND generation < ?",
+                                params![generation as i64, now, &id_str, &input.conversation_id, &input.sender_id, generation as i64],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "INSERT INTO channel_pairings(account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at)
+                                 SELECT ?, ?, ?, 'pending', ?, 0, ? WHERE (SELECT COUNT(*) FROM channel_pairings WHERE account_id = ?) < ?",
+                                params![
+                                    &id_str,
+                                    &input.conversation_id,
+                                    &input.sender_id,
+                                    generation as i64,
+                                    now,
+                                    &id_str,
+                                    MAX_PAIRINGS_PER_ACCOUNT
+                                ],
+                            )?;
+                        }
                         insert_rejected_inbox(tx, id, generation, &input, now)?;
                         let deleted = delete_unreferenced_media(tx, &id_str, &submitted_ids)?;
                         return Ok((Admission::PairingRequired, deleted));
