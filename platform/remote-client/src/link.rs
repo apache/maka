@@ -22,7 +22,8 @@ use crate::{
     client::{BoxedStream, WsByteChannel},
 };
 use maka_remote_transport::{
-    PathSummary, PeerConnection, PeerEndpoint, TlsTrust, websocket::WebSocketEndpoint,
+    ConnectionStats, PathSummary, PeerConnection, PeerEndpoint, TlsTrust,
+    websocket::WebSocketEndpoint,
 };
 use std::sync::Arc;
 
@@ -110,6 +111,13 @@ impl Link {
     pub(crate) fn path_summary(&self) -> Option<PathSummary> {
         match self {
             Self::Peer(peer) => peer.connection.path_summary(),
+            Self::WebSocket(_) => None,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> Option<ConnectionStats> {
+        match self {
+            Self::Peer(peer) => Some(peer.connection.stats()),
             Self::WebSocket(_) => None,
         }
     }

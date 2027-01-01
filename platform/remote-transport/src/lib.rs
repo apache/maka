@@ -39,6 +39,7 @@ pub mod network;
 #[cfg(feature = "relay-server")]
 pub mod server;
 
+pub use iroh::endpoint::ConnectionStats;
 pub use peer::{
     HOST_ALPN, LocalAccessBlocked, OPEN_BI_TIMEOUT, PathSummary, PeerAccessRevoked, PeerConnection,
     PeerEndpoint, PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,

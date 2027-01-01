@@ -26,11 +26,11 @@ pub(crate) mod refresh;
 
 use diagnostics::Trace;
 use maka_remote_client::{
-    DeviceIdentity, DialStage, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
-    PendingOperationJournal, PendingPairing, RelayAuthorization, RemoteCallHandle,
-    RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, SavedHosts,
-    ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory, ServerEnrollment,
-    ServerHostEntry, TlsTrust, validate_pairing_name,
+    ConnectionStats, DeviceIdentity, DialStage, FleetRouter, HostProfile, MirrorRequest,
+    PairingNameError, PendingOperationJournal, PendingPairing, RelayAuthorization,
+    RemoteCallHandle, RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId,
+    SavedHosts, ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory,
+    ServerEnrollment, ServerHostEntry, TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
@@ -2380,13 +2380,26 @@ impl Bridge {
         }
     }
 
-    fn sample_path(&self, active: &ActiveHost, summary: Option<maka_remote_client::PathSummary>) {
+    fn sample_path(
+        &self,
+        active: &ActiveHost,
+        summary: Option<maka_remote_client::PathSummary>,
+        stats: impl FnOnce() -> Option<ConnectionStats>,
+        force: bool,
+    ) {
         if let Some(logs) = &self.logs
             && logs.epoch() != 0
             && active.info["transport"] == "quic"
-            && let Some(change) = logs.observe_path(active.id, summary)
         {
-            self.record_step(change.trace, "path", change.started, "ok");
+            if let Some(change) = logs.observe_path(active.id, summary) {
+                self.record_step(change.trace, "path", change.started, "ok");
+            }
+            if let Some(stats) = stats()
+                && let Some(change) =
+                    logs.observe_keepalive(active.id, &stats, Instant::now(), force)
+            {
+                self.record_step(change.trace, "path", change.started, "ok");
+            }
         }
     }
 
@@ -2414,7 +2427,7 @@ impl Bridge {
                         if let Some(active) = state.current(root, id) {
                             let mirrored = active.authority == Authority::Server;
                             if self.logs.as_ref().is_some_and(|logs| logs.epoch() != 0) {
-                                self.sample_path(active, calls.path_summary());
+                                self.sample_path(active, calls.path_summary(), || calls.stats(), true);
                             }
                             self.end_connection(&mut state, &root_id, "lost", disconnected.as_ref().err());
                             if let Err(cause) = disconnected
@@ -2436,7 +2449,7 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
                         {
-                            self.sample_path(active, summary);
+                            self.sample_path(active, summary, || calls.stats(), false);
                             if active.info["pathSummary"] == path {
                                 continue;
                             }
