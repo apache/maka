@@ -1330,6 +1330,7 @@
   "turn.agent_messages_count": "{count, plural, other {# 件のエージェントメッセージ}}",
   "turn.thoughts_count": "{count, plural, other {# 件の思考}}",
   "turn.quiet_step_index": "{index} 回目の更新",
+  "Processing steps": "処理の流れ",
   "Activity": "アクティビティ",
   "Running tool": "ツールを実行中",
   "Preparing tool": "ツールを準備中",

@@ -1330,6 +1330,7 @@
   "turn.agent_messages_count": "{count, plural, one {# сообщение агента} few {# сообщения агента} many {# сообщений агента} other {# сообщений агента}}",
   "turn.thoughts_count": "{count, plural, one {# размышление} few {# размышления} many {# размышлений} other {# размышлений}}",
   "turn.quiet_step_index": "Обновление №{index}",
+  "Processing steps": "Этапы обработки",
   "Activity": "Активность",
   "Running tool": "Выполнение инструмента",
   "Preparing tool": "Подготовка инструмента",

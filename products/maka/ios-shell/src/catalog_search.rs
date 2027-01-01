@@ -20,13 +20,14 @@
 use block2::{DynBlock, RcBlock};
 use nsh_platform_ios::{Components, NativeComponent};
 use objc2::rc::Retained;
+use objc2::runtime::Bool;
 use objc2_foundation::NSString;
 use objc2_ui_kit::UIView;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
 unsafe extern "C" {
-    fn maka_catalog_search_new(changed: &DynBlock<dyn Fn(*const NSString)>) -> *mut UIView;
+    fn maka_catalog_search_new(changed: &DynBlock<dyn Fn(*const NSString, Bool)>) -> *mut UIView;
     fn maka_catalog_search_set(view: &UIView, name: &NSString, value: &NSString);
     fn maka_catalog_search_focus(view: &UIView);
     fn maka_catalog_search_detach(view: &UIView);
@@ -36,10 +37,13 @@ pub(crate) fn register(components: &Components) {
     components.register(
         "MakaCatalogSearch",
         Rc::new(|context| {
-            let changed = RcBlock::new(move |query: *const NSString| {
+            let changed = RcBlock::new(move |query: *const NSString, composing: Bool| {
                 // SAFETY: UIKit passes a non-null string borrowed for this synchronous callback.
                 let query = unsafe { &*query };
-                context.emit("query", json!({"value": query.to_string()}));
+                context.emit(
+                    "query",
+                    json!({"value": query.to_string(), "composing": composing.as_bool()}),
+                );
             });
             // SAFETY: NSH creates components on main. UIKit copies the block and
             // returns a retained view, transferring its ownership to this component.

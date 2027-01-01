@@ -1330,6 +1330,7 @@
   "turn.agent_messages_count": "{count, plural, other {# 条 Agent 消息}}",
   "turn.thoughts_count": "{count, plural, other {# 条思考}}",
   "turn.quiet_step_index": "第 {index} 次唤醒",
+  "Processing steps": "处理过程",
   "Activity": "活动",
   "Running tool": "正在运行工具",
   "Preparing tool": "正在准备工具",

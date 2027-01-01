@@ -18,7 +18,17 @@
  */
 
 import { ConnectionDiagnostics } from '../ConnectionDiagnostics';
-import { safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  type InputRef,
+  keyboardFrame,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 
 import { pathLabel } from '../../bridge';
@@ -38,19 +48,21 @@ import { ActionButton, BannerNotice, Icon, InsetGroup, ScreenHeader } from '../.
 
 export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirmed: () => void }) {
   const insets = safeAreaInsets();
+  const ios = platform.os === 'ios';
+  let deviceNameInput: InputRef | undefined;
   const copy = createTextCopy();
   const ticket = currentPendingTicket;
   const originalDeviceName = currentDeviceLabel();
   const deviceName = signal(originalDeviceName);
   const editedName = signal<string | null>(null);
   const computerName = () => editedName() ?? ticket()?.hostName ?? '';
-  const nameInputStyle = {
+  const nameInputStyle = () => ({
     minHeight: 46,
     paddingHorizontal: 16,
     ...type.body,
     color: token('foreground'),
     backgroundColor: 'transparent',
-  } as const;
+  });
 
   const cancel = () => {
     if (isPairingBusy() || !ticket()) return;
@@ -156,20 +168,25 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
               <Input
                 accessibilityLabel={tr('Computer name')}
                 value={computerName()}
+                returnKeyType={ios ? 'next' : undefined}
+                submitBehavior={ios ? 'submit' : undefined}
+                onSubmit={ios ? () => deviceNameInput?.focus() : undefined}
                 disabled={isPairingBusy()}
                 onChange={({ value }) => editedName.set(value)}
-                style={nameInputStyle}
+                style={nameInputStyle()}
               />
             </InsetGroup>
 
             <InsetGroup header={tr('This iPhone')}>
               <Input
                 accessibilityLabel={tr('Device name')}
+                ref={(ref) => (deviceNameInput = ref)}
                 value={deviceName()}
+                returnKeyType={ios ? 'done' : undefined}
                 placeholder={tr('iPhone')}
                 disabled={isPairingBusy()}
                 onChange={({ value }) => deviceName.set(value)}
-                style={nameInputStyle}
+                style={nameInputStyle()}
               />
             </InsetGroup>
 
@@ -185,7 +202,9 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
               paddingLeft: Math.max(spacing.pageX, insets().left),
               paddingRight: Math.max(spacing.pageX, insets().right),
               paddingTop: 10,
-              paddingBottom: Math.max(insets().bottom, 12),
+              marginBottom:
+                ios && keyboardFrame().height ? 'env(keyboard-inset-height)' : undefined,
+              paddingBottom: ios && keyboardFrame().height ? 12 : Math.max(insets().bottom, 12),
             }}
           >
             <ActionButton
