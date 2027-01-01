@@ -5098,9 +5098,28 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const focusedQuestion = signal<symbol>();
+    let blurFrame: number | undefined;
+    const changeQuestionFocus = (field: symbol, focused: boolean) => {
+      if (!focused && untracked(focusedQuestion) !== field) return;
+      if (blurFrame !== undefined) cancelAnimationFrame(blurFrame);
+      blurFrame = undefined;
+      if (focused) focusedQuestion.set(field);
+      else {
+        // UIKit may blur the old input before focusing its replacement.
+        blurFrame = requestAnimationFrame(() => {
+          blurFrame = undefined;
+          focusedQuestion.set(undefined);
+        });
+      }
+    };
+    cleanup(() => {
+      if (blurFrame !== undefined) cancelAnimationFrame(blurFrame);
+    });
     const hideComposer = () =>
-      searching() &&
-      pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
+      (focusedQuestion() && keyboardHeight() > 0) ||
+      (searching() &&
+        pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight);
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     let transcriptOffset = 0;
     const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
@@ -5740,7 +5759,9 @@ export function ChatScreen(
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
-            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+            !selection.active() && !focusedQuestion() && followLatest()
+              ? { autoscrollToBottomThreshold: 64 }
+              : {}
           }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
@@ -6026,6 +6047,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onQuestionFocusChange={platform.os === 'ios' ? changeQuestionFocus : undefined}
                 onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
