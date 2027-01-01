@@ -55,6 +55,7 @@ import {
   hasOfflineMirror,
   hostById,
   hostConnectionProgress,
+  hostListConnectionNotice,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -176,6 +177,12 @@ export function InboxScreen(props: {
     network().online &&
     savedHosts().length > 0 &&
     savedHosts().every(syncing);
+  const initialConnectionTitle = () => {
+    const hosts = savedHosts();
+    if (platform.os !== 'android' || hosts.length !== 1) return;
+    const notice = hostListConnectionNotice(hosts[0].rootId, false);
+    return notice?.kind === 'progress' ? notice.title : undefined;
+  };
   const emptyTitle = () => {
     const summary = pendingSummary();
     if (!savedHosts().length || cachedItems().length > 0) return '';
@@ -408,6 +415,9 @@ export function InboxScreen(props: {
                   </If>
                 }
               >
+                <If when={initialConnectionTitle()}>
+                  {(title) => <BannerNotice tone="info" title={title()} />}
+                </If>
                 <ListSkeleton />
               </If>
             }
