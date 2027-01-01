@@ -54,21 +54,23 @@ static void *activityLibrary(void) {
     return NULL;
 }
 
-void maka_activity_update(int32_t running, int32_t waiting, double observedAt, bool partial, bool offlineWaiting) {
+void maka_activity_update(int32_t running, int32_t waiting, double observedAt, bool partial,
+                          bool offlineWaiting, uint8_t preset, const uint8_t *bytes, size_t length) {
+    NSData *png = length ? [NSData dataWithBytes:bytes length:length] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         void *library = activityLibrary();
         if (!library) return;
-        void (*update)(int32_t, int32_t, double, bool, bool) = dlsym(library, "maka_live_activity_update");
-        if (update) update(running, waiting, observedAt, partial, offlineWaiting);
+        void (*update)(int32_t, int32_t, double, bool, bool, uint8_t, const uint8_t *, size_t) =
+            dlsym(library, "maka_live_activity_update_portrait");
+        if (update) update(running, waiting, observedAt, partial, offlineWaiting, preset, png.bytes, png.length);
         else NSLog(@"Live Activity library has no update entry point");
     });
 }
 
-void maka_activity_control(bool clear) {
+void maka_activity_control(const char *name) {
     dispatch_async(dispatch_get_main_queue(), ^{
         void *library = activityLibrary();
         if (!library) return;
-        const char *name = clear ? "maka_live_activity_end" : "maka_live_activity_reconcile";
         void (*control)(void) = dlsym(library, name);
         if (control) control();
         else NSLog(@"Live Activity library has no %s entry point", name);

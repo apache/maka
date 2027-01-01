@@ -230,8 +230,10 @@ export type LiveActivityInput =
       observedAt: number;
       partial: boolean;
       offlineWaiting: boolean;
+      avatarPreset?: number;
+      avatarPng?: number[];
     }
-  | { kind: 'reconcile' | 'clear' };
+  | { kind: 'reconcile' | 'clear' | 'hidePortrait' };
 
 export function liveActivity(input: LiveActivityInput): Promise<void> {
   return host.call('ios.liveActivity', input) as Promise<void>;

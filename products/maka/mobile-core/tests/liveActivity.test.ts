@@ -445,3 +445,123 @@ test('waiting sessions require a trustworthy inbox; a lost last host clears the 
   assert.deepEqual(model.publish([a], undefined, 103), { kind: 'clear' });
   assert.equal(model.reconcile(environment([a], []))!.clear, true);
 });
+
+test('device art follows live work across computers and resets to the safe automatic source', () => {
+  const model = liveActivityModel();
+  const both = [a, b];
+  const [{ host: first }, { host: second }] = model.reconcile(environment(both, both))!.start;
+  const working = catalogHead(page('w', [row('task', 'working')]));
+  const idle = catalogHead(page('i', []));
+  const waiting = catalogHead(page('q', [row('question', 'waiting')]));
+  const workPng = [1],
+    waitPng = [2],
+    defaultPng = [3];
+  const device = {
+    kind: 'device' as const,
+    thumbnail: (s: string) => (s === 'waiting' ? waitPng : workPng),
+  };
+  const personal = {
+    ...b,
+    kind: 'custom' as const,
+    thumbnail: () => assert.fail('Host photo requested'),
+  };
+  model.complete(model.receive(first)!, working, 100);
+  model.complete(model.receive(second)!, idle, 101);
+  const started = model.publish(both, 'ready', 101, device);
+  assert.equal(started?.kind, 'update');
+  assert.equal(started.avatarPng, workPng);
+  assert.equal(model.publish([b, a], 'ready', 102, device), undefined);
+  model.complete(model.receive(second)!, waiting, 103);
+  const mixed = model.publish(both, 'ready', 104, device);
+  assert.equal(mixed?.kind, 'update');
+  assert.equal(mixed.avatarPng, waitPng);
+  assert.equal(mixed.observedAt, 100);
+  assert.equal(model.owner(), undefined);
+  const reset = model.publish(both, 'ready', 105, personal, () => defaultPng);
+  assert.equal(reset?.kind, 'update');
+  assert.equal(reset.avatarPng, defaultPng);
+  model.complete(model.receive(first)!, idle, 106);
+  const switched = model.publish(both, 'ready', 107, device);
+  assert.equal(switched?.kind, 'update');
+  assert.equal(switched.avatarPng, waitPng);
+  assert.deepEqual(model.owner(), { rootId: b.rootId, generation: b.generation });
+  const automatic = model.publish(both, 'ready', 108, personal, () => defaultPng);
+  assert.equal(automatic?.kind, 'update');
+  assert.equal(automatic.avatarPng, defaultPng);
+  assert.equal(automatic.observedAt, 103);
+  assert.deepEqual(model.publish(both, 'ready', 406, device), { kind: 'clear' });
+});
+
+test('preset updates replace photos with only a bundle ID without renewing freshness', () => {
+  const model = liveActivityModel();
+  const [{ host }] = model.reconcile(environment([a], [a]))!.start;
+  model.complete(model.receive(host)!, catalogHead(page('1', [row('x', 'working')])), 100);
+  const photo = { ...a, kind: 'custom' as const, thumbnail: () => [7, 8] };
+  const first = model.publish([a], 'ready', 100, photo);
+  assert.equal(first?.kind, 'update');
+  assert.deepEqual(first.avatarPng, [7, 8]);
+  const local = { kind: 'device' as const, thumbnail: () => 29 };
+  const fixed = model.publish([a], 'ready', 101, local);
+  assert.equal(fixed?.kind, 'update');
+  assert.equal(fixed.avatarPreset, 29);
+  assert.ok(!('avatarPng' in fixed));
+  assert.equal(fixed.observedAt, 100);
+  assert.equal(model.publish([a], 'ready', 102, local), undefined);
+  const next = model.publish([a], 'ready', 103, { ...a, kind: 'preset', thumbnail: () => 64 });
+  assert.equal(next?.kind, 'update');
+  assert.equal(next.avatarPreset, 64);
+  assert.equal(next.observedAt, 100);
+  const concealed = model.publish([a], 'loading', 104, photo, () => 1);
+  assert.equal(concealed?.kind, 'update');
+  assert.equal(concealed.avatarPreset, undefined);
+  assert.ok(!('avatarPng' in concealed));
+  const recovered = model.publish([a], 'ready', 399, local);
+  assert.equal(recovered?.kind, 'update');
+  assert.equal(recovered.avatarPreset, 29);
+  assert.equal(recovered.observedAt, 100);
+  assert.deepEqual(model.publish([a], 'ready', 400, local), { kind: 'clear' });
+});
+
+test('a lost inbox, generation, connection or authorization removes portraits without requesting another image', () => {
+  const work = catalogHead(page('w', [row('task', 'working'), row('approve', 'waiting')]));
+  for (const kind of ['device', 'custom'] as const) {
+    const model = liveActivityModel();
+    const [{ host: first }] = model.reconcile(environment([a], [a]))!.start;
+    model.complete(model.receive(first)!, work, 100);
+    const art = { ...a, kind, thumbnail: () => [3] };
+    const firstFrame = model.publish([a], 'ready', 100, art);
+    assert.equal(firstFrame?.kind, 'update');
+    assert.deepEqual(firstFrame.avatarPng, [3]);
+    const forbidden = () => assert.fail('untrusted portrait source');
+    const partial = model.publish(
+      [{ ...a, pendingReady: false }],
+      'ready',
+      101,
+      { ...art, thumbnail: forbidden },
+      forbidden,
+    );
+    assert.equal(partial?.kind, 'update');
+    assert.equal(partial.waiting, 0);
+    assert.equal(partial.avatarPng, undefined);
+    assert.equal(model.owner(), undefined);
+    model.publish([a], 'ready', 102, art);
+    const peer = host('a', 2);
+    const [{ host: next }] = model.reconcile(environment([peer], [peer]))!.start;
+    assert.deepEqual(model.publish([peer], 'ready', 103, { ...art, thumbnail: forbidden }), {
+      kind: 'hidePortrait',
+    });
+    assert.equal(model.publish([peer], 'ready', 103, art), undefined);
+    model.complete(model.receive(next)!, work, 104);
+    const replacement = model.publish([peer], 'ready', 105, art);
+    assert.equal(replacement?.kind, 'update');
+    assert.deepEqual(replacement.avatarPng, kind === 'device' ? [3] : undefined);
+    assert.ok(model.reconcile(environment([a], []))!.clear);
+    assert.equal(model.owner(), undefined);
+    assert.equal(model.publish([], 'ready', 106, art), undefined);
+    assert.ok(model.reconcile(environment([a], [peer], 'accessDenied', true))!.clear);
+    assert.equal(
+      model.publish([peer], 'accessDenied', 107, { ...art, thumbnail: forbidden }),
+      undefined,
+    );
+  }
+});

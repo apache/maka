@@ -610,6 +610,31 @@ test('optional package refuses to overwrite an existing IPA', {
   }
 });
 
+async function checkActivityPresets(widget) {
+  const images = new Set();
+  for (let id = 1; id <= 64; id++) {
+    for (const state of ['working', 'waiting']) {
+      const png = await readFile(join(widget, `Baka-${id}-${state}@3x.png`));
+      const { width, height, channels, pixels } = decodeIconPng(png);
+      assert.deepEqual([width, height, channels], [132, 132, 4]);
+      images.add(createHash('sha256').update(pixels).digest('hex'));
+    }
+  }
+  assert.equal(images.size, 128);
+}
+
+test('Live Activity presets stage distinct 44pt @3x faces for both expressions', async () => {
+  const { stageActivityPresets } = await import('./activity-presets.mjs');
+  const widget = await mkdtemp(join(tmpdir(), 'maka-widget-'));
+  try {
+    const files = await stageActivityPresets(widget);
+    assert.equal(new Set(files).size, 128);
+    await checkActivityPresets(widget);
+  } finally {
+    await rm(widget, { recursive: true, force: true });
+  }
+});
+
 test('optional Live Activity package builds a separate iOS IPA with its extension', {
   skip: process.platform !== 'darwin',
 }, async () => {
@@ -679,6 +704,7 @@ test('optional Live Activity package builds a separate iOS IPA with its extensio
       extract(join(widget, 'Info.plist'), 'NSExtension.NSExtensionPointIdentifier'),
       'com.apple.widgetkit-extension',
     );
+    await checkActivityPresets(widget);
     const widgetBinary = join(widget, 'MakaLiveWidget');
     const loadCommands = execFileSync('otool', ['-l', widgetBinary], { encoding: 'utf8' });
     const entryOffset = loadCommands.match(/cmd LC_MAIN\s+cmdsize \d+\s+entryoff (\d+)/);

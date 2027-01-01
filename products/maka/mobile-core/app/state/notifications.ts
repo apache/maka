@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { effect, lifecycle, Notifications, signal, Storage, untracked } from 'nsh';
+import { activityPortrait, loadActivityPortrait, notificationIcon } from './activityPortrait';
+import {
+  effect,
+  lifecycle,
+  network,
+  platform,
+  Notifications,
+  signal,
+  Storage,
+  untracked,
+} from 'nsh';
 import { AppSettings } from 'nsh/mobile';
 import {
   hostQuery,
@@ -31,6 +41,7 @@ import type { AgentDelivery } from '../../../../../packages/plugin-sdk/src/gener
 import { tr } from '../locale';
 import {
   activeHostInfo,
+  connectedHosts,
   hostById,
   isBootstrapped,
   joinedServer,
@@ -42,6 +53,7 @@ import { inboxSnapshot, reliablePendingCount, type InboxItem } from './inbox';
 import {
   categories,
   notificationBinding,
+  notificationPortrait,
   notificationSlot,
   notificationPress,
   finishRequest,
@@ -156,6 +168,7 @@ const delivered = new Map<
     requestId?: string;
     id: string;
     dismissOnView: boolean;
+    portrait?: ReturnType<typeof notificationPortrait>;
   }
 >();
 // A resolution can race UserNotifications' asynchronous add completion.
@@ -180,6 +193,12 @@ const titles = {
   completed: 'Turn completed',
   failed: 'Turn failed',
 } as const;
+
+function localPortrait() {
+  return network().online && joinedServer()?.sync !== 'accessDenied'
+    ? activityPortrait()
+    : undefined;
+}
 
 function notify(
   rootId: string,
@@ -206,7 +225,22 @@ function notify(
   // Mounted and finishing watches can report the same run, or resolve out of order.
   const previous = delivered.get(key)?.sequence;
   if (sequence !== undefined && previous !== undefined && sequence <= previous) return;
-  const item = { rootId, sessionId, category, binding, sequence, requestId, id, dismissOnView };
+  const portrait = notificationPortrait(
+    source,
+    activeHostInfo(rootId)?.generation,
+    localPortrait(),
+  );
+  const item = {
+    rootId,
+    sessionId,
+    category,
+    binding,
+    sequence,
+    requestId,
+    id,
+    dismissOnView,
+    portrait,
+  };
   if (!notificationEnabled(category) || (dismissOnView && viewing(item))) return close(key);
   if (delivered.get(key)?.id !== id) close(key);
   delivered.delete(key);
@@ -215,16 +249,26 @@ function notify(
   writes = writes
     .then(async () => {
       if (delivered.get(key) !== item) return;
+      const icon = portrait
+        ? await notificationIcon(
+            portrait.avatar,
+            category === 'questions' || category === 'approvals',
+          ).catch(report)
+        : undefined;
+      if (delivered.get(key) !== item) return;
+      const current = activeHostInfo(rootId)?.generation;
+      if (portrait && (portrait.avatar !== localPortrait() || portrait.generation !== current))
+        return close(key);
       const host = hostById(rootId);
       if (!host || notificationBinding(host) !== binding) return close(key);
-      const title =
-        !incognito && activeHostInfo(rootId)?.generation === generation ? sessionTitle.trim() : '';
+      const title = !incognito && current === generation ? sessionTitle.trim() : '';
       const body = [host.hostName, title].filter(Boolean).join(' · ');
       if (
         !(await Notifications.show({
           id,
           title: tr(titles[category]),
           body,
+          icon: icon || undefined,
           silent: category === 'completed',
         }))
       ) {
@@ -371,6 +415,7 @@ async function requestAction(read: RequestRead, current: () => boolean) {
 }
 
 export function startNotifications() {
+  if (platform.os === 'ios') void loadActivityPortrait();
   const pressed = signal<string>();
   let pressSequence = 0;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -423,9 +468,17 @@ export function startNotifications() {
     const hosts = savedHosts();
     const settings = enabled();
     for (const pending of finishing.values()) if (!pending.valid()) pending.stop();
+    const avatar = localPortrait();
+    const connected = avatar ? connectedHosts() : [];
     const granted = permission() === 'granted';
     for (const [id, item] of delivered) {
       if (
+        (item.portrait &&
+          (avatar !== item.portrait.avatar ||
+            !connected.some(
+              ({ host, connection }) =>
+                host.rootId === item.rootId && connection.generation === item.portrait?.generation,
+            ))) ||
         !granted ||
         !settings?.has(item.category) ||
         !hosts.some((h) => h.rootId === item.rootId && notificationBinding(h) === item.binding)

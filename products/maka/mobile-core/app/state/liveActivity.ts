@@ -17,7 +17,13 @@
  * under the License.
  */
 
-import { effect, network, untracked } from 'nsh';
+import { effect, network, untracked, OffscreenCanvas, Image } from 'nsh';
+import { defaultBakaAppearance, type BakaAvatar } from '../../../workbench/app/bakaAppearance';
+import { customAvatarImage } from '../../../workbench/app/bakaAvatarState';
+import { drawAvatarStill } from '../../../workbench/app/BakaAvatarArt';
+import { presetID } from './avatarPresets';
+import { activityPortrait } from './activityPortrait';
+import { activityOwner, activityAppearance } from './sessions';
 import {
   hasAgentEndpoint,
   hostSnapshot,
@@ -32,7 +38,7 @@ import {
 import { connectedHosts, hostConnectionState, isBootstrapped, savedHosts } from './hostPool';
 import { pendingForHost } from './inbox';
 import { readCatalog } from './sessionCatalog';
-import { liveActivityModel, type ActivityHost } from './liveActivityModel';
+import { liveActivityModel, type ActivityHost, type ActivityAvatar } from './liveActivityModel';
 
 const model = liveActivityModel();
 const watches = new Map<ActivityHost, ReturnType<typeof subscribe>>();
@@ -60,8 +66,78 @@ function connected() {
     }));
 }
 
-function publish(sources = connected()) {
-  const output = model.publish(sources, hostSnapshot()?.server?.sync, Date.now() / 1000);
+type Expression = 'working' | 'waiting';
+
+async function renderThumbnail(source: string) {
+  if (!/^data:image\/(png|jpeg|gif|webp);base64,/.test(source))
+    throw new Error('Expected inline Baka image');
+  const size = 20;
+  const image = await Image.getSize(source);
+  const canvas = new OffscreenCanvas(size, size);
+  const cx = canvas.getContext('2d');
+  cx.beginPath();
+  cx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+  cx.clip();
+  drawAvatarStill(cx, source, size, image);
+  const blob = await canvas.convertToBlob({ scale: 1 });
+  if (blob.size > 2304) throw new Error('Live Activity avatar exceeds image budget');
+  return Array.from(new Uint8Array(await blob.arrayBuffer()));
+}
+
+let rendering: { rootId?: string; generation?: number; source: string; png?: number[] } | undefined;
+
+function thumbnail(host: Pick<ActivityHost, 'rootId' | 'generation'> | undefined, source: string) {
+  if (
+    rendering &&
+    rendering.rootId === host?.rootId &&
+    rendering.generation === host?.generation &&
+    rendering.source === source
+  )
+    return rendering.png;
+  const request = { rootId: host?.rootId, generation: host?.generation, source };
+  rendering = request;
+  void renderThumbnail(source).then(
+    (png) => {
+      if (rendering !== request) return;
+      rendering.png = png;
+      publish();
+    },
+    () => {
+      // Decoder errors can include the source data URI.
+      if (rendering === request) console.warn('Could not render Live Activity avatar');
+    },
+  );
+  return undefined;
+}
+
+function publish(hosts = connected()) {
+  const fixed = activityPortrait();
+  const host = fixed === null ? activityAppearance() : undefined;
+  let requested = false;
+  function portrait(avatar: BakaAvatar, state: Expression, owner?: typeof host) {
+    if (avatar.kind === 'preset') return presetID(avatar);
+    requested = true;
+    return thumbnail(owner, customAvatarImage(avatar, state, true).src);
+  }
+  const avatar: ActivityAvatar | undefined = fixed
+    ? { kind: 'device', thumbnail: (state) => portrait(fixed, state) }
+    : host
+      ? {
+          rootId: host.rootId,
+          generation: host.generation,
+          kind: host.avatar.kind,
+          thumbnail: (state) => portrait(host.avatar, state, host),
+        }
+      : undefined;
+  const output = model.publish(
+    hosts,
+    hostSnapshot()?.server?.sync,
+    Date.now() / 1000,
+    avatar,
+    (state) => portrait(defaultBakaAppearance.avatar, state),
+  );
+  activityOwner.set(fixed === null ? model.owner()?.rootId : undefined);
+  if (!requested) rendering = undefined;
   if (output) submit(output);
 }
 
@@ -155,7 +231,11 @@ export function startLiveActivityStore() {
         : undefined,
     );
     if (!plan) return;
-    if (plan.clear) submit({ kind: 'clear' });
+    if (plan.clear) {
+      activityOwner.set(undefined);
+      rendering = undefined;
+      submit({ kind: 'clear' });
+    }
     for (const host of plan.stop) {
       watches.get(host)?.stop();
       watches.delete(host);

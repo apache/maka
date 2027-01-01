@@ -31,6 +31,11 @@ struct MakaActivity: ActivityAttributes {
         var observedAt: Date
         var finished: Bool
         var offlineWaiting: Bool?
+        var avatarPreset: UInt8?
+        var presetResource: String? {
+            avatarPreset.map { "Baka-\($0)-\(waiting > 0 ? "waiting" : "working")" }
+        }
+        var avatarPNG: Data?
         var expiresAt: Date { observedAt.addingTimeInterval(MakaActivity.freshness) }
 
         func isVisible(at now: Date, stale: Bool) -> Bool {

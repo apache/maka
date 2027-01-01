@@ -29,6 +29,7 @@ import {
   token,
 } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
+import { activityPortrait } from '../../state/activityPortrait';
 import { pathLabel, type SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
@@ -118,6 +119,7 @@ export function SettingsRootScreen(props: {
   modelSettingsRevision: number;
   onOpenLog(): void;
   onOpenNotifications(): void;
+  onOpenActivityPortrait(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
 }) {
@@ -365,6 +367,18 @@ export function SettingsRootScreen(props: {
               divider
               onPress={props.onOpenNotifications}
             />
+            <If when={platform.os === 'ios'}>
+              <GroupRow
+                leading={
+                  <IconBadge name="baka" background={token('indigo')} size={28} iconSize={16} />
+                }
+                title={tr('Notification & Island avatar')}
+                value={activityPortrait() === null ? tr('Automatic') : undefined}
+                chevron
+                divider
+                onPress={props.onOpenActivityPortrait}
+              />
+            </If>
 
             <GroupRow
               leading={

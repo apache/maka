@@ -71,6 +71,12 @@ struct ManagerScenario: App {
               MiniValue(state: runningOnly, fresh: true) == .running(3),
               MiniValue(state: mixed, fresh: false) == .stale,
               MiniValue(state: ended, fresh: false) == .finished else { throw Failure.miniValue }
+        var maximum = mixed
+        maximum.avatarPNG = Data((0..<2304).map { UInt8(truncatingIfNeeded: $0) })
+        maximum.offlineWaiting = true
+        let bytes = try JSONEncoder().encode(maximum).count + JSONEncoder().encode(MakaActivity()).count
+        print("Encoded activity with 2304 avatar bytes: \(bytes)")
+        guard bytes < 4096 else { throw Failure.message }
         let manager = ActivityManager.shared
         await manager.end().value
         let old = MakaActivity.ContentState(running: 1, waiting: 1, observedAt: Date().addingTimeInterval(-301), finished: false)
@@ -83,8 +89,13 @@ struct ManagerScenario: App {
         let staleWaiting = try request(old)
         await manager.reconcile().value
         try await eventually(.waitingNotEnded) { staleWaiting.activityState == .ended || staleWaiting.activityState == .dismissed }
-        let waiting = try request(mixed)
+        var restored = mixed
+        restored.avatarPNG = Data([1, 2, 3])
+        let waiting = try request(restored)
         await manager.reconcile().value
+        try await eventually(.notUpdated) {
+            waiting.contentState.avatarPNG == nil && waiting.contentState.observedAt == mixed.observedAt
+        }
         let freshWork = Date()
         await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true).value
         try await eventually(.lostWaiting) {
@@ -106,10 +117,30 @@ struct ManagerScenario: App {
         guard let online = Activity<MakaActivity>.activities.first(where: { $0.contentState.waiting == 2 }) else { throw Failure.noActivity }
         await manager.update(running: 3, waiting: 0, observedAt: Date(), partial: true).value
         try await eventually(.lostWaiting) { online.contentState.running == 3 && !online.contentState.hasWaiting }
+        let observedAt = online.contentState.observedAt
+        await manager.update(running: 3, waiting: 0, observedAt: observedAt, avatarPreset: 29).value
+        try await eventually(.notUpdated) {
+            let state = online.contentState
+            return state.presetResource == "Baka-29-working" && state.avatarPNG == nil && state.observedAt == observedAt
+        }
+        await manager.reconcile(hidePortrait: true).value
+        try await eventually(.notUpdated) {
+            let state = online.contentState
+            return online.activityState == .active && state.avatarPreset == nil &&
+                state.avatarPNG == nil && state.observedAt == observedAt && state.running == 3
+        }
+        await manager.update(running: 3, waiting: 1, observedAt: observedAt, avatarPreset: 29).value
+        try await eventually(.notUpdated) { online.contentState.presetResource == "Baka-29-waiting" }
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        await manager.update(running: 3, waiting: 0, observedAt: observedAt, avatarPNG: png).value
+        try await eventually(.notUpdated) { online.contentState.avatarPNG == png && online.contentState.avatarPreset == nil }
         await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true, offlineWaiting: true).value
         try await eventually(.lostWaiting) {
             let state = online.contentState
-            return state.historicalOnly && !state.finished && MiniValue(state: state, fresh: true) == .stale
+            return state.avatarPNG == nil && state.historicalOnly && !state.finished && MiniValue(state: state, fresh: true) == .stale
         }
         await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true).value
         try await eventually(.waitingNotEnded) {

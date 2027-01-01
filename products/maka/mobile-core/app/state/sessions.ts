@@ -132,19 +132,40 @@ const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 const bakasByHost = signal<Record<string, BakaHead>>({});
 type Preferences = ServiceMethods['settings']['watchAssistantPreferences']['output'];
-const appearance = signal<{
-  rootId: string;
-  generation: number;
-  avatar: Preferences['bakaAppearance']['avatar'];
-}>();
+const appearanceSignal = () =>
+  signal<{
+    rootId: string;
+    generation: number;
+    avatar: Preferences['bakaAppearance']['avatar'];
+  }>();
+
+const homeAppearance = appearanceSignal();
+const otherAppearance = appearanceSignal();
+export const activityOwner = signal<string>();
+
+export function activityAppearance() {
+  const home = homeAppearance();
+  return home && home.rootId === activityOwner() ? home : otherAppearance();
+}
 
 export function hostBakaAvatar(rootId: string) {
-  const current = appearance();
+  const current = homeAppearance();
   if (current?.rootId === rootId && current.generation === activeHostInfo(rootId)?.generation)
     return current.avatar;
 }
 
-export function watchBakaAppearance(selected: () => string | undefined) {
+export function watchBakaAppearance(home: () => string | undefined) {
+  watchAppearance(home, homeAppearance);
+  watchAppearance(
+    computed(() => (activityOwner() === home() ? undefined : activityOwner())),
+    otherAppearance,
+  );
+}
+
+function watchAppearance(
+  selected: () => string | undefined,
+  appearance: ReturnType<typeof appearanceSignal>,
+) {
   effect(() => {
     const rootId = selected();
     if (!rootId) return;

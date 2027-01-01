@@ -43,7 +43,7 @@ struct MakaLiveWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     if visible {
-                        ThinkingMark(phase: ActivityPhase(context.state), fresh: !historicalWaiting(context))
+                        ActivityAvatar(state: context.state, fresh: !historicalWaiting(context), placement: .large)
                             .frame(width: 40, height: 40).privacySensitive()
                     }
                 }
@@ -59,7 +59,7 @@ struct MakaLiveWidget: Widget {
                 }
             } compactLeading: {
                 if visible {
-                    MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
+                    ActivityAvatar(state: context.state, fresh: miniFresh(context), placement: .compact)
                         .frame(width: 17, height: 17).privacySensitive()
                 } else {
                     RestingMark(size: 17)
@@ -72,7 +72,7 @@ struct MakaLiveWidget: Widget {
                 }
             } minimal: {
                 if visible {
-                    MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
+                    ActivityAvatar(state: context.state, fresh: miniFresh(context), placement: .minimal)
                         .frame(width: 18, height: 18).privacySensitive()
                 } else {
                     RestingMark(size: 18)
@@ -87,12 +87,7 @@ private struct RestingMark: View {
     let size: CGFloat
 
     var body: some View {
-        ZStack {
-            ForEach(0..<5) { index in
-                MakaMarkStroke(index: index)
-                    .stroke(style: StrokeStyle(lineWidth: size / 10, lineCap: .round, lineJoin: .round))
-            }
-        }
+        MakaMark(lineWidth: size / 10)
         .frame(width: size, height: size)
         .foregroundStyle(.white.opacity(0.55))
         .accessibilityElement(children: .ignore)
@@ -140,7 +135,7 @@ private struct ActivityCard: View {
                 ActivityDetails(state: state, historicalWaiting: historicalWaiting)
             }
             Spacer(minLength: 0)
-            ThinkingMark(phase: phase, fresh: fresh)
+            ActivityAvatar(state: state, fresh: fresh, placement: .large)
                 .frame(width: 44, height: 44).privacySensitive()
         }
         .padding()
@@ -346,177 +341,52 @@ private func accessibilityKey(phase: ActivityPhase, fresh: Bool) -> String {
     return phase == .waiting ? "Sessions are waiting" : "Sessions are running"
 }
 
-private struct MiniExpression: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isLuminanceReduced) private var reducedLuminance
-    let phase: ActivityPhase
+private struct ActivityAvatar: View {
+    @Environment(\.redactionReasons) private var redaction
+    let state: MakaActivity.ContentState
     let fresh: Bool
+    enum Placement { case compact, minimal, large }
+    let placement: Placement
 
-    private var motion: Bool {
-        if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
-        return false
+    private var portrait: UIImage? {
+        // Loose @3x files in the extension bundle, not an asset catalog.
+        if let name = state.presetResource { return UIImage(named: name + "@3x.png") }
+        return state.avatarPNG.flatMap { UIImage(data: $0, scale: 2) }
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let size = min(proxy.size.width, proxy.size.height)
-            ZStack {
-                MiniOutline(waiting: phase == .waiting)
-                    .stroke(style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
-                    .id(phase == .waiting)
-                    .transition(motion ? .opacity : .identity)
-                MiniDetails(phase: phase, fresh: fresh)
-                    .stroke(style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
-                    .id(phase)
-                    .transition(motion ? .opacity : .identity)
-                if phase == .waiting {
-                    WaitingDots(diameter: size * 1.64 / 24, spacing: size * 1.16 / 24)
-                        .offset(x: size / 24, y: size / 24)
-                        .transition(motion ? .opacity : .identity)
-                }
+        let phase = ActivityPhase(state)
+        let visible = fresh && redaction.isEmpty
+        Group {
+            if visible, !state.finished, let image = portrait {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                MakaMark().padding(2).foregroundStyle(.white.opacity(0.7))
             }
-            .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
         }
-        .foregroundStyle(phase.tint(fresh: fresh))
+        .overlay(alignment: .bottomTrailing) {
+            if visible && phase == .waiting && placement != .compact {
+                let mini = placement == .minimal
+                Circle().fill(phase.tint(fresh: true))
+                    .frame(width: mini ? 5 : 10, height: mini ? 5 : 10)
+                    .background(Circle().fill(ActivityPhase.surface).padding(mini ? -1 : -1.5))
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
+        .accessibilityHidden(!redaction.isEmpty)
     }
 }
 
-private struct MiniOutline: Shape {
-    let waiting: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let size = min(rect.width, rect.height)
-        return thinkingOutline(
-            center: CGPoint(x: rect.minX + size * 13 / 24, y: rect.minY + size * 13 / 24),
-            radius: size * 7.2 / 24,
-            segments: 64,
-            waiting: waiting
-        )
-    }
-}
-
-private struct MiniDetails: Shape {
-    let phase: ActivityPhase
-    let fresh: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let size = min(rect.width, rect.height)
-        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: rect.minX + size * x / 24, y: rect.minY + size * y / 24)
-        }
-        var path = Path()
-        switch phase {
-        case .running:
-            if fresh {
-                path.move(to: point(1, 10)); path.addLine(to: point(4, 10))
-                path.move(to: point(0.8, 13)); path.addLine(to: point(3.2, 13))
-            }
-            path.move(to: point(12, 12)); path.addLine(to: point(12, 14))
-            path.move(to: point(15, 12)); path.addLine(to: point(15, 14))
-        case .waiting:
-            break
-        case .finished:
-            path.move(to: point(10.3, 12.6)); path.addQuadCurve(to: point(13.1, 12.6), control: point(11.7, 15))
-            path.move(to: point(14.2, 12.6)); path.addQuadCurve(to: point(17, 12.6), control: point(15.6, 15))
-        }
-        return path
-    }
-}
-
-private struct WaitingDots: View {
-    let diameter: CGFloat
-    let spacing: CGFloat
+private struct MakaMark: View {
+    var lineWidth: CGFloat = 1.5
 
     var body: some View {
-        HStack(spacing: spacing) {
-            ForEach(0..<3) { _ in
-                Circle().frame(width: diameter, height: diameter)
+        ZStack {
+            ForEach(0..<5) { index in
+                MakaMarkStroke(index: index)
+                    .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
             }
         }
     }
-}
-
-private struct ThinkingMark: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isLuminanceReduced) private var reducedLuminance
-    let phase: ActivityPhase
-    let fresh: Bool
-
-    private var motion: Bool {
-        if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
-        return false
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let size = min(geometry.size.width, geometry.size.height)
-            ZStack {
-                let stroke = StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
-                ThinkingOutline(waiting: phase == .waiting)
-                    .stroke(style: stroke)
-                    .id(phase == .waiting)
-                    .transition(motion ? .opacity : .identity)
-                if phase == .waiting {
-                    WaitingDots(diameter: size * 0.08, spacing: size * 0.07)
-                        .transition(motion ? .opacity : .identity)
-                } else if phase == .finished {
-                    HStack(spacing: size * 0.08) {
-                        ForEach(0..<2) { _ in
-                            Path { path in
-                                path.move(to: CGPoint(x: 0, y: 0))
-                                path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
-                            }
-                            .stroke(style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
-                            .frame(width: size * 0.17, height: size * 0.1)
-                        }
-                    }
-                    .transition(motion ? .opacity : .identity)
-                } else {
-                    HStack(spacing: size * 0.12) {
-                        ForEach(0..<2) { _ in
-                            Capsule().frame(width: size * 0.06, height: size * 0.12)
-                        }
-                    }
-                    .offset(x: -size * 0.04)
-                    .transition(motion ? .opacity : .identity)
-                }
-            }
-            .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
-        }
-        .foregroundStyle(phase.tint(fresh: fresh))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
-    }
-}
-
-private struct ThinkingOutline: Shape {
-    let waiting: Bool
-
-    func path(in rect: CGRect) -> Path {
-        thinkingOutline(center: CGPoint(x: rect.midX, y: rect.midY),
-                        radius: min(rect.width, rect.height) * 0.38,
-                        segments: 80, waiting: waiting)
-    }
-}
-
-private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, waiting: Bool) -> Path {
-    let progress: CGFloat = waiting ? 1 : 0
-    let tilt = -progress * CGFloat.pi / 24
-    let horizontal = radius * (1 + 0.09 * progress)
-    let vertical = radius * (1 - 0.14 * progress)
-    let c = cos(tilt)
-    let s = sin(tilt)
-    var path = Path()
-    for index in 0..<segments {
-        let angle = CGFloat(index) * 2 * .pi / CGFloat(segments)
-        let r = (20.6 + 4.8 * cos(4 * angle) - 0.9 * cos(8 * angle)) / 24.5
-        let x = horizontal * r * sin(angle)
-        let y = -vertical * r * cos(angle)
-        let point = CGPoint(x: center.x + x * c - y * s, y: center.y + x * s + y * c)
-        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-    }
-    path.closeSubpath()
-    return path
 }

@@ -35,6 +35,17 @@ use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
+pub enum ActivityControl {
+    Reconcile,
+    HidePortrait,
+    Clear,
+}
+
+pub enum ActivityPortrait<'a> {
+    Preset(u8),
+    Photo(&'a [u8]),
+}
+
 pub trait MobilePlatform: Send + Sync + 'static {
     fn diagnostic_environment(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -66,11 +77,12 @@ pub trait MobilePlatform: Send + Sync + 'static {
         _observed_at: f64,
         _partial: bool,
         _offline_waiting: bool,
+        _portrait: Option<ActivityPortrait<'_>>,
     ) -> Result<(), String> {
         Ok(())
     }
 
-    fn live_activity_control(&self, _clear: bool) -> Result<(), String> {
+    fn live_activity_control(&self, _control: ActivityControl) -> Result<(), String> {
         Ok(())
     }
 
