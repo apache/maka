@@ -465,7 +465,13 @@ async fn requires_archive_opt_in_when_the_registry_is_unreadable_and_recovers_af
 async fn refreshes_cached_titles_workspaces_and_exclusions_after_an_equal_length_rewrite() {
     let h = Harness::new().await;
     let cache = std::sync::Arc::new(maka_session_import::catalog::SummaryCache::default());
-    for (depth, title) in [(1, "Child"), (0, "First"), (0, "Later"), (1, "Child")] {
+    for (depth, title) in [
+        (1, "Child"),
+        (0, "Early"),
+        (0, "First"),
+        (0, "Later"),
+        (1, "Child"),
+    ] {
         let log = lines(&[
             json!({"type":"session","version":4,"id":"refresh","delegationDepth":depth}),
             json!({"type":"user/message","data":{"source":{"kind":"user"},"content":[{"type":"text","text":"test"}]}}),
@@ -473,16 +479,25 @@ async fn refreshes_cached_titles_workspaces_and_exclusions_after_an_equal_length
             json!({"type":"workspace-root/change","data":{"cwd":format!("/{title}")}}),
         ]);
         h.log("refresh", "session.v4.jsonl", log.as_bytes());
-        let page = h
-            .source
-            .catalog_with_cache(&h.views, query(), Some(cache.clone()))
-            .await
-            .unwrap();
-        if depth == 0 {
-            assert_eq!(page.entries[0].title, title);
-            assert_eq!(page.entries[0].cwd, Some(format!("/{title}")));
-        } else {
-            assert!(page.entries.is_empty());
+        // A file that has just changed isn't cached yet. "First" and "Later" stay long enough
+        // for that, the others are replaced at once.
+        let waits: &[u64] = match title {
+            "First" | "Later" => &[0, 100],
+            _ => &[0],
+        };
+        for &wait in waits {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let page = h
+                .source
+                .catalog_with_cache(&h.views, query(), Some(cache.clone()))
+                .await
+                .unwrap();
+            if depth == 0 {
+                assert_eq!(page.entries[0].title, title);
+                assert_eq!(page.entries[0].cwd, Some(format!("/{title}")));
+            } else {
+                assert!(page.entries.is_empty());
+            }
         }
     }
     h.scope.finish().await.unwrap();
