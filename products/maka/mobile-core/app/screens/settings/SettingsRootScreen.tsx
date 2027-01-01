@@ -227,10 +227,8 @@ export function SettingsRootScreen(props: {
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider
-                  accessibilityLabel={[
-                    tr('Computer: {name}', { name: host().hostName }),
-                    hostStatusText(host().rootId),
-                  ].join(' · ')}
+                  accessibilityLabel={tr('Computer: {name}', { name: host().hostName })}
+                  accessibilityStatus={hostStatusText(host().rootId)}
                   onPress={() => props.onOpenComputer(host().rootId)}
                 />
               )}

@@ -159,7 +159,7 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     divider={index() < computers().length - 1}
                     title={host().hostName}
                     leading={<StatusDot kind={hostStatusKind(rootId)} />}
-                    accessibilityLabel={[host().hostName, hostStatusText(rootId)].join(' · ')}
+                    accessibilityStatus={hostStatusText(rootId)}
                     subtitle={duplicateIds().get(rootId)}
                     multiline
                     value={canRetry() ? tr('Retry') : undefined}

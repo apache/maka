@@ -140,6 +140,7 @@ export function GroupRow(props: {
   dividerInset?: number;
   accessible?: boolean;
   accessibilityLabel?: string;
+  accessibilityStatus?: string;
   accessibilityActions?: { name: string; label: string }[];
   onAccessibilityAction?: (event: { actionName: string }) => void;
   testID?: string;
@@ -154,7 +155,9 @@ export function GroupRow(props: {
   const accessoryColor = () =>
     token(props.variant === 'glass' ? 'glass-muted' : 'muted-foreground');
   const value = () => {
-    const text = [props.value, props.subtitle].filter(Boolean).join(' · ');
+    const text = [props.accessibilityStatus, props.value, props.subtitle]
+      .filter(Boolean)
+      .join(' · ');
     return text ? { text } : undefined;
   };
   const hasLeading = () => props.leading !== undefined;
