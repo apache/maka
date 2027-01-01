@@ -38,7 +38,7 @@ use maka_host_runtime::application::{
 use maka_packages::Package;
 use maka_plugin_core::{contract::Contract, runtime::Published};
 use maka_remote_client::{
-    Attachments, DeviceIdentity, PendingPairing, ReadResource, RelayAuthorization,
+    Attachments, DeviceIdentity, PairingDevice, PendingPairing, ReadResource, RelayAuthorization,
     RemoteHostConnection, SavedHosts,
 };
 use maka_remote_pairing::{HostPlatform, RelayEndpoint, SignedPairingTicket};
@@ -335,8 +335,8 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
         });
 
         let identity_path = dir.path().join("device.ed25519");
-        let identity = DeviceIdentity::load_or_create(&identity_path).unwrap();
-        let peer_id = PeerId::new(identity.public_key().to_string()).unwrap();
+        let device = PairingDevice::new(DeviceIdentity::load_or_create(&identity_path).unwrap());
+        let peer_id = PeerId::new(device.identity().public_key().to_string()).unwrap();
         let invite = host
             .prepare_peer_pairing(PeerPairingOptions {
                 host_name: "Logs fixture".into(),
@@ -360,7 +360,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
         let profiles = dir.path().join("hosts.json");
         let mut saved = SavedHosts::load(&profiles).unwrap();
 
-        let wrong = PendingPairing::begin(&identity, &invite.uri, now, auth(), &saved)
+        let wrong = PendingPairing::begin(&device, &invite.uri, now, auth(), &saved)
             .await
             .unwrap();
         accepted.recv().await.unwrap();
@@ -368,7 +368,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
         assert!(!profiles.exists());
         assert!(host.list_peer_access().await.unwrap().is_empty());
 
-        let pending = PendingPairing::begin(&identity, &invite.uri, now, auth(), &saved)
+        let pending = PendingPairing::begin(&device, &invite.uri, now, auth(), &saved)
             .await
             .unwrap();
         let (observed_id, sas) = accepted.recv().await.unwrap();
@@ -441,7 +441,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
             );
         }
 
-        let replay = PendingPairing::begin(&identity, &invite.uri, now, auth(), &saved)
+        let replay = PendingPairing::begin(&device, &invite.uri, now, auth(), &saved)
             .await
             .unwrap();
         let (_, sas) = accepted.recv().await.unwrap();
@@ -462,7 +462,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
             })
             .await
             .unwrap();
-        let pending = PendingPairing::begin(&identity, &replacement.uri, now, auth(), &saved)
+        let pending = PendingPairing::begin(&device, &replacement.uri, now, auth(), &saved)
             .await
             .unwrap();
         let (_, sas) = accepted.recv().await.unwrap();
@@ -474,8 +474,8 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
         assert_eq!(paired.host_peer_id(), ticket.payload().host_peer_id);
         assert_ne!(paired.pairing_id(), first_pairing);
 
-        let identity = DeviceIdentity::load_or_create(&identity_path).unwrap();
-        let mut reconnected = paired.reconnect(&identity, auth()).await.unwrap();
+        let device = PairingDevice::new(DeviceIdentity::load_or_create(&identity_path).unwrap());
+        let mut reconnected = paired.reconnect(&device, auth()).await.unwrap();
         assert_eq!(accepted.recv().await.unwrap().0, peer_id);
         read_logs(&reconnected).await;
         assert!(host.revoke_peer_access(peer_id).await.unwrap());
@@ -491,7 +491,7 @@ async fn confirmed_sas_redeems_once_and_admits_concurrent_calls_until_revoked() 
                 .is_err()
         );
         assert!(matches!(
-            paired.reconnect(&identity, auth()).await,
+            paired.reconnect(&device, auth()).await,
             Err(maka_remote_client::RemoteClientError::PeerAccessRevoked)
         ));
 

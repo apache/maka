@@ -26,7 +26,7 @@ pub(crate) mod refresh;
 
 use diagnostics::Trace;
 use maka_remote_client::{
-    ConnectionStats, DeviceIdentity, DialStage, FleetRouter, HostProfile, MirrorRequest,
+    ConnectionStats, DialStage, FleetRouter, HostProfile, MirrorRequest, PairingDevice,
     PairingNameError, PendingOperationJournal, PendingPairing, RelayAuthorization,
     RemoteCallHandle, RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId,
     SavedHosts, ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory,
@@ -610,7 +610,7 @@ pub struct Bridge {
     state: Mutex<State>,
     fleet: FleetRouter,
     operations: Operations,
-    identity: DeviceIdentity,
+    device: PairingDevice,
     peer_id: Arc<str>,
     saved: Arc<SyncMutex<SavedHosts>>,
     profile_path: PathBuf,
@@ -711,7 +711,7 @@ impl HostBridge {
             fleet: FleetRouter::new(journal.clone()),
             operations: Operations::new(journal, progress_ack_stall_timeout),
             peer_id: identity.public_key().to_string().into(),
-            identity,
+            device: PairingDevice::new(identity),
             saved: Arc::new(SyncMutex::new(saved)),
             profile_path,
             dictation_path,
@@ -1110,7 +1110,7 @@ impl Bridge {
                 let trace = self.checkpoint(trace, "enroll", started);
                 let server = ServerConnection::enroll(
                     &self.server_path,
-                    &self.identity,
+                    self.device.identity(),
                     input,
                     previous.as_ref(),
                 )
@@ -1334,7 +1334,7 @@ impl Bridge {
                 &mut self.trace("pair", ""),
                 DialStage::Ticket,
                 PendingPairing::begin(
-                    &self.identity,
+                    &self.device,
                     uri.trim(),
                     now,
                     credential.as_deref().map(RelayCredential::authorization),
@@ -1731,7 +1731,7 @@ impl Bridge {
                     };
                 }
             };
-            let device_denial = directory.device_denial(&self.identity);
+            let device_denial = directory.device_denial(self.device.identity());
             if device_denial.is_none() {
                 state.server.as_mut().unwrap().revoked.clear();
             }
@@ -1865,7 +1865,7 @@ impl Bridge {
                         .run_until_cancelled(Box::pin(bridge.dial(
                             &mut trace,
                             DialStage::Endpoint,
-                            directory.connect(&bridge.identity, &host),
+                            directory.connect(bridge.device.identity(), &host),
                         )))
                         .await
                         .ok_or("connection cancelled")?
@@ -1982,7 +1982,7 @@ impl Bridge {
                     &mut trace,
                     DialStage::Endpoint,
                     profile.reconnect(
-                        &self.identity,
+                        &self.device,
                         credential.as_deref().map(RelayCredential::authorization),
                     ),
                 )))
