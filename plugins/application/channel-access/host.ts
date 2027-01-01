@@ -23,6 +23,24 @@ export function activate() {
   return { access: { contract: channelAccess, service: ['service'] } };
 }
 export const service = {
+  async wechatLogin(input, _observation, context) {
+    const { accountId, generation } = input as SavedAccount;
+    const { subscriptionId } = await context.invoke({
+      operation: 'subscribe',
+      import: 'wechat',
+      method: 'wechatLogin',
+      input: { accountId, generation },
+    });
+    try {
+      for (;;) {
+        const step = await context.invoke({ operation: 'subscriptionNext', subscriptionId });
+        if (step.done) return null;
+        await context.invoke({ operation: 'emit', value: step.value });
+      }
+    } finally {
+      await context.invoke({ operation: 'subscriptionClose', subscriptionId });
+    }
+  },
   async testSaved(input, _observation, context) {
     const { provider, accountId, generation } = input as SavedAccount & {
       provider: (typeof providers)[number];

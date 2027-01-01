@@ -27,6 +27,8 @@ mod identity;
 pub mod intents;
 #[cfg(target_os = "ios")]
 mod launch;
+#[cfg(target_os = "ios")]
+mod login_qr;
 mod media;
 #[cfg(target_os = "ios")]
 mod notification_actions;
@@ -455,6 +457,7 @@ pub fn run() {
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        login_qr::register(components);
         paste::register(components);
         symbols::register(components);
         scanner::register(components);

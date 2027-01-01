@@ -98,7 +98,7 @@ function botName(data: Channels, account: Account) {
   )?.name;
 }
 
-function channelRows(instances: ManagedInstance[], data: Channels) {
+function channelRows(instances: ManagedInstance[], data: Channels, wechatLogin: boolean) {
   const providers = new Map<string, { title: UiText; accounts: Account[] }>();
   const hosts = new Set<string>();
   for (const item of instances) {
@@ -128,7 +128,7 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
     const active = hosts.has(providerPackage);
     const kind = active ? providerKind(providerPackage) : undefined;
     const add =
-      kind && kind !== 'wechat.ilink' && data.installations.length
+      kind && (kind !== 'wechat.ilink' || wechatLogin) && data.installations.length
         ? { kind, providerPackage, title }
         : undefined;
     if (add) available.push(add);
@@ -186,12 +186,12 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
   return { rows: [...requests, ...rows], available };
 }
 
-export async function readChannels(rpc: SettingsRpc) {
+export async function readChannels(rpc: SettingsRpc, wechatLogin: boolean) {
   const [inventory, data] = await Promise.all([
     readPlugins(rpc),
     rpc.query('settings', 'channelQuery', {}),
   ]);
-  return { source: inventory.source, ...channelRows(inventory.rows, data) };
+  return { source: inventory.source, ...channelRows(inventory.rows, data, wechatLogin) };
 }
 
 async function currentAccount(rpc: SettingsRpc, expected: DeploymentRef, id: string) {

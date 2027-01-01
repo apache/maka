@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { SavedAccount, LoginEvent } from '../channel-access/contract.js';
 import type {
   HostInstanceContext,
   HostObservation,
@@ -254,6 +255,48 @@ export async function close(): Promise<void> {
 }
 
 export const service = {
+  async wechatLogin(input: unknown, _observation: HostObservation, context: RequestContext) {
+    const { accountId, generation } = input as SavedAccount;
+    const owner = activeCoordinator();
+    const http = createHostHttpClient(context);
+    const emit = (value: LoginEvent) => context.invoke({ operation: 'emit', value });
+    let loginId: string | undefined;
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      if (loginId) owner.cancelQrLogin(loginId);
+      loginId = undefined;
+    };
+    void context.invoke({ operation: 'waitCancelled' }).then(stop, stop);
+    try {
+      const started = await owner.startQrLogin({ accountId, generation }, http);
+      loginId = started.loginId;
+      if (stopped) return null;
+      await emit({ status: 'waiting', qrContent: started.qrContent, expiresAt: started.expiresAt });
+      let scanned = false;
+      while (!stopped) {
+        const result = await owner.pollQrLogin(started.loginId, http);
+        if (stopped) break;
+        if (result.status !== 'waiting' && result.status !== 'scanned') {
+          await emit({
+            status:
+              result.status === 'confirmed' || result.status === 'expired'
+                ? result.status
+                : 'failed',
+          });
+          break;
+        }
+        if (result.status === 'scanned' && !scanned) {
+          scanned = true;
+          await emit({ status: 'scanned' });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+      return null;
+    } finally {
+      stop();
+    }
+  },
   async startQrLogin(input: unknown, _observation: HostObservation, context: RequestContext) {
     const requestHttp = createHostHttpClient(context);
     return await activeCoordinator().startQrLogin(input as StartQrLoginInput, requestHttp);

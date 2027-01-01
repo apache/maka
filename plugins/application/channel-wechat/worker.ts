@@ -21,6 +21,7 @@ import {
   DEFAULT_ILINK_BASE_URL,
   ILINK_CONTEXT_EXPIRED_DETAIL,
   WECHAT_CHANNEL_KIND,
+  WECHAT_PACKAGE_ID,
   type AccountProfilesOutput,
   type CancelQrLoginOutput,
   type PollQrLoginOutput,
@@ -1104,7 +1105,11 @@ export class WechatRuntimeCoordinator {
       throw new Error('wechat_plugin_closing');
     }
     const active = accounts.find(
-      (account) => account.id === input.accountId && account.generation === input.generation,
+      (account) =>
+        account.id === input.accountId &&
+        account.generation === input.generation &&
+        account.providerPackage === WECHAT_PACKAGE_ID &&
+        account.channelKind === WECHAT_CHANNEL_KIND,
     );
     if (!active) {
       throw new IlinkProtocolError('invalid_target', 'wechat_account_not_active');
@@ -1216,6 +1221,10 @@ export class WechatRuntimeCoordinator {
         return { status: 'not_found' };
       }
 
+      if (this.timers.now() >= session.expiresAt) {
+        this.cancelQrLogin(loginId);
+        return { status: 'expired' };
+      }
       const polled = decodeQrStatusResponse(json, session.baseUrl, {
         allowLoopbackHttp: this.options.allowLoopbackHttp,
       });
