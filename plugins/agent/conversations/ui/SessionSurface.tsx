@@ -287,6 +287,19 @@ import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpCo
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
+  ImageViewer,
+  type GalleryImage,
+  type ResolvedGalleryImage,
+} from '../../../../products/maka/workbench/app/ImageViewer';
+import { diskFileActions } from '../../../../products/maka/workbench/app/fileActions';
+import { isRasterImagePath } from '../../../../products/maka/workbench/app/stage/imagePreviewCore';
+import {
+  externalBasename,
+  filePathKey,
+  isExternalFilePath,
+  isWorkspacePath,
+} from '../../../../products/maka/workbench/app/workspaceFileState';
+import {
   createBrowsing,
   type Browsing,
   type BrowserWorkspace,
@@ -6823,16 +6836,55 @@ export function SessionSurface(props: {
   const { target, editNote } = input;
   const { sessionId } = target;
   const actions = createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const floatingViewer = signal<{
+    image: GalleryImage;
+    restoreFocus?: () => boolean;
+  } | null>(null);
+  let floatingAlive = true;
+  cleanup(() => {
+    floatingAlive = false;
+  });
+  const closeFloatingViewer = () => {
+    const current = floatingViewer();
+    if (!current) return;
+    floatingViewer.set(null);
+    current.restoreFocus?.();
+  };
+  const openFloatingViewer = (image: GalleryImage, restoreFocus?: () => boolean) => {
+    const entry = { image, restoreFocus };
+    floatingViewer.set(entry);
+    return entry;
+  };
+  const renderFloatingViewer = () => (
+    <If when={floatingViewer()}>
+      {(current) => <ImageViewer images={[current().image]} close={closeFloatingViewer} />}
+    </If>
+  );
   const sharedActions = {
     editNote,
     onSubmitChoice: actions.submit,
     onDismissChoice: actions.dismiss,
-    previewImage: (image: ImagePreview) => workspace()?.openImage(image, false),
+    previewImage: (image: ImagePreview) => {
+      openFloatingViewer(
+        {
+          uri: image.uri,
+          width: image.width,
+          height: image.height,
+          title: image.title?.trim() || tr('Original image'),
+        },
+        image.restoreFocus,
+      );
+    },
     openAttachment: (attachment: AttachmentFilePreview) =>
       workspace()?.openAttachment?.(attachment, false),
   };
   if (target.kind !== 'session')
-    return <FloatingOutbox target={target} engage={input.engage} {...sharedActions} />;
+    return (
+      <View>
+        <FloatingOutbox target={target} engage={input.engage} {...sharedActions} />
+        {renderFloatingViewer()}
+      </View>
+    );
   type Page = Extract<Output<'agent', 'history'>, { kind: 'ready' }>;
   const page = signal<Page | null | undefined>(undefined);
   const transcript = createBakaTranscript(host, sessionId);
@@ -6935,6 +6987,88 @@ export function SessionSurface(props: {
     userScroll: () => scrollTick.update((n) => n + 1),
     ...sharedActions,
     openLink: async (target: string, restore: () => boolean) => {
+      try {
+        const link = await host.openLink(target, sessionId);
+        if (!floatingAlive) return;
+        if (!link) return;
+        if (link.kind === 'remote-image') {
+          openFloatingViewer(
+            {
+              uri: link.uri,
+              title: link.title || tr('Original image'),
+              externalUrl: link.externalUrl,
+              hostname: link.hostname,
+            },
+            restore,
+          );
+          return;
+        }
+        if (link.kind === 'image') {
+          openFloatingViewer(
+            {
+              uri: link.uri,
+              title: tr('Original image'),
+            },
+            restore,
+          );
+          return;
+        }
+        const title = isWorkspacePath(link.path)
+          ? host.pathLabel(link.path)
+          : isExternalFilePath(link.path)
+            ? externalBasename(link.path.absolute)
+            : link.title || tr('Attachment');
+        if (typeof link.line !== 'number' && isRasterImagePath(title)) {
+          const fileActions = diskFileActions(host, platform.idiom, sessionId, link.path);
+          const hasActions = Object.keys(fileActions).length > 0;
+          let entry: { image: GalleryImage; restoreFocus?: () => boolean } | null = null;
+          entry = openFloatingViewer(
+            {
+              id: `floating-local-image:${sessionId}:${filePathKey(link.path)}`,
+              title,
+              ...(hasActions ? { actions: fileActions } : {}),
+              async resolve() {
+                const stream = await host.readFile({
+                  sessionId,
+                  path: link.path,
+                  imageOnly: true,
+                });
+                let keepOpen = false;
+                try {
+                  const captured = await stream.readFile();
+                  if (captured.kind === 'image') {
+                    keepOpen = true;
+                    return {
+                      uri: captured.uri,
+                      ...(hasActions ? { actions: fileActions } : {}),
+                      dispose: () => {
+                        void stream.close().catch(() => {});
+                      },
+                    };
+                  }
+                  if (captured.kind === 'binary' || captured.kind === 'text') {
+                    if (floatingAlive && entry && floatingViewer() === entry) {
+                      floatingViewer.set(null);
+                      void workspace()?.openLink(sessionId, target, restore);
+                    }
+                    return new Promise<ResolvedGalleryImage>(() => {});
+                  }
+                  if (captured.kind === 'absent') throw new UiError('This file no longer exists.');
+                  if (captured.kind === 'changed')
+                    throw new UiError(
+                      'This file changed while it was being read. Refresh to capture it again.',
+                    );
+                  throw new UiError('This file is not a supported image.');
+                } finally {
+                  if (!keepOpen) await stream.close().catch(() => {});
+                }
+              },
+            },
+            restore,
+          );
+          return;
+        }
+      } catch {}
       await workspace()?.openLink(sessionId, target, restore);
     },
   };
@@ -6965,6 +7099,7 @@ export function SessionSurface(props: {
           );
         }}
       </Each>
+      {renderFloatingViewer()}
     </View>
   );
 }

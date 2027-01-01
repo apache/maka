@@ -184,6 +184,24 @@ let endOutput: () => void;
 let keyboardEvents = 0;
 const error = signal('');
 const host = {
+  async readFile() {
+    return {
+      readFile: async () => ({
+        kind: 'text' as const,
+        rows: {
+          length: 1,
+          slice: () => ['hello'],
+          metadata: () => ({ kind: 'text', version: 'v1', digest: 'd1', bytes: 5 }),
+        },
+        version: 'v1',
+        digest: 'd1',
+        bytes: 5,
+      }),
+      close: async () => {},
+    };
+  },
+  pathLabel: (path: { bytesBase64?: string }) =>
+    path.bytesBase64 ? Buffer.from(path.bytesBase64, 'base64').toString('utf8') : 'file',
   async query(
     service: string,
     method: string,
@@ -473,15 +491,12 @@ function Fixture() {
     directory: () => cwd,
     report: (reason) => error.set(String(reason)),
   });
-  fixture.on('open-image', (uri: string) =>
-    resources.openImage({
-      uri,
-      width: 1,
-      height: 1,
-      source: {
-        kind: 'attachment-image',
-        read: { sessionId, source: { kind: 'artifact', id: uri }, offset: 0 },
-      },
+  fixture.on('open-file', (title: string) =>
+    resources.openFile({
+      sessionId,
+      path: { bytesBase64: Buffer.from(title, 'utf8').toString('base64') },
+      parent: null,
+      title,
     }),
   );
   return (

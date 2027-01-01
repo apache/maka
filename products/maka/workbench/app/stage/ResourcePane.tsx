@@ -50,17 +50,8 @@ import {
   dragSupported,
   type RectBox,
 } from '../dragDrop';
-import { RegionEmptyError } from '../Feedback';
-import { useHost } from '../host';
 import { Icon } from '../Icon';
-import { errorText, renderText } from '../text';
-import { toast } from '../toastStore';
-import {
-  createImageCanvas,
-  galleryImageKey,
-  galleryResourceKey,
-  type OpenImageViewer,
-} from '../ImageViewer';
+import type { OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
 import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
@@ -93,7 +84,6 @@ const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keyma
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
 import { CompactStageHeader, type StageTabDisplay } from './CompactStageHeader';
-import { buildImageTabLabels } from './imagePreviewCore';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
@@ -338,14 +328,7 @@ export function ResourcePane(props: {
     }
   };
 
-  const imageTabLabels = computed(() => buildImageTabLabels(tabs(), tr('Original image')));
-
   const tabDisplayParts = (tab: ReturnType<typeof tabs>[number]): StageTabDisplay => {
-    if (tab.kind === 'image') {
-      const label = imageTabLabels().get(tab.instance);
-      const base = label?.base ?? (tab.image.title?.trim() || tr('Original image'));
-      return { text: base, badge: label?.badge ?? null, full: label?.full ?? base };
-    }
     if (tab.kind === 'stage') {
       const meta = tab.meta();
       const text = meta.title + (meta.dirty ? ' •' : '');
@@ -370,7 +353,6 @@ export function ResourcePane(props: {
       return resolveStageIcon(icon);
     }
     if (tab.kind === 'pr') return 'pullRequest';
-    if (tab.kind === 'image') return 'image';
     if (tab.kind === 'media') return tab.media.mimeType.startsWith('video/') ? 'video' : 'audio';
     if (tab.kind === 'diff') return 'diff';
     return 'file';
@@ -719,7 +701,7 @@ export function ResourcePane(props: {
                   {(tab, idx) => {
                     const selected = () => resources.active() === tab().instance;
                     const parts = () => tabDisplayParts(tab());
-                    const tabLabel = () => (tab().kind === 'image' ? parts().full : tab().title);
+                    const tabLabel = () => tab().title;
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
                     const lifted = () => tabReorder.lifted(tabId());
@@ -1316,7 +1298,6 @@ export function ResourcePane(props: {
                 sessionId: current.sessionId,
                 instance: current.instance,
                 image,
-                ...(current.kind === 'image' ? { sourceUri: current.image.uri } : {}),
               },
               restoreFocus,
             );
@@ -1382,35 +1363,17 @@ export function ResourcePane(props: {
                 />
               </View>
             );
-          if (current.kind === 'media')
-            return (
-              <View style={{ flex: 1, minHeight: 0 }}>
-                <MediaViewer
-                  request={{
-                    kind: 'attachment',
-                    sessionId: current.media.sessionId,
-                    source: current.media.source,
-                  }}
-                  name={current.media.name}
-                  mimeType={current.media.mimeType}
-                  bytes={current.media.bytes}
-                />
-              </View>
-            );
           return (
-            <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-              <OriginalImage
-                image={current.image}
-                visible={visible}
-                focused={focused}
-                displayTitle={() => tabDisplayParts(current).full}
-                active={() =>
-                  visible() &&
-                  !resources.blocked() &&
-                  resources.imageViewer() === null &&
-                  resources.overlays().length === 0
-                }
-                openImageViewer={openImageViewer}
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <MediaViewer
+                request={{
+                  kind: 'attachment',
+                  sessionId: current.media.sessionId,
+                  source: current.media.source,
+                }}
+                name={current.media.name}
+                mimeType={current.media.mimeType}
+                bytes={current.media.bytes}
               />
             </View>
           );
@@ -1438,443 +1401,6 @@ export function ResourcePane(props: {
           onDeliver={(text, mode) => resources.deliverPrompt(sessionId!, text, mode)}
         />
       </If>
-    </View>
-  );
-}
-
-type StageImage = Extract<ResourceTab, { kind: 'image' }>['image'];
-function OriginalImageCanvas(props: {
-  image: StageImage;
-  focused(): boolean;
-  displayTitle(): string;
-  active(): boolean;
-  openExternal(): void;
-  openImageViewer: OpenImageViewer;
-}) {
-  const error = signal('');
-  const page = props.image.page;
-  const index = () => page()?.index ?? 0;
-  const count = () => page()?.images.length ?? 1;
-  const image = () => page()?.item ?? { uri: props.image.uri, title: props.displayTitle() };
-  let previousButton: ViewRef | undefined;
-  let nextButton: ViewRef | undefined;
-  let focusedPager: -1 | 1 | undefined;
-  const go = (step: -1 | 1) => {
-    const target = index() + step;
-    const next = page()?.images[target];
-    if (!next) return;
-    // A pointer press can leave the pane unfocused. Never move focus away from another control.
-    const transfer = focusedPager === step || !props.focused();
-    props.image.selection.set(galleryImageKey(next));
-    if (transfer && target === 0) nextButton?.focus();
-    if (transfer && target === count() - 1) previousButton?.focus();
-  };
-  effect(() => {
-    if (!props.active() || !props.focused() || count() < 2 || hasOpenModalSurface()) return;
-    cleanup(
-      keymap.bind({ left: () => go(-1), right: () => go(1) }, { when: 'notEditing', repeat: true }),
-    );
-  });
-  const resolvedUri = signal<string | null>(null);
-  let mounted = true;
-  let fullscreenButton: ViewRef | undefined;
-  cleanup(() => {
-    mounted = false;
-  });
-  const canvas = createImageCanvas(image, {
-    inline: true,
-    loaded(_value, resolved) {
-      if (!mounted) return;
-      if (resolved && !page()) resolvedUri.set(resolved);
-    },
-    failed(message) {
-      if (mounted) error.set(message);
-    },
-  });
-  effect(() => {
-    if (!props.active() || !canvas.size() || hasOpenModalSurface()) return;
-    const key = galleryImageKey(image());
-    const unbind = keymap.bind(
-      {
-        plus: () => canvas.control({ key, kind: 'in' }),
-        'shift+plus': () => canvas.control({ key, kind: 'in' }),
-        minus: () => canvas.control({ key, kind: 'out' }),
-        '0': () => canvas.control({ key, kind: 'fit' }),
-        '1': () => canvas.control({ key, kind: 'actual' }),
-      },
-      { when: 'notEditing', repeat: true },
-    );
-    cleanup(unbind);
-  });
-  const resourceKey = computed(() => galleryResourceKey(image()));
-  effect(() => {
-    resourceKey();
-    error.set('');
-    untracked(canvas.resetFit);
-  });
-  const openFullscreen = () => {
-    const dimensions = canvas.size();
-    if (!mounted || (!dimensions && !page())) return;
-    const original = fullscreenButton;
-    props.openImageViewer(
-      page()?.item ?? {
-        uri: resolvedUri() ?? props.image.uri,
-        ...dimensions,
-        title: props.displayTitle(),
-      },
-      () => {
-        if (!mounted || !original || fullscreenButton !== original) return false;
-        original.focus();
-        return true;
-      },
-    );
-  };
-  const theme = () => useResolvedTheme();
-  const captionStyle = () => ({
-    fontSize: FONT_SIZES.secondary,
-    lineHeight: theme().terminal ? 16 : 20,
-  });
-  const toolbarFg = (role: 'secondary' | 'muted') => {
-    const t = theme();
-    const bg = t.surfaces.panel.background;
-    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
-    return resolveReadableToneAcross(
-      t.surfaces.panel.foregrounds[role],
-      [
-        bg,
-        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
-        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
-      ],
-      t,
-    );
-  };
-  const controlButtonStyle = () => ({
-    width: 28,
-    height: 28,
-    minHeight: 28,
-    paddingHorizontal: 0,
-    paddingVertical: 0,
-    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
-    alignItems: 'center' as const,
-    justifyContent: 'center' as const,
-    flexShrink: 0,
-  });
-  return (
-    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <View testID="stage-image-content" style={{ flex: 1, minHeight: 0 }}>
-        <If
-          when={!error()}
-          else={
-            <RegionEmptyError
-              tone="danger"
-              icon="image"
-              title={error()}
-              retry={() => error.set('')}
-              secondaryAction={
-                props.image.externalUrl
-                  ? { label: tr('Open in browser'), onPress: props.openExternal }
-                  : undefined
-              }
-            />
-          }
-        >
-          <canvas.Canvas />
-        </If>
-      </View>
-      <View
-        testID="image-preview-footer"
-        style={{
-          height: 32,
-          flexShrink: 0,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 8,
-        }}
-      >
-        <If when={count() > 1}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-            <Button
-              emphasis="quiet"
-              size="sm"
-              surface="panel"
-              pressScale="icon"
-              ref={(node) => {
-                previousButton = node;
-              }}
-              accessibilityLabel={tr('Previous image')}
-              tooltip={<Tooltip content={tr('Previous image · ←')} />}
-              disabled={index() === 0}
-              onFocusIn={() => {
-                focusedPager = -1;
-              }}
-              onFocusOut={() => {
-                focusedPager = undefined;
-              }}
-              onPress={() => go(-1)}
-              style={controlButtonStyle()}
-            >
-              <Icon name="back" size={14} color={toolbarFg('secondary')} />
-            </Button>
-            <Text
-              style={{
-                ...captionStyle(),
-                fontFamily: 'monospace',
-                fontVariant: ['tabular-nums'],
-                color: theme().surfaces.panel.foregrounds.secondary,
-              }}
-            >
-              {`${index() + 1}/${count()}`}
-            </Text>
-            <Button
-              emphasis="quiet"
-              size="sm"
-              surface="panel"
-              pressScale="icon"
-              ref={(node) => {
-                nextButton = node;
-              }}
-              accessibilityLabel={tr('Next image')}
-              tooltip={<Tooltip content={tr('Next image · →')} />}
-              disabled={index() === count() - 1}
-              onFocusIn={() => {
-                focusedPager = 1;
-              }}
-              onFocusOut={() => {
-                focusedPager = undefined;
-              }}
-              onPress={() => go(1)}
-              style={controlButtonStyle()}
-            >
-              <Icon name="right" size={14} color={toolbarFg('secondary')} />
-            </Button>
-          </View>
-        </If>
-        <Text
-          testID="image-preview-dimensions"
-          style={[
-            {
-              ...captionStyle(),
-              fontFamily: 'monospace',
-              fontVariant: ['tabular-nums'],
-              flex: 1,
-              minWidth: 0,
-              color: theme().surfaces.panel.foregrounds.muted,
-            },
-            SINGLE_LINE_TEXT,
-          ]}
-        >
-          {canvas.size() ? `${canvas.size()!.width} × ${canvas.size()!.height}` : ''}
-        </Text>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-          <Button
-            emphasis="quiet"
-            size="sm"
-            surface="panel"
-            pressScale="icon"
-            accessibilityLabel={tr('Zoom image out')}
-            tooltip={<Tooltip content={shortcutLabel(tr('Zoom image out'), 'minus')} />}
-            disabled={!canvas.size()}
-            onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'out' })}
-            style={controlButtonStyle()}
-          >
-            <Icon name="minus" size={14} color={toolbarFg('secondary')} />
-          </Button>
-          <Button
-            emphasis="quiet"
-            size="sm"
-            surface="panel"
-            testID="image-preview-zoom-toggle"
-            accessibilityLabel={
-              canvas.nextToggleKind() === 'actual'
-                ? tr('Show image at actual size')
-                : tr('Fit image to window')
-            }
-            tooltip={
-              <Tooltip
-                content={
-                  canvas.nextToggleKind() === 'actual'
-                    ? shortcutLabel(tr('Show image at actual size'), '1')
-                    : shortcutLabel(tr('Fit image to window'), '0')
-                }
-              />
-            }
-            disabled={!canvas.size()}
-            onPress={canvas.toggleZoom}
-            style={{
-              height: 28,
-              minHeight: 28,
-              minWidth: 48,
-              paddingHorizontal: 6,
-              paddingVertical: 0,
-              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}
-          >
-            <Text
-              style={{
-                ...captionStyle(),
-                fontFamily: 'monospace',
-                fontVariant: ['tabular-nums'],
-                color: toolbarFg('secondary'),
-              }}
-            >
-              {canvas.size() ? `${canvas.zoomPercent()}%` : ''}
-            </Text>
-          </Button>
-          <Button
-            emphasis="quiet"
-            size="sm"
-            surface="panel"
-            pressScale="icon"
-            accessibilityLabel={tr('Zoom image in')}
-            tooltip={<Tooltip content={shortcutLabel(tr('Zoom image in'), 'plus')} />}
-            disabled={!canvas.size()}
-            onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'in' })}
-            style={controlButtonStyle()}
-          >
-            <Icon name="plus" size={14} color={toolbarFg('secondary')} />
-          </Button>
-          <View
-            style={{
-              width: 1,
-              height: 14,
-              backgroundColor: theme().colors.lineSoft,
-              marginHorizontal: 2,
-              flexShrink: 0,
-            }}
-          />
-          <Button
-            emphasis="quiet"
-            size="sm"
-            surface="panel"
-            ref={(node) => {
-              fullscreenButton = node;
-            }}
-            pressScale="icon"
-            accessibilityLabel={tr('Open image full screen')}
-            tooltip={<Tooltip content={tr('Open full screen')} />}
-            disabled={!canvas.size() && !page()}
-            onPress={openFullscreen}
-            style={controlButtonStyle()}
-          >
-            <Icon name="expand" size={14} color={toolbarFg('secondary')} />
-          </Button>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-function OriginalImage(props: {
-  visible(): boolean;
-  image: StageImage;
-  focused(): boolean;
-  displayTitle(): string;
-  active(): boolean;
-  openImageViewer: OpenImageViewer;
-}) {
-  const theme = () => useResolvedTheme();
-  const shared = useUiShared();
-  const host = useHost();
-  effect(() => {
-    if (!props.visible()) return;
-    props.image.visible.set(true);
-    cleanup(() => props.image.visible.set(false));
-  });
-  const showSourceHeader = () => Boolean(props.image.externalUrl || props.image.hostname);
-  const openExternal = () => {
-    const url = props.image.externalUrl;
-    if (!url) return;
-    void host.openBrowser(url).catch((reason) => {
-      toast.show({
-        id: 'stage-image.open-browser',
-        tone: 'danger',
-        message: renderText(errorText(reason, 'Could not open link in browser.')),
-      });
-    });
-  };
-  const captionStyle = () => ({
-    fontSize: FONT_SIZES.secondary,
-    lineHeight: theme().terminal ? 16 : 20,
-  });
-  const linkBtnFg = (role: 'text' | 'secondary') => {
-    const t = theme();
-    const bg = t.surfaces.panel.background;
-    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
-    return resolveReadableToneAcross(
-      t.surfaces.panel.foregrounds[role],
-      [
-        bg,
-        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
-        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
-      ],
-      t,
-    );
-  };
-  return (
-    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <If when={showSourceHeader()}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text
-              style={[
-                {
-                  ...captionStyle(),
-                  color: theme().surfaces.panel.foregrounds.secondary,
-                  fontWeight: FONT_WEIGHTS.medium,
-                },
-                { numberOfLines: 1 },
-              ]}
-            >
-              {props.displayTitle()}
-            </Text>
-            <If when={Boolean(props.image.hostname)}>
-              <Text
-                tooltip={<Tooltip content={props.image.externalUrl ?? props.image.hostname!} />}
-                style={[
-                  { ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted },
-                  { numberOfLines: 1 },
-                ]}
-              >
-                {props.image.hostname!}
-              </Text>
-            </If>
-          </View>
-          <If when={Boolean(props.image.externalUrl)}>
-            <Button
-              emphasis="quiet"
-              size="sm"
-              surface="panel"
-              accessibilityLabel={tr('Open in browser')}
-              tooltip={<Tooltip content={tr('Open in browser')} />}
-              onPress={inputAction(openExternal, null)}
-              style={{
-                ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
-                minHeight: 28,
-                paddingHorizontal: 8,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-              }}
-            >
-              <Icon name="arrow" size={13} color={linkBtnFg('secondary')} />
-              <Text style={{ ...captionStyle(), color: linkBtnFg('text') }}>
-                {tr('Open in browser')}
-              </Text>
-            </Button>
-          </If>
-        </View>
-      </If>
-      <OriginalImageCanvas
-        image={props.image}
-        focused={props.focused}
-        displayTitle={props.displayTitle}
-        active={props.active}
-        openExternal={openExternal}
-        openImageViewer={props.openImageViewer}
-      />
     </View>
   );
 }

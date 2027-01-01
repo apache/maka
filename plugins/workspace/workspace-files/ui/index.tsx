@@ -156,11 +156,11 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   return (
                     <ImageViewer
                       images={current.gallery ? current.gallery.images : [current.image]}
+                      start={current.start}
                       selection={current.selection}
                       close={inputAction(current.close, {
-                        sessionId: current.tab.sessionId,
-                        instance: current.tab.instance,
-                        uri: current.image.uri,
+                        sessionId: current.sessionId,
+                        uri: current.image.uri ?? current.image.id ?? '',
                       })}
                     />
                   );

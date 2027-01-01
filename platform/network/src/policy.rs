@@ -59,6 +59,15 @@ impl Policy {
         }
     }
 
+    pub fn routes_via_proxy(&self, url: &Url) -> bool {
+        self.proxy_for(
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port_or_known_default().unwrap_or_default(),
+        )
+        .is_some()
+    }
+
     /// Check the finite header fields owned by our configured HTTP stack.
     /// This is conservative physical representation admission, without changing
     /// caller values, default precedence or proxy authentication behavior.

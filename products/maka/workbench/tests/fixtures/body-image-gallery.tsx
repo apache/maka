@@ -223,7 +223,7 @@ const roomMessages: AgentRoomMessage[] = [
   },
 ];
 
-function createFixtureHost(): Host {
+function createFixtureHost(onOpenBrowser: (url: string) => void): Host {
   return {
     assetUri(asset: string) {
       const encoded = asset.split('/').pop() ?? '';
@@ -247,8 +247,82 @@ function createFixtureHost(): Host {
       if (target === 'attachment:room-md') return { kind: 'image' as const, uri: PNGS.roomMd };
       return { kind: 'image' as const, uri: PNGS.userAtt };
     },
-    openBrowser: async () => {},
-    openLink: async () => null,
+    openBrowser: async (url: string) => {
+      onOpenBrowser(url);
+    },
+    openLink: async (target: string) => {
+      if (target === 'file:///work/maka/local-shot.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/local-shot.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'file:///work/maka/disguised.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/disguised.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'https://cdn.example.com/remote-chart.png') {
+        return {
+          kind: 'remote-image' as const,
+          uri: PNGS.bakaMd,
+          externalUrl: 'https://cdn.example.com/remote-chart.png',
+          title: 'remote-chart.png',
+          hostname: 'cdn.example.com',
+        };
+      }
+      return null;
+    },
+    readFile: async (input: { path: { absolute?: string }; imageOnly?: boolean }) => {
+      const abs = input.path?.absolute;
+      return {
+        readFile: async () => {
+          if (abs === '/work/maka/local-shot.png') {
+            return {
+              kind: 'image' as const,
+              uri: PNGS.userAtt,
+              mimeType: 'image/png',
+              version: 'v1',
+              digest: 'd-local',
+              bytes: 64,
+            };
+          }
+          if (abs === '/work/maka/disguised.png') {
+            if (input.imageOnly) {
+              return { kind: 'binary' as const, bytes: 18 };
+            }
+            return {
+              kind: 'text' as const,
+              rows: {
+                length: 1,
+                at: () => ({ offset: 0, line: 1, text: 'not actually a png' }),
+                originalText: () => 'not actually a png',
+                metadata: () => ({ kind: 'text', version: 'v1', digest: 'd-fake', bytes: 18 }),
+              },
+              version: 'v1',
+              digest: 'd-fake',
+              bytes: 18,
+            };
+          }
+          return { kind: 'absent' as const };
+        },
+        close: async () => {},
+      };
+    },
+    subscribe: async () => ({
+      next: () => new Promise(() => {}),
+      close: async () => {},
+    }),
+    query: async () => ({ kind: 'ready', version: 'v1' }),
     session: (id: string) => ({
       sessionId: id,
       query: async () => ({ items: [] }),
@@ -261,7 +335,8 @@ function createFixtureHost(): Host {
 
 function Harness() {
   installWorkbenchLocaleCatalog();
-  const host = createFixtureHost();
+  const openedBrowser = signal('');
+  const host = createFixtureHost((url) => openedBrowser.set(url));
   const mode = signal<'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource'>('agent');
   const conversationVisible = signal(true);
   const docked = signal(true);
@@ -492,6 +567,9 @@ function Harness() {
   fixture.on('reset-room-messages', () => {
     roomMessagesState.set(roomMessages);
   });
+  fixture.on('open-link', (url: string) => {
+    void resources.openLink(SESSION_ID, url, () => false);
+  });
   fixture.on('bump-resource-version', () => {
     resourceImage.set({
       id: 'disk-img',
@@ -510,6 +588,9 @@ function Harness() {
           </Text>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `term-toggles:${terminalToggles()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `opened-browser:${openedBrowser()}`}
           </Text>
         </View>
         <If when={mode() === 'agent'}>
@@ -581,6 +662,7 @@ function Harness() {
                     ? resources.imageViewer()!.gallery!.images
                     : [resources.imageViewer()!.image]
                 }
+                start={resources.imageViewer()!.start}
                 selection={resources.imageViewer()!.selection}
                 close={resources.imageViewer()!.close}
               />

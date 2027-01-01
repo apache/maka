@@ -277,17 +277,17 @@ fn mod_w_closes_active_stage_tab_then_collapses_pane_on_macos() {
     let mut app = start_on(Os::MacOs, 1.0);
     app.press("id:commands").unwrap();
     app.wait_for("text:cargo test").unwrap();
-    app.send_host_event("open-image", "data:image/png;base64,AA==".into())
+    app.send_host_event("open-file", "notes.txt".into())
         .unwrap();
-    app.wait_for(&button("Close Original image")).unwrap();
+    app.wait_for(&button("Close notes.txt")).unwrap();
 
     app.send_host_event("blocked", true.into()).unwrap();
     app.press_key("cmd+w").unwrap();
-    app.wait_for(&button("Close Original image")).unwrap();
+    app.wait_for(&button("Close notes.txt")).unwrap();
     app.send_host_event("blocked", false.into()).unwrap();
 
     app.press_key("cmd+w").unwrap();
-    gone(&mut app, &button("Close Original image"));
+    gone(&mut app, &button("Close notes.txt"));
     app.wait_for("text:cargo test").unwrap();
 
     shells(&mut app, 1);

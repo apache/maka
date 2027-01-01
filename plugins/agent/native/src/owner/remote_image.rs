@@ -69,7 +69,7 @@ impl Resolve for SafePublicDnsResolver {
             if resolved.is_empty()
                 || resolved
                     .iter()
-                    .any(|addr| !is_allowed_ip(addr.ip(), &policy))
+                    .any(|addr| !is_allowed_dns_ip(addr.ip(), &policy))
             {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -95,6 +95,20 @@ fn build_remote_image_client(policy: FetchPolicy) -> Result<reqwest::Client, Str
         .map_err(|_| "agent_remote_image_fetch_failed".into())
 }
 
+fn build_proxied_remote_image_client(
+    network: &maka_network::Policy,
+) -> Result<reqwest::Client, String> {
+    network
+        .client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent("Maka-Workbench")
+        .build()
+        .map_err(|_| "agent_remote_image_fetch_failed".into())
+}
+
 async fn remote_image_client(policy: FetchPolicy) -> Result<reqwest::Client, String> {
     if !policy.is_custom_test_policy() {
         let client = PROD_REMOTE_IMAGE_CLIENT
@@ -108,6 +122,15 @@ async fn remote_image_client(policy: FetchPolicy) -> Result<reqwest::Client, Str
         return Ok(client.clone());
     }
     tokio::task::spawn_blocking(move || build_remote_image_client(policy))
+        .await
+        .map_err(|_| "agent_remote_image_fetch_failed".to_owned())?
+}
+
+async fn proxied_remote_image_client(
+    network: maka_network::Policy,
+) -> Result<reqwest::Client, String> {
+    // Platform TLS certificate verification initializes synchronously; keep it off Tokio workers.
+    tokio::task::spawn_blocking(move || build_proxied_remote_image_client(&network))
         .await
         .map_err(|_| "agent_remote_image_fetch_failed".to_owned())?
 }
@@ -277,6 +300,16 @@ fn is_allowed_ip(ip: IpAddr, policy: &FetchPolicy) -> bool {
     is_public_ip(ip) || (policy.allows_loopback() && ip.is_loopback())
 }
 
+// Local TUN/Fake-IP clients (Clash, Surge, Sing-box) resolve public domains into RFC 2544
+// 198.18.0.0/15; URL literals in that range remain rejected by validate_remote_image_url.
+fn is_tun_fake_ipv4(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19))
+}
+
+fn is_allowed_dns_ip(ip: IpAddr, policy: &FetchPolicy) -> bool {
+    is_allowed_ip(ip, policy) || is_tun_fake_ipv4(ip)
+}
+
 fn has_control_or_whitespace(value: &str) -> bool {
     value
         .chars()
@@ -426,17 +459,31 @@ pub(super) struct VerifiedRemoteImage {
 pub(super) async fn fetch_verified_remote_image(
     raw_url: &str,
     policy: FetchPolicy,
+    network: &maka_network::Policy,
     cancellation: &CancellationToken,
     stop: &CancellationToken,
 ) -> Result<VerifiedRemoteImage, String> {
     let mut current = validate_remote_image_url(raw_url, true, &policy)?;
     let max_bytes = policy.max_bytes();
-    let client = remote_image_client(policy).await?;
+    let mut direct_client: Option<reqwest::Client> = None;
+    let mut proxied_client: Option<reqwest::Client> = None;
 
     for hop in 0..=MAX_REDIRECTS {
         if cancellation.is_cancelled() || stop.is_cancelled() {
             return Err("agent_files_cancelled".into());
         }
+
+        let client = if network.routes_via_proxy(&current) {
+            if proxied_client.is_none() {
+                proxied_client = Some(proxied_remote_image_client(network.clone()).await?);
+            }
+            proxied_client.as_ref().expect("proxied client initialized")
+        } else {
+            if direct_client.is_none() {
+                direct_client = Some(remote_image_client(policy).await?);
+            }
+            direct_client.as_ref().expect("direct client initialized")
+        };
 
         let mut response = tokio::select! {
             biased;
@@ -546,9 +593,25 @@ impl Owner {
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
                 owner.scoped_session(&scope, &input.session_id).await?;
+                let network = match owner.configuration.network_configuration().await {
+                    Ok(cfg) => match maka_network::Policy::from_host_settings(
+                        &cfg.proxy,
+                        cfg.password.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(policy) => policy,
+                        Err(_) if cfg.proxy.enabled => {
+                            return Err("agent_remote_image_fetch_failed".into());
+                        }
+                        Err(_) => maka_network::Policy::default(),
+                    },
+                    Err(_) => maka_network::Policy::default(),
+                };
                 let image = fetch_verified_remote_image(
                     &input.url,
                     FetchPolicy::default(),
+                    &network,
                     &scope.cancellation,
                     &owner.stop,
                 )
@@ -668,6 +731,8 @@ mod tests {
             "https://169.254.169.254/latest/a.png",
             "https://172.16.0.1/a.png",
             "https://192.168.1.1/a.png",
+            "https://198.18.0.1/a.png",
+            "https://198.19.255.254/a.png",
             "https://[::1]/a.png",
             "https://[::ffff:127.0.0.1]/a.png",
             "https://[fe80::1]/a.png",
@@ -820,11 +885,13 @@ mod tests {
                 allow_any_port_for_test: true,
                 max_bytes_for_test: Some(1024),
             };
+            let direct = maka_network::Policy::default();
 
             // 1. Valid PNG succeeds.
             let ok = fetch_verified_remote_image(
                 &format!("http://{addr}/ok.png"),
                 policy,
+                &direct,
                 &cancel,
                 &stop,
             )
@@ -838,6 +905,7 @@ mod tests {
             let redirected = fetch_verified_remote_image(
                 &format!("http://{addr}/redirect-cdn.png"),
                 policy,
+                &direct,
                 &cancel,
                 &stop,
             )
@@ -855,6 +923,7 @@ mod tests {
                 let err = fetch_verified_remote_image(
                     &format!("http://{addr}{path}"),
                     policy,
+                    &direct,
                     &cancel,
                     &stop,
                 )
@@ -868,6 +937,7 @@ mod tests {
             let ssrf = fetch_verified_remote_image(
                 &format!("http://{addr}/redirect-metadata.png"),
                 policy,
+                &direct,
                 &cancel,
                 &stop,
             )
@@ -880,6 +950,7 @@ mod tests {
             let looped = fetch_verified_remote_image(
                 &format!("http://{addr}/loop.png"),
                 policy,
+                &direct,
                 &cancel,
                 &stop,
             )
@@ -892,6 +963,7 @@ mod tests {
             let oversize = fetch_verified_remote_image(
                 &format!("http://{addr}/oversize.png"),
                 policy,
+                &direct,
                 &cancel,
                 &stop,
             )
@@ -904,5 +976,141 @@ mod tests {
         })
         .await
         .expect("offline local remote_image test timed out");
+    }
+
+    #[test]
+    fn dns_policy_allows_tun_fake_ip_for_public_domains_while_blocking_private_and_literals() {
+        let prod = FetchPolicy::default();
+        assert!(!is_public_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_public_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(is_allowed_dns_ip(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            &prod
+        ));
+        assert!(is_allowed_dns_ip(
+            IpAddr::V4(Ipv4Addr::new(198, 19, 10, 2)),
+            &prod
+        ));
+        for denied in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            assert!(
+                !is_allowed_dns_ip(denied, &prod),
+                "expected denied: {denied}"
+            );
+        }
+        assert_eq!(
+            validate_remote_image_url("https://198.18.0.1/a.png", true, &prod),
+            Err("agent_remote_image_host_denied".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_routes_through_configured_proxy_and_still_blocks_ssrf_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind proxy listener");
+            let proxy_addr = listener.local_addr().expect("proxy addr");
+            let proxy_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.contains("/proxied.png") {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                VALID_PNG.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(VALID_PNG).await;
+                        } else if first_line.contains("/redirect-ssrf.png") {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            let proxy_settings = maka_agent_facts::configuration::policy::NetworkProxy {
+                enabled: true,
+                protocol: maka_agent_facts::configuration::policy::ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: proxy_addr.port(),
+                auth_enabled: false,
+                username: String::new(),
+                bypass_list: Vec::new(),
+                auto_bypass_domains: Vec::new(),
+            };
+            let network = maka_network::Policy::from_settings(&proxy_settings, None)
+                .expect("build manual proxy policy");
+            let policy = FetchPolicy {
+                allow_http_for_test: true,
+                allow_loopback_for_test: false,
+                allow_any_port_for_test: true,
+                max_bytes_for_test: Some(1024),
+            };
+            let cancel = CancellationToken::new();
+            let stop = CancellationToken::new();
+
+            let ok = fetch_verified_remote_image(
+                "http://images.example.test/proxied.png",
+                policy,
+                &network,
+                &cancel,
+                &stop,
+            )
+            .await
+            .expect("proxied png should succeed");
+            assert_eq!(ok.mime_type, "image/png");
+            assert_eq!(ok.bytes, VALID_PNG);
+
+            let ssrf_redirect = fetch_verified_remote_image(
+                "http://images.example.test/redirect-ssrf.png",
+                policy,
+                &network,
+                &cancel,
+                &stop,
+            )
+            .await
+            .err()
+            .expect("ssrf redirect via proxy must still be rejected");
+            assert_eq!(ssrf_redirect, "agent_remote_image_host_denied");
+
+            let literal_fake_ip = fetch_verified_remote_image(
+                "http://198.18.0.1/proxied.png",
+                policy,
+                &network,
+                &cancel,
+                &stop,
+            )
+            .await
+            .err()
+            .expect("literal 198.18.0.1 must be rejected even with proxy");
+            assert_eq!(literal_fake_ip, "agent_remote_image_host_denied");
+
+            proxy_task.abort();
+        })
+        .await
+        .expect("proxy remote_image test timed out");
     }
 }

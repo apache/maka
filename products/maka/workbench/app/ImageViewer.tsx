@@ -33,13 +33,14 @@ import {
 } from 'nsh';
 import type { FileActions } from './fileActions';
 import { fileActionItems } from './FileActionMenu';
-import { useHost } from './host';
+import { useOptionalHost } from './host';
+import { toast } from './toastStore';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { createText } from './text';
+import { createText, errorText, renderText } from './text';
 import {
   fitImageScale,
   inlineFitViewport,
@@ -72,6 +73,9 @@ export type GalleryImage = {
   version?: string;
   resolve?(): Promise<ResolvedGalleryImage>;
   title: string;
+  hostname?: string;
+  externalUrl?: string;
+  openExternal?: () => Promise<void>;
   width?: number;
   height?: number;
   actions?: FileActions;
@@ -157,6 +161,7 @@ export function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
+    attempt?: () => number;
     loaded?(size: ImageSize, resolvedUri?: string): void;
     resolved?(key: string, resolved: ResolvedGalleryImage): void;
     failed(message: string): void;
@@ -324,7 +329,10 @@ export function createImageCanvas(
         }}
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
-          <Each of={[image()]} key={(item) => galleryResourceKey(item)}>
+          <Each
+            of={[image()]}
+            key={(item) => `${galleryResourceKey(item)}\0${options.attempt?.() ?? 0}`}
+          >
             {(item) => {
               const snapshot = item();
               const originalResourceKey = galleryResourceKey(snapshot);
@@ -334,7 +342,7 @@ export function createImageCanvas(
                 (originalUri.startsWith('asset:/tool-image/') ||
                   originalUri.startsWith('asset:/attachment-image/') ||
                   originalUri.startsWith('asset:/remote-image/'));
-              const host = isHostAsset ? useHost() : null;
+              const host = isHostAsset ? useOptionalHost() : null;
               const needsHostResolve =
                 originalUri !== null && host !== null && typeof host.resolveImageUri === 'function';
               const needsLazyResolve =
@@ -508,10 +516,45 @@ export function ImageViewer(props: {
     const resolved = resolvedActions();
     return resolved?.resourceKey === galleryResourceKey(item) ? resolved.actions : undefined;
   };
+  const host = useOptionalHost();
   const error = createText();
+  const attempt = signal(0);
+  const retry = () => {
+    error.set('');
+    attempt.set(untracked(attempt) + 1);
+  };
+  const openExternal = (): (() => void) | undefined => {
+    const item = image();
+    if (item.openExternal) {
+      const action = item.openExternal;
+      return () => {
+        void action().catch((reason) => {
+          toast.show({
+            id: 'image-viewer.open-browser',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open link in browser.')),
+          });
+        });
+      };
+    }
+    if (item.externalUrl && host) {
+      const url = item.externalUrl;
+      return () => {
+        void host.openBrowser(url).catch((reason) => {
+          toast.show({
+            id: 'image-viewer.open-browser',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open link in browser.')),
+          });
+        });
+      };
+    }
+    return undefined;
+  };
   let alive = true;
   let closeButton: ViewRef | undefined;
   const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
+    attempt,
     resolved(resourceKey, next) {
       if (alive) resolvedActions.set({ resourceKey, actions: next.actions });
     },
@@ -643,6 +686,97 @@ export function ImageViewer(props: {
         }}
       >
         <Canvas />
+        <If when={error()}>
+          <View
+            style={[
+              {
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 24,
+              },
+              { pointerEvents: 'box-none' },
+            ]}
+          >
+            <View
+              style={{
+                maxWidth: 420,
+                padding: 16,
+                gap: 12,
+                alignItems: 'center',
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 12),
+                backgroundColor: DARK.raised,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: DARK.danger,
+                  textAlign: 'center',
+                }}
+              >
+                {error()}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Button
+                  emphasis="bare"
+                  accessibilityLabel={tr('Retry image')}
+                  onPress={retry}
+                  style={{
+                    ...darkControlStyle(useResolvedTheme()),
+                    paddingHorizontal: 12,
+                    backgroundColor: DARK.background,
+                  }}
+                  hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
+                  focusStyle={darkFocusStyle}
+                >
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                      color: DARK.text,
+                    }}
+                  >
+                    {tr('Retry image')}
+                  </Text>
+                </Button>
+                <If when={Boolean(openExternal())}>
+                  <Button
+                    emphasis="bare"
+                    accessibilityLabel={tr('Open in browser')}
+                    onPress={() => openExternal()?.()}
+                    style={{
+                      ...darkControlStyle(useResolvedTheme()),
+                      paddingHorizontal: 12,
+                      backgroundColor: DARK.background,
+                    }}
+                    hoverStyle={darkHoverStyle}
+                    activeStyle={darkActiveStyle}
+                    focusStyle={darkFocusStyle}
+                  >
+                    <Text
+                      style={{
+                        fontSize: FONT_SIZES.secondary,
+                        lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                        color: DARK.text,
+                      }}
+                    >
+                      {tr('Open in browser')}
+                    </Text>
+                  </Button>
+                </If>
+              </View>
+            </View>
+          </View>
+        </If>
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
         <If when={ownTitleBar && !useResolvedTheme().dark && controlsRight(true) > 0}>
           <View
@@ -685,6 +819,7 @@ export function ImageViewer(props: {
             >
               {[
                 ...(images().length > 1 ? [`${index() + 1} / ${images().length}`] : []),
+                ...(image().hostname ? [image().hostname!] : []),
                 ...(size()
                   ? [`${size()!.width} × ${size()!.height}`, `${zoomPercent()}%`]
                   : error()
@@ -692,18 +827,26 @@ export function ImageViewer(props: {
                     : [tr('Loading image…')]),
               ].join(' · ')}
             </Text>
-            <If when={error()}>
-              <Text
-                style={{
-                  fontSize: FONT_SIZES.secondary,
-                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
-                  color: DARK.danger,
-                }}
-              >
-                {error()}
-              </Text>
-            </If>
           </View>
+          <If when={Boolean(openExternal())}>
+            <Button
+              emphasis="bare"
+              accessibilityLabel={tr('Open in browser')}
+              tooltip={<Tooltip content={tr('Open in browser')} />}
+              onPress={() => openExternal()?.()}
+              style={{
+                ...darkControlStyle(useResolvedTheme()),
+                width: 36,
+                paddingHorizontal: 10,
+                backgroundColor: DARK.raised,
+              }}
+              hoverStyle={darkHoverStyle}
+              activeStyle={darkActiveStyle}
+              focusStyle={darkFocusStyle}
+            >
+              <Icon name="arrow" color={DARK.text} />
+            </Button>
+          </If>
           <Each of={fileActionItems(actions()).reverse()} key={(item) => item.id}>
             {(item) => (
               <Button

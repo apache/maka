@@ -115,11 +115,9 @@ fn wait_for_viewer_closed(app: &mut nsh_testing::Headless, needle: &str) {
 }
 
 #[test]
-fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with_zoom_reset_and_focus()
- {
+fn agent_and_baka_attachments_open_fullscreen_gallery_directly_with_zoom_reset_and_focus() {
     let mut app = gallery_app();
 
-    // Load all mounted thumbnails & markdown images in the Agent + Baka view.
     dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
     dispatch_image_load(&mut app, "First shot", 360, 220);
     dispatch_image_load(&mut app, "Linked badge", 100, 100);
@@ -130,25 +128,19 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
     app.wait_for("role:button[View full image: First shot]")
         .unwrap();
 
-    // 1. Clicking user image attachment must open Stage inline preview (#8987), NOT bypass Stage.
+    // 1. Clicking user image attachment opens full-screen ImageViewer gallery directly without Stage inline preview.
     app.press("role:button[Open attachment user-shot.png]")
         .unwrap();
-    app.wait_for("id:image-preview-footer").unwrap();
-    assert!(
-        !app.shows("1 / 5"),
-        "attachment click must open Stage inline preview instead of bypassing directly to full-screen viewer"
-    );
-
-    // Load the Stage inline image canvas so its Open full screen button activates.
-    dispatch_image_load(&mut app, "user-shot.png", 320, 200);
-    app.wait_for("text:320 × 200").unwrap();
-
-    // 2. Clicking Stage's Open image full screen button hands off to the body-image gallery.
-    app.press("role:button[Open image full screen]").unwrap();
     wait_for_viewer_meta(&mut app, "1 / 5");
     assert!(app.shows("user-shot.png"));
+    assert!(
+        app.screen()
+            .layout("id:image-preview-footer")
+            .unwrap()
+            .is_none()
+    );
 
-    // 3. Step right across repeated Markdown image sources without stalling.
+    // 2. Step right across repeated Markdown image sources without stalling.
     app.press_key("right").unwrap();
     wait_for_viewer_meta(&mut app, "2 / 5 · 360 × 220 · 100%");
     assert!(app.shows("First shot"));
@@ -157,7 +149,7 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
     wait_for_viewer_meta(&mut app, "3 / 5 · 360 × 220 · 100%");
     assert!(app.shows("Second shot"));
 
-    // 4. Zoom in on the repeated image, then step right to Baka chart and verify zoom resets.
+    // 3. Zoom in on the repeated image, then step right to Baka chart and verify zoom resets.
     let zoom_before_step = app
         .screen()
         .texts()
@@ -178,7 +170,7 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
     wait_for_viewer_meta(&mut app, "4 / 5 · 300 × 180 · 100%");
     assert!(app.shows("Baka chart"));
 
-    // 5. Step right to Baka artifact attachment (5 / 5); further Right stays cleanly at boundary.
+    // 4. Step right to Baka artifact attachment (5 / 5); further Right stays cleanly at boundary.
     app.press_key("right").unwrap();
     wait_for_viewer_meta(&mut app, "5 / 5");
     assert!(app.shows("artifact-shot.png"));
@@ -192,26 +184,24 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
         "stepping past the last image must stay on 5 / 5"
     );
 
-    // 6. Escape closes full-screen viewer and restores keyboard focus to Stage's expand button.
+    // 5. Escape closes full-screen viewer and restores keyboard focus to the attachment button.
     app.press_key("escape").unwrap();
     wait_for_viewer_closed(&mut app, "5 / 5");
-    app.wait_for("id:image-preview-footer >> text:5/5").unwrap();
     app.press_key("space").unwrap();
-    wait_for_viewer_meta(&mut app, "5 / 5");
+    wait_for_viewer_meta(&mut app, "1 / 5");
     app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "5 / 5");
+    wait_for_viewer_closed(&mut app, "1 / 5");
 
-    // 7. Clicking a Baka artifact attachment also preserves Stage inline preview and hands off at 5 / 5.
+    // 6. Clicking a Baka artifact attachment opens full-screen gallery directly at 5 / 5.
     app.press("role:button[Open attachment artifact-shot.png]")
         .unwrap();
-    dispatch_image_load(&mut app, "artifact-shot.png", 280, 180);
-    app.wait_for("text:280 × 180").unwrap();
-    app.press("role:button[Open image full screen]").unwrap();
     wait_for_viewer_meta(&mut app, "5 / 5");
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "4 / 5 · 300 × 180 · 100%");
     app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "5 / 5");
+    wait_for_viewer_closed(&mut app, "4 / 5");
 
-    // 8. Clicking a repeated Markdown image opens gallery directly at its exact occurrence (3 / 5) and restores focus on close.
+    // 7. Clicking a repeated Markdown image opens gallery directly at its exact occurrence (3 / 5) and restores focus on close.
     app.press("role:button[View full image: Second shot]")
         .unwrap();
     wait_for_viewer_meta(&mut app, "3 / 5 · 360 × 220 · 100%");
@@ -228,127 +218,56 @@ fn agent_and_baka_attachments_preserve_stage_preview_and_handoff_to_gallery_with
 }
 
 #[test]
-fn stage_pages_by_occurrence_and_keeps_keyboard_focus_across_viewer_and_boundaries() {
-    let mut app = gallery_app();
-    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
-    dispatch_image_load(&mut app, "First shot", 360, 220);
-    dispatch_image_load(&mut app, "Second shot", 360, 220);
-    app.press("role:button[Open attachment user-shot.png]")
-        .unwrap();
-    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
-    app.press("role:button[Next image]").unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
-    app.press("role:button[Previous image]").unwrap();
-    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
-    app.press_key("right").unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
-    app.press_key("right").unwrap();
-    app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
-    app.press("role:button[Open image full screen]").unwrap();
-    wait_for_viewer_meta(&mut app, "3 / 5 · 360 × 220 · 100%");
-    assert!(app.shows("Second shot"));
-    app.press_key("left").unwrap();
-    wait_for_viewer_meta(&mut app, "2 / 5 · 360 × 220 · 100%");
-    app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "2 / 5");
-    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
-    app.press_key("right").unwrap();
-    app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
-    app.press_key("right").unwrap();
-    app.press_key("right").unwrap();
-    app.wait_for("id:image-preview-footer >> text:5/5").unwrap();
-    app.press_key("space").unwrap();
-    wait_for_viewer_meta(&mut app, "5 / 5");
-}
-
-#[test]
-fn fullscreen_keeps_the_gallery_when_the_stage_dialog_unmounts() {
-    let mut app = gallery_app();
-    app.send_host_event("set-docked", serde_json::json!(false))
-        .unwrap();
-    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
-    app.press("role:button[Open attachment user-shot.png]")
-        .unwrap();
-    app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
-    app.press("role:button[Open image full screen]").unwrap();
-    wait_for_viewer_meta(&mut app, "1 / 5");
-    assert!(
-        app.screen()
-            .layout("id:image-preview-footer")
-            .unwrap()
-            .is_none()
-    );
-    app.press_key("right").unwrap();
-    wait_for_viewer_meta(&mut app, "2 / 5");
-    app.press_key("escape").unwrap();
-    wait_for_viewer_closed(&mut app, "2 / 5");
-    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
-}
-
-#[test]
-fn stage_tracks_new_images_and_clamps_deleted_occurrences() {
+fn fullscreen_gallery_tracks_new_images_clamps_deletions_and_skips_broken_image() {
     let mut app = gallery_app();
     app.send_host_event("set-agent-image-count", serde_json::json!(1))
         .unwrap();
     dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
     app.press("role:button[Open attachment user-shot.png]")
         .unwrap();
-    app.wait_for("id:image-preview-footer").unwrap();
-    assert!(!app.shows("1/1"));
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    assert!(!app.shows("1 / 1"));
+
     app.send_host_event("set-agent-image-count", serde_json::json!(2))
         .unwrap();
-    app.wait_for("id:image-preview-footer >> text:1/2").unwrap();
-    app.press("role:button[Next image]").unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/2").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 2");
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 2");
+
     app.send_host_event("set-agent-image-count", serde_json::json!(3))
         .unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/3").unwrap();
-    app.press("role:button[Next image]").unwrap();
-    app.wait_for("id:image-preview-footer >> text:3/3").unwrap();
+    wait_for_viewer_meta(&mut app, "2 / 3");
+    app.press_key("right").unwrap();
+    wait_for_viewer_meta(&mut app, "3 / 3");
+
     app.send_host_event("set-agent-image-count", serde_json::json!(2))
         .unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/2").unwrap();
-    app.press("role:button[Open image full screen]").unwrap();
     wait_for_viewer_meta(&mut app, "2 / 2");
     assert!(app.shows("First shot"));
+
+    // Simulate a broken image error in full-screen viewer, then step back cleanly.
+    let selector = "role:dialog >> role:image[First shot]";
+    app.wait_for(selector).unwrap();
+    let id = app.screen().id(selector).unwrap();
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::Error,
+        EventPayload::Error {
+            message: "Broken image".into(),
+        },
+    );
+    app.wait_for("text:Broken image").unwrap();
+    app.wait_for("role:button[Retry image]").unwrap();
+    app.press_key("left").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 2");
+    assert!(!app.shows("Broken image"));
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "1 / 2");
 }
 
 #[test]
-fn stage_can_skip_a_broken_image_and_recover_on_same_tab_reuse() {
-    let mut app = gallery_app();
-    dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
-    app.press("role:button[Open attachment user-shot.png]")
-        .unwrap();
-    for skip in [true, false] {
-        app.press("role:button[Next image]").unwrap();
-        app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
-        let selector = "id:stage-image-content >> role:image[First shot]";
-        app.wait_for(selector).unwrap();
-        let id = app.screen().id(selector).unwrap();
-        app.engine().control().dispatch_event(
-            id,
-            EventKind::Error,
-            EventPayload::Error {
-                message: "Broken image".into(),
-            },
-        );
-        app.wait_for("text:Broken image").unwrap();
-        if skip {
-            app.press("role:button[Next image]").unwrap();
-            app.wait_for("id:image-preview-footer >> text:3/5").unwrap();
-        }
-        app.press("role:button[Open attachment user-shot.png]")
-            .unwrap();
-        app.wait_for("id:image-preview-footer >> text:1/5").unwrap();
-        app.wait_for("id:stage-image-content >> role:image[user-shot.png]")
-            .unwrap();
-        assert!(!app.shows("Broken image"));
-    }
-}
-
-#[test]
-fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reuse_and_blocks_stage_shortcuts()
- {
+fn gallery_stays_idle_when_closed_works_with_hidden_conversation_and_blocks_stage_shortcuts() {
     let mut app = gallery_app();
 
     dispatch_attachment_load(&mut app, "Open attachment user-shot.png", 320, 200);
@@ -363,20 +282,15 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
         .unwrap();
     app.wait_for("text:collects:0").unwrap();
 
-    // Open Stage inline preview, then hide Conversation (simulating Stage fullscreen / narrow dialog).
+    // Open full-screen gallery directly from attachment, then hide Conversation.
     app.press("role:button[Open attachment user-shot.png]")
         .unwrap();
-    dispatch_image_load(&mut app, "user-shot.png", 320, 200);
-    app.wait_for("text:320 × 200").unwrap();
+    wait_for_viewer_meta(&mut app, "1 / 5");
+    assert!(app.shows("user-shot.png"));
 
     app.send_host_event("set-conversation-visible", serde_json::json!(false))
         .unwrap();
     app.run_for(Duration::from_millis(50)).unwrap();
-
-    // Stage's Open image full screen still opens the full 5-image gallery via resources.imageViewer().
-    app.press("role:button[Open image full screen]").unwrap();
-    wait_for_viewer_meta(&mut app, "1 / 5");
-    assert!(app.shows("user-shot.png"));
 
     app.send_host_event("sync-collect-count", serde_json::json!(null))
         .unwrap();
@@ -397,7 +311,7 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
     app.run_for(Duration::from_millis(50)).unwrap();
     assert!(app.shows("term-toggles:0"));
 
-    // Stepping works in Stage-hosted gallery; closing restores focus and re-enables Stage shortcuts.
+    // Stepping works while conversation is hidden; closing releases gallery and re-enables shortcuts.
     app.press_key("right").unwrap();
     wait_for_viewer_meta(&mut app, "2 / 5");
     assert!(app.shows("First shot"));
@@ -405,10 +319,6 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
     app.press_key("escape").unwrap();
     wait_for_viewer_closed(&mut app, "2 / 5");
 
-    // The visible Stage preview still owns the gallery after Esc. Hide it before checking idle.
-    app.send_host_event("hide-stage", serde_json::json!(true))
-        .unwrap();
-    app.run_for(Duration::from_millis(50)).unwrap();
     app.send_host_event("sync-collect-count", serde_json::json!(null))
         .unwrap();
     app.run_for(Duration::from_millis(50)).unwrap();
@@ -427,25 +337,13 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
     app.run_for(Duration::from_millis(50)).unwrap();
     assert!(app.shows(&closed_collects));
 
-    app.send_host_event("hide-stage", serde_json::json!(false))
-        .unwrap();
-    app.wait_for("id:image-preview-footer >> text:2/5").unwrap();
     // Ctrl+` resumes firing once the modal viewer is dismissed.
     app.press_key("ctrl+`").unwrap();
     app.wait_for("text:term-toggles:1").unwrap();
 
-    // Reusing the same image URI tab from a non-gallery source clears stale gallery handoff.
+    // Opening the same image URI from a non-gallery source opens single-image viewer without stale gallery session.
     app.send_host_event("open-non-gallery-same-uri", serde_json::json!(null))
         .unwrap();
-    dispatch_image_load(&mut app, "user-shot.png", 320, 200);
-    app.wait_for("text:320 × 200").unwrap();
-    assert!(
-        app.screen()
-            .layout("role:button[Next image]")
-            .unwrap()
-            .is_none()
-    );
-    app.press("role:button[Open image full screen]").unwrap();
     app.wait_for("role:button[Close full screen image]")
         .unwrap();
     app.run_for(Duration::from_millis(50)).unwrap();
@@ -454,9 +352,95 @@ fn gallery_stays_idle_when_closed_works_with_hidden_conversation_clears_tab_reus
             .texts()
             .into_iter()
             .any(|t| t.contains("1 / 5")),
-        "reused non-gallery tab must open single-image viewer without stale gallery session"
+        "non-gallery open must open single-image viewer without stale gallery session"
     );
     app.press_key("escape").unwrap();
+}
+
+#[test]
+fn local_file_image_link_opens_fullscreen_image_viewer_directly() {
+    let mut app = gallery_app();
+
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/local-shot.png"),
+    )
+    .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:local-shot.png").unwrap();
+    dispatch_image_load(&mut app, "local-shot.png", 640, 480);
+    wait_for_viewer_meta(&mut app, "640 × 480");
+    assert!(
+        app.screen()
+            .layout("id:compact-stage-header")
+            .unwrap()
+            .is_none(),
+        "opening a local image link must not open the Stage sidebar"
+    );
+
+    app.press_key("escape").unwrap();
+    wait_for_viewer_closed(&mut app, "640 × 480");
+}
+
+#[test]
+fn disguised_png_file_link_falls_back_to_stage_current_file() {
+    let mut app = gallery_app();
+
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("file:///work/maka/disguised.png"),
+    )
+    .unwrap();
+    app.wait_for("text:not actually a png").unwrap();
+    assert!(
+        app.screen()
+            .layout("role:button[Close full screen image]")
+            .unwrap()
+            .is_none(),
+        "disguised non-image file must dismiss ImageViewer and fall back to Stage CurrentFile"
+    );
+}
+
+#[test]
+fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action() {
+    let mut app = gallery_app();
+
+    app.send_host_event(
+        "open-link",
+        serde_json::json!("https://cdn.example.com/remote-chart.png"),
+    )
+    .unwrap();
+    app.wait_for("role:button[Close full screen image]")
+        .unwrap();
+    app.wait_for("text:remote-chart.png").unwrap();
+    app.wait_for("role:button[Open in browser]").unwrap();
+    dispatch_image_load(&mut app, "remote-chart.png", 800, 600);
+    wait_for_viewer_meta(&mut app, "cdn.example.com · 800 × 600");
+
+    app.press("role:button[Open in browser]").unwrap();
+    app.wait_for("text:opened-browser:https://cdn.example.com/remote-chart.png")
+        .unwrap();
+
+    // Error state in full-screen viewer also exposes Retry and Open in browser.
+    let selector = "role:image[remote-chart.png]";
+    let id = app.screen().id(selector).unwrap();
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::Error,
+        EventPayload::Error {
+            message: "Remote fetch failed".into(),
+        },
+    );
+    app.wait_for("text:Remote fetch failed").unwrap();
+    app.wait_for("role:button[Retry image]").unwrap();
+
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Close full screen image]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
 }
 
 #[test]
