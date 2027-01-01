@@ -52,12 +52,10 @@ export function mutateNotes<M extends 'create' | 'edit' | 'delete'>(
   method: M,
   input: Notes[M]['input'],
 ) {
-  return hostMutate<Notes[M]['output']>(
-    'notes',
-    method,
-    input as Record<string, unknown>,
-    { rootId: target.rootId, generation: target.generation },
-  );
+  return hostMutate<Notes[M]['output']>('notes', method, input as Record<string, unknown>, {
+    rootId: target.rootId,
+    generation: target.generation,
+  });
 }
 
 export type NoteDraft = {
@@ -77,9 +75,7 @@ export function bumpNotesVersion() {
   notesMutationVersion.update((v) => v + 1);
 }
 
-export function noteDraftKey(rootId: string, noteId?: string) {
-  return `${rootId}:${noteId ?? '__new__'}`;
-}
+export { noteDraftKey } from './noteDraftKey.ts';
 
 export function getNoteDraft(key: string): NoteDraft | null {
   return noteDrafts()[key] ?? null;

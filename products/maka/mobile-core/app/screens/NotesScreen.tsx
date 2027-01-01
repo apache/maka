@@ -376,10 +376,7 @@ function NotesListPage(props: {
               )}
             </Each>
             <If when={platform.os === 'ios'}>
-              <CatalogSearchBridge
-                search={props.search}
-                onChange={props.onChangeSearch}
-              />
+              <CatalogSearchBridge search={props.search} onChange={props.onChangeSearch} />
             </If>
           </View>
         </NavPage>
@@ -1233,7 +1230,13 @@ function NoteReaderPage(props: {
     <If when={props.connected().length > 0}>
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <If when={canEdit()}>
-          <ActionButton variant="quiet" compact minHeight={44} title={tr('Edit')} onPress={startEdit} />
+          <ActionButton
+            variant="quiet"
+            compact
+            minHeight={44}
+            title={tr('Edit')}
+            onPress={startEdit}
+          />
         </If>
         <MenuButton
           accessibilityLabel={tr('More')}
@@ -1283,12 +1286,22 @@ function NoteReaderPage(props: {
         >
           <View style={{ flex: 1, backgroundColor: token('canvas') }}>
             <If when={!activeHostInfo(props.target.rootId)}>
-              <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+              <View
+                style={{
+                  flex: 1,
+                  paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12,
+                }}
+              >
                 <OfflineComputer rootId={props.target.rootId} />
               </View>
             </If>
             <If when={activeHostInfo(props.target.rootId) && !props.connected().length}>
-              <View style={{ flex: 1, paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12 }}>
+              <View
+                style={{
+                  flex: 1,
+                  paddingTop: (useLiquidGlass() ? safeAreaInsets()().top : 0) + 12,
+                }}
+              >
                 <EmptyState icon="file" title={tr('Connection is unavailable')} />
               </View>
             </If>
@@ -1385,41 +1398,51 @@ function NoteReader(props: {
   let scrollRef: ScrollRef | undefined;
   cleanup(props.onReset);
 
-  const note = resource(props.reloadTick, async (_tick, { signal: abort }): Promise<ReaderState | null> => {
-    try {
-      const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
-      if (!doc || abort.aborted) {
+  const note = resource(
+    props.reloadTick,
+    async (_tick, { signal: abort }): Promise<ReaderState | null> => {
+      try {
+        const { note: doc } = await queryNotes(props.target, 'read', { id: props.id });
+        if (!doc || abort.aborted) {
+          if (!abort.aborted) props.onReset(true);
+          return null;
+        }
+        if (doc.id !== props.id) throw new Error('Unexpected note');
+        const document = noteDocument(doc.content);
+        const title = noteTitle(doc.title);
+        const first = document?.blocks[0];
+        const hasHeadingTitle =
+          first &&
+          (first.type === 'heading' || first.type === 'paragraph') &&
+          TextView.plainText({ blocks: [first] }) === title;
+        const localOutline = document ? extractNoteOutline(document.blocks) : [];
+        const revision = doc.revision ?? null;
+        const isLong = document === null;
+        props.onLoaded({
+          uri: doc.uri,
+          title,
+          content: doc.content,
+          revision,
+          isLong,
+          localOutline,
+        });
+        return {
+          uri: doc.uri,
+          title,
+          content: doc.content,
+          revision,
+          updatedAt: doc.updatedAt,
+          isLong,
+          showInlineTitle: !hasHeadingTitle,
+          document,
+          localOutline,
+        };
+      } catch (err) {
         if (!abort.aborted) props.onReset(true);
-        return null;
+        throw err;
       }
-      if (doc.id !== props.id) throw new Error('Unexpected note');
-      const document = noteDocument(doc.content);
-      const title = noteTitle(doc.title);
-      const first = document?.blocks[0];
-      const hasHeadingTitle =
-        first &&
-        (first.type === 'heading' || first.type === 'paragraph') &&
-        TextView.plainText({ blocks: [first] }) === title;
-      const localOutline = document ? extractNoteOutline(document.blocks) : [];
-      const revision = doc.revision ?? null;
-      const isLong = document === null;
-      props.onLoaded({ uri: doc.uri, title, content: doc.content, revision, isLong, localOutline });
-      return {
-        uri: doc.uri,
-        title,
-        content: doc.content,
-        revision,
-        updatedAt: doc.updatedAt,
-        isLong,
-        showInlineTitle: !hasHeadingTitle,
-        document,
-        localOutline,
-      };
-    } catch (err) {
-      if (!abort.aborted) props.onReset(true);
-      throw err;
-    }
-  });
+    },
+  );
 
   // For > 256 KB notes, request outline mode only after full document parsing returns null.
   // When a long note has no # ATX headings, synthesize 400-line sections from totalLines so it stays readable.
@@ -2127,6 +2150,11 @@ function NoteEditorPage(props: {
     return true;
   };
 
+  const copyDraft = async (fallback: NoteDraft) => {
+    const current = draft() ?? fallback;
+    await props.onCopy(joinNoteFrontmatter(current.frontmatter, current.body));
+  };
+
   const save = async (overrideRevision?: string | null): Promise<boolean> => {
     const submitted = draft();
     if (!submitted || saving()) return false;
@@ -2136,7 +2164,9 @@ function NoteEditorPage(props: {
     }
     const conn = props.connection();
     if (!conn) {
-      errorText.set(tr('{hostName} is offline · Draft kept on this device', { hostName: hostName() }));
+      errorText.set(
+        tr('{hostName} is offline · Draft kept on this device', { hostName: hostName() }),
+      );
       return false;
     }
     inputRef?.commitComposition();
@@ -2151,7 +2181,8 @@ function NoteEditorPage(props: {
       const res = await mutateNotes(conn, 'edit', {
         id: submitted.noteId!,
         content: fullContent,
-        expectedRevision: overrideRevision !== undefined ? overrideRevision : submitted.expectedRevision,
+        expectedRevision:
+          overrideRevision !== undefined ? overrideRevision : submitted.expectedRevision,
       });
       if (res.kind === 'updated') {
         return settleSaved(submitted, res.note);
@@ -2168,7 +2199,7 @@ function NoteEditorPage(props: {
           ],
         }).finally(() => dialogOpen.set(false));
         if (action === 'copy') {
-          await props.onCopy(fullContent);
+          await copyDraft(submitted);
         } else if (action === 'load_latest') {
           const latest = splitNoteFrontmatter(res.current.content);
           setNoteDraft(props.draftKey, {
@@ -2198,7 +2229,7 @@ function NoteEditorPage(props: {
           const created = await mutateNotes(conn, 'create', { content: fullContent });
           return settleSaved(submitted, created.note);
         }
-        if (action === 'copy') await props.onCopy(fullContent);
+        if (action === 'copy') await copyDraft(submitted);
         return false;
       }
       return false;
@@ -2211,7 +2242,7 @@ function NoteEditorPage(props: {
   };
 
   const leave = async () => {
-    if (dialogOpen()) return;
+    if (dialogOpen() || saving()) return;
     if (!dirty()) {
       props.onClose();
       return;
@@ -2435,4 +2466,3 @@ function NoteEditorPage(props: {
     </NavPage>
   );
 }
-

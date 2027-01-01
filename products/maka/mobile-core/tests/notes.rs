@@ -22,7 +22,7 @@
 use maka_mobile_core::engine_config;
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::HostChannel;
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -31,6 +31,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+fn wait_for_dialog(app: &mut Headless) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.pending_dialog().is_none() {
+        assert!(Instant::now() < deadline, "dialog did not appear");
+        app.wait(Duration::from_millis(10)).unwrap();
+    }
+}
 
 fn snapshot(generation: u64) -> Value {
     json!({
@@ -553,7 +561,6 @@ fn notes_folder_filter_preserves_siblings_and_headingless_long_note_renders() {
     assert!(reqs.iter().all(|r| r["method"] != "readAssetChunk"));
 }
 
-
 #[test]
 fn notes_editor_preserves_frontmatter_revision_and_draft_across_generation_change() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -784,4 +791,89 @@ fn notes_editor_back_on_empty_new_note_clears_draft_and_yaml_only_frontmatter_jo
     let req = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(req["method"], "edit");
     assert_eq!(req["input"]["content"], "---\ntitle: Trip\n---\nhello");
+}
+
+#[test]
+fn notes_editor_blocks_leave_while_saving_and_copies_latest_conflict_draft() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
+    let (mutate_tx, mutate_rx) = mpsc::channel();
+    channel.handle("ios.hostQuery", move |mut call| {
+        let request = call.take_data();
+        let value = match request["method"].as_str().unwrap() {
+            "search" => json!({
+                "notes": [{"id":"trip.md", "title":"Trip plan", "updatedAt": 1_798_750_000_000u64}],
+                "folders": [],
+                "totalMatches": 1,
+                "truncated": false
+            }),
+            "read" => json!({
+                "note": {
+                    "id": "trip.md",
+                    "title": "Trip plan",
+                    "uri": "note://trip.md",
+                    "content": "---\ntags: private\n---\n# Trip plan\n\nOriginal body",
+                    "revision": "rev-1",
+                    "updatedAt": 1_798_750_000_000u64
+                }
+            }),
+            other => panic!("unexpected query {other}"),
+        };
+        call.reply(Ok(json!({"value": value})));
+    });
+    channel.handle("ios.hostMutate", move |call| {
+        mutate_tx.send(call).unwrap();
+    });
+    let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.answer_dialogs_myself();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("role:button[Computer: Studio]").unwrap();
+    app.press("role:button[Computer: Studio]").unwrap();
+    app.wait_for("role:button[Notes]").unwrap();
+    app.press("role:button[Notes]").unwrap();
+    app.wait_for("Trip plan").unwrap();
+    app.press("Trip plan").unwrap();
+    app.wait_for("Original body").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for("label:Start writing…").unwrap();
+    app.type_text("label:Start writing…", "# Trip plan\n\nBefore request")
+        .unwrap();
+    app.press("role:button[Done]").unwrap();
+    let call = mutate_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.type_text("label:Start writing…", "# Trip plan\n\nAfter request")
+        .unwrap();
+
+    app.press("role:button[Notes]").unwrap();
+    assert!(app.pending_dialog().is_none());
+    app.wait_for("label:Start writing…").unwrap();
+
+    call.reply(Ok(json!({
+        "value": {
+            "kind": "conflict",
+            "current": {
+                "id": "trip.md",
+                "title": "Trip plan",
+                "uri": "note://trip.md",
+                "content": "Remote latest",
+                "revision": "rev-2",
+                "updatedAt": 1_798_750_000_100u64
+            }
+        }
+    })));
+    wait_for_dialog(&mut app);
+    app.answer_dialog(DialogAnswer::Press("Copy draft".into()))
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some(
+            "---\ntags: private\n---\n# Trip plan\n\nOriginal body# Trip plan\n\nBefore request# Trip plan\n\nAfter request"
+        )
+    );
 }
