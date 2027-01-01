@@ -331,7 +331,12 @@ import {
 } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
-import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import {
+  ComposerPendingDock,
+  pendingDockLimits,
+  PendingSheet,
+  type QueueEdit,
+} from './ComposerPendingDock';
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 
@@ -1793,11 +1798,11 @@ export function ChatScreen(
     if (base && visit === pendingVisit && props.active() && composerSheet() === 'pending')
       queueEditor.set({ messageId, base, text: base.message });
   };
-  const closeQueueEditor = () => {
+  const closePending = () => {
     batch(() => {
+      if (queueEditor()) ctrl.clearQueueError();
       queueEditor.set(null);
       composerSheet.set(null);
-      ctrl.clearQueueError();
     });
   };
 
@@ -5511,7 +5516,6 @@ export function ChatScreen(
         showQueue={hasQueueDock() && (inSheet || !compact())}
         onOpenPending={openPending}
         onEdit={editQueuedMessage}
-        onCloseEditor={closeQueueEditor}
         compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
@@ -7494,14 +7498,14 @@ export function ChatScreen(
         </If>
 
         <If when={props.active() && pendingSheet()}>
-          <ChatSheet
-            title={queueEditor() ? tr('Edit queued message') : tr('Pending')}
-            scrollId="chat-pending-sheet-scroll"
-            editing={!!queueEditor()}
-            onClose={() => composerSheet.set(null)}
+          <PendingSheet
+            ctrl={ctrl}
+            generation={generation()}
+            editor={queueEditor}
+            onClose={closePending}
           >
             {pendingDock(true)}
-          </ChatSheet>
+          </PendingSheet>
         </If>
         <If when={replyImage()}>
           {(rows) => (
