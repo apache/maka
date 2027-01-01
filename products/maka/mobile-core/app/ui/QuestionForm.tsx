@@ -34,10 +34,11 @@ import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider, GroupRow } from './InsetGroup';
 
-export function questionDraft() {
+export function questionDraft(onFocusChange?: (focused: boolean) => void) {
   const answers = signal<QuestionValues>({});
   const composing = signal<ReadonlySet<number>>(new Set());
   return {
+    onFocusChange,
     answers,
     answer: (count: number) => questionAnswer(count, answers(), composing()),
     isComposing: (index: number) => composing().has(index),
@@ -64,6 +65,8 @@ export function QuestionFields(props: {
   surface?: 'grouped';
 }) {
   cleanup(props.draft.endComposition);
+  const focus = props.draft.onFocusChange;
+  if (focus) cleanup(() => focus(false));
   const ios = platform.os === 'ios';
   const fieldValue = (index: number) => {
     const answer = props.draft.answers()[index];
@@ -167,6 +170,8 @@ export function QuestionFields(props: {
                 accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
                 value={fieldValue(index())}
                 multiline
+                onFocus={focus ? () => focus(true) : undefined}
+                onBlur={focus ? () => focus(false) : undefined}
                 disabled={props.busy}
                 onChange={({ value }) => {
                   if (!props.busy) props.draft.set(index(), ios ? { custom: value } : value);

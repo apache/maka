@@ -205,6 +205,7 @@ function DeckHeader(props: {
 export type PendingCardAnchor = { top: number; heading: () => ViewRef | undefined };
 
 export function ApprovalDeck(props: {
+  onQuestionFocusChange?: (focused: boolean) => void;
   onAnchor?: (anchor: PendingCardAnchor) => void;
   pending: readonly AgentInteractionRecord[];
   receipts: readonly ApprovalReceipt[];
@@ -305,7 +306,10 @@ export function ApprovalDeck(props: {
             <Each of={rows()} key={(row) => row.requestId}>
               {(record) => {
                 const id = record().requestId;
-                const draft = record().request.kind === 'question' ? questionDraft() : undefined;
+                const draft =
+                  record().request.kind === 'question'
+                    ? questionDraft(props.onQuestionFocusChange)
+                    : undefined;
                 const busy = () => props.disabled || props.submitting;
                 const receipt = () =>
                   singleReceipt()?.record.requestId === id ? singleReceipt() : null;

@@ -5069,9 +5069,11 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const questionFocused = signal(false);
     const hideComposer = () =>
-      searching() &&
-      pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
+      (questionFocused() && keyboardHeight() > 0) ||
+      (searching() &&
+        pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight);
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     let transcriptOffset = 0;
     const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
@@ -5711,7 +5713,9 @@ export function ChatScreen(
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
-            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+            !selection.active() && !questionFocused() && followLatest()
+              ? { autoscrollToBottomThreshold: 64 }
+              : {}
           }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
@@ -5997,6 +6001,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onQuestionFocusChange={platform.os === 'ios' ? questionFocused.set : undefined}
                 onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
