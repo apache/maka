@@ -24,7 +24,6 @@ import {
   computed,
   effect,
   fontScale,
-  platform,
   windowSize,
   Text,
   View,
@@ -42,6 +41,7 @@ import { formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectSavedHost,
+  directoryFeedback,
   hostById,
   hostConnectionProgress,
   hostConnectionState,
@@ -57,7 +57,8 @@ import {
   openHostBaka,
   type ScopedSession,
 } from '../../state/sessions';
-import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
+import { pendingForHost, pendingSummary } from '../../state/inbox';
+import { pendingBadge, pendingStatus } from '../inbox/pendingLabel';
 import { motion, spacing, type } from '../../theme/tokens';
 import { ActionButton, Icon, StatusDot, glassSurfaceStyle, useLiquidGlass } from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
@@ -67,15 +68,17 @@ export function chatsButton(onPress: () => void) {
 }
 
 export function pendingButton(onPress: () => void) {
-  const count = totalPendingCount();
-  const badge = count ? formatCount(count) : undefined;
+  const count = pendingSummary().count;
+  const badge = pendingBadge();
+  const status = pendingStatus();
   return {
     key: 'pending',
-    symbol: count ? 'tray.full.fill' : 'tray',
+    symbol: count ? 'tray.full.fill' : status ? 'tray.and.arrow.down' : 'tray',
     badge,
-    label:
-      badge && Number.parseInt(platform.version, 10) < 26
-        ? tr('Pending') + ' (' + badge + ')'
+    label: status
+      ? tr('Pending') + ' · ' + status
+      : count
+        ? tr('Pending') + ' (' + formatCount(count) + ')'
         : tr('Pending'),
     onPress,
   };
@@ -242,10 +245,12 @@ export function BakaTitle(props: {
           label: '',
           inline: true,
           items: savedHosts().map((host) => {
-            const waiting = pendingCountForHost(host.rootId);
+            const waiting = pendingForHost(host.rootId);
             const status = [hostStatusText(host.rootId)];
             if (unreadElsewhere().has(host.rootId)) status.push(tr('Unread'));
-            if (waiting) status.push(tr('{count} waiting', { count: waiting }));
+            if (waiting.kind === 'ready' && waiting.count)
+              status.push(tr('{count} waiting', { count: waiting.count }));
+            if (waiting.kind === 'failed') status.push(tr('Could not sync Pending'));
             return {
               id: host.rootId,
               label: host.hostName,
@@ -270,7 +275,7 @@ export function BakaTitle(props: {
           ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
           : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
-        { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
+        { id: 'settings', label: tr('Settings'), icon: 'gearshape' },
       ]}
       onSelect={({ id }) => {
         if (id.startsWith('read:')) void markRead(id);
@@ -484,14 +489,15 @@ export function BakaHome(props: {
   const busy = () => connecting(props.feedback);
   const opacity = pulse(() => props.active() && busy(), 0.65, motion.avatarPulse);
   const openFailed = () => failed() && generation() !== undefined;
-  const retryable = () =>
-    !root() ||
-    openFailed() ||
-    (disconnected(props.feedback) && !progress() && !activeHostInfo(root()!));
+  const retryable = () => {
+    const id = root();
+    if (!id) return directoryFeedback().canAddComputer;
+    return openFailed() || (disconnected(props.feedback) && !progress() && !activeHostInfo(id));
+  };
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
     const id = root();
-    if (!id) return;
+    if (!id) return directoryFeedback().status;
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
@@ -557,7 +563,7 @@ export function BakaHome(props: {
         </Text>
         <View
           style={{
-            height: unavailable() || openFailed() ? undefined : 22,
+            minHeight: 22,
             justifyContent: 'center',
             maxWidth: 308,
           }}
@@ -568,7 +574,6 @@ export function BakaHome(props: {
               ...type.subheadline,
               color: token('muted-foreground'),
               textAlign: 'center',
-              numberOfLines: unavailable() || openFailed() ? undefined : 1,
               opacity: status() ? 1 : 0,
             }}
           >

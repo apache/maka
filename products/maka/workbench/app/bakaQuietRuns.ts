@@ -296,7 +296,7 @@ export type QuietRunLabels = {
   formatDuration: (ms: number) => string;
 };
 
-function substantiveActivityParts(
+export function substantiveActivityParts(
   counts: TurnActivityTotals,
   labels: Pick<QuietRunLabels, 'toolsCount' | 'messagesCount' | 'thoughtsCount'>,
 ): string[] {

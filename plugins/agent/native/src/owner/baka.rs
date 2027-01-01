@@ -4067,7 +4067,7 @@ mod delivery_tests;
 pub(in crate::owner) mod realtime_desktop;
 
 #[cfg(test)]
-mod prompt_tests {
+pub(super) mod prompt_tests {
     use super::*;
     use maka_agent_facts::i18n::baka as baka_i18n;
 
@@ -6827,7 +6827,9 @@ mod prompt_tests {
         }
     }
 
-    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(in crate::owner) async fn open_baka_on(
+        fx: &super::settings_test_support::Boundary,
+    ) -> String {
         let opened = fx
             .mutate(
                 "openBaka",

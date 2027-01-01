@@ -184,7 +184,7 @@ impl Tools {
                 .map_err(|error| Error::Provider(error.to_string()))?;
             let catalog = bound.all();
             let mut definitions =
-                maka_tools::CodeCells::cell_definitions_for(&bound, tools.code_language);
+                maka_tools::CodeCells::cell_definitions_for(&catalog, tools.code_language);
             definitions.extend(catalog.direct_only().definitions().cloned());
             let agy_has_read = (request.settings.runtime.as_deref()
                 == Some(maka_agent_api::executor::NativeRuntime::Antigravity.as_str()))
@@ -609,10 +609,7 @@ fn mcp_error(value: Value) -> Value {
 
 #[cfg(test)]
 pub(super) fn with_nested_read() -> Tools {
-    use maka_tools::{
-        ToolHandler, ToolNesting, ToolRegistration, ToolSemantics,
-        availability::{Availability, LoadedTools},
-    };
+    use maka_tools::{ToolHandler, ToolNesting, ToolRegistration, ToolSemantics};
 
     struct CatalogOnly;
     impl WorkCustody for CatalogOnly {
@@ -658,14 +655,13 @@ pub(super) fn with_nested_read() -> Tools {
         handler: ToolHandler::Declaration("Read".into()),
     }])
     .unwrap();
-    let bound = Availability::new(catalog, LoadedTools::temporary().unwrap());
     Tools {
         tools: Some(BoundTools {
-            catalog: bound.all(),
             definitions: maka_tools::CodeCells::cell_definitions_for(
-                &bound,
+                &catalog,
                 CodeLanguage::JavaScript,
             ),
+            catalog,
             effects: Arc::new(CatalogOnly),
             agy_has_read: None,
         }),

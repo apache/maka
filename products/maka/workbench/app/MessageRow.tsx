@@ -35,6 +35,7 @@ import { Icon } from './Icon';
 import {
   activityMessage,
   hasTextPrefix,
+  hidesActivityPreview,
   isReplyWithActions,
   messageBytes,
   messageKey,
@@ -546,7 +547,7 @@ export function MessageRow(props: {
     };
     const preview = computed(() => {
       const value = row();
-      if (expanded() || value.origin?.kind === 'work_facts_delta') return '';
+      if (expanded() || hidesActivityPreview(value.origin)) return '';
       if (value.fragments && value.fragments[0]?.offset !== 0) return '';
       const match = /\S[\s\S]{0,239}/u.exec(value.text);
       const start = match?.[0];

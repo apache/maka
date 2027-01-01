@@ -19,7 +19,7 @@
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import type { AgentInteractionResult } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { computed, effect, signal, untracked } from 'nsh';
+import { computed, effect, network, signal, untracked } from 'nsh';
 import {
   hasAgentEndpoint,
   hostMutate,
@@ -35,10 +35,13 @@ import {
 import {
   activeHostInfo,
   connectedHosts,
+  isBootstrapped,
+  joinedServer,
   retryDisconnectedHosts,
   savedHosts,
   showToast,
 } from './hostPool';
+import { summarizePending, type PendingHost } from './pendingSummary';
 import { workspaceLeaf } from './filePath';
 import { hapticNotification } from './preferences';
 import { refreshAllSessions } from './sessions';
@@ -75,7 +78,8 @@ export function hostInboxSync(rootId: string) {
   if (!hasAgentEndpoint(activeHostInfo(rootId))) return { kind: 'idle' } as const;
   const status = statusByHost()[rootId];
   if (status?.sync.kind === 'failed') return status.sync;
-  if (status?.watchError) return { kind: 'failed', error: status.watchError } as const;
+  if (status?.watchError !== undefined)
+    return { kind: 'failed', error: status.watchError } as const;
   return status?.sync.kind === 'ready'
     ? ({ kind: 'idle' } as const)
     : ({ kind: 'syncing' } as const);
@@ -99,23 +103,36 @@ export const allInboxItems = computed<InboxItem[]>(() => {
 
 export const inboxSnapshot = () => itemsByHost();
 
-export function reliablePendingCount() {
-  for (const { rootId } of savedHosts()) {
-    const status = statusByHost()[rootId];
-    if (
-      !hasAgentEndpoint(activeHostInfo(rootId)) ||
-      status?.sync.kind !== 'ready' ||
-      status.watchError
-    )
-      return;
-  }
-  return totalPendingCount();
+export function pendingForHost(rootId: string): PendingHost {
+  const connection = activeHostInfo(rootId);
+  const host = inboxHosts.get(rootId);
+  const sync = hostInboxSync(rootId);
+  if (
+    !network().online ||
+    !hasAgentEndpoint(connection) ||
+    !host ||
+    host.connectionGeneration !== connection?.generation
+  )
+    return { kind: 'unknown' };
+  const items = itemsByHost()[rootId];
+  if (sync.kind === 'failed') return { kind: 'failed', cached: items?.length ?? 0 };
+  if (!items) return { kind: 'unknown' };
+  return host.syncedRevision !== undefined
+    ? { kind: 'ready', count: items.length }
+    : { kind: 'refreshing', cached: items.length };
 }
 
-export const totalPendingCount = computed<number>(() => allInboxItems().length);
+export const pendingSummary = computed(() => {
+  const directory = joinedServer()?.sync;
+  return summarizePending(
+    savedHosts().map(({ rootId }) => pendingForHost(rootId)),
+    isBootstrapped() && (directory == null || directory === 'ready'),
+  );
+});
 
-export function pendingCountForHost(rootId: string): number {
-  return (itemsByHost()[rootId] ?? []).length;
+export function reliablePendingCount() {
+  const summary = pendingSummary();
+  return summary.kind === 'ready' ? summary.count : undefined;
 }
 
 export const inboxRequestKey = (rootId: string, sessionId: string, requestId: string) =>
@@ -135,7 +152,7 @@ interface InboxHost {
   connectionGeneration: number;
   stopWatch?: HostWatch;
   queued?: string | null;
-  flight?: { hint: string | null; revision?: string; dismissed: Set<string> };
+  flight?: { hint: string | null; revision?: string; obsolete?: boolean; dismissed: Set<string> };
   drain?: Promise<void>;
   syncedRevision?: string;
 }
@@ -143,6 +160,7 @@ const inboxHosts = new Map<string, InboxHost>();
 let inboxSequence = 0;
 
 const current = (host: InboxHost) =>
+  network().online &&
   inboxHosts.get(host.rootId) === host &&
   activeHostInfo(host.rootId)?.generation === host.connectionGeneration;
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -163,7 +181,13 @@ function startWatch(host: InboxHost) {
     catalogInput('needs_you'),
     ({ revision }) => enqueueInbox(host, revision),
     (cause) => setStatus(host, { watchError: message(cause) }),
-    () => setStatus(host, { watchError: undefined }),
+    () => {
+      if (statusByHost()[host.rootId]?.watchError === undefined) return;
+      if (host.flight) host.flight.obsolete = true;
+      host.syncedRevision = undefined;
+      setStatus(host, { sync: { kind: 'loading' }, watchError: undefined });
+      void enqueueInbox(host, null);
+    },
   );
 }
 
@@ -226,6 +250,7 @@ async function drainInbox(host: InboxHost) {
         kind: 'head',
       });
       if (!catalog || !current(host)) return;
+      if (flight.obsolete) continue;
       flight.revision = catalog.revision;
       if (hint !== null && catalog.revision === host.syncedRevision) {
         setStatus(host, { sync: { kind: 'ready' } });
@@ -234,6 +259,7 @@ async function drainInbox(host: InboxHost) {
       setStatus(host, { roomAgents: catalog.sessions.filter((session) => session.homeRoom) });
       const results = await readInboxItems(host, catalog.sessions);
       if (!current(host)) return;
+      if (flight.obsolete) continue;
       itemsByHost.update((prev) => ({
         ...prev,
         [rootId]: results.filter(({ key }) => !flight.dismissed.has(key)),
@@ -242,6 +268,7 @@ async function drainInbox(host: InboxHost) {
       setStatus(host, { sync: { kind: 'ready' } });
     } catch (cause) {
       if (!current(host)) return;
+      if (flight.obsolete) continue;
       host.syncedRevision = undefined;
       setStatus(host, { sync: { kind: 'failed', error: message(cause) } });
     } finally {
@@ -264,7 +291,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
           entries: AgentInteractionSummary[];
         }>('agent', 'pendingInteractions', { sessionId: session.id }, rootId);
         if (!current(host)) return;
-        if (!pending?.entries?.length) return;
+        if (!pending.entries.length) return;
         const items: InboxItem[] = [];
         const workspaceName = workspaceLeaf(session.workspace?.path) || '';
         for (const summary of pending.entries) {
@@ -389,14 +416,17 @@ export function startInboxStore() {
   });
 
   effect(() => {
+    const online = network().online;
     const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));
     const roots = new Map(
       hosts.map(({ host, connection }) => [host.rootId, connection.generation]),
     );
     for (const [rootId, host] of inboxHosts) {
-      if (roots.get(rootId) === host.connectionGeneration) continue;
+      const sameConnection = roots.get(rootId) === host.connectionGeneration;
+      if (sameConnection && !!host.stopWatch === online) continue;
       inboxHosts.delete(rootId);
       host.stopWatch?.();
+      if (sameConnection) continue;
       itemsByHost.update((prev) => {
         const next = { ...prev };
         delete next[rootId];
@@ -416,6 +446,7 @@ export function startInboxStore() {
       const host: InboxHost = { rootId, hostName, connectionGeneration: generation };
       inboxHosts.set(rootId, host);
       setStatus(host, { sync: { kind: 'loading' } });
+      if (!online) continue;
       startWatch(host);
       untracked(() => enqueueInbox(host, null));
     }

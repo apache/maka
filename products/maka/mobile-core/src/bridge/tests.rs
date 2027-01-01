@@ -22,6 +22,7 @@ use super::{
     *,
 };
 use futures_util::{SinkExt, StreamExt};
+use maka_remote_client::DeviceIdentity;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use uuid::Uuid;
@@ -168,7 +169,8 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
     let other_root = "b".repeat(64);
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
     let other_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
-    let directory = roster(bridge, &root, &peer, false);
+    let mut directory = roster(bridge, &root, &peer, false);
+    directory["hosts"][0]["authorizationId"] = json!(Uuid::new_v4());
     let join = json!({"serverUrl": format!("http://{}", listener.local_addr().unwrap()),
         "inviteToken": "one-time", "deviceName": "Phone"});
     let joined =
@@ -200,6 +202,7 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
             "relays": [], "directEndpoints": []
         }))
         .unwrap();
+        let pairing = profile.pairing_id();
         bridge.persist_profile(&profile).await.unwrap();
         bridge
             .state
@@ -214,7 +217,9 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
             .iter()
             .find(|host| host["rootId"].as_str() == Some(root.as_str()))
             .unwrap();
-        assert_eq!(entry["paired"], saved_root == &root && saved_peer == &peer);
+        let same_host = saved_root == &root && saved_peer == &peer;
+        assert_eq!(entry["paired"], same_host);
+        assert_eq!(entry["pairingId"], json!(same_host.then_some(pairing)));
     }
 
     let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -252,6 +257,38 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
         .unwrap();
     assert_eq!(entry["paired"], false);
     assert_eq!(entry["mirrored"], true);
+    assert_eq!(removed["connections"][&root]["status"], "offline");
+
+    let paired: HostProfile = serde_json::from_value(json!({
+        "rootId": root, "hostName": "Paired Host", "hostPeerId": peer,
+        "relays": [], "directEndpoints": ["settings"]
+    }))
+    .unwrap();
+    bridge.persist_profile(&paired).await.unwrap();
+    bridge
+        .state
+        .lock()
+        .await
+        .profiles
+        .insert(root.clone(), paired);
+    let (generation, _, _server) = dictation_anchor(bridge, &root, Authority::Server).await;
+    let removed = bridge
+        .dispatch("ios.removeHost", json!({"rootId": root}))
+        .await
+        .unwrap();
+    assert_eq!(
+        removed["connections"][&root]["connection"]["generation"],
+        generation
+    );
+    assert_eq!(
+        removed["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["rootId"] == root)
+            .count(),
+        1
+    );
     attached.close().await.unwrap();
 }
 

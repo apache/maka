@@ -148,24 +148,22 @@ pub(super) fn definition(language: CodeLanguage) -> ToolDefinition {
     ToolDefinition {
         freeform: Some(maka_agent_facts::tools::FreeformGrammar::Lark { definition: EXEC_GRAMMAR.into() }), output_schema: None, provider: None,
         name: "exec".into(),
-        description: r#"Orchestrate tool calls in a fresh V8 async ES module. Use top-level await and output helpers; top-level return, Node, filesystem, network, imports and console are unavailable.
-Pass raw JavaScript on freeform transports; on JSON-only transports put the same source in code. Optional first line: // @exec: {"yield_time_ms": 30000, "max_output_tokens": 10000}
-Extend yield_time_ms (up to 600000) for long builds/tests.
-Call tools.<name>(input). Names are normalized JavaScript identifiers. Await every intended operation, including Promise.all/Promise.allSettled. When the module finishes, unawaited operations are cancelled; admitted Host effects still settle before completion.
-Helpers:
-- text(value): emit a string or JSON value.
-- image(value, detail?): emit a Host image, MCP image block or base64 data URL; image_url objects are accepted. detail is auto/low/high/original; an explicit argument overrides embedded detail.
-- audio(value): emit a Host audio ref (e.g. Read result with {mimeType, ref}), MCP audio block, audio_url object or base64 data URL. Audio is delivered as native model input when supported; unsupported models receive an explicit notice.
-- video(value): emit a Host video ref (e.g. Read result with {mimeType, ref}), MCP video resource block, video_url object or base64 data URL. Video is delivered as native model input when supported; unsupported models receive an explicit notice.
-- generatedImage(value): emit a Host image (e.g. GenerateImage result with {mimeType, ref}) or {image_url, output_hint?}.
-- store(key, value), load(key): retain JSON between exec calls in this session, including across turns, compaction and Host restart. No JS globals survive. Writes publish only with successful canonical Cell final-result acceptance; failed/interrupted drafts are discarded.
-- notify(value): inject output into model history without wait, yielding or finishing the cell. Notifications during a model request arrive on the next step.
-- await yield_control(): return accumulated output while the cell continues.
-- exit(): end the script successfully.
-- setTimeout(callback, delayMs=0), clearTimeout(id): timers alone do not keep a finished cell alive.
-- ALL_TOOLS: frozen name/description metadata for all authorized nested tools, including deferred tools omitted from this description. Find a tool here and call it in the same cell.
-Use wait only after exec returns a running cell_id; pass terminate: true to wait to cancel a running cell and its pending calls (ProcessStop only stops background Shell refs, not cell_id). Tool permissions and schemas stay frozen for the cell. Calls to other advertised tools must be made directly. Do not invoke exec in parallel with other model tools.
-Host execution: 64 MiB V8 heap and 30 seconds cumulative synchronous execution (async waits excluded). Tool work remains owned until cleanup; use wait to collect running cells."#.into(),
+        description: r#"Run JavaScript in a fresh V8 async ES module with top-level await. No top-level return, Node, filesystem, network, imports or console.
+Use raw source on freeform transports or the code field on JSON transports. Optional first line:
+// @exec: {"yield_time_ms": 30000, "max_output_tokens": 10000}
+yield_time_ms can be up to 600000.
+Call tools.<name>(input) using normalized JS names. Await every operation (including Promise.all/Promise.allSettled). Unawaited work is cancelled at module end; admitted Host effects still settle.
+- ALL_TOOLS: frozen {name, description} records with rendered parameter types for authorized nested tools, including deferred ones.
+- text(value) emits text or JSON.
+- image(value, detail?) accepts Host refs, MCP blocks, image_url objects or data URLs. Explicit detail (auto/low/high/original) overrides embedded detail.
+- audio(value) and video(value) accept Host refs, MCP blocks, audio_url/video_url objects or data URLs. Supported models get native input; others get a notice.
+- generatedImage(value) accepts a Host image ref or {image_url, output_hint?}.
+- store(key, value) and load(key) share JSON across cells, turns, compaction and Host restart. Writes publish only on successful canonical Cell final-result acceptance.
+- notify(value) sends output into history while running, on the next step if a model request is in flight.
+- await yield_control() returns output while the cell continues. exit() ends it successfully.
+- setTimeout(callback, delayMs=0) and clearTimeout(id) manage timers, which alone cannot keep a finished cell alive.
+Call wait on a running cell_id; terminate: true cancels the cell and pending calls. ProcessStop only stops background Shell refs. Permissions and schemas are frozen for the cell. Call other advertised tools directly. Do not run exec alongside other model tools.
+Limits: 64 MiB V8 heap and 30s cumulative synchronous execution, excluding async waits. Work stays owned through cleanup."#.into(),
         input_schema: schemars::schema_for!(CodeInput).into(),
     }
 }
@@ -209,7 +207,7 @@ pub(super) struct WaitInput {
 pub(super) fn wait_definition() -> ToolDefinition {
     ToolDefinition {
         freeform: None, output_schema: None, provider: None, name: "wait".into(),
-        description: "Observe a cell_id returned by running exec/wait. To cancel the cell and its pending calls, pass the same cell_id with terminate: true. State stays running through cleanup. Returns new output and running/completed/interrupted state. Completed/interrupted results remain readable after Host restart. Old interpreter heaps and handles are never restored.".into(),
+        description: "Get new output and state (running/completed/interrupted) for a cell_id from exec/wait. Use terminate: true to cancel the cell and pending calls; running continues through cleanup. Final results survive Host restart. Interpreter heaps and handles are never restored.".into(),
         input_schema: schemars::schema_for!(WaitInput).into(),
     }
 }
@@ -253,4 +251,16 @@ pub(super) fn source(input: &Value, language: CodeLanguage) -> Result<CodeInput,
 
 pub(super) fn wait_input(input: &Value) -> Result<WaitInput, ToolRejection> {
     serde_json::from_value(input.clone()).map_err(|error| invalid(error.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn advertised_exec_pragma_parses() {
+    let language = CodeLanguage::JavaScript;
+    let desc = definition(language).description;
+    let pragma = desc.lines().find(|line| line.starts_with("// @exec:"));
+    let code = format!("{}\ntext('ok');", pragma.unwrap());
+    let input = source(&Value::String(code), language).unwrap();
+    assert_eq!(input.yield_time_ms, 30_000);
+    assert_eq!(input.max_output_tokens, 10_000);
 }
