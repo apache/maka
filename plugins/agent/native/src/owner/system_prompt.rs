@@ -179,6 +179,14 @@ mod tests {
 
     impl TestHarness {
         async fn new(mock_handler: Option<MockHandler>) -> Self {
+            Self::with_assistant(mock_handler, None, None).await
+        }
+
+        async fn with_assistant(
+            mock_handler: Option<MockHandler>,
+            assistant: Option<AssistantConfiguration>,
+            instruction_root: Option<&std::path::Path>,
+        ) -> Self {
             let captured_system_prompts = Arc::new(StdMutex::new(Vec::new()));
             let mock = if let Some(handler) = mock_handler {
                 let captured = captured_system_prompts.clone();
@@ -338,13 +346,22 @@ mod tests {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let tx = Arc::new(Mutex::new(Some(tx)));
             let mut native = NativeRegistry::default();
-            crate::provide(
+            crate::provide_with_resources(
                 &mut native,
                 Arc::new(maka_providers::catalog::Catalog::new(
                     maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
                 )),
                 state,
                 std::env::current_exe().expect("current exe"),
+                crate::Resources {
+                    instruction_root: instruction_root.map(|path| {
+                        Arc::new(
+                            maka_fs_tools::workspace::directory::PublishedDirectory::open(path)
+                                .unwrap(),
+                        )
+                    }),
+                    ..Default::default()
+                },
             )
             .expect("provide agent");
             native
@@ -410,6 +427,16 @@ mod tests {
                 },
             );
 
+            let mut values = json!({
+                "permissions": {
+                    "access": "read_only",
+                    "requestPermissions": false
+                },
+                "tools": []
+            });
+            if let Some(assistant) = assistant {
+                values["assistant"] = json!(assistant);
+            }
             let deployment = Uuid::new_v4();
             let gateway_key = Uuid::from_u128(1);
             let source = store
@@ -423,13 +450,7 @@ mod tests {
                                 "package": { "source": "pinned", "package": agent_pkg.application_ref() },
                                 "usePackage": "host",
                                 "configuration": {
-                                    "values": {
-                                        "permissions": {
-                                            "access": "read_only",
-                                            "requestPermissions": false
-                                        },
-                                        "tools": []
-                                    }
+                                    "values": values
                                 }
                             },
                             "gateway": {
@@ -571,6 +592,16 @@ mod tests {
             returned_result(&reply)
         }
 
+        async fn instruction_prompt(&mut self, cwd: &std::path::Path) -> String {
+            self.ws_dir = cwd.to_owned();
+            let (session, _) = self.create_session("Workspace instructions").await;
+            let message = self.send_message(&session, "hello").await;
+            self.wait_run_completed(&session, &message).await;
+            let mut prompts = self.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            prompts.pop().unwrap().unwrap()
+        }
+
         async fn create_session(&self, title: &str) -> (String, u64) {
             let user = self.user_req();
             let mut input = json!({
@@ -670,6 +701,109 @@ mod tests {
                     other => panic!("unexpected workReadiness {other}: {readiness}"),
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_instructions_respect_explicit_root_and_nested_boundaries() {
+        use std::fs;
+
+        let init = |path: &std::path::Path| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "--quiet"])
+                    .arg(path)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let root = home.join("repo");
+        let parent = root.join("app");
+        let child = parent.join("sub");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(home.join(".maka")).unwrap();
+        for (path, text) in [
+            (home.join(".maka/AGENTS.md"), "global-rule"),
+            (home.join("AGENTS.md"), "outside-rule"),
+            (root.join("AGENTS.md"), "root-rule"),
+            (parent.join("AGENTS.md"), "parent-rule"),
+            (child.join("AGENTS.md"), "child-rule"),
+            (child.join("CLAUDE.md"), " child-rule "),
+        ] {
+            fs::write(path, text).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            fs::write(parent.join("private"), "linked-rule").unwrap();
+            std::os::unix::fs::symlink("private", parent.join("GEMINI.md")).unwrap();
+        }
+
+        let mock: MockHandler = Arc::new(|_| {
+            TurnPlan::new()
+                .push_text_chunked("ok", 2)
+                .with_usage(Usage::new(10, 4))
+                .finish(FinishReason::Stop)
+        });
+        let config = AssistantConfiguration {
+            home: Some(home.to_string_lossy().into_owned()),
+        };
+        let mut default =
+            TestHarness::with_assistant(Some(mock.clone()), Some(config.clone()), None).await;
+        let rules = |prompt: &str| {
+            prompt
+                .lines()
+                .filter(|line| line.ends_with("-rule"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let local = ["global-rule", "child-rule"];
+        assert_eq!(rules(&default.instruction_prompt(&child).await), local);
+        drop(default);
+
+        let mut enabled = TestHarness::with_assistant(Some(mock), Some(config), Some(&root)).await;
+        assert_eq!(rules(&enabled.instruction_prompt(&child).await), local);
+        init(&root);
+        assert_eq!(
+            rules(&enabled.instruction_prompt(&root).await),
+            ["global-rule", "root-rule"]
+        );
+        let prompt = enabled.instruction_prompt(&child).await;
+        assert_eq!(
+            rules(&prompt),
+            ["global-rule", "root-rule", "parent-rule", "child-rule"]
+        );
+        for (file, text) in [
+            ("../../AGENTS.md", "root-rule"),
+            ("../AGENTS.md", "parent-rule"),
+            ("AGENTS.md", "child-rule"),
+        ] {
+            assert!(prompt.contains(&format!(
+                "<workspace-instructions file=\"{file}\" scope=\"project\">\n{text}\n"
+            )));
+        }
+        let deep = child.join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(
+            rules(&enabled.instruction_prompt(&deep).await),
+            ["global-rule"]
+        );
+        init(&parent);
+        assert_eq!(rules(&enabled.instruction_prompt(&child).await), local);
+
+        #[cfg(unix)]
+        {
+            fs::rename(&root, home.join("moved")).unwrap();
+            fs::create_dir_all(&child).unwrap();
+            init(&root);
+            fs::write(root.join("AGENTS.md"), "replacement-rule").unwrap();
+            fs::write(child.join("AGENTS.md"), "child-rule").unwrap();
+            assert_eq!(rules(&enabled.instruction_prompt(&child).await), local);
         }
     }
 

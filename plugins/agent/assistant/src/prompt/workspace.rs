@@ -20,24 +20,41 @@
 use crate::instructions::WorkspaceInstruction;
 use maka_agent_facts::language::Language;
 
-fn intro(language: Language) -> &'static str {
-    maka_agent_facts::i18n::assistant::workspace_instructions_intro(language)
+fn intro(language: Language, layered: bool) -> &'static str {
+    use maka_agent_facts::i18n::assistant;
+    if layered {
+        assistant::layered_workspace_instructions_intro(language)
+    } else {
+        assistant::workspace_instructions_intro(language)
+    }
 }
 const END: &str = "\n</workspace-instructions>";
 
 pub fn render(
     global: Vec<WorkspaceInstruction>,
+    parents: Vec<Vec<WorkspaceInstruction>>,
     project: Vec<WorkspaceInstruction>,
     language: Language,
 ) -> String {
     let mut output = String::new();
-    for (scope, instructions) in [("global", global), ("project", project)] {
+    let layered = parents.iter().any(|files| !files.is_empty());
+    let depth = parents.len();
+    let layers = std::iter::once(("global", 0, global))
+        .chain(
+            parents
+                .into_iter()
+                .enumerate()
+                .map(|(i, files)| ("project", depth - i, files)),
+        )
+        .chain(std::iter::once(("project", 0, project)));
+    for (scope, distance, instructions) in layers {
+        let prefix = "../".repeat(distance);
         for instruction in instructions {
             if output.is_empty() {
-                output.push_str(intro(language));
+                output.push_str(intro(language, layered));
             }
             let header = format!(
-                "\n\n<workspace-instructions file=\"{}\" scope=\"{scope}\">\n",
+                "\n\n<workspace-instructions file=\"{prefix}{}\" scope=\"{scope}\">\n",
                 instruction.file.name()
             );
             output.push_str(&header);

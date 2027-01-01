@@ -360,6 +360,7 @@ pub(crate) struct Owner {
     configured_locale: LanguagePreference,
     native_language: Language,
     instruction_home: Option<Arc<cap_std::fs::Dir>>,
+    instruction_root: Option<Arc<assistant::InstructionRoot>>,
     roles_tx: tokio::sync::watch::Sender<u64>,
     role_write_lock: tokio::sync::Mutex<()>,
     legacy_presets_migrated: tokio::sync::OnceCell<()>,
@@ -631,7 +632,26 @@ impl Owner {
         let native_language = maka_agent_facts::language::Language::system();
         let skills = skills::Library::select(&context, &settings, revision.clone())?;
         let decisions = decisions::Client::select(&context)?;
-        let instruction_home = assistant::open_home(settings.assistant.as_ref())?;
+        let assistant = settings.assistant.clone();
+        let instructions = resources.instruction_root.map(|grant| {
+            let mut paths = resources.private_paths.clone();
+            paths.push(root.canonical_path().to_owned());
+            paths.push(root.control_directory().to_owned());
+            if let Some(config) = &resources.configuration_root {
+                paths.push(config.canonical_path().to_owned());
+                paths.push(config.control_directory().to_owned());
+            }
+            (grant, paths)
+        });
+        let (instruction_home, instruction_root) = tokio::task::spawn_blocking(move || {
+            let home = assistant::open_home(assistant.as_ref())?;
+            let root = instructions
+                .map(|(grant, paths)| assistant::InstructionRoot::open(&grant, &paths))
+                .transpose()?;
+            Ok::<_, String>((home, root))
+        })
+        .await
+        .map_err(|_| "agent_instructions_unavailable")??;
         let remote_inference =
             crate::remote_inference::RemoteInference::new(inference_router.clone());
         let executors = crate::executor::Executors::capture_with_router(
@@ -887,6 +907,7 @@ impl Owner {
             configured_locale,
             native_language,
             instruction_home,
+            instruction_root,
             roles_tx: tokio::sync::watch::channel(0).0,
             role_write_lock: tokio::sync::Mutex::new(()),
             legacy_presets_migrated: tokio::sync::OnceCell::new(),

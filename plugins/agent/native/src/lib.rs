@@ -89,6 +89,8 @@ pub struct Resources {
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
     /// Host-owned directories that managed tools must never read or write.
     pub private_paths: Vec<std::path::PathBuf>,
+    /// Host-selected read-only boundary for nested workspace instructions.
+    pub instruction_root: Option<Arc<maka_fs_tools::workspace::directory::PublishedDirectory>>,
     pub budget: Option<maka_agent_facts::durable::Budget>,
     pub initial_permissions: Option<maka_agent_api::contract::WorkspacePermissions>,
     pub pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
