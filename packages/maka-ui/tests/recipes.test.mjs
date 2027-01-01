@@ -79,6 +79,15 @@ import {
   resolveSidebarSelectedRowStyle,
   resolveTitleTextStyle,
   sidebarSelectedUsesSheet,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
+  resolveDisclosureContentInset,
+  resolveDisclosureInset,
+  resolveDisclosureTitleStyle,
+  resolveInsetPanelShadow,
+  resolveReadingMotion,
+  resolveToolbarControlStyle,
+  resolveViewSegmentRecipe,
 } from '../src/components/recipes.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
@@ -608,4 +617,172 @@ test('Wave 10 recipes: top highlight, feedback surface (incl. Paper Light dark s
   const termRow = resolveInteractiveSurfaceTextColors(term, 'floating', { includeSelected: true });
   assert.equal(termRow.hoverBg, term.colors.raised);
   assert.equal(termRow.pressBg, term.colors.pressed);
+});
+
+test('Wave 11 recipes: inset panel shadow, reading motion, toolbar control, disclosure metrics, view segments, and sidebar status tones', () => {
+  const light = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const dark = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  const paperDarkSidebar = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+
+  assert.ok(resolveInsetPanelShadow(dark).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(light).includes('inset 0 1px 0'));
+
+  assert.ok(resolveReadingMotion(light).class?.includes('transition-[opacity,transform]'));
+  assert.deepEqual(resolveReadingMotion(term), {});
+
+  assert.equal(resolveToolbarControlStyle(light).paddingHorizontal, 8);
+  assert.equal(resolveToolbarControlStyle(term).paddingHorizontal, 12);
+  assert.equal(resolveToolbarControlStyle(light, { touch: true }).minHeight, 36);
+
+  assert.equal(DISCLOSURE_LEADING_SLOT, 16);
+  assert.equal(DISCLOSURE_GAP, 8);
+  assert.equal(resolveDisclosureInset(light, 2), 8);
+  assert.equal(resolveDisclosureInset(term, 2), 2);
+  assert.equal(resolveDisclosureContentInset(light, 24), 24);
+  assert.equal(resolveDisclosureContentInset(term, 24), 24);
+  assert.equal(resolveDisclosureTitleStyle(light).lineHeight, 20);
+  assert.equal(resolveDisclosureTitleStyle(term).lineHeight, 16);
+
+  const segGui = resolveViewSegmentRecipe(light, 'sheet');
+  assert.ok(segGui.selectedTextColor.startsWith('#'));
+  assert.ok(segGui.unselectedTextColor.startsWith('#'));
+  assert.ok(segGui.disabledTextColor.startsWith('#'));
+  const segTerm = resolveViewSegmentRecipe(term, 'panel');
+  assert.equal(segTerm.trackBackgroundColor, term.colors.background);
+  assert.equal(segTerm.thumbBackgroundColor, term.colors.raised);
+
+  const canvasHeader = resolveSectionHeaderStyle(paperDarkSidebar, 'canvas');
+  assert.ok(canvasHeader.color.startsWith('#'));
+
+  const selPaper = resolveSidebarSelectedRowInteractiveColors(paperDarkSidebar);
+  assert.equal(selPaper.usesSheet, true);
+  assert.ok(selPaper.warningColor.startsWith('#'));
+  assert.ok(selPaper.dangerColor.startsWith('#'));
+  assert.ok(selPaper.successColor.startsWith('#'));
+});
+test('interactive surface and sidebar selected-row palettes cache per ResolvedTheme and invalidate on every theme switch', () => {
+  const light = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+  const lightHc = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const dark = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const paperObsidian = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#101010' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const paperCharcoal = resolveTheme({
+    look: {
+      ...presetLooks.paper,
+      cssVars: {
+        ...presetLooks.paper.cssVars,
+        light: { ...presetLooks.paper.cssVars.light, card: '#333333' },
+      },
+    },
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+
+  // Same ResolvedTheme snapshot reuses the exact cached object reference across repeated reads
+  const a1 = resolveInteractiveSurfaceTextColors(lightHc, 'canvas', { includeSelected: true });
+  const a2 = resolveInteractiveSurfaceTextColors(lightHc, 'canvas', { includeSelected: true });
+  assert.equal(a1, a2);
+
+  // Distinct surface / options keys remain isolated on the same theme
+  const aNoSel = resolveInteractiveSurfaceTextColors(lightHc, 'canvas');
+  const aFloating = resolveInteractiveSurfaceTextColors(lightHc, 'floating');
+  const aBackdrop = resolveInteractiveSurfaceTextColors(lightHc, 'canvas', {
+    includeSelected: true,
+    backdrop: lightHc.colors.raised,
+  });
+  assert.notEqual(a1, aNoSel);
+  assert.notEqual(a1, aFloating);
+  assert.notEqual(a1, aBackdrop);
+
+  const s1 = resolveSidebarSelectedRowInteractiveColors(paperObsidian);
+  const s2 = resolveSidebarSelectedRowInteractiveColors(paperObsidian);
+  assert.equal(s1, s2);
+
+  // Distinct ResolvedTheme snapshots (light -> HC -> dark -> Paper #101010 -> Paper #333333)
+  // never leak stale entries and return exact colors matching fresh snapshots
+  assert.notEqual(
+    resolveInteractiveSurfaceTextColors(light, 'canvas', { includeSelected: true }).text,
+    resolveInteractiveSurfaceTextColors(dark, 'canvas', { includeSelected: true }).text,
+  );
+  assert.notEqual(
+    resolveInteractiveSurfaceTextColors(paperObsidian, 'canvas', { includeSelected: true }).restBg,
+    resolveInteractiveSurfaceTextColors(paperCharcoal, 'canvas', { includeSelected: true }).restBg,
+  );
+  assert.equal(
+    resolveInteractiveSurfaceTextColors(paperObsidian, 'canvas', { includeSelected: true }).restBg,
+    '#101010',
+  );
+  assert.equal(
+    resolveInteractiveSurfaceTextColors(paperCharcoal, 'canvas', { includeSelected: true }).restBg,
+    '#333333',
+  );
+
+  // Verify 100% value parity between cached hits and freshly resolved snapshots across all 40 themes
+  for (const lookId of Object.keys(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const t1 = resolveTheme({
+          look: presetLooks[lookId],
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const t2 = resolveTheme({
+          look: presetLooks[lookId],
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const c1 = resolveInteractiveSurfaceTextColors(t1, 'canvas', { includeSelected: true });
+        const c1Hit = resolveInteractiveSurfaceTextColors(t1, 'canvas', { includeSelected: true });
+        const c2Fresh = resolveInteractiveSurfaceTextColors(t2, 'canvas', {
+          includeSelected: true,
+        });
+        assert.equal(c1, c1Hit);
+        assert.deepEqual(c1Hit, c2Fresh);
+
+        const sel1 = resolveSidebarSelectedRowInteractiveColors(t1);
+        const sel1Hit = resolveSidebarSelectedRowInteractiveColors(t1);
+        const sel2Fresh = resolveSidebarSelectedRowInteractiveColors(t2);
+        assert.equal(sel1, sel1Hit);
+        assert.deepEqual(sel1Hit, sel2Fresh);
+      }
+    }
+  }
 });

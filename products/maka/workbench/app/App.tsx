@@ -151,23 +151,25 @@ import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './lo
 import { toast } from './toastStore';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  controlHoverStyle,
-  controlStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  radius,
-  sidebarLabelStyle,
-  textTooltip,
-  SidebarToggle,
-  fontSizes,
-  menuDetailTextStyle,
-  fontWeights,
-  BakaNavigationProvider,
-  isTouchIdiom,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveSidebarLabelStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { BakaNavigationProvider } from './bakaNavigation';
+import { SidebarToggle } from './WorkbenchHeader';
 import { createHost, HostProvider, searchRoomAgents, uiHost, type Output } from './host';
+
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : 24,
+});
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
@@ -626,15 +628,25 @@ function App(
             else={
               <If when={rootsLoaded() && !work.online(ref.rootId)} else={<ConversationSkeleton />}>
                 <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.secondary }}>
                     {tr('{computer} is offline', { computer: work.computerName(ref.rootId) })}
                   </Text>
                   <Button
+                    emphasis="subtle"
+                    surface="panel"
                     accessibilityLabel={tr('Close')}
                     onPress={() => paneShell(pane).closePane!()}
-                    style={controlStyle()}
+                    style={resolveControlStyle(useResolvedTheme())}
                   >
-                    <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Close')}</Text>
+                    <Text
+                      style={{
+                        ...bodyTextStyle(),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                          .text,
+                      }}
+                    >
+                      {tr('Close')}
+                    </Text>
                   </Button>
                 </View>
               </If>
@@ -3111,21 +3123,27 @@ function App(
       <>
         <If when={work.enabled() && work.sessionId() && canOpenBeside(bakaRef())}>
           <Button
+            emphasis="subtle"
+            surface="panel"
             accessibilityLabel={tr('Open Baka alongside')}
-            tooltip={textTooltip(() => tr('Open Baka alongside'))}
+            tooltip={<Tooltip content={tr('Open Baka alongside')} />}
             onPress={() => work.openBeside(bakaRef())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(useResolvedTheme()),
               width: 28,
+              minHeight: 28,
               height: 28,
               paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            hoverStyle={controlHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Icon name="baka" size={16} color={C.secondary} />
+            <Icon
+              name="baka"
+              size={16}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary}
+            />
           </Button>
         </If>
         <If when={work.active() && work.isBakaSelected()}>
@@ -3323,7 +3341,12 @@ function App(
           <If when={Boolean(title)}>
             <Text
               style={[
-                { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.semibold },
+                {
+                  color: useResolvedTheme().colors.text,
+                  flex: 1,
+                  minWidth: 0,
+                  fontWeight: FONT_WEIGHTS.semibold,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -3742,7 +3765,9 @@ function App(
       style={{
         flex: 1,
         minHeight: 0,
-        backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+        backgroundColor: useResolvedTheme().terminal
+          ? useResolvedTheme().colors.background
+          : useResolvedTheme().surfaces.canvas.background,
       }}
     >
       <If when={!terminal && (topChromeBar || !settingsOpened())}>
@@ -3908,12 +3933,19 @@ function App(
                   justifyContent: 'center',
                   paddingHorizontal: 12,
                   paddingVertical: 6,
-                  backgroundColor: C.raised,
+                  backgroundColor: useResolvedTheme().colors.raised,
                   borderBottomWidth: 1,
-                  borderBottomColor: C.lineSoft,
+                  borderBottomColor: useResolvedTheme().colors.lineSoft,
                 }}
               >
-                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
+                >
                   {tr('Reconnecting…')}
                 </Text>
               </View>
@@ -4039,12 +4071,19 @@ function App(
                   justifyContent: 'center',
                   paddingHorizontal: 12,
                   paddingVertical: 6,
-                  backgroundColor: C.raised,
+                  backgroundColor: useResolvedTheme().colors.raised,
                   borderBottomWidth: 1,
-                  borderBottomColor: C.lineSoft,
+                  borderBottomColor: useResolvedTheme().colors.lineSoft,
                 }}
               >
-                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
+                >
                   {tr('Reconnecting…')}
                 </Text>
               </View>
@@ -4140,7 +4179,9 @@ function App(
                 style={{
                   flex: 1,
                   minHeight: 0,
-                  backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                  backgroundColor: useResolvedTheme().terminal
+                    ? useResolvedTheme().colors.background
+                    : useResolvedTheme().surfaces.canvas.background,
                 }}
               >
                 <View
@@ -4159,12 +4200,13 @@ function App(
                   }}
                 >
                   <Button
-                    surface="subtle"
+                    emphasis="subtle"
+                    surface="canvas"
                     accessibilityLabel={tr('Back to app')}
                     onPress={closeSettings}
                     style={{
-                      ...controlStyle(),
-                      ...(platform.idiom === 'terminal'
+                      ...resolveControlStyle(useResolvedTheme()),
+                      ...(useResolvedTheme().terminal
                         ? {
                             minHeight: 16,
                             paddingHorizontal: 8,
@@ -4176,15 +4218,31 @@ function App(
                             height: sidebarRowHeight(),
                             paddingHorizontal: 8,
                             paddingVertical: 0,
-                            borderRadius: radius(CONTROL_RADIUS),
+                            borderRadius: resolveThemeNominalRadius(
+                              useResolvedTheme(),
+                              CONTROL_RADIUS,
+                            ),
                           }),
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'flex-start',
                       gap: 8,
                     }}
                   >
-                    <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
-                    <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
+                    <Icon
+                      name="back"
+                      size={sidebarIconSize()}
+                      color={
+                        resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').secondary
+                      }
+                    />
+                    <Text
+                      style={{
+                        ...resolveSidebarLabelStyle(useResolvedTheme()),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                          .secondary,
+                      }}
+                    >
                       {tr('Back to app')}
                     </Text>
                   </Button>
@@ -4209,9 +4267,10 @@ function App(
                     >
                       <Text
                         style={{
-                          fontSize: fontSizes.body,
-                          fontWeight: fontWeights.medium,
-                          color: C.text,
+                          fontSize: FONT_SIZES.body,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .text,
                         }}
                       >
                         {(() => {
@@ -4223,7 +4282,13 @@ function App(
                             : tr('Settings');
                         })()}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(useResolvedTheme()),
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .muted,
+                        }}
+                      >
                         {(() => {
                           const err = settingsPendingError();
                           if (err != null) {
@@ -4239,14 +4304,22 @@ function App(
                       </Text>
                       <If when={settingsPendingError() != null}>
                         <Button
+                          emphasis="subtle"
+                          surface="canvas"
                           accessibilityLabel={tr('Retry')}
                           onPress={() => settingsPendingRuntime()?.retryUpdates()}
-                          style={controlStyle()}
-                          hoverStyle={controlHoverStyle()}
-                          focusStyle={quietFocusStyle()}
-                          activeStyle={quietActiveStyle()}
+                          style={resolveControlStyle(useResolvedTheme())}
+                          focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
                         >
-                          <Text style={{ ...bodyTextStyle, color: C.accentText }}>
+                          <Text
+                            style={{
+                              ...bodyTextStyle(),
+                              color: resolveInteractiveSurfaceTextColors(
+                                useResolvedTheme(),
+                                'canvas',
+                              ).accent,
+                            }}
+                          >
                             {tr('Retry')}
                           </Text>
                         </Button>
@@ -4331,32 +4404,55 @@ function App(
             gap: 8,
             paddingHorizontal: 16,
             paddingVertical: 4,
-            backgroundColor: C.chrome,
+            backgroundColor: useResolvedTheme().surfaces.canvas.background,
           }}
         >
-          <Text style={[{ ...bodyTextStyle, flex: 1, color: C.warning }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              {
+                ...bodyTextStyle(),
+                flex: 1,
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').warning,
+              },
+              { userSelect: 'text' },
+            ]}
+          >
             {tr('Connection interrupted. Reconnect to continue; your draft is kept.')}
             {connectionDetails() ? `\n${connectionDiagnostic()}` : ''}
           </Text>
           <Button
+            emphasis="subtle"
+            surface="canvas"
             accessibilityLabel={tr('Details')}
             onPress={() => connectionDetails.set(!connectionDetails())}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
+            style={resolveControlStyle(useResolvedTheme())}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Details')}</Text>
+            <Text
+              style={{
+                ...bodyTextStyle(),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').secondary,
+              }}
+            >
+              {tr('Details')}
+            </Text>
           </Button>
           <Button
+            emphasis="subtle"
+            surface="canvas"
             accessibilityLabel={tr('Retry')}
             onPress={runtime.retryUpdates}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
+            style={resolveControlStyle(useResolvedTheme())}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+            <Text
+              style={{
+                ...bodyTextStyle(),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').accent,
+              }}
+            >
+              {tr('Retry')}
+            </Text>
           </Button>
         </View>
       </If>

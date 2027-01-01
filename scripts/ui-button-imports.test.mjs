@@ -103,7 +103,12 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
     isLegacyUiGuardedFile('plugins/workspace/workspace-files/ui/SearchCapture.tsx'),
     true,
   );
-  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/App.tsx'), false);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/App.tsx'), true);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ui.tsx'), false);
+  assert.equal(
+    isLegacyUiGuardedFile('products/maka/workbench/tests/fixtures/whats-new.tsx'),
+    false,
+  );
 
   assert.equal(
     hasLegacyWorkbenchUiImport(
@@ -449,6 +454,38 @@ test('Wave 10 ratchet guards Code/Diff/PR, Quick/Discovery/Automations/Search, a
   ]) {
     assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
   }
+});
+
+test('Wave 11 final ratchet locks 100% of all non-test production directories including core shell and chat engine', () => {
+  for (const guarded of [
+    'plugins/agent/conversations/ui/Conversation.tsx',
+    'plugins/agent/conversations/ui/SessionSurface.tsx',
+    'products/maka/workbench/app/App.tsx',
+    'products/maka/workbench/app/Workbench.tsx',
+    'products/maka/workbench/app/WorkspaceBrowser.tsx',
+    'products/maka/workbench/app/MessageRow.tsx',
+    'products/maka/workbench/app/ToolCard.tsx',
+    'products/maka/workbench/app/TurnPanel.tsx',
+    'products/maka/workbench/app/SessionInspector.tsx',
+    'products/maka/workbench/app/InteractionComposer.tsx',
+    'products/maka/workbench/app/Disclosure.tsx',
+    'products/maka/workbench/app/ViewSegment.tsx',
+    'products/maka/workbench/app/BrandNewUnlistedFile.tsx',
+    'plugins/brand-new/FutureSurface.tsx',
+    'products/maka/mobile-core/app/FutureScreen.tsx',
+    'packages/maka-ui/src/components/FutureControl.tsx',
+  ]) {
+    assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
+  }
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ui.tsx'), false);
+  assert.equal(
+    isLegacyUiGuardedFile('products/maka/workbench/tests/fixtures/prompt-dialogs.tsx'),
+    false,
+  );
+  assert.equal(
+    isLegacyUiGuardedFile('products/maka/terminal-shell/tests/real_host/permission_preview.tsx'),
+    false,
+  );
 });
 
 test('repository contains no unapproved bare nsh/base Button or ratcheted legacy ui.tsx imports', () => {

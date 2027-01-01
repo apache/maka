@@ -166,19 +166,22 @@ import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating
 import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
-  bodyTextStyle,
-  C,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  fontWeights,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveInspectorLayoutTransition,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import {
   Header,
-  inspectorLayoutTransition,
-  radius,
-  textTooltip,
   type BrowserHeader,
-  isTouchIdiom,
-} from '../../../../products/maka/workbench/app/ui';
+} from '../../../../products/maka/workbench/app/WorkbenchHeader';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : 24,
+});
 import {
   Conversation,
   type CachedHistoryPage,
@@ -4389,7 +4392,9 @@ export function createConversationUi(
       ) {
         return;
       }
-      container?.animateLayout(inspectorLayoutTransition(next.inset > prev.inset));
+      container?.animateLayout(
+        resolveInspectorLayoutTransition(useResolvedTheme(), next.inset > prev.inset),
+      );
     });
     return (
       <View
@@ -4596,11 +4601,15 @@ export function createConversationUi(
                             maxWidth: '85%',
                             paddingHorizontal: 12,
                             paddingVertical: 8,
-                            borderRadius: radius(12),
-                            backgroundColor: C.card,
+                            borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 12),
+                            backgroundColor: useResolvedTheme().surfaces.group.background,
                           }}
                         >
-                          <Text style={{ ...bodyTextStyle, color: C.text }}>{item().text}</Text>
+                          <Text
+                            style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}
+                          >
+                            {item().text}
+                          </Text>
                         </View>
                       ) : (
                         <View style={{ paddingHorizontal: 4 }}>
@@ -4612,9 +4621,9 @@ export function createConversationUi(
                               handleTextViewLinkContextMenuSelect(event)
                             }
                             styles={{
-                              root: { ...bodyTextStyle, color: C.text },
-                              paragraph: bodyTextStyle,
-                              link: { color: C.accentText },
+                              root: { ...bodyTextStyle(), color: useResolvedTheme().colors.text },
+                              paragraph: bodyTextStyle(),
+                              link: { color: useResolvedTheme().colors.accentText },
                             }}
                           />
                         </View>
@@ -5360,7 +5369,7 @@ export function createConversationUi(
         const before = previousInset;
         previousInset = inset;
         if (before && inset && before !== inset && capsuleActions() && !reduceMotion())
-          pane?.animateLayout(inspectorLayoutTransition(inset > before));
+          pane?.animateLayout(resolveInspectorLayoutTransition(useResolvedTheme(), inset > before));
       });
       return (
         <viewRuntimeContext.Provider value={runtime}>
@@ -5522,13 +5531,13 @@ export function createConversationUi(
                                 <Text
                                   style={[
                                     {
-                                      color: C.text,
+                                      color: useResolvedTheme().colors.text,
                                       flexShrink: 1,
                                       minWidth: 0,
                                       fontWeight:
                                         platform.idiom === 'terminal'
-                                          ? fontWeights.medium
-                                          : fontWeights.semibold,
+                                          ? FONT_WEIGHTS.medium
+                                          : FONT_WEIGHTS.semibold,
                                     },
                                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                                   ]}
@@ -6186,13 +6195,13 @@ export function createConversationUi(
                       <Text
                         style={[
                           {
-                            color: C.text,
+                            color: useResolvedTheme().colors.text,
                             flexShrink: 1,
                             minWidth: 0,
                             fontWeight:
                               platform.idiom === 'terminal'
-                                ? fontWeights.medium
-                                : fontWeights.semibold,
+                                ? FONT_WEIGHTS.medium
+                                : FONT_WEIGHTS.semibold,
                           },
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
@@ -6317,10 +6326,10 @@ export function createConversationUi(
                       style={{
                         flex: 1,
                         paddingTop: floatingSidebarDialogTop(),
-                        backgroundColor: C.scrim,
+                        backgroundColor: useResolvedTheme().colors.scrim,
                       }}
                     >
-                      <View style={{ backgroundColor: C.background }}>
+                      <View style={{ backgroundColor: useResolvedTheme().colors.background }}>
                         <Header
                           title={current.sessionId === null ? '' : tr('Sessions')}
                           commands={inputAction(invokeCommand, {
@@ -6339,7 +6348,7 @@ export function createConversationUi(
                           maxWidth: 640,
                           flex: 1,
                           minHeight: 0,
-                          backgroundColor: C.chrome,
+                          backgroundColor: useResolvedTheme().surfaces.canvas.background,
                         }}
                       >
                         <WorkspaceBrowser
@@ -6932,7 +6941,7 @@ export function SessionSurface(props: {
   return (
     <View style={{ gap: 10 }}>
       <If when={!entries().length}>
-        <Text style={{ color: C.text }}>
+        <Text style={{ color: useResolvedTheme().colors.text }}>
           {page() === null
             ? tr('Unavailable')
             : page() === undefined || transcript.identity() === 'unknown'
