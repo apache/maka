@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import {
+  type InputRef,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  type JSX,
+} from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint, pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -65,6 +75,7 @@ export function DeviceDetailScreen(props: {
   const insets = safeAreaInsets();
   const showRelayAuth = signal(false);
   const relayToken = signal('');
+  let relayTokenInput: InputRef | undefined;
   const relayUrl = signal('');
   const showDiagnostics = signal(false);
   type Operation = 'check' | 'reconnect' | 'disconnect' | 'unpair' | 'rename';
@@ -273,13 +284,26 @@ export function DeviceDetailScreen(props: {
                         <Input
                           accessibilityLabel={tr('Saved Host relay URL')}
                           value={relayUrl()}
+                          autoCorrect={platform.os === 'ios' ? false : undefined}
+                          autoCapitalize={platform.os === 'ios' ? 'none' : undefined}
+                          autoComplete={platform.os === 'ios' ? 'url' : undefined}
+                          returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                          submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                          onSubmit={
+                            platform.os === 'ios' ? () => relayTokenInput?.focus() : undefined
+                          }
+                          keyboardType={platform.os === 'ios' ? 'url' : undefined}
                           placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
                           onChange={({ value }) => relayUrl.set(value)}
                           style={{
                             minHeight: 44,
-                            paddingHorizontal: 10,
-                            borderRadius: 8,
-                            backgroundColor: token('grouped-bg'),
+                            ...(platform.os === 'ios'
+                              ? { backgroundColor: 'transparent' }
+                              : {
+                                  paddingHorizontal: 10,
+                                  borderRadius: 8,
+                                  backgroundColor: token('grouped-bg'),
+                                }),
                             ...type.body,
                             color: token('foreground'),
                           }}
@@ -291,15 +315,24 @@ export function DeviceDetailScreen(props: {
                         </Text>
                         <Input
                           accessibilityLabel={tr('Saved Host relay Bearer token')}
+                          ref={(ref) => (relayTokenInput = ref)}
                           value={relayToken()}
+                          autoCorrect={platform.os === 'ios' ? false : undefined}
+                          autoCapitalize={platform.os === 'ios' ? 'none' : undefined}
+                          autoComplete={platform.os === 'ios' ? 'off' : undefined}
+                          returnKeyType={platform.os === 'ios' ? 'done' : undefined}
                           placeholder={tr('Paste relay token')}
                           masked
                           onChange={({ value }) => relayToken.set(value)}
                           style={{
                             minHeight: 44,
-                            paddingHorizontal: 10,
-                            borderRadius: 8,
-                            backgroundColor: token('grouped-bg'),
+                            ...(platform.os === 'ios'
+                              ? { backgroundColor: 'transparent' }
+                              : {
+                                  paddingHorizontal: 10,
+                                  borderRadius: 8,
+                                  backgroundColor: token('grouped-bg'),
+                                }),
                             ...type.body,
                             color: token('foreground'),
                           }}

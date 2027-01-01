@@ -24,7 +24,18 @@ import type {
   AgentSchedules,
   AgentSessionPage,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { computed, cleanup, effect, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import {
+  computed,
+  cleanup,
+  effect,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+} from 'nsh';
 import { Dialog, Input, MenuButton } from 'nsh/base';
 import {
   applyDraftTimeZoneChange,
@@ -56,6 +67,7 @@ import {
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, BannerNotice, Icon, GroupRow, InsetGroup } from '../ui';
 import { confirmDiscard } from '../ui/SheetHeader';
+import { SettingField } from './settings/SettingsForm';
 import type { AutomationScope } from './AutomationsScreen';
 
 function Field(props: {
@@ -64,7 +76,22 @@ function Field(props: {
   onChange: (value: string) => void;
   multiline?: boolean;
   placeholder?: string;
+  prose?: boolean;
+  numeric?: boolean;
 }) {
+  if (platform.os === 'ios') {
+    return (
+      <SettingField
+        label={props.label}
+        placeholder={props.placeholder}
+        value={props.value}
+        edit={props.onChange}
+        multiline={props.multiline}
+        prose={props.prose}
+        keyboard={props.numeric ? 'number-pad' : undefined}
+      />
+    );
+  }
   return (
     <View style={{ paddingHorizontal: 16, paddingVertical: 8, gap: 4 }}>
       <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{props.label}</Text>
@@ -354,6 +381,8 @@ export function AutomationEditor(props: {
     <Field
       label={label}
       value={String(draft()[key])}
+      prose={key === 'title' || key === 'intentBody'}
+      numeric={key === 'intervalAmount' || key === 'scriptIntervalAmount' || key === 'maxFires'}
       multiline={multiline}
       onChange={(value) => patch({ [key]: value })}
     />
@@ -435,6 +464,7 @@ export function AutomationEditor(props: {
       <Scroll
         style={{ flex: 1, pointerEvents: busy() || unconfirmed() ? 'none' : 'auto' }}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={platform.os === 'ios' ? 'interactive' : undefined}
         contentStyle={{ paddingTop: 12, paddingBottom: 24 }}
       >
         <InsetGroup header={tr('Automation')}>
@@ -573,6 +603,7 @@ export function AutomationEditor(props: {
                   <If when={draft().repeatKind === 'monthly'}>
                     <Field
                       label={tr('Day of month')}
+                      numeric
                       value={draft().repeatDayOfMonth ? String(draft().repeatDayOfMonth) : ''}
                       onChange={(value) => {
                         if (/^\d{0,2}$/.test(value)) patch({ repeatDayOfMonth: Number(value) });

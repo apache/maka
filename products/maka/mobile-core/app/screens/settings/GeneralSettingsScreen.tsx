@@ -233,6 +233,7 @@ export function GeneralSettingsScreen(
         <If when={!prompt().useDefault}>
           <SettingField
             label={tr('Compaction prompt')}
+            prose
             multiline
             value={prompt().text}
             edit={(text) => draft.set({ ...prompt(), text })}

@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { keyboardFrame, computed, effect, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  keyboardFrame,
+  computed,
+  effect,
+  type InputRef,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
 import { Input, Sheet, type SheetDetent } from 'nsh/base';
 import type { ServerInvite } from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
@@ -50,14 +61,18 @@ export function AdvancedConnectSheet(props: {
   const localError = signal<string | null>(null);
   const relayUrl = signal('');
   const relayToken = signal('');
+  let relayTokenInput: InputRef | undefined;
   const showAdvanced = signal(false);
   const detent = signal<SheetDetent>('large');
 
   const direct = signal(false);
   const wsEndpoint = signal('');
   const wsRootId = signal('');
+  let wsRootIdInput: InputRef | undefined;
   const wsBearer = signal('');
+  let wsBearerInput: InputRef | undefined;
   const wsClientInstance = signal('');
+  let wsClientInstanceInput: InputRef | undefined;
 
   const canSubmit = () =>
     !isPairingBusy() &&
@@ -303,9 +318,12 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                onSubmit={platform.os === 'ios' ? () => relayTokenInput?.focus() : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
-                autoComplete="off"
+                autoComplete={platform.os === 'ios' ? 'url' : 'off'}
                 accessibilityLabel={tr('Relay URL')}
                 keyboardType="url"
                 value={relayUrl()}
@@ -326,10 +344,12 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'done' : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="off"
                 accessibilityLabel={tr('Relay Bearer token')}
+                ref={(ref) => (relayTokenInput = ref)}
                 value={relayToken()}
                 placeholder={relayUrl().trim() ? tr('Required token') : tr('Optional token')}
                 masked
@@ -364,9 +384,12 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                onSubmit={platform.os === 'ios' ? () => wsRootIdInput?.focus() : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
-                autoComplete="off"
+                autoComplete={platform.os === 'ios' ? 'url' : 'off'}
                 accessibilityLabel={tr('WebSocket endpoint')}
                 keyboardType="url"
                 value={wsEndpoint()}
@@ -374,7 +397,7 @@ export function AdvancedConnectSheet(props: {
                 onChange={({ value }) => wsEndpoint.set(value)}
                 style={{
                   minHeight: spacing.rowMinHeight,
-                  ...type.mono,
+                  ...(platform.os === 'ios' ? type.body : type.mono),
                   color: token('foreground'),
                   backgroundColor: 'transparent',
                 }}
@@ -387,16 +410,20 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                onSubmit={platform.os === 'ios' ? () => wsBearerInput?.focus() : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="off"
                 accessibilityLabel={tr('Root ID')}
+                ref={(ref) => (wsRootIdInput = ref)}
                 value={wsRootId()}
                 placeholder="root-id"
                 onChange={({ value }) => wsRootId.set(value)}
                 style={{
                   minHeight: spacing.rowMinHeight,
-                  ...type.mono,
+                  ...(platform.os === 'ios' ? type.body : type.mono),
                   color: token('foreground'),
                   backgroundColor: 'transparent',
                 }}
@@ -409,17 +436,21 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                onSubmit={platform.os === 'ios' ? () => wsClientInstanceInput?.focus() : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="off"
                 accessibilityLabel={tr('Bearer token')}
+                ref={(ref) => (wsBearerInput = ref)}
                 value={wsBearer()}
                 placeholder={tr('Required token')}
                 masked
                 onChange={({ value }) => wsBearer.set(value)}
                 style={{
                   minHeight: spacing.rowMinHeight,
-                  ...type.mono,
+                  ...(platform.os === 'ios' ? type.body : type.mono),
                   color: token('foreground'),
                   backgroundColor: 'transparent',
                 }}
@@ -432,16 +463,18 @@ export function AdvancedConnectSheet(props: {
               </Text>
               <Input
                 disabled={isPairingBusy()}
+                returnKeyType={platform.os === 'ios' ? 'done' : undefined}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="off"
                 accessibilityLabel={tr('Client instance')}
+                ref={(ref) => (wsClientInstanceInput = ref)}
                 value={wsClientInstance()}
                 placeholder={tr('Defaults to device Peer ID')}
                 onChange={({ value }) => wsClientInstance.set(value)}
                 style={{
                   minHeight: spacing.rowMinHeight,
-                  ...type.mono,
+                  ...(platform.os === 'ios' ? type.body : type.mono),
                   color: token('foreground'),
                   backgroundColor: 'transparent',
                 }}

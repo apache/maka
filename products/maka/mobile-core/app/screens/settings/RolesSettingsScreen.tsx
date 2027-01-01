@@ -782,6 +782,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingField
           label={tr('Name')}
+          prose
           value={draft()!.name}
           edit={(name) => {
             const changes: Partial<RoleDraft> = { name };
@@ -813,6 +814,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         </If>
         <SettingField
           label={tr('Description')}
+          prose
           value={draft()!.description}
           edit={(description) => edit({ description })}
           disabled={work.busy()}
@@ -820,6 +822,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         />
         <SettingField
           label={tr('Instructions')}
+          prose
           value={draft()!.instruction}
           edit={(instruction) => edit({ instruction })}
           multiline

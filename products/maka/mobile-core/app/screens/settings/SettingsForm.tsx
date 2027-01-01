@@ -20,6 +20,8 @@
 import {
   computed,
   effect,
+  fontScale,
+  type InputRef,
   platform,
   safeAreaInsets,
   Scroll,
@@ -28,18 +30,28 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
   token,
   type JSX,
 } from 'nsh';
 import { AlertDialog, Input, MenuButton, NavPage, Presence, Switch as BaseSwitch } from 'nsh/base';
+import { InputAccessoryView } from 'nsh/mobile';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import { tr } from '../../locale';
 import { ComputerTitle, OfflineComputer } from './ComputerContext';
 import { hostById, isHostConnected } from '../../state/hostPool';
 import { choiceMenuItems, type MenuOption } from '../../state/modelMenu';
 import type { SettingsWork } from '../../state/settings/rpc';
-import { motion, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupDivider, GroupRow, ScreenHeader } from '../../ui';
+import { motion, spacing, type } from '../../theme/tokens';
+import {
+  ActionButton,
+  BannerNotice,
+  Button,
+  GroupDivider,
+  GroupRow,
+  Icon,
+  ScreenHeader,
+} from '../../ui';
 
 import { ListSkeleton } from '../../ui/Skeleton';
 
@@ -192,43 +204,147 @@ export function SettingsForm(
   );
 }
 
+let nextAccessoryId = 0;
+
 export function SettingField(props: {
   label: string;
   value: string;
   placeholder?: string;
   edit: (value: string) => void;
   multiline?: boolean;
+  prose?: boolean;
   secret?: boolean;
   disabled?: boolean;
   keyboard?: 'number-pad' | 'url';
   divider?: boolean;
 }) {
+  const ios = platform.os === 'ios';
+  let field: InputRef | undefined;
+  const accessoryId = 'setting-field-' + ++nextAccessoryId;
+  const accessory = () => ios && (props.multiline || props.keyboard === 'number-pad');
+  const inline = () =>
+    ios && !props.multiline && fontScale() < 1.5 && windowSize().width >= 340 * fontScale();
+  const focused = signal(false);
+  const composing = signal(false);
+  const clearable = () =>
+    ios &&
+    !props.multiline &&
+    !props.disabled &&
+    focused() &&
+    !composing() &&
+    props.value.length > 0;
   return (
     <View>
       <View
         style={{
           paddingHorizontal: 16,
-          paddingVertical: 10,
-          gap: 6,
+          paddingVertical: inline() ? 0 : 10,
+          flexDirection: inline() ? 'row' : 'column',
+          alignItems: inline() ? 'center' : 'stretch',
+          gap: inline() ? 12 : 6,
         }}
       >
-        <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{props.label}</Text>
+        <Text
+          style={
+            inline()
+              ? {
+                  ...type.body,
+                  maxWidth: '42%',
+                  paddingVertical: 10,
+                  color: token('foreground'),
+                }
+              : { ...type.footnote, color: token('muted-foreground') }
+          }
+        >
+          {props.label}
+        </Text>
         <Input
+          ref={(ref) => (field = ref)}
           accessibilityLabel={props.label}
+          ios={accessory() ? { inputAccessoryViewID: accessoryId } : undefined}
           value={props.value}
           placeholder={props.placeholder}
           multiline={props.multiline}
           masked={props.secret}
+          autoComplete={
+            ios ? (props.secret ? 'off' : props.keyboard === 'url' ? 'url' : undefined) : undefined
+          }
+          autoCorrect={ios && !props.prose ? false : undefined}
+          autoCapitalize={ios && !props.prose ? 'none' : undefined}
+          returnKeyType={ios && !props.multiline ? 'done' : undefined}
           disabled={props.disabled}
           keyboardType={props.keyboard}
+          onFocus={() => focused.set(true)}
+          onBlur={() => focused.set(false)}
+          onCompositionChange={({ composing: active }) => composing.set(active)}
           onChange={({ value }) => props.edit(value)}
           style={{
-            ...(props.multiline ? type.mono : type.body),
-            minHeight: props.multiline ? 110 : 34,
+            ...(props.multiline && !(ios && props.prose) ? type.mono : type.body),
+            ...(inline() ? { flex: 1, minWidth: 0 } : {}),
+            ...(ios && props.keyboard === 'number-pad'
+              ? { fontVariant: ['tabular-nums'] as const }
+              : {}),
+            ...(ios && props.multiline
+              ? { maxHeight: Math.max(220, 3 * type.body.lineHeight * fontScale()) }
+              : {}),
+            ...(clearable() && !inline() ? { paddingRight: 32 } : {}),
+            minHeight: props.multiline ? 110 : ios ? spacing.rowMinHeight : 34,
             color: token('foreground'),
           }}
         />
+        <If when={clearable()}>
+          <Button
+            accessibilityLabel={tr('Clear') + ' · ' + props.label}
+            onPress={() => {
+              props.edit('');
+              field?.focus();
+            }}
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+              ...(inline() ? { marginRight: -12 } : { position: 'absolute', right: 4, bottom: 10 }),
+            }}
+          >
+            <View
+              style={{
+                width: 18,
+                height: 18,
+                borderRadius: 9,
+                backgroundColor: token('muted-foreground'),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="close" size={12} color={token('surface')} />
+            </View>
+          </Button>
+        </If>
       </View>
+      <If when={accessory()}>
+        <InputAccessoryView
+          nativeID={accessoryId}
+          style={{
+            backgroundColor: token('grouped-bg'),
+            alignItems: 'flex-end',
+            paddingRight: spacing.pageX,
+          }}
+        >
+          <Button
+            accessibilityLabel={tr('Dismiss keyboard')}
+            onPress={() => field?.blur()}
+            style={{
+              width: spacing.rowMinHeight,
+              height: spacing.rowMinHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="keyboardDown" color={token('foreground')} size={18} />
+          </Button>
+        </InputAccessoryView>
+      </If>
       <If when={props.divider}>
         <GroupDivider inset={16} />
       </If>

@@ -17,13 +17,23 @@
  * under the License.
  */
 
-import { computed, effect, resource, safeAreaInsets, Scroll, signal, token, View } from 'nsh';
+import {
+  computed,
+  effect,
+  platform,
+  resource,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  token,
+  View,
+} from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, hostStatusText, savedHosts } from '../../state/hostPool';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
-import { spacing } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { SettingChoice, SettingSwitch } from '../settings/SettingsForm';
 import { workspaceOptions } from './NewChatSheet';
@@ -278,10 +288,22 @@ function InvitationPreview(
             </InsetGroup>
             <If when={!room().sessionId}>
               <InsetGroup header={tr('Name')}>
-                <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+                <View
+                  style={{ paddingHorizontal: 16, paddingVertical: platform.os === 'ios' ? 0 : 10 }}
+                >
                   <Input
                     accessibilityLabel={tr('Name')}
                     value={name()}
+                    returnKeyType={platform.os === 'ios' ? 'done' : undefined}
+                    style={
+                      platform.os === 'ios'
+                        ? {
+                            ...type.body,
+                            minHeight: spacing.rowMinHeight,
+                            color: token('foreground'),
+                          }
+                        : undefined
+                    }
                     disabled={work.busy()}
                     onChange={({ value }) => name.set(value)}
                   />
