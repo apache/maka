@@ -1523,6 +1523,9 @@ export function DraftQuoteStrip(props: {
   );
   const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
   const count = () => props.items.filter((item) => 'reference' in item).length;
+  const grouped = platform.os === 'ios' && props.sheet;
+  const rowPressStyle = () =>
+    grouped ? { backgroundColor: token('row-pressed') } : glassContentPressStyle();
   const row = (read: () => DraftItem, position: () => number) => {
     const item = read();
     const note = () => {
@@ -1538,17 +1541,17 @@ export function DraftQuoteStrip(props: {
       (quote.anchor ||
         (platform.os === 'ios' &&
           (quote.reference.sourceMessageId || quote.reference.sourceTurnId)));
-    const editable = platform.os === 'ios' && props.sheet && quote && props.onEditQuote;
+    const editable = grouped && quote && props.onEditQuote;
     const edit = () => {
       const current = read();
       if ('reference' in current) props.onEditQuote?.(current);
     };
     const preview = () => (
-      <View style={{ flex: 1, minWidth: 0, gap: editable ? 4 : 1 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: grouped ? 4 : 1 }}>
         <Text
           style={{
             ...type.caption,
-            color: token(editable ? 'muted-foreground' : 'glass-accent'),
+            color: token(grouped ? 'muted-foreground' : 'glass-accent'),
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}
@@ -1559,7 +1562,11 @@ export function DraftQuoteStrip(props: {
           style={{
             ...type.footnote,
             color: token(
-              editable || (props.sheet && note()) ? 'muted-foreground' : 'glass-foreground',
+              editable || (props.sheet && note())
+                ? 'muted-foreground'
+                : grouped
+                  ? 'foreground'
+                  : 'glass-foreground',
             ),
             numberOfLines: props.sheet ? 2 : 1,
             textOverflow: 'ellipsis',
@@ -1667,7 +1674,7 @@ export function DraftQuoteStrip(props: {
                   onPress={() => props.onLocate?.(quote)}
                   style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
                 >
-                  <Icon name="expand" size={18} color={token('primary')} />
+                  <Icon name="arrowUpRight" size={18} color={token('primary')} />
                 </Button>
               </If>
             </View>
@@ -1680,6 +1687,7 @@ export function DraftQuoteStrip(props: {
         style={{
           width: props.sheet ? '100%' : width(),
           minHeight: draftQuoteHeight(),
+          padding: grouped ? 12 : undefined,
           flexDirection: 'row',
           alignItems: 'center',
         }}
@@ -1688,10 +1696,10 @@ export function DraftQuoteStrip(props: {
           style={{
             width: 3,
             alignSelf: 'stretch',
-            marginVertical: 5,
+            marginVertical: grouped ? 0 : 5,
             marginRight: 8,
             borderRadius: 2,
-            backgroundColor: token('glass-accent'),
+            backgroundColor: token(grouped ? 'primary' : 'glass-accent'),
           }}
         />
         <If when={jump() || !props.sheet} else={preview()}>
@@ -1704,7 +1712,7 @@ export function DraftQuoteStrip(props: {
             accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
             onPress={() => (jump() ? props.onLocate!(quote!) : props.onShowAll())}
-            activeStyle={glassContentPressStyle()}
+            activeStyle={rowPressStyle()}
             style={{
               flex: 1,
               minWidth: 0,
@@ -1723,7 +1731,7 @@ export function DraftQuoteStrip(props: {
             accessibilityLabel={note() ? tr('Edit comment') : tr('Add comment')}
             disabled={props.disabled}
             onPress={edit}
-            activeStyle={glassContentPressStyle()}
+            activeStyle={rowPressStyle()}
             style={{
               width: 44,
               height: 44,
@@ -1745,7 +1753,7 @@ export function DraftQuoteStrip(props: {
           onPress={() =>
             'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
           }
-          activeStyle={glassContentPressStyle()}
+          activeStyle={rowPressStyle()}
           style={{
             width: 44,
             height: 44,
@@ -1754,12 +1762,16 @@ export function DraftQuoteStrip(props: {
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={16} color={token('glass-muted')} />
+          <Icon
+            name="close"
+            size={16}
+            color={token(grouped ? 'muted-foreground' : 'glass-muted')}
+          />
         </Button>
       </View>
     );
   };
-  if (props.sheet && platform.os === 'ios')
+  if (grouped)
     return (
       <InsetGroup>
         <Each of={props.items} key={(item) => item.id}>

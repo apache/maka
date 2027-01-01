@@ -89,8 +89,8 @@ function createEditor(props: EditorProps) {
 type Editor = ReturnType<typeof createEditor>;
 
 const accessory = 'maka-quote-comment';
-const largeText = () => fontScale() >= 1.5;
-const compactEditor = (tray?: TrayEditor) => !!tray && largeText() && keyboardFrame().height > 0;
+const compactEditor = (tray?: TrayEditor) =>
+  !!tray && fontScale() >= 1.5 && keyboardFrame().height > 0;
 
 function fields(editor: Editor, tray?: TrayEditor) {
   let input: InputRef | undefined;
@@ -258,22 +258,7 @@ function fields(editor: Editor, tray?: TrayEditor) {
               </Button>
             )}
           </Each>
-          <View style={{ flex: 1 }}>
-            <If when={!largeText()}>
-              <Text
-                maxFontSizeMultiplier={1.25}
-                style={{
-                  ...type.subheadline,
-                  numberOfLines: 1,
-                  textAlign: 'center',
-                  fontVariant: ['tabular-nums'],
-                  color: token('muted-foreground'),
-                }}
-              >
-                {tray.position()}
-              </Text>
-            </If>
-          </View>
+          <View style={{ flex: 1 }} />
           <Button
             accessibilityLabel={tr('Dismiss keyboard')}
             onPress={() => Keyboard.dismiss()}
@@ -310,10 +295,16 @@ function createTrayEditor(list: Overview, quote: DraftQuote, back: () => void, c
     onSave: (note) => {
       if (list.onSave(target(), note)) back();
     },
-    onCancel: back,
+    onCancel: close,
   });
   const commit = () =>
     !editor.composing() && (!editor.dirty() || list.onSave(target(), editor.note()));
+  const select = (item: DraftQuote) => {
+    batch(() => {
+      target.set(item);
+      editor.note.set(item.reference.note ?? '');
+    });
+  };
   const remove = async () => {
     const current = target();
     const { action } = await AlertDialog.show({
@@ -337,10 +328,7 @@ function createTrayEditor(list: Overview, quote: DraftQuote, back: () => void, c
     move(offset: number) {
       const next = adjacent(offset);
       if (!next || !commit()) return false;
-      batch(() => {
-        target.set(next);
-        editor.note.set(next.reference.note ?? '');
-      });
+      select(next);
       return true;
     },
     done() {
@@ -365,7 +353,11 @@ function createTrayEditor(list: Overview, quote: DraftQuote, back: () => void, c
                 label: tr('Show original: {text}', { text: ref.text.slice(0, 80) }),
                 symbol: 'arrow.up.forward',
                 onSelect: () => {
-                  if (commit()) list.onLocate?.(current);
+                  if (!commit()) return;
+                  const saved = list.quotes[index()];
+                  if (!saved) return;
+                  select(saved);
+                  list.onLocate?.(saved);
                 },
               },
             ]
@@ -427,6 +419,10 @@ export function QuoteNavigation(props: ({ initial: Editor } | Overview) & { onCl
   ]);
   const current = () => nav.routes().at(-1)!;
   const overview = () => 'renderList' in current();
+  const dismissible = () => {
+    const page = current();
+    return !('editor' in page && page.editor.dirty());
+  };
   const edit = (quote: DraftQuote) => {
     const list = current();
     if (!('renderList' in list)) return;
@@ -442,12 +438,12 @@ export function QuoteNavigation(props: ({ initial: Editor } | Overview) & { onCl
       detents={['medium', 'large']}
       detent={!overview() && 'renderList' in props ? 'large' : undefined}
       grabber
-      closeOnSwipe={overview()}
-      closeOnEscape={overview()}
-      closeOnBackdropPress={overview()}
+      closeOnSwipe={dismissible()}
+      closeOnEscape={dismissible()}
+      closeOnBackdropPress={dismissible()}
       onCancel={() => {
-        const editor = current();
-        if ('editor' in editor) void editor.editor.cancel();
+        const page = current();
+        if ('editor' in page && page.editor.dirty()) void page.editor.cancel();
       }}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
