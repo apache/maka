@@ -24,7 +24,10 @@ use maka_agent_facts::configuration::{ApiProtocol, ModelCapabilities, ModelInfo}
 use maka_agent_ports::provider::Error;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 use url::Url;
+
+const FIREWORKS_INFERENCE_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn cohere(
     client: &InventoryClient,
@@ -187,7 +190,9 @@ async fn fireworks_inference_models(
     wire: ApiProtocol,
     url: Url,
 ) -> Result<Vec<ModelInfo>, Error> {
-    let root = client.get(url).await?;
+    let root = client
+        .get_within(url, FIREWORKS_INFERENCE_CATALOG_TIMEOUT)
+        .await?;
     let raw = rows(&root, "data")?;
     inventory::from_rows(provider, wire, raw.iter()).map_err(|_| invalid())
 }

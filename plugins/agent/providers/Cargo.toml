@@ -49,3 +49,4 @@ zstd.workspace = true
 [dev-dependencies]
 # Match the JSON number representation enabled by the product UI bundler.
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
+tokio = { workspace = true, features = ["test-util"] }
