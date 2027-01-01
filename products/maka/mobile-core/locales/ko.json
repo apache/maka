@@ -1330,6 +1330,7 @@
   "turn.agent_messages_count": "{count, plural, other {에이전트 메시지 #개}}",
   "turn.thoughts_count": "{count, plural, other {생각 #개}}",
   "turn.quiet_step_index": "{index}번째 업데이트",
+  "Processing steps": "처리 과정",
   "Activity": "활동",
   "Running tool": "도구 실행 중",
   "Preparing tool": "도구 준비 중",
