@@ -1162,6 +1162,9 @@ function NoteReader(props: {
           synthetic.push({ level: 1, text: `${start}–${end}`, startLine: start, endLine: end });
         }
         headings = synthetic;
+      } else if (headings[0]!.startLine > 1) {
+        const endLine = headings[0]!.startLine - 1;
+        headings = [{ level: 1, text: `1–${endLine}`, startLine: 1, endLine }, ...headings];
       }
       props.onRemoteOutline(headings);
       if (headings.length > 0 && !selectedSection()) {

@@ -315,7 +315,10 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     let channel = HostChannel::new();
     channel.handle("ios.bootstrap", |call| call.reply(Ok(snapshot(1))));
     let (tx, rx) = mpsc::channel();
-    let huge = format!("# Intro\n\n{}\n\n## Details\nBody", "a".repeat(270 * 1024));
+    let huge = format!(
+        "Prelude body\n\n# Intro\n\n{}\n\n## Details\nBody",
+        "a".repeat(270 * 1024)
+    );
     channel.handle("ios.hostQuery", move |mut call| {
         let request = call.take_data();
         tx.send(request.clone()).unwrap();
@@ -335,17 +338,19 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
                     json!({
                         "note": null,
                         "outline": [
-                            {"level": 1, "text": "Intro", "startLine": 1, "endLine": 5},
-                            {"level": 2, "text": "Details", "startLine": 6, "endLine": 10}
+                            {"level": 1, "text": "Intro", "startLine": 3, "endLine": 7},
+                            {"level": 2, "text": "Details", "startLine": 8, "endLine": 12}
                         ],
-                        "totalLines": 10
+                        "totalLines": 12
                     })
                 } else if input["id"] == "projects/long.md" && input.get("startLine").is_some() {
                     let start = input["startLine"].as_u64().unwrap_or(1);
-                    let content = if start >= 6 {
+                    let content = if start >= 8 {
                         "Details section linking [Target](note://target.md)"
-                    } else {
+                    } else if start >= 3 {
                         "Intro section body"
+                    } else {
+                        "Prelude body"
                     };
                     json!({
                         "note": {
@@ -404,7 +409,7 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     app.press("Long spec").unwrap();
     app.wait_for("This note is long; showing by section.")
         .unwrap();
-    app.wait_for("Intro section body").unwrap();
+    app.wait_for("Prelude body").unwrap();
     app.press("role:button[More]").unwrap();
     app.choose_menu_item("Outline").unwrap();
     app.wait_for("Details").unwrap();
@@ -420,13 +425,12 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
         reqs.iter()
             .any(|r| r["method"] == "read" && r["input"]["mode"] == "outline")
     );
+    assert!(reqs.iter().any(|r| r["method"] == "read"
+        && r["input"]["startLine"] == 1
+        && r["input"]["endLine"] == 2));
     assert!(
         reqs.iter()
-            .any(|r| r["method"] == "read" && r["input"]["startLine"] == 1)
-    );
-    assert!(
-        reqs.iter()
-            .any(|r| r["method"] == "read" && r["input"]["startLine"] == 6)
+            .any(|r| r["method"] == "read" && r["input"]["startLine"] == 8)
     );
     assert!(
         reqs.iter()
