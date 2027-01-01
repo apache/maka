@@ -19,7 +19,7 @@
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import type { AgentInteractionResult } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { computed, effect, signal, untracked } from 'nsh';
+import { computed, effect, network, signal, untracked } from 'nsh';
 import {
   hasAgentEndpoint,
   hostMutate,
@@ -35,10 +35,13 @@ import {
 import {
   activeHostInfo,
   connectedHosts,
+  isBootstrapped,
+  joinedServer,
   retryDisconnectedHosts,
   savedHosts,
   showToast,
 } from './hostPool';
+import { summarizePending, type PendingHost } from './pendingSummary';
 import { workspaceLeaf } from './filePath';
 import { hapticNotification } from './preferences';
 import { refreshAllSessions } from './sessions';
@@ -99,23 +102,34 @@ export const allInboxItems = computed<InboxItem[]>(() => {
 
 export const inboxSnapshot = () => itemsByHost();
 
-export function reliablePendingCount() {
-  for (const { rootId } of savedHosts()) {
-    const status = statusByHost()[rootId];
-    if (
-      !hasAgentEndpoint(activeHostInfo(rootId)) ||
-      status?.sync.kind !== 'ready' ||
-      status.watchError
-    )
-      return;
-  }
-  return totalPendingCount();
+export function pendingForHost(rootId: string): PendingHost {
+  const connection = activeHostInfo(rootId);
+  const sync = hostInboxSync(rootId);
+  if (
+    !network().online ||
+    !hasAgentEndpoint(connection) ||
+    inboxHosts.get(rootId)?.connectionGeneration !== connection?.generation
+  )
+    return { kind: 'unknown' };
+  const items = itemsByHost()[rootId];
+  if (sync.kind === 'failed') return { kind: 'failed', cached: items?.length ?? 0 };
+  if (!items) return { kind: 'unknown' };
+  return sync.kind === 'idle'
+    ? { kind: 'ready', count: items.length }
+    : { kind: 'refreshing', cached: items.length };
 }
 
-export const totalPendingCount = computed<number>(() => allInboxItems().length);
+export const pendingSummary = computed(() => {
+  const directory = joinedServer()?.sync;
+  return summarizePending(
+    savedHosts().map(({ rootId }) => pendingForHost(rootId)),
+    isBootstrapped() && (directory == null || directory === 'ready'),
+  );
+});
 
-export function pendingCountForHost(rootId: string): number {
-  return (itemsByHost()[rootId] ?? []).length;
+export function reliablePendingCount() {
+  const summary = pendingSummary();
+  return summary.kind === 'ready' ? summary.count : undefined;
 }
 
 export const inboxRequestKey = (rootId: string, sessionId: string, requestId: string) =>
@@ -264,7 +278,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
           entries: AgentInteractionSummary[];
         }>('agent', 'pendingInteractions', { sessionId: session.id }, rootId);
         if (!current(host)) return;
-        if (!pending?.entries?.length) return;
+        if (!pending.entries.length) return;
         const items: InboxItem[] = [];
         const workspaceName = workspaceLeaf(session.workspace?.path) || '';
         for (const summary of pending.entries) {

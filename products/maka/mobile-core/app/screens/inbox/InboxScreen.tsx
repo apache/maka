@@ -27,6 +27,7 @@ import {
   safeAreaInsets,
   screenReaderEnabled,
   Scroll,
+  Text,
   setAccessibilityFocus,
   signal,
   View,
@@ -50,9 +51,12 @@ import { questionDraft, QuestionForm } from '../../ui/QuestionForm';
 import { BannerNotice } from '../../ui/BannerNotice';
 import {
   activeHostInfo,
+  connectSavedHost,
+  directoryStatus,
   hasOfflineMirror,
   hostById,
   hostConnectionProgress,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
 } from '../../state/hostPool';
@@ -60,6 +64,8 @@ import {
   allInboxItems,
   hostInboxSync,
   inboxSnapshot,
+  pendingSummary,
+  pendingForHost,
   isInboxItemBusy,
   refreshAllInboxes,
   refreshHostInbox,
@@ -67,7 +73,8 @@ import {
   type InboxItem,
 } from '../../state/inbox';
 import { hapticSelection } from '../../state/preferences';
-import { spacing } from '../../theme/tokens';
+import { pendingRows } from '../../state/pendingSummary';
+import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
   ApprovalCard,
@@ -127,42 +134,54 @@ export function InboxScreen(props: {
     hapticSelection(category(), id);
     category.set(id as CategoryFilter);
   };
-  const allAvailable = computed(
-    () =>
-      network().online &&
-      savedHosts().length > 0 &&
-      savedHosts().every(
-        ({ rootId }) =>
-          hasAgentEndpoint(activeHostInfo(rootId)) && hostInboxSync(rootId).kind !== 'failed',
-      ),
-  );
-  const allCaughtUp = () =>
-    allAvailable() && savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
   const canRespond = (item: InboxItem) =>
     lifecycle() === 'active' &&
     network().online &&
     activeHostInfo(item.rootId)?.generation === item.generation &&
     hostInboxSync(item.rootId).kind === 'idle';
   const pullRefreshing = signal(false);
-  const pullKeepCaughtUp = signal(false);
   const handleRefresh = () => {
     if (pullRefreshing()) return;
-    pullKeepCaughtUp.set(allCaughtUp());
     pullRefreshing.set(true);
     void refreshAllInboxes().finally(() => {
       pullRefreshing.set(false);
-      pullKeepCaughtUp.set(false);
     });
   };
+  const expandedHosts = signal(false);
+  const unsynced = computed(() =>
+    savedHosts().filter(({ rootId }) => pendingForHost(rootId).kind !== 'ready'),
+  );
+  const requests = computed(() => pendingRows(allInboxItems(), unsynced()));
+  const retryable = computed(() =>
+    unsynced().filter(({ rootId }) =>
+      activeHostInfo(rootId)
+        ? hostInboxSync(rootId).kind === 'failed'
+        : !hostConnectionProgress(rootId),
+    ),
+  );
+  const retry = () => {
+    for (const { rootId } of retryable()) {
+      if (activeHostInfo(rootId)) refreshHostInbox(rootId, true);
+      else void connectSavedHost(rootId);
+    }
+  };
   const initialLoading = () =>
+    pendingSummary().kind === 'unknown' &&
     allInboxItems().length === 0 &&
     !pullRefreshing() &&
     network().online &&
-    savedHosts().some(
+    savedHosts().length > 0 &&
+    savedHosts().every(
       ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
     );
-  const showCaughtUp = () =>
-    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && allAvailable());
+  const emptyTitle = () => {
+    const summary = pendingSummary();
+    if (!savedHosts().length || cachedItems().length > 0) return '';
+    if (summary.kind === 'ready') return tr('No pending requests');
+    return summary.ready
+      ? tr('No pending requests on synced computers')
+      : tr('Sync to see pending requests');
+  };
 
   type Receipt = { item: InboxItem; index: number; accepted: boolean };
   const feedback = approvalFeedback<Receipt>();
@@ -174,17 +193,14 @@ export function InboxScreen(props: {
     feedback.show(receipt);
   });
   const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
-    const index = allInboxItems().findIndex(({ key }) => key === item.key);
+    const index = requests().live.findIndex(({ key }) => key === item.key);
     if (!canRespond(item) || index < 0 || feedback.outcome()?.item.key === item.key) return;
     const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) deferred.set({ item, index, accepted });
   };
 
-  const filteredItems = (previous: Receipt | null) => {
-    const list = previous ? [...allInboxItems()] : allInboxItems();
-    if (previous && !list.some(({ key }) => previous.item.key === key))
-      list.splice(Math.max(0, previous.index), 0, previous.item);
+  const inCategory = (list: InboxItem[]) => {
     if (category() === 'questions') {
       return list.filter(isQuestion);
     }
@@ -194,7 +210,15 @@ export function InboxScreen(props: {
     return list;
   };
 
+  const filteredItems = (previous: Receipt | null) => {
+    const list = requests().live;
+    if (!previous || list.some(({ key }) => previous.item.key === key)) return inCategory(list);
+    const withReceipt = [...list];
+    withReceipt.splice(previous.index, 0, previous.item);
+    return inCategory(withReceipt);
+  };
   const visibleItems = computed(() => filteredItems(feedback.outcome()));
+  const cachedItems = computed(() => inCategory(requests().cached));
   let filters: ViewRef | undefined;
   const headings = new Map<string, ViewRef>();
   let previousReceipt: Receipt | null = null;
@@ -218,13 +242,14 @@ export function InboxScreen(props: {
   });
 
   const categoryItems = computed<ScopePillItem[]>(() => {
-    const all = allInboxItems();
+    const all = requests().live;
+    const exact = pendingSummary().kind === 'ready';
     const qCount = all.filter(isQuestion).length;
     const aCount = all.length - qCount;
     return [
-      { id: 'all', label: tr('All'), count: all.length },
-      { id: 'approvals', label: tr('Approvals'), count: aCount },
-      { id: 'questions', label: tr('Questions'), count: qCount },
+      { id: 'all', label: tr('All'), count: exact ? all.length : undefined },
+      { id: 'approvals', label: tr('Approvals'), count: exact ? aCount : undefined },
+      { id: 'questions', label: tr('Questions'), count: exact ? qCount : undefined },
     ];
   });
 
@@ -272,24 +297,58 @@ export function InboxScreen(props: {
               />
             </View>
           </If>
+          <If when={network().online && !initialLoading() && !pullRefreshing()}>
+            <If when={directoryStatus() && joinedServer()?.sync !== 'loading'}>
+              <BannerNotice
+                title={directoryStatus()!}
+                actionLabel={tr('Retry')}
+                onAction={handleRefresh}
+              />
+            </If>
+            <If when={unsynced().length > 1}>
+              <If when={!expandedHosts() && retryable().length > 0}>
+                <BannerNotice
+                  tone="warning"
+                  title={
+                    pendingSummary().kind === 'failed'
+                      ? tr('Could not sync Pending')
+                      : tr('Pending count may be incomplete')
+                  }
+                  actionLabel={
+                    retryable().some(({ rootId }) => !activeHostInfo(rootId))
+                      ? tr('Reconnect')
+                      : tr('Retry')
+                  }
+                  onAction={retry}
+                />
+              </If>
+              <ActionButton
+                variant="quiet"
+                title={
+                  tr('Unsynced computers: {count}', { count: formatCount(unsynced().length) }) +
+                  ' · ' +
+                  (expandedHosts() ? tr('Hide') : tr('Show'))
+                }
+                onPress={() => expandedHosts.set(!expandedHosts())}
+              />
+            </If>
+            <If when={unsynced().length === 1 || (unsynced().length > 1 && expandedHosts())}>
+              <HostListNotices
+                showOffline
+                hosts={savedHosts()}
+                sync={hostInboxSync}
+                syncErrorTitle={tr('Could not sync Pending')}
+                onRetry={(rootId) => refreshHostInbox(rootId, true)}
+                showSyncProgress
+              />
+            </If>
+          </If>
           <If when={!savedHosts().length}>
             <EmptyState
               icon="laptop"
               title={tr('Connect your computer to chat and track tasks.')}
               actionTitle={tr('Add Computer')}
               onAction={openAddComputerFlow}
-            />
-          </If>
-          <If when={network().online} else={<BannerNotice title={tr('Offline')} />}>
-            <HostListNotices
-              showOffline
-              hosts={savedHosts()}
-              sync={hostInboxSync}
-              syncErrorTitle={tr('Could not sync Pending')}
-              onRetry={(rootId) => refreshHostInbox(rootId, true)}
-              showSyncProgress={
-                !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
-              }
             />
           </If>
           <If
@@ -299,14 +358,14 @@ export function InboxScreen(props: {
                 when={initialLoading()}
                 else={
                   <If
-                    when={allInboxItems().length > 0}
+                    when={requests().live.length > 0}
                     else={
-                      <If when={showCaughtUp()}>
+                      <If when={emptyTitle()}>
                         <View style={{ flex: 1, justifyContent: 'center' }}>
                           <EmptyState
-                            icon="checkCircle"
-                            tint="success"
-                            title={tr('All caught up')}
+                            icon={pendingSummary().kind === 'ready' ? 'checkCircle' : 'laptop'}
+                            tint={pendingSummary().kind === 'ready' ? 'success' : 'muted'}
+                            title={emptyTitle()}
                           />
                         </View>
                       </If>
@@ -317,13 +376,26 @@ export function InboxScreen(props: {
                         icon="search"
                         tint="muted"
                         title={tr('No matches')}
-                        actionTitle={tr('All') + ' · ' + formatCount(allInboxItems().length)}
+                        actionTitle={
+                          pendingSummary().kind === 'ready'
+                            ? tr('All') + ' · ' + formatCount(allInboxItems().length)
+                            : tr('All')
+                        }
                         onAction={() => selectCategory('all')}
                       />
                     </View>
                   </If>
                 }
               >
+                <Text
+                  style={{
+                    ...type.footnote,
+                    color: token('muted-foreground'),
+                    marginHorizontal: spacing.pageX,
+                  }}
+                >
+                  {tr('Syncing…')}
+                </Text>
                 <ListSkeleton />
               </If>
             }
@@ -409,6 +481,22 @@ export function InboxScreen(props: {
                     </View>
                   );
                 }}
+              </Each>
+            </InsetGroup>
+          </If>
+          <If when={cachedItems().length > 0}>
+            <InsetGroup header={tr('Last synced · Read-only')}>
+              <Each of={cachedItems()} key={(item) => item.key}>
+                {(item, index) => (
+                  <GroupRow
+                    title={item().sessionTitle}
+                    subtitle={item().hostName + ' · ' + interactionBadge(item().summary.kind)}
+                    multiline
+                    accessible
+                    accessibilityLabel={item().sessionTitle + ' · ' + tr('Read-only')}
+                    divider={index() < cachedItems().length - 1}
+                  />
+                )}
               </Each>
             </InsetGroup>
           </If>
