@@ -679,20 +679,13 @@ function LogDetail(props: { onBack: () => void; volume: string }) {
             onPress: () => void share(),
           },
           {
-            key: 'more',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: [
-              {
-                label: tr('Copy'),
-                symbol: 'doc.on.doc',
-                disabled: !visible().length,
-                onSelect: async () => {
-                  if (await confirmDisclosure(tr('Copy')))
-                    await copy(copyLog(visible()), tr('Copied'));
-                },
-              },
-            ],
+            key: 'copy',
+            symbol: 'doc.on.doc',
+            label: tr('Copy'),
+            disabled: !visible().length,
+            onPress: async () => {
+              if (await confirmDisclosure(tr('Copy'))) await copy(copyLog(visible()), tr('Copied'));
+            },
           },
           {
             key: 'filter',
