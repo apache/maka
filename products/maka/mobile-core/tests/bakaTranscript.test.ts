@@ -34,9 +34,18 @@ import {
 
 const head = { sessionId: 'baka', readThrough: 1, through: 3 };
 const messages = [
-  { sequence: 2, turnId: 'turn', text: 'First' },
-  { sequence: 3, turnId: 'turn', text: 'Second' },
+  { sequence: 2, at: 120000, turnId: 'turn', text: 'First' },
+  { sequence: 3, at: 180000, turnId: 'turn', text: 'Second' },
 ];
+
+test('publications in one turn keep their individual recording times', () => {
+  assert.deepEqual(
+    bakaRows(7, messages)
+      .get('turn')!
+      .map((row) => row.at),
+    [120000, 180000],
+  );
+});
 
 test('a second publication in a visible turn needs its own visibility event', () => {
   const [first, second] = bakaRows(7, messages).get('turn')!;
@@ -58,10 +67,11 @@ test('reconnect, replacement and the read receipt invalidate old visibility', ()
 
 test('no phantom read row for empty or unanchored publications', () => {
   const rows = bakaRows(7, [
-    { sequence: 1, turnId: null, text: 'No turn' },
-    { sequence: 2, turnId: 'turn', text: ' ' },
+    { sequence: 1, at: 60000, turnId: null, text: 'No turn' },
+    { sequence: 2, at: 120000, turnId: 'turn', text: ' ' },
     {
       sequence: 3,
+      at: 180000,
       turnId: 'turn',
       text: '',
       attachments: [
@@ -242,8 +252,8 @@ test('Baka preserves distinct artifacts even when their display names match', ()
   } as const;
   const items = [pdf, { ...pdf, id: 'b' }];
   const [filesOnly, captioned] = bakaRows(2, [
-    { sequence: 1, turnId: 'turn', text: '', attachments: items },
-    { sequence: 2, turnId: 'turn', text: 'Results', attachments: [pdf] },
+    { sequence: 1, at: 60000, turnId: 'turn', text: '', attachments: items },
+    { sequence: 2, at: 120000, turnId: 'turn', text: 'Results', attachments: [pdf] },
   ]).get('turn')!;
   assert.deepEqual(filesOnly.files, { items, body: '' });
   assert.deepEqual(captioned.files, { items: [pdf], body: 'Results' });

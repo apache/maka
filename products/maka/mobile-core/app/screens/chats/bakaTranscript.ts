@@ -25,6 +25,7 @@ type Message = BakaOutbox['messages'][number];
 export type BakaPublication = {
   key: string;
   part: string;
+  at: Message['at'];
   text: string;
   files?: { items: NonNullable<Message['attachments']>; body: string };
   workerTitle?: string;
@@ -42,7 +43,14 @@ export function bakaRows(
   generation: number,
   messages: readonly Pick<
     Message,
-    'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult' | 'replyToMessageId'
+    | 'at'
+    | 'sequence'
+    | 'turnId'
+    | 'text'
+    | 'choices'
+    | 'attachments'
+    | 'workerResult'
+    | 'replyToMessageId'
   >[],
 ) {
   const byTurn = new Map<string, BakaPublication[]>();
@@ -55,6 +63,7 @@ export function bakaRows(
     const worker = message.workerResult;
     rows.push({
       key: bakaRowKey(generation, message.sequence),
+      at: message.at,
       part: `baka/${message.sequence}`,
       text: items?.length
         ? [body, ...items.map((item) => item.name)].filter(Boolean).join('\n')

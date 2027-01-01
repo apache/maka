@@ -195,7 +195,7 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
   const cache = timing?.promptCache;
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
-  return { timestamp: last.timestamp, name, elapsed, usage, rate };
+  return { timestamp: row.baka ? row.baka.at : last.timestamp, name, elapsed, usage, rate };
 }
 
 const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;
