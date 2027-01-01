@@ -31,6 +31,7 @@ import {
   List,
   platform,
   reduceMotion,
+  safeAreaInsets,
   Scroll,
   signal,
   Text,
@@ -123,6 +124,7 @@ function Choice(props: {
 }
 
 function TimeZonePage(props: { selected: string; select: (zone: string) => void }) {
+  const insets = safeAreaInsets();
   const query = signal('');
   const zones = computed(() => {
     const filter = query().trim().toLowerCase().replaceAll(' ', '_');
@@ -152,7 +154,7 @@ function TimeZonePage(props: { selected: string; select: (zone: string) => void 
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         style={{ flex: 1 }}
-        contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+        contentStyle={{ paddingBottom: insets().bottom }}
       >
         {(zone) => (
           <GroupRow
