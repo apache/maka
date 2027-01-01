@@ -517,6 +517,20 @@ test('updateFrontmatterPriority and updateFrontmatterTags round-trip cleanly', (
   assert.equal(splitFrontmatter(updatedEmptyTags).body, '# Keep');
 });
 
+test('serializeDocToMarkdown keeps block images in table headers and cells', () => {
+  const chart = { type: 'image', attrs: { src: 'plot 1.png', alt: 'chart' } };
+  const label = { type: 'paragraph', content: [{ type: 'text', text: 'Sales' }] };
+  const row = (type, content) => ({ type: 'tableRow', content: [{ type, content }] });
+  const table = {
+    type: 'table',
+    content: [row('tableHeader', [chart]), row('tableCell', [label, chart])],
+  };
+  assert.equal(
+    serializeDocToMarkdown({ type: 'doc', content: [table] }),
+    '| ![chart](<plot 1.png>) |\n| --- |\n| Sales ![chart](<plot 1.png>) |\n',
+  );
+});
+
 test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   const doc = {
     type: 'doc',
