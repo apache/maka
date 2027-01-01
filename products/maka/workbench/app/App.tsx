@@ -136,6 +136,7 @@ import {
   sidePaneVisible,
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
+import { clearImportantReplies } from './importantReplies';
 import { Toaster } from './Feedback';
 import { BakaCapsuleWindow } from './floating/BakaCapsuleWindow';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
@@ -3494,6 +3495,7 @@ function App(
       return valid();
     },
     onRemoteSessionRemoved: (ref) => {
+      clearImportantReplies(ref.rootId, ref.sessionId);
       if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
         const generation = ++navigationGeneration;
         void switchSelection(

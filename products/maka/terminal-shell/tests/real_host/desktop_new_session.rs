@@ -1517,6 +1517,21 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
         ));
     }
     desktop.artifact("history-anchor");
+    let reply = desktop.control("▸ History reply 2").await;
+    let star = desktop
+        .controls("Mark as important")
+        .into_iter()
+        .filter(|button| button.top() >= reply.bottom())
+        .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
+        .expect("the answer has an importance toggle");
+    desktop.hover_at(star.center());
+    desktop.press_at(star.center());
+    desktop.control("Unmark as important").await;
+    desktop
+        .control("Jump to important reply: History prompt 2")
+        .await;
+    desktop.hover_at(copy.center());
+    desktop.artifact("important-reply");
     desktop.press("Return to latest").await;
     desktop
         .until("the latest reply did not come into view", || {
@@ -1525,6 +1540,17 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
             .then_some(())
         })
         .await;
+    desktop.artifact("important-reply-away");
+    desktop
+        .press("Jump to important reply: History prompt 2")
+        .await;
+    let marked = desktop.control("▸ History reply 2").await;
+    assert!(
+        marked.top() < reply.top(),
+        "the jump should skip the prompt"
+    );
+    desktop.press("Unmark as important").await;
+    desktop.control("Jump to turn: History prompt 2").await;
     desktop.close().await;
     fixture.finish().await;
 }

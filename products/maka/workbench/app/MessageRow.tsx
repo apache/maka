@@ -36,12 +36,14 @@ import {
   activityMessage,
   hasTextPrefix,
   hidesActivityPreview,
+  historyTurnKey,
   isReplyWithActions,
   messageBytes,
   messageKey,
   senderSession,
   type Row,
 } from './history';
+import type { ImportantReplies } from './importantReplies';
 import type {
   HistoryQuote,
   MessageOrigin,
@@ -290,6 +292,7 @@ export function MessageRow(props: {
   sourcesOpen?(): boolean;
   openSources?(): void;
   highlighted?: () => boolean;
+  importantReplies?: ImportantReplies;
   /** How many identical failures this row stands for. */
   repeats?: () => number;
   retrySpec?: SpecRetryControl;
@@ -795,6 +798,21 @@ export function MessageRow(props: {
       });
     }
     const actionMenuOpen = signal(false);
+    const importantTarget = computed(() => {
+      const replies = props.importantReplies;
+      if (!replies || !replyActions()) return null;
+      const turnKey = historyTurnKey(row());
+      return turnKey ? { replies, turnKey, position: row().position! } : null;
+    });
+    const important = computed(() => {
+      const target = importantTarget();
+      return target !== null && target.replies.has(target.turnKey, target.position);
+    });
+    const setImportant = (action: MessageRowToggle) => {
+      const target = importantTarget();
+      if (target && ownsRow(action) && important() !== action.value)
+        target.replies.toggle(target.turnKey, target.position);
+    };
     const toggleSource = () =>
       inputAction(setSourceMode, {
         sessionId: props.sessionId,
@@ -854,7 +872,7 @@ export function MessageRow(props: {
     const revealed = () =>
       menu && !compact()
         ? resolveHoverRevealClass(useResolvedTheme(), {
-            keepVisible: exporter.menuOpen() || actionMenuOpen(),
+            keepVisible: exporter.menuOpen() || actionMenuOpen() || important(),
             touch: isTouchIdiom(),
           })
         : undefined;
@@ -1142,6 +1160,24 @@ export function MessageRow(props: {
                                       icon={sourceMode() ? 'file' : 'code'}
                                       selected={sourceMode()}
                                       onPress={toggleSource()}
+                                    />
+                                  </If>
+                                  <If when={importantTarget()}>
+                                    <IconButton
+                                      size="sm"
+                                      icon="star"
+                                      label={
+                                        important()
+                                          ? tr('Unmark as important')
+                                          : tr('Mark as important')
+                                      }
+                                      selected={important()}
+                                      disabled={!props.importantReplies?.ready()}
+                                      onPress={inputAction(setImportant, {
+                                        sessionId: props.sessionId,
+                                        key: currentRowKey(),
+                                        value: !important(),
+                                      })}
                                     />
                                   </If>
                                 </>,

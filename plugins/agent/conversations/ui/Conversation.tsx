@@ -239,6 +239,7 @@ import {
   pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
+import { useImportantReplies } from '../../../../products/maka/workbench/app/importantReplies';
 import {
   sessionIdFromLink,
   skillTokenVisibleText,
@@ -885,6 +886,7 @@ export function Conversation(props: ConversationProps) {
   const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
+  const importantReplies = useImportantReplies(host.rootId, sessionId);
   const historyRows = signal(new HistoryRows(), { equals: false });
   const rows = () => historyRows().ordered;
   const loadedOpening = (turnId: string | undefined) => {
@@ -5915,8 +5917,16 @@ export function Conversation(props: ConversationProps) {
       if (navigation() === target) navigation.set(null);
     }
   };
-  const loadedAnchorKey = (item: TurnNavigationItem) =>
-    resolveLoadedNavigationAnchorKey({
+  const loadedReply = (position: HistoryRowAddress) =>
+    historyRows().byKey.get(historyRowKey(position, 'body'));
+  const loadedAnchorKey = (item: TurnNavigationItem, reply?: HistoryRowAddress) => {
+    if (reply) {
+      const row = loadedReply(reply);
+      if (!row || historyTurnKey(row) !== item.turnKey || row.fragments?.[0]?.offset) return null;
+      const key = stableRowId(row);
+      return displayEntry(key)?.kind === 'row' ? key : null;
+    }
+    return resolveLoadedNavigationAnchorKey({
       item,
       reading: reading(),
       bakaView: bakaView(),
@@ -5930,6 +5940,7 @@ export function Conversation(props: ConversationProps) {
         return row ? stableRowId(row) : null;
       },
     });
+  };
   const navigateTurn = async (
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
@@ -5937,7 +5948,11 @@ export function Conversation(props: ConversationProps) {
     preferredAnchorKey?: string,
   ) => {
     if (!alive) return;
-    const key = loadedAnchorKey(item);
+    const reply =
+      reading() === 'chat' && !chapter && !preferredAnchorKey
+        ? importantReplies.latest(item.turnKey)
+        : undefined;
+    const key = loadedAnchorKey(item, reply);
     if (mode === 'scrub' && (reading() !== 'chat' || key === null)) return;
     cancelPendingRestore();
     cancelNavigation();
@@ -5949,7 +5964,9 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const target: HistoryNavigation = { kind: 'turn', item };
-    const position = navigationHistoryPosition(item);
+    const position = reply
+      ? { kind: 'row' as const, position: reply, field: 'body' as const }
+      : navigationHistoryPosition(item);
     historyDestination = {
       position,
       explicit: true,
@@ -5995,7 +6012,7 @@ export function Conversation(props: ConversationProps) {
         const key =
           preferredAnchorKey !== undefined && displayKeys().includes(preferredAnchorKey)
             ? preferredAnchorKey
-            : loadedAnchorKey(item);
+            : loadedAnchorKey(item, reply);
         if (key !== null) showAnchor(key, true);
         else scrollToTurn(item.turnKey);
       }
@@ -11656,9 +11673,9 @@ export function Conversation(props: ConversationProps) {
   const hasRailRoom = () => historyWidth() >= 400;
   const railShown = () =>
     ready() &&
-    (platform.idiom === 'terminal'
-      ? navigationItems().length > 1
-      : navigationItems().length >= 4 && hasRailRoom());
+    (platform.idiom === 'terminal' || hasRailRoom()) &&
+    navigationItems().length >=
+      (importantReplies.any() ? 1 : platform.idiom === 'terminal' ? 2 : 4);
   // The desktop rail's width, kept on both sides so the reading column stays centered.
   // Only while the rail shows: until then the column lines up with the composer's.
   const railInset = () => (platform.idiom !== 'terminal' && railShown() ? railWidth() + 8 : 0);
@@ -11669,12 +11686,15 @@ export function Conversation(props: ConversationProps) {
     <TurnNavigation
       sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
+      important={(key) => !!importantReplies.latest(key)}
       active={visibleTurn}
       visible={visibleTurns}
       busy={navigatingTurn}
       reply={(item) => {
         if (bakaView() === 'baka') return bakaNavigationCardReply(item, baka.forTurn(item.turnKey));
         if (bakaView() !== 'ordinary') return undefined;
+        const reply = importantReplies.latest(item.turnKey);
+        if (reply) return loadedReply(reply)?.text;
         const turn = projectedTurn(item.turnKey);
         const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
         return id ? currentRow(id)?.text : undefined;
@@ -12518,6 +12538,7 @@ export function Conversation(props: ConversationProps) {
                     openSources={() => openAnswerSources(currentRowEntry().key)}
                     citations={() => currentRowEntry().citations}
                     highlighted={() => highlightedAnchor() === currentRowEntry().key}
+                    importantReplies={importantReplies}
                     repeats={() => {
                       const item = displayEntry(rowId());
                       return item?.kind === 'row' ? (item.repeats ?? 1) : 1;

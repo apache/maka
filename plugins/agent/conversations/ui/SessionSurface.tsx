@@ -18,6 +18,7 @@
  */
 
 import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
+import { clearImportantReplies } from '../../../../products/maka/workbench/app/importantReplies';
 import {
   clearSessionReadingPosition,
   loadConversationReadingPosition,
@@ -2056,6 +2057,7 @@ export function createConversationUi(
     }
   };
   const removeSelected = async (sessionId: string) => {
+    clearImportantReplies(host.rootId, sessionId);
     if (alive) {
       for (const slot of [chat, task]) {
         const target = slot()?.target;
