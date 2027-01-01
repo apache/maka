@@ -54,7 +54,23 @@ export function isHumanPrompt({ role, first }: DisplayTurn) {
   return role === 'user' && !first.origin && first.offset === 0 && first.field === 'body';
 }
 
+export function hasRailPrompts(turns: readonly DisplayTurn[]) {
+  let count = 0;
+  for (const turn of turns) {
+    if (isHumanPrompt(turn) && ++count === 3) return true;
+  }
+  return false;
+}
+
 export type PromptEntry = { key: string; label: string; index: number; at?: number | null };
+
+export function promptReadingRow(
+  visible: readonly { key: string; index: number }[],
+  selectedKey?: string,
+) {
+  const selected = selectedKey ? visible.find(({ key }) => key === selectedKey) : undefined;
+  return selected?.index ?? visible[0]?.index ?? -1;
+}
 
 export function promptAt(entries: readonly PromptEntry[], row: number) {
   let lo = 0;

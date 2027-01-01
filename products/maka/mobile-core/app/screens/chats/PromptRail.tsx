@@ -31,14 +31,22 @@ import {
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import { currentLocale, formatCount, tr } from '../../locale';
 import { hapticImpact, hapticSelection } from '../../state/preferences';
-import { increaseContrast, largePhoneText, spacing, type } from '../../theme/tokens';
+import { largePhoneText, type } from '../../theme/tokens';
 import { glassSurfaceStyle } from '../../ui';
-import type { PromptEntry } from '../../state/historyTurns';
+import {
+  type DisplayTurn,
+  type PromptEntry,
+  promptEntries,
+  promptAt,
+} from '../../state/historyTurns';
+
+export const railTrackWidth = 14;
 
 export function PromptRail(props: {
-  entries: PromptEntry[];
+  shown: boolean;
+  turns: readonly DisplayTurn[];
   generation?: number;
-  current: number;
+  currentRow: number;
   top: number;
   height: number;
   right: number;
@@ -47,8 +55,10 @@ export function PromptRail(props: {
   onScrub: (active: boolean) => void;
   onJump: (key: string) => void;
 }) {
+  const entries = computed(() => promptEntries(props.turns, tr('Question')));
+  const current = computed(() => promptAt(entries(), props.currentRow));
   const drag = signal<{ x: number; y: number; top: number; entries: PromptEntry[] }>();
-  const items = () => drag()?.entries ?? props.entries;
+  const items = () => drag()?.entries ?? entries();
   const maxHeight = () => props.height * 0.55;
   const ticks = computed(() =>
     Array.from({ length: Math.min(Math.floor(maxHeight() / 8), items().length) }, (_, i) => i),
@@ -67,11 +77,13 @@ export function PromptRail(props: {
   const cancelling = signal(false);
   let scrubbing = false;
   const selected = computed(() =>
-    drag()
+    drag() && height() > 0
       ? Math.max(0, Math.min(items().length - 1, Math.floor((y() / height()) * items().length)))
-      : props.current,
+      : current(),
   );
-  const active = computed(() => Math.floor((selected() * ticks().length) / items().length));
+  const active = computed(() =>
+    items().length ? Math.floor((selected() * ticks().length) / items().length) : -1,
+  );
   const range = () => tr('Loaded questions: {count}', { count: formatCount(items().length) });
   const caption = computed(() => {
     const at = items()[selected()]?.at;
@@ -86,6 +98,7 @@ export function PromptRail(props: {
   };
   effect(() => {
     props.generation;
+    props.shown;
     cancel();
   });
   const move = (event: GestureResponderEvent) => {
@@ -131,7 +144,7 @@ export function PromptRail(props: {
           style={{
             ...glassSurfaceStyle(14),
             position: 'absolute',
-            right: 36,
+            right: 48,
             top: previewTop(),
             width: Math.min(240, windowSize().width - props.left - props.right - 60),
             paddingHorizontal: 12,
@@ -170,8 +183,9 @@ export function PromptRail(props: {
         }}
         accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }, { name: 'activate' }]}
         onAccessibilityAction={({ actionName }) => {
+          if (!props.shown) return;
           if (actionName === 'activate') return props.onOpen();
-          const next = props.entries[props.current + (actionName === 'increment' ? 1 : -1)];
+          const next = entries()[current() + (actionName === 'increment' ? 1 : -1)];
           if (next) props.onJump(next.key);
         }}
         onStartShouldSetResponder={(event) => !screenReaderEnabled() && event.touches.length === 1}
@@ -182,7 +196,7 @@ export function PromptRail(props: {
             x: event.pageX,
             y: event.pageY,
             top: event.pageY - event.locationY,
-            entries: props.entries,
+            entries: entries(),
           });
           return true;
         }}
@@ -190,7 +204,7 @@ export function PromptRail(props: {
         onResponderRelease={release}
         onResponderTerminate={cancel}
         style={{
-          width: screenReaderEnabled() ? 44 : spacing.pageX,
+          width: 44,
           height: height(),
           alignItems: 'flex-end',
         }}
@@ -199,20 +213,20 @@ export function PromptRail(props: {
           accessibilityElementsHidden
           style={{
             pointerEvents: 'none',
-            width: 18,
+            width: railTrackWidth,
             height: '100%',
             justifyContent: 'space-around',
             alignItems: 'flex-end',
-            paddingRight: 3,
-            opacity: screenReaderEnabled() ? 0 : drag() || increaseContrast() ? 1 : 0.45,
-            ...(drag() ? glassSurfaceStyle(9) : {}),
+            paddingRight: 2,
+            opacity: screenReaderEnabled() ? 0 : 1,
+            ...(drag() ? glassSurfaceStyle(railTrackWidth / 2) : {}),
           }}
         >
           <Each of={ticks()} key={(i) => i}>
             {(i) => (
               <View
                 style={{
-                  width: i() === active() ? 12 : 5,
+                  width: i() === active() ? 9 : 5,
                   height: i() === active() ? 2.5 : 2,
                   borderRadius: 2,
                   backgroundColor: token(i() === active() ? 'glass-accent' : 'muted-foreground'),

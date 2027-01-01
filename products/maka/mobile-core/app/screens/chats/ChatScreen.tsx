@@ -233,13 +233,13 @@ import {
   RoomReplyBar,
   RoomTranscriptItem,
 } from './RoomMessage';
-import { PromptRail } from './PromptRail';
+import { PromptRail, railTrackWidth } from './PromptRail';
 import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
   groupHistoryTurns,
-  promptEntries,
-  promptAt,
+  hasRailPrompts,
+  promptReadingRow,
   isHumanPrompt,
   groupBakaActivity,
   workerReceipt,
@@ -2440,7 +2440,6 @@ export function ChatScreen(
     generation();
     tocOpen.set(false);
   });
-  const entries = computed(() => promptEntries(turns(), tr('Question')));
   const openTurns = () => {
     closeThinking();
     pagingDrag = undefined;
@@ -2540,7 +2539,7 @@ export function ChatScreen(
         key: string;
         offset: number;
         fromEnd: boolean;
-        prompt: boolean;
+        prompt?: { selectedKey?: string };
         generation: number | undefined;
       };
   const quoteJump = signal<QuoteJump | null>(null);
@@ -4820,7 +4819,8 @@ export function ChatScreen(
         tocOpen.set(false);
         detailsOpen.set(null);
         clearSections();
-        findSource = () => entries().find((entry) => entry.key === target.promptKey)?.index ?? -1;
+        findSource = () =>
+          turns().findIndex((turn) => turn.key === target.promptKey && isHumanPrompt(turn));
       } else if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
         findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
@@ -4948,7 +4948,7 @@ export function ChatScreen(
           generation: pending.generation,
           key: origin.key,
           fromEnd,
-          prompt: 'promptKey' in target,
+          prompt: 'promptKey' in target ? { selectedKey: target.promptKey } : undefined,
           offset: fromEnd ? position.offset - headHeight : position.offset,
         });
       } catch (cause) {
@@ -4962,7 +4962,7 @@ export function ChatScreen(
       const jump = quoteJump();
       return (
         jump?.kind === 'position' &&
-        jump.prompt &&
+        !!jump.prompt &&
         !workerJump() &&
         fontScale() <= 1.2 &&
         latestControl() !== 'unread'
@@ -5110,12 +5110,16 @@ export function ChatScreen(
       searching() &&
       pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
-    const currentPrompt = computed(() => {
-      const target = highlighted();
-      const visible = target ? visibleRows().find(({ key }) => key === target) : undefined;
-      return promptAt(entries(), visible?.index ?? visibleRange()?.[0] ?? -1);
-    });
-    const railHeight = () => pageHeight() - transcriptTop() - transcriptBottom() - 40;
+    const promptRow = () => {
+      const jump = quoteJump();
+      const target = screenReaderEnabled()
+        ? jump?.kind === 'position'
+          ? jump.prompt?.selectedKey
+          : undefined
+        : highlighted();
+      return promptReadingRow(visibleRows(), target);
+    };
+    const railHeight = () => Math.max(0, pageHeight() - transcriptTop() - transcriptBottom() - 40);
     let transcriptOffset = 0;
     const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
     effect(() => {
@@ -5591,12 +5595,13 @@ export function ChatScreen(
         !strokeMode() &&
         !showPending() &&
         keyboardHeight() === 0 &&
+        (screenReaderEnabled() || right() - insets().right >= railTrackWidth) &&
         railHeight() >= 160,
     );
     const railVisible = signal(false);
     const rail = createPromptReveal(railVisible.set);
     const showRail = computed(
-      () => railAvailable() && (railVisible() || screenReaderEnabled()) && entries().length >= 3,
+      () => railAvailable() && (railVisible() || screenReaderEnabled()) && hasRailPrompts(turns()),
     );
     effect(() => {
       generation();
@@ -5804,7 +5809,7 @@ export function ChatScreen(
             endStroke();
             if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
-            if (railAvailable() && entries().length >= 3) rail.start();
+            if (railAvailable() && !screenReaderEnabled()) rail.start();
             sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
@@ -5825,6 +5830,11 @@ export function ChatScreen(
             if (props.bakaHome) scrollY.set(offset.y);
             if (platform.os === 'android' || fontScale() >= 2) pastStart.set(offset.y > 1);
             const end = contentSize.height - size.height;
+            if (delta.y && end > 0 && offset.y >= 0 && offset.y <= end && screenReaderEnabled()) {
+              const jump = quoteJump();
+              if (jump?.kind === 'position' && jump.prompt?.selectedKey)
+                quoteJump.set({ ...jump, prompt: {} });
+            }
             rail.move(delta.y, offset.y, end);
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = nearTranscriptEnd(offset.y, end);
@@ -6473,13 +6483,14 @@ export function ChatScreen(
           }}
         >
           <PromptRail
-            entries={entries()}
-            current={currentPrompt()}
+            shown={showRail()}
+            turns={turns()}
+            currentRow={promptRow()}
             generation={generation()}
             top={transcriptTop() + 20}
             height={railHeight()}
             left={left()}
-            right={right() - spacing.pageX}
+            right={insets().right}
             onOpen={openTurns}
             onJump={jumpToPrompt}
             onScrub={rail.scrub}
@@ -7386,8 +7397,8 @@ export function ChatScreen(
 
         <If when={tocOpen() && props.active()}>
           <TurnTocSheet
-            entries={entries()}
-            current={currentPrompt()}
+            turns={turns()}
+            currentRow={promptRow()}
             hasEarlier={hasMoreBefore() || bakaCursor() != null}
             busy={loadingEarlier() || ctrl.loading()}
             offline={!hostOnline()}

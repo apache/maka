@@ -17,15 +17,16 @@
  * under the License.
  */
 
-import { List, safeArea, Text, token, View } from 'nsh';
+import { computed, List, safeArea, Text, token, View } from 'nsh';
+import { type DisplayTurn, promptEntries, promptAt } from '../../state/historyTurns';
 import { ConversationSheet } from './ChatSheet';
 import { tr, formatCount } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button } from '../../ui';
 
 export function TurnTocSheet(props: {
-  entries: { key: string; label: string }[];
-  current: number;
+  turns: readonly DisplayTurn[];
+  currentRow: number;
   hasEarlier: boolean;
   busy: boolean;
   offline: boolean;
@@ -34,6 +35,8 @@ export function TurnTocSheet(props: {
   onClose: () => void;
   onJump: (key: string) => void;
 }) {
+  const entries = computed(() => promptEntries(props.turns, tr('Question')));
+  const current = computed(() => promptAt(entries(), props.currentRow));
   return (
     <ConversationSheet title={tr('Turns')} onClose={props.onClose}>
       <Text
@@ -44,10 +47,10 @@ export function TurnTocSheet(props: {
           paddingBottom: 8,
         }}
       >
-        {tr('Loaded questions: {count}', { count: formatCount(props.entries.length) })}
+        {tr('Loaded questions: {count}', { count: formatCount(entries().length) })}
       </Text>
       <List
-        each={props.entries}
+        each={entries()}
         keyExtractor={(entry) => entry.key}
         estimatedItemSize={68}
         style={{ flex: 1 }}
@@ -85,7 +88,7 @@ export function TurnTocSheet(props: {
       >
         {(entry, index) => (
           <Button
-            accessibilityState={{ selected: props.current === index() }}
+            accessibilityState={{ selected: current() === index() }}
             accessibilityLabel={formatCount(index() + 1) + ' · ' + entry().label}
             style={{
               flexDirection: 'row',
@@ -96,7 +99,7 @@ export function TurnTocSheet(props: {
               backgroundColor: token('surface'),
               borderRadius: spacing.groupRadius,
               borderWidth: 1,
-              borderColor: token(props.current === index() ? 'glass-accent' : 'surface'),
+              borderColor: token(current() === index() ? 'glass-accent' : 'surface'),
             }}
             onPress={() => props.onJump(entry().key)}
           >
@@ -104,7 +107,7 @@ export function TurnTocSheet(props: {
               <Text
                 style={{
                   ...type.subheadlineMedium,
-                  color: token(props.current === index() ? 'glass-accent' : 'glass-muted'),
+                  color: token(current() === index() ? 'glass-accent' : 'glass-muted'),
                 }}
               >
                 {formatCount(index() + 1)}

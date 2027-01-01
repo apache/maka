@@ -27,6 +27,8 @@ import {
 } from '../app/screens/chats/readingDrag.ts';
 import {
   groupHistoryTurns,
+  hasRailPrompts,
+  promptReadingRow,
   promptEntries,
   promptAt,
   groupBakaActivity,
@@ -319,6 +321,8 @@ test('the loaded question index follows human rows across Baka grouping and page
   ];
   const turns = groupHistoryTurns(rows);
   for (const list of [turns, groupBakaActivity(turns, new Set(), new Set())]) {
+    assert.equal(hasRailPrompts(list), false);
+    assert.equal(hasRailPrompts([...list, ...groupHistoryTurns([input('third')])]), true);
     const entries = promptEntries(list, 'Question');
     assert.deepEqual(
       entries.map(({ label }) => label),
@@ -340,4 +344,21 @@ test('the reading cursor stays on its prompt through replies and earlier page in
   const earlier = { key: 'before', index: 0, label: 'earlier' };
   const prepended = [earlier, ...entries.map((item) => ({ ...item, index: item.index + 4 }))];
   assert.equal(prepended[promptAt(prepended, 12)].key, entries[promptAt(entries, 8)].key);
+});
+
+test('a selected question can advance while the entire chat stays visible', () => {
+  const entries = ['first', 'second', 'third'].map((key, index) => ({ key, index, label: key }));
+  const current = (key?: string) => promptAt(entries, promptReadingRow(entries, key));
+  const second = entries[current() + 1];
+  assert.equal(second.key, 'second');
+  assert.equal(entries[current(second.key) + 1].key, 'third');
+  assert.equal(entries[current(second.key) - 1].key, 'first');
+  assert.equal(promptReadingRow(entries.slice(2), second.key), 2);
+  assert.equal(
+    promptReadingRow(
+      entries.map((row) => ({ ...row, index: row.index + 8 })),
+      second.key,
+    ),
+    9,
+  );
 });

@@ -103,8 +103,10 @@ Use named menu and row actions for touch and keyboard, with native back.
 
 ChatScreen owns the reading anchor. The trailing index scrubs loaded human prompts
 only; a tap, VoiceOver activation or the Turns menu opens the same keyboard-operable
-sheet for exact selection and explicit paging. Keep tracking within the existing
-page gutter; do not attach a recognizer to the transcript.
+sheet for exact selection and explicit paging. Keep the 14 pt track in the existing safe gutter. If it won't fit,
+leave navigation to Turns and VoiceOver. The 44 pt touch target exists only
+while revealed; do not attach a recognizer to the transcript. VoiceOver steps
+from the selected question until reading moves, independent of the highlight.
 
 | Change | Motion |
 | --- | --- |
