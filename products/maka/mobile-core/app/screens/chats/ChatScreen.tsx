@@ -239,6 +239,7 @@ import {
   activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
+  createOpeningPages,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -4667,6 +4668,34 @@ export function ChatScreen(
       tuckedPin() && showContext() && transcriptLayout().headerTop === null
         ? transcriptLayout().listTop - contextHeight()
         : transcriptLayout().listTop;
+    const openingPages = createOpeningPages();
+    const atOpeningTail = () =>
+      inlineAvailable() &&
+      !props.covered &&
+      !ctrl.isRoom() &&
+      hostOnline() &&
+      followLatest() &&
+      awaySince() === null &&
+      !quoteJump() &&
+      !sectionOrigin();
+    effect(() => {
+      if (platform.os !== 'ios' || !atOpeningTail()) return;
+      const connection = liveFence()?.generation;
+      if (connection == null || ctrl.loading() || ctrl.error() || !hasMoreBefore()) return;
+      if (
+        loadingEarlier() ||
+        ctrl.earlierFailed() ||
+        bakaEarlierFailed() ||
+        (isBaka() && baka()?.generation !== connection)
+      )
+        return;
+      const signal = openingPages.next(connection, turns());
+      if (!signal) return;
+      void untracked(() =>
+        ctrl.loadEarlier(false, { signal, seek: { reached: () => true, current: atOpeningTail } }),
+      );
+    });
+
     const firstUnread = signal<string>();
     const roomForeground = () =>
       props.active() && lifecycle() === 'active' && !isPairingModalOpen();
@@ -4896,6 +4925,7 @@ export function ChatScreen(
       composerSheet.set(null);
       sectionRequest++;
       quoteJump.set(pending);
+      openingPages.preempt();
       try {
         const rows = turns();
         const position = keepOrigin ? await list.measureScrollPosition() : null;
