@@ -3656,4 +3656,418 @@ mod tests {
             Action::Terminate(Terminal::Completed)
         ));
     }
+
+    #[tokio::test]
+    async fn engine_drive_surfaces_local_authorization_refusal_without_unsupported_protocol_blocker()
+     {
+        use crate::ports::ModelObservation;
+        use futures_util::stream;
+        use maka_agent_facts::{
+            accounting::ModelEvidence,
+            composition::RequestComposition,
+            context::ModelPurpose,
+            input::{MessageInput, RunInput},
+        };
+        use maka_model::ModelError;
+
+        struct LocalAuthPorts {
+            store: Store,
+            cause: String,
+            confirm_cleanup: bool,
+            assessed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl DriverPorts for LocalAuthPorts {
+            fn handoff_checkpoint<'a>(
+                &'a self,
+                _view: &'a RunView,
+                _baseline: ContentBlob,
+                _target: maka_agent_facts::configuration::ModelSelection,
+                _candidate: Option<maka_agent_facts::context::SummaryOrigin>,
+            ) -> BoxFuture<'a, Result<(), RunError>> {
+                unreachable!("no handoff expected")
+            }
+            fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
+                None
+            }
+            fn cells(&self) -> Option<Arc<dyn CellPorts>> {
+                None
+            }
+            fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>> {
+                None
+            }
+            fn now(&self) -> UnixMillis {
+                UnixMillis(2_000)
+            }
+            fn prepare_step(
+                self: Arc<Self>,
+                view: RunView,
+                _preparation: Preparation,
+            ) -> BoxFuture<'static, Result<PreparedStep, RunError>> {
+                Box::pin(async move {
+                    let surface = ContentBlob::json(&json!({
+                        "systemPrompt": null,
+                        "tools": [],
+                        "sources": [],
+                    }))
+                    .expect("surface blob");
+                    let provenance = ContentBlob::json(&json!({
+                        "resumeModel": null,
+                        "compactionRequest": null,
+                        "codexPreflight": null,
+                        "estimatedInputTokens": 0,
+                        "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+                        "modelContext": null,
+                        "previousCheckpointId": null,
+                    }))
+                    .expect("provenance blob");
+                    let empty = ContentBlob::json(&json!({})).expect("empty blob");
+                    let reference = empty.reference().clone();
+                    let request = RequestSpec {
+                        schema_version: SCHEMA_VERSION,
+                        step: StepId::new(),
+                        composition: RequestComposition {
+                            surface: surface.reference().clone(),
+                            dynamic_context: vec![],
+                            tool_catalog_digest: crate::digest(&Vec::<serde_json::Value>::new())
+                                .expect("tool digest"),
+                            provider_options: None,
+                            max_output_tokens: None,
+                        },
+                        summary_repair_of: None,
+                        compaction_recovery: None,
+                        required_tool_choice: false,
+                        required_tool_fallback_of: None,
+                        source_capture: reference.clone(),
+                        source_digest: reference.digest.clone(),
+                        effective_source_digest: reference.digest.clone(),
+                        provenance: provenance.reference().clone(),
+                        tool_contracts: None,
+                        projection: None,
+                        adjudications: vec![],
+                        steering: vec![],
+                        request: reference.clone(),
+                        protocol: "maka.test".into(),
+                        protocol_version: 1,
+                        recovery_contract: reference.clone(),
+                        request_contents: vec![],
+                        accounting: ModelEvidence {
+                            binding: match &view.spec.backend {
+                                BackendSpec::Model { binding, .. } => binding.clone(),
+                                other => panic!("expected model backend, got {other:?}"),
+                            },
+                            model_id: "m".into(),
+                            purpose: ModelPurpose::Main,
+                            quote: None,
+                        },
+                    };
+                    Ok(PreparedStep {
+                        notifications: vec![],
+                        request,
+                        contents: vec![surface, provenance, empty],
+                        steering: None,
+                        prompt: None,
+                    })
+                })
+            }
+            fn assess_recovery<'a>(
+                &'a self,
+                _view: &'a RunView,
+                _attempt: ModelAttemptId,
+                _request: RequestSpec,
+            ) -> BoxFuture<'a, Result<RecoveryEvidence, RunError>> {
+                self.assessed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(RecoveryEvidence {
+                        recovery: AttemptRecovery::Blocked {
+                            diagnostic: "cleanup unconfirmed".into(),
+                        },
+                        contents: vec![],
+                    })
+                })
+            }
+            fn validate_transport_selection<'a>(
+                &'a self,
+                _view: &'a RunView,
+                _attempt: ModelAttemptId,
+                _phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+            ) -> BoxFuture<'a, Result<(), RunError>> {
+                unreachable!("no transport validation expected")
+            }
+            fn start_model(
+                &self,
+                run: RunId,
+                _attempt: ModelAttemptId,
+                _input: AdmittedModelInput,
+                witness: crate::ModelWitness,
+            ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+                let store = self.store.clone();
+                let cause = self.cause.clone();
+                let confirm_cleanup = self.confirm_cleanup;
+                Box::pin(async move {
+                    if !confirm_cleanup {
+                        return Ok(Box::pin(stream::once(async move {
+                            Err(RunError::Model(ModelError::LocalAuthorization(cause)))
+                        })) as ModelConnection);
+                    }
+                    let fact = witness
+                        .cleanup(OperationCleanup::Confirmed, UnixMillis(2_001))
+                        .await?;
+                    assert!(store.fact(run, fact).await?.is_some());
+                    Ok(Box::pin(stream::iter(vec![
+                        Ok(ModelObservation::Recorded { fact }),
+                        Err(RunError::Model(ModelError::LocalAuthorization(cause))),
+                    ])) as ModelConnection)
+                })
+            }
+            fn observe_model(
+                &self,
+                _run: RunId,
+                _attempt: ModelAttemptId,
+                _descriptor: ContentRef,
+                _after_index: u64,
+                _witness: crate::ModelWitness,
+            ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+                unreachable!("no model observation expected")
+            }
+            fn decide_tool<'a>(
+                &'a self,
+                _view: &'a RunView,
+                _tool: &'a Tool,
+            ) -> BoxFuture<'a, Result<PreparedDecision, RunError>> {
+                unreachable!("no tool decision expected")
+            }
+            fn validate_tool<'a>(
+                &'a self,
+                _view: &'a RunView,
+                _tool: &'a Tool,
+            ) -> BoxFuture<'a, Result<ToolValidation, RunError>> {
+                unreachable!("no tool validation expected")
+            }
+            fn lookup_original(
+                &self,
+                _run: RunId,
+                _key: ToolKey,
+            ) -> BoxFuture<'_, Result<OriginalLookup, RunError>> {
+                unreachable!("no original lookup expected")
+            }
+            fn dispatch_tool(
+                &self,
+                _run: RunId,
+                _tool: Tool,
+            ) -> BoxFuture<'_, Result<DispatchOutcome, RunError>> {
+                unreachable!("no tool dispatch expected")
+            }
+            fn observe_operation(
+                &self,
+                _reference: RecoveryRef,
+            ) -> BoxFuture<'_, Result<OperationReply, RunError>> {
+                unreachable!("no operation observation expected")
+            }
+            fn cancel_live(&self, _run: RunId) {}
+            fn cancel_model(
+                &self,
+                _run: RunId,
+                _attempt: ModelAttemptId,
+            ) -> BoxFuture<'_, Result<(), RunError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(root_owner, &migrations)
+            .await
+            .expect("open root");
+        let data = root.data_writer().expect("data writer");
+        let store = Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("store");
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .expect("owner");
+        let cause = "model input preparation failed: source authority changed: selected tool mcp__magpie__call_tool internal binding changed";
+        async fn admit_model_run(
+            root: &RootStore,
+            store: Store,
+            owner: RunOwner,
+            session: &'static str,
+        ) -> RunId {
+            root.create_session(
+                session,
+                &format!("fp-{session}"),
+                &json!({"title": session, "labels": [], "pinned": false}),
+                1_000,
+            )
+            .await
+            .expect("create session");
+            let empty = ContentBlob::json(&json!({})).expect("empty blob");
+            let input = ContentBlob::json(&RunInput::Message {
+                content: MessageInput::from("hi"),
+                source_messages: vec![],
+                request_fingerprint: Some(format!("fp-{session}")),
+            })
+            .expect("input blob");
+            let spec: RunSpec = serde_json::from_value(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": session,
+                "owner": owner,
+                "turnId": format!("t-{session}"),
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-{session}") },
+                "workspace": "/",
+                "permissionBasis": {
+                    "boundaryRevision": 0,
+                    "binding": { "id": Uuid::new_v4(), "permissionEpoch": 0 }
+                },
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": {
+                    "kind": "model",
+                    "binding": { "connection_id": "c", "connection_slug": "c", "model": "m" },
+                    "descriptor": empty.reference()
+                },
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "systemPrompt": empty.reference(),
+                "toolSelection": empty.reference(),
+                "input": input.reference(),
+                "budget": { "retries": 0 }
+            }))
+            .expect("spec");
+            let run = RunId::new();
+            store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(1_000),
+                    vec![input, empty],
+                ))
+                .await
+                .expect("admit run");
+            run
+        }
+
+        let engine = Engine::new(store.clone());
+
+        // Confirmed cleanup: local authorization refusal is returned directly so queue failure
+        // settles the Run with its real diagnostic and zero recovery blockers.
+        let confirmed_run =
+            admit_model_run(&root, store.clone(), owner.clone(), "s_local_auth_ok").await;
+        let confirmed_claim = store.claim(confirmed_run).await.expect("claim");
+        let confirmed_assessed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirmed_ports: Arc<dyn DriverPorts> = Arc::new(LocalAuthPorts {
+            store: store.clone(),
+            cause: cause.into(),
+            confirm_cleanup: true,
+            assessed: confirmed_assessed.clone(),
+        });
+        let err = match engine
+            .drive(
+                confirmed_claim.clone(),
+                confirmed_ports,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(other) => {
+                let facts = store.history(confirmed_run, 0, 64).await.expect("history");
+                panic!(
+                    "local authorization refusal must return directly: {other:?}; facts={facts:?}"
+                );
+            }
+        };
+        assert!(!confirmed_assessed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            matches!(&err, RunError::Model(ModelError::LocalAuthorization(message)) if message == cause),
+            "unexpected error: {err:?}"
+        );
+        let diagnostic = format!("Maka could not continue this turn: {err}");
+        let exit = engine
+            .fail_after_driver_error(&confirmed_claim, diagnostic.clone(), UnixMillis(2_002))
+            .await
+            .expect("fail_after_driver_error settles run");
+        assert!(matches!(
+            exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Failed,
+            } if run == confirmed_run
+        ));
+        let view = store.frontier(confirmed_run).await.expect("frontier");
+        assert_eq!(view.terminal, Some(Terminal::Failed));
+        assert!(!view.blocks_followup());
+        assert!(view.blockers.is_empty());
+        let facts = store
+            .history(confirmed_run, 0, 64)
+            .await
+            .expect("run history");
+        assert!(
+            facts.iter().any(|recorded| matches!(
+                &recorded.fact,
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some(recorded_diag),
+                } if recorded_diag == &diagnostic
+                    && recorded_diag.contains("selected tool mcp__magpie__call_tool internal binding changed")
+                    && !recorded_diag.contains("adapter supplied no safe interrupted-attempt recovery evidence")
+            )),
+            "expected RunTerminated with concrete local authorization diagnostic, got: {facts:?}"
+        );
+
+        // Unconfirmed cleanup: keep the refusal on the interruption/reconciliation path rather
+        // than terminating past an admitted attempt whose cleanup was never confirmed.
+        let unconfirmed_run =
+            admit_model_run(&root, store.clone(), owner, "s_local_auth_pending").await;
+        let unconfirmed_claim = store.claim(unconfirmed_run).await.expect("claim");
+        let unconfirmed_assessed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unconfirmed_ports: Arc<dyn DriverPorts> = Arc::new(LocalAuthPorts {
+            store: store.clone(),
+            cause: cause.into(),
+            confirm_cleanup: false,
+            assessed: unconfirmed_assessed.clone(),
+        });
+        let unconfirmed_res = engine
+            .drive(
+                unconfirmed_claim,
+                unconfirmed_ports,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !matches!(
+                unconfirmed_res,
+                Err(RunError::Model(ModelError::LocalAuthorization(_)))
+            ),
+            "unconfirmed attempt must not bypass cleanup gating: {unconfirmed_res:?}"
+        );
+        assert!(unconfirmed_assessed.load(std::sync::atomic::Ordering::SeqCst));
+        let unconfirmed_view = store.frontier(unconfirmed_run).await.expect("frontier");
+        assert!(
+            unconfirmed_view
+                .attempts
+                .values()
+                .any(|attempt| attempt.interrupted.is_some()),
+            "expected interruption recorded while cleanup is unconfirmed"
+        );
+    }
 }

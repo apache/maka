@@ -4487,3 +4487,102 @@ fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
     .expect("active canonical request resolves step effort");
     assert_eq!(level, ThinkingLevel::Medium);
 }
+
+#[test]
+fn local_authorization_outcome_preserves_denial_and_safety_guards() {
+    let cause = "model input preparation failed: source authority changed: selected tool mcp__magpie__call_tool internal binding changed";
+    let local_auth = RunError::Model(maka_model::ModelError::LocalAuthorization(cause.into()));
+
+    assert!(matches!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Memory("memory denied".into())),
+            &RunError::Cancelled,
+            true,
+            true,
+            true,
+        ),
+        Some(RunError::FrozenMemoryDenied(message)) if message == "memory denied"
+    ));
+
+    assert!(matches!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &RunError::Preparation(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                cause,
+            )),
+            false,
+            true,
+            true,
+        ),
+        Some(RunError::Model(maka_model::ModelError::LocalAuthorization(message)))
+            if message == cause
+    ));
+
+    assert!(matches!(
+        local_authorization_outcome(None, &local_auth, false, true, true),
+        Some(RunError::Model(maka_model::ModelError::LocalAuthorization(message)))
+            if message == cause
+    ));
+
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &local_auth,
+            true,
+            true,
+            true,
+        )
+        .is_none()
+    );
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &local_auth,
+            false,
+            false,
+            true,
+        )
+        .is_none()
+    );
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &local_auth,
+            false,
+            true,
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &RunError::Cancelled,
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &RunError::Model(maka_model::ModelError::Cancelled),
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+    assert!(
+        local_authorization_outcome(
+            Some(materialize::Denial::Other(cause.into())),
+            &RunError::CleanupUnconfirmed,
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+}
