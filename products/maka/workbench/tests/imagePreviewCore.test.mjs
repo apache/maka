@@ -27,6 +27,8 @@ import {
   inlineInitialScale,
   isRasterImagePath,
   nextInlineZoomKind,
+  stripAssetRetryFragment,
+  withAssetRetryAttempt,
 } from '../app/stage/imagePreviewCore.ts';
 
 test('isRasterImagePath matches supported raster extensions and rejects dotfiles or non-raster files', () => {
@@ -91,4 +93,25 @@ test('nextInlineZoomKind handles near-100% fit round-trips and low-fit single zo
   assert.equal(nextInlineZoomKind(1.5, 0.5), 'fit');
   assert.equal(nextInlineZoomKind(1, 1), 'fit');
   assert.equal(nextInlineZoomKind(2, 1), 'fit');
+});
+
+test('withAssetRetryAttempt appends or replaces #retry=<n> on asset:/ URIs only', () => {
+  assert.equal(withAssetRetryAttempt('asset:/remote-image/abc', 0), 'asset:/remote-image/abc');
+  assert.equal(
+    withAssetRetryAttempt('asset:/remote-image/abc', 1),
+    'asset:/remote-image/abc#retry=1',
+  );
+  assert.equal(
+    withAssetRetryAttempt('asset:/ui-image/xyz#retry=1', 2),
+    'asset:/ui-image/xyz#retry=2',
+  );
+  assert.equal(withAssetRetryAttempt('data:image/png;base64,AAA', 2), 'data:image/png;base64,AAA');
+  assert.equal(
+    stripAssetRetryFragment('asset:/remote-image/abc#retry=4'),
+    'asset:/remote-image/abc',
+  );
+  assert.equal(
+    stripAssetRetryFragment('asset:/remote-image/abc#retry=bad'),
+    'asset:/remote-image/abc#retry=bad',
+  );
 });

@@ -419,12 +419,16 @@ fn remote_https_image_link_opens_fullscreen_viewer_with_open_in_browser_action()
     app.wait_for("text:remote-chart.png").unwrap();
     app.wait_for("text:transient proxy timeout").unwrap();
     app.wait_for("text:remote-resolves:1").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart")
+        .unwrap();
     app.wait_for("role:button[Retry image]").unwrap();
     app.wait_for("role:button[Open in browser]").unwrap();
 
-    // Clicking Retry remounts the image entry and re-invokes resolveImageUri.
+    // Clicking Retry remounts the image entry with #retry=1 and re-invokes resolveImageUri.
     app.press("role:button[Retry image]").unwrap();
     app.wait_for("text:remote-resolves:2").unwrap();
+    app.wait_for("text:last-resolve-uri:asset:/remote-image/remote-chart#retry=1")
+        .unwrap();
     app.wait_for_gone("text:transient proxy timeout", Duration::from_secs(2))
         .unwrap();
     dispatch_image_load(&mut app, "remote-chart.png", 800, 600);
@@ -758,6 +762,34 @@ fn image_viewer_remounts_and_resets_when_same_id_resource_uri_or_version_changes
     app.run_for(Duration::from_millis(50)).unwrap();
     dispatch_image_load(&mut app, "disk-img.png", 280, 180);
     wait_for_viewer_meta(&mut app, "280 × 180 · 100%");
+
+    // Native desktop asset:/ui-image/ path (no resolveImageUri): error -> Retry remounts a fresh <Image>
+    // with a #retry=1 URI to bypass NSH's 30s failure cache and recover cleanly on load.
+    app.send_host_event("set-resource-desktop-asset", serde_json::json!(null))
+        .unwrap();
+    let selector = "role:image[desktop-asset.png]";
+    app.wait_for(selector).unwrap();
+    let first_id = app.screen().id(selector).unwrap();
+    app.engine().control().dispatch_event(
+        first_id,
+        EventKind::Error,
+        EventPayload::Error {
+            message: "desktop asset decode failed".into(),
+        },
+    );
+    app.wait_for("text:desktop asset decode failed").unwrap();
+    app.wait_for("role:button[Retry image]").unwrap();
+    app.press("role:button[Retry image]").unwrap();
+    app.wait_for_gone("text:desktop asset decode failed", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(selector).unwrap();
+    let retry_id = app.screen().id(selector).unwrap();
+    assert_ne!(
+        retry_id, first_id,
+        "Retry must mount a fresh <Image> node with the #retry=1 URI"
+    );
+    dispatch_image_load(&mut app, "desktop-asset.png", 512, 384);
+    wait_for_viewer_meta(&mut app, "512 × 384 · 100%");
 }
 
 #[test]

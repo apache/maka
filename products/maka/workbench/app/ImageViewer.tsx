@@ -47,6 +47,7 @@ import {
   inlineFrameBorderWidth,
   inlineInitialScale,
   nextInlineZoomKind,
+  withAssetRetryAttempt,
 } from './stage/imagePreviewCore';
 import {
   Button,
@@ -341,8 +342,11 @@ export function createImageCanvas(
           >
             {(entry) => {
               const snapshot = entry().image;
+              const attempt = entry().attempt;
               const originalResourceKey = galleryResourceKey(snapshot);
               const originalUri = snapshot.uri ?? null;
+              const requestUri =
+                originalUri !== null ? withAssetRetryAttempt(originalUri, attempt) : null;
               const isHostAsset =
                 originalUri !== null &&
                 (originalUri.startsWith('asset:/tool-image/') ||
@@ -350,11 +354,11 @@ export function createImageCanvas(
                   originalUri.startsWith('asset:/remote-image/'));
               const host = isHostAsset ? useOptionalHost() : null;
               const needsHostResolve =
-                originalUri !== null && host !== null && typeof host.resolveImageUri === 'function';
+                requestUri !== null && host !== null && typeof host.resolveImageUri === 'function';
               const needsLazyResolve =
                 originalUri === null && typeof snapshot.resolve === 'function';
               const resolved = signal<string | null>(
-                needsHostResolve || needsLazyResolve ? null : originalUri,
+                needsHostResolve || needsLazyResolve ? null : requestUri,
               );
               let itemAlive = true;
               let disposeResolved: (() => void) | undefined;
@@ -378,9 +382,9 @@ export function createImageCanvas(
                 disposeResolved?.();
                 disposeResolved = undefined;
               });
-              if (needsHostResolve && originalUri !== null) {
+              if (needsHostResolve && requestUri !== null) {
                 untracked(() => {
-                  void host.resolveImageUri!(originalUri)
+                  void host.resolveImageUri!(requestUri)
                     .then((next) => {
                       if (
                         itemAlive &&
@@ -414,7 +418,7 @@ export function createImageCanvas(
                       }
                       disposeResolved = next.dispose;
                       options.resolved?.(originalResourceKey, next);
-                      resolved.set(next.uri);
+                      resolved.set(withAssetRetryAttempt(next.uri, attempt));
                     })
                     .catch((reason) => {
                       if (

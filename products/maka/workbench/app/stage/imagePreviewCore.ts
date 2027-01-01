@@ -71,3 +71,14 @@ export function nextInlineZoomKind(currentScale: number, initialScale: number): 
   const tolerance = Math.min(initialScale * 0.02, (1 - initialScale) * 0.4);
   return Math.abs(currentScale - initialScale) <= tolerance ? 'actual' : 'fit';
 }
+
+const ASSET_RETRY_FRAGMENT_RE = /#retry=\d+$/;
+
+export function stripAssetRetryFragment(uri: string): string {
+  return uri.replace(ASSET_RETRY_FRAGMENT_RE, '');
+}
+
+export function withAssetRetryAttempt(uri: string, attempt: number): string {
+  if (attempt <= 0 || !uri.startsWith('asset:/')) return uri;
+  return `${stripAssetRetryFragment(uri)}#retry=${attempt}`;
+}

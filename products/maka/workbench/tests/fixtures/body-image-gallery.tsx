@@ -229,7 +229,7 @@ const roomMessages: AgentRoomMessage[] = [
 
 type FixtureCounters = {
   onOpenBrowser(url: string): void;
-  onRemoteResolve(): void;
+  onRemoteResolve(uri: string): void;
   onStreamClose(): void;
   onHostOpenLink(): void;
   onImageOnlyRead(): void;
@@ -274,8 +274,9 @@ function createFixtureHost(counters: FixtureCounters): Host {
       return { kind: 'image' as const, uri: PNGS.userAtt };
     },
     resolveImageUri: async (uri: string) => {
-      if (uri === 'asset:/remote-image/remote-chart') {
-        counters.onRemoteResolve();
+      const normalized = uri.replace(/#retry=\d+$/, '');
+      if (normalized === 'asset:/remote-image/remote-chart') {
+        counters.onRemoteResolve(uri);
         if (counters.failNextRemoteResolve()) {
           throw new Error('transient proxy timeout');
         }
@@ -496,6 +497,7 @@ function Harness() {
   installWorkbenchLocaleCatalog();
   const openedBrowser = signal('');
   const remoteResolves = signal(0);
+  const lastResolveUri = signal('');
   const streamCloses = signal(0);
   const reportedErrors = signal(0);
   const hostOpenLinks = signal(0);
@@ -515,7 +517,10 @@ function Harness() {
   } | null = null;
   const host = createFixtureHost({
     onOpenBrowser: (url) => openedBrowser.set(url),
-    onRemoteResolve: () => remoteResolves.set(remoteResolves() + 1),
+    onRemoteResolve: (uri) => {
+      lastResolveUri.set(uri);
+      remoteResolves.set(remoteResolves() + 1);
+    },
     onStreamClose: () => streamCloses.set(streamCloses() + 1),
     onHostOpenLink: () => hostOpenLinks.set(hostOpenLinks() + 1),
     onImageOnlyRead: () => imageOnlyReads.set(imageOnlyReads() + 1),
@@ -823,11 +828,19 @@ function Harness() {
       version: 'v2',
     });
   });
+  fixture.on('set-resource-desktop-asset', () => {
+    resourceImage.set({
+      id: 'desktop-asset-img',
+      uri: 'asset:/ui-image/desktop-retry-selector',
+      title: 'desktop-asset.png',
+      version: 'v1',
+    });
+  });
 
   return (
     <HostProvider value={host}>
       <View style={{ flex: 1, width: '100%', height: '100%', backgroundColor: C.panel }}>
-        <View style={{ flexDirection: 'row', gap: 12, paddingHorizontal: 8, height: 18 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 8 }}>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `collects:${collectReadout()}`}
           </Text>
@@ -839,6 +852,9 @@ function Harness() {
           </Text>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `remote-resolves:${remoteResolves()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `last-resolve-uri:${lastResolveUri()}`}
           </Text>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `stream-closes:${streamCloses()}`}
