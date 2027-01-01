@@ -78,6 +78,7 @@ declare module 'maka/host' {
       share(): Promise<void>;
       dispose(): void;
     }>;
+    copyModelInvite(uri: string): Promise<void>;
     copyPng(blobUrl: string): Promise<void>;
     share(blobUrl: string, name: string): Promise<void>;
     scanTextAvailable(): Promise<boolean>;

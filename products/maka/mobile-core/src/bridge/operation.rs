@@ -522,8 +522,26 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
         return Err("credential mutation input must be a JSON object".into());
     }
     let required = match operation {
+        ("settings", "previewModelShare") => {
+            return Err("model share preview requires a query".into());
+        }
         ("decisions_api", "save") if !decision_url(&rpc.input["settings"]["url"]) => {
             return Err("invalid decision endpoint".into());
+        }
+        ("settings", "connectModelShare") => {
+            let ticket = secret.ok_or("missing model share ticket")?;
+            if rpc.input.as_object().is_none_or(|obj| obj.len() != 1)
+                || !rpc.input["expectedShareId"]
+                    .as_str()
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                || !super::model_ticket(&ticket)
+            {
+                return Err("invalid model share ticket".into());
+            }
+            return Ok(Attachments::from([(
+                "ticket".into(),
+                ReadResource::utf8(ticket),
+            )]));
         }
         ("decisions_api", "credential") => {
             let input = rpc.input.as_object().ok_or("invalid decision credential")?;
@@ -619,5 +637,32 @@ mod credential_boundary {
         assert!(credential_attachments(&rpc, key()).is_err());
         rpc.method = "save".into();
         assert!(credential_attachments(&rpc, key()).is_err());
+    }
+
+    #[test]
+    fn ticket_requires_reviewed_identity_and_never_enters_replay_input() {
+        let mut rpc: Rpc = decode(json!({
+            "rootId":"synthetic","endpoint":"settings","method":"connectModelShare",
+            "input":{"expectedShareId":"0123456789abcdef0123456789abcdef"}
+        }))
+        .unwrap();
+        let mut ticket = String::from("maka://model/v1?payload=");
+        ticket.push_str(&"A".repeat(16 * 1024 - ticket.len()));
+        let resources = credential_attachments(&rpc, Some(ticket.clone())).unwrap();
+        assert_eq!(resources.len(), 1);
+        assert!(resources.contains_key("ticket"));
+        assert!(!rpc.input.to_string().contains("payload"));
+        for invalid in [
+            None,
+            Some(ticket.clone() + "A"),
+            Some("maka://model/v1?payload=".into()),
+            Some("maka://model/v1?payload=x\ny".into()),
+        ] {
+            assert!(credential_attachments(&rpc, invalid).is_err());
+        }
+        rpc.input["uri"] = json!("not-allowed");
+        assert!(credential_attachments(&rpc, Some(ticket.clone())).is_err());
+        rpc.input = json!({});
+        assert!(credential_attachments(&rpc, Some(ticket)).is_err());
     }
 }

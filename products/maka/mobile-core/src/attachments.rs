@@ -421,6 +421,20 @@ impl IosAttachments {
         }))
     }
 
+    pub fn copy_model_invite(&self, sys: System, uri: String) -> Result<Later<()>, JsError> {
+        if !sys.access.allows_clipboard() {
+            return Err(JsError::access_denied(
+                "Clipboard access is not granted",
+                "clipboard",
+                "",
+            ));
+        }
+        if !crate::bridge::model_ticket(&uri) {
+            return Err(JsError::Type("Invalid model invitation".into()));
+        }
+        Ok(Later::new(attachment_platform().copy_model_invite(uri)))
+    }
+
     pub fn copy_png(&self, sys: System, blob: PickedBlob) -> Result<Later<()>, JsError> {
         if !sys.access.allows_clipboard() {
             return Err(JsError::access_denied(

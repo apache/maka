@@ -164,6 +164,12 @@ pub trait AttachmentPlatform: Send + Sync + 'static {
         Box::pin(crate::attachments::share_document_default(name, text))
     }
 
+    fn copy_model_invite(&self, _uri: String) -> BoxFuture<Result<(), JsError>> {
+        Box::pin(std::future::ready(Err(JsError::Error(
+            "Local invite copy is unavailable".into(),
+        ))))
+    }
+
     fn copy_png_supported(&self) -> bool {
         false
     }
