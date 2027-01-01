@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal } from 'nsh';
+import { signal } from 'nsh';
 import type {
   WebBackend,
   WebSearchEndpoint,
@@ -43,10 +43,9 @@ export function WebSearchSettingsScreen(props: SettingsPageProps) {
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const basis = signal<WebSnapshot | null>(null);
   const draft = signal<WebSettings | null>(null);
-  const secret = signal('');
+  const secret = work.secret();
   const urlParameters = signal('{}');
   const body = signal('{}');
-  cleanup(() => secret.set(''));
 
   const accept = (snapshot: WebSnapshot) => {
     basis.set(snapshot);
@@ -160,8 +159,8 @@ export function WebSearchSettingsScreen(props: SettingsPageProps) {
     const key = action === 'saveKey' ? secret() : undefined;
     void work.run(
       async () => {
-        accept(await updateWebKey(rpc, basis()!, action, key));
         if (action !== 'checkKey') secret.set('');
+        accept(await updateWebKey(rpc, basis()!, action, key));
       },
       action === 'saveKey' ? tr('Could not save the search API key.') : undefined,
     );

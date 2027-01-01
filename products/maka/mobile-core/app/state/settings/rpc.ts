@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, signal, lifecycle } from 'nsh';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   CredentialStatus,
@@ -114,6 +114,16 @@ export function settingsWork(rootId: string, active?: () => boolean) {
     generation();
     ++epoch;
   });
+  const secret = () => {
+    const value = signal('');
+    effect(() => {
+      generation();
+      active?.();
+      lifecycle();
+      cleanup(() => value.set(''));
+    });
+    return value;
+  };
   const fence = () => {
     const started = epoch;
     const connected = generation();
@@ -147,6 +157,7 @@ export function settingsWork(rootId: string, active?: () => boolean) {
 
   return {
     busy,
+    secret,
     error,
     run,
     fence,

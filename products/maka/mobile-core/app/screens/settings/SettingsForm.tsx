@@ -219,6 +219,9 @@ export function SettingField(props: {
           placeholder={props.placeholder}
           multiline={props.multiline}
           masked={props.secret}
+          autoComplete={props.secret ? 'off' : undefined}
+          autoCorrect={props.secret ? false : undefined}
+          autoCapitalize={props.secret ? 'none' : undefined}
           disabled={props.disabled}
           keyboardType={props.keyboard}
           onChange={({ value }) => props.edit(value)}
@@ -289,6 +292,7 @@ export function SettingSwitch(props: {
   return (
     <GroupRow
       title={props.title}
+      multiline
       disabled={props.disabled}
       divider={props.divider}
       accessible={false}
