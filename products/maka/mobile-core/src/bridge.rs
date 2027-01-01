@@ -2385,6 +2385,7 @@ impl Bridge {
         active: &ActiveHost,
         summary: Option<maka_remote_client::PathSummary>,
         stats: impl FnOnce() -> Option<ConnectionStats>,
+        force: bool,
     ) {
         if let Some(logs) = &self.logs
             && logs.epoch() != 0
@@ -2394,7 +2395,8 @@ impl Bridge {
                 self.record_step(change.trace, "path", change.started, "ok");
             }
             if let Some(stats) = stats()
-                && let Some(change) = logs.observe_keepalive(active.id, &stats)
+                && let Some(change) =
+                    logs.observe_keepalive(active.id, &stats, Instant::now(), force)
             {
                 self.record_step(change.trace, "path", change.started, "ok");
             }
@@ -2425,7 +2427,7 @@ impl Bridge {
                         if let Some(active) = state.current(root, id) {
                             let mirrored = active.authority == Authority::Server;
                             if self.logs.as_ref().is_some_and(|logs| logs.epoch() != 0) {
-                                self.sample_path(active, calls.path_summary(), || calls.stats());
+                                self.sample_path(active, calls.path_summary(), || calls.stats(), true);
                             }
                             self.end_connection(&mut state, &root_id, "lost", disconnected.as_ref().err());
                             if let Err(cause) = disconnected
@@ -2447,7 +2449,7 @@ impl Bridge {
                         let mut state = self.state.lock().await;
                         if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
                         {
-                            self.sample_path(active, summary, || calls.stats());
+                            self.sample_path(active, summary, || calls.stats(), false);
                             if active.info["pathSummary"] == path {
                                 continue;
                             }

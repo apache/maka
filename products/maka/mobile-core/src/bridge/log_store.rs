@@ -825,11 +825,13 @@ impl Recorder {
         &self,
         id: u64,
         stats: &maka_remote_client::ConnectionStats,
+        now: Instant,
+        force: bool,
     ) -> Option<TimedTrace> {
         let mut active = self.recording.active.lock().unwrap();
         let live = active.hosts.get_mut(&id)?;
         Some(TimedTrace {
-            trace: live.trace.update_keepalive(stats)?,
+            trace: live.trace.update_keepalive(stats, now, force)?,
             started: live.started,
         })
     }

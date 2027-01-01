@@ -2716,11 +2716,19 @@ async fn diagnostics_keepalive_counts_change_only_when_enabled() {
     // Default-off: zero in-memory retention, zero stats() calls, zero files written.
     let mut disabled = bridge.trace("automatic", "root");
     assert_eq!(disabled.epoch, 0);
-    assert!(disabled.update_keepalive(&stats).is_none());
+    assert!(
+        disabled
+            .update_keepalive(&stats, Instant::now(), false)
+            .is_none()
+    );
     assert!(disabled.context["keepalive"].is_null());
     recorder.track(42, disabled);
     assert!(recorder.active(42).is_none());
-    assert!(recorder.observe_keepalive(42, &stats).is_none());
+    assert!(
+        recorder
+            .observe_keepalive(42, &stats, Instant::now(), false)
+            .is_none()
+    );
     assert!(!dir.path().join("Diagnostics").exists());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_id, _token, _anchor) = progress_host(bridge, &listener, "disabled-keepalive").await;
@@ -2729,10 +2737,15 @@ async fn diagnostics_keepalive_counts_change_only_when_enabled() {
         let mut state = bridge.state.lock().await;
         let active = state.connections.get_mut("disabled-keepalive").unwrap();
         active.info["transport"] = json!("quic");
-        bridge.sample_path(active, None, || {
-            stats_called = true;
-            Some(stats.clone())
-        });
+        bridge.sample_path(
+            active,
+            None,
+            || {
+                stats_called = true;
+                Some(stats.clone())
+            },
+            false,
+        );
     }
     assert!(!stats_called);
     assert!(!dir.path().join("Diagnostics").exists());
@@ -2743,23 +2756,33 @@ async fn diagnostics_keepalive_counts_change_only_when_enabled() {
         .unwrap();
     let mut trace = bridge.trace("automatic", "root");
     let mut zero = ConnectionStats::default();
-    assert!(trace.update_keepalive(&zero).is_some());
-    assert!(trace.update_keepalive(&zero).is_none());
+    let now = Instant::now();
+    assert!(trace.update_keepalive(&zero, now, false).is_some());
+    assert!(trace.update_keepalive(&zero, now, false).is_none());
 
     zero.frame_tx.ping = 5;
     zero.frame_rx.ping = 4;
     zero.udp_tx.datagrams = 20;
     zero.udp_rx.datagrams = 19;
-    let change = trace.update_keepalive(&zero).unwrap();
+    assert!(trace.update_keepalive(&zero, now, false).is_none());
+    let change = trace
+        .update_keepalive(&zero, now + Duration::from_secs(15), false)
+        .unwrap();
     assert_eq!(
         change.context["keepalive"],
         json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
     );
     recorder.track(42, trace);
-    assert!(recorder.observe_keepalive(42, &zero).is_none());
+    assert!(
+        recorder
+            .observe_keepalive(42, &zero, now + Duration::from_secs(15), false)
+            .is_none()
+    );
     zero.frame_tx.ping = 6;
     zero.frame_rx.ping = 5;
-    let change = recorder.observe_keepalive(42, &zero).unwrap();
+    let change = recorder
+        .observe_keepalive(42, &zero, now + Duration::from_secs(16), true)
+        .unwrap();
     bridge.record_step(change.trace, "path", change.started, "ok");
     let rows = bridge
         .diagnostic_request(json!({"kind":"preview"}))
@@ -2773,10 +2796,15 @@ async fn diagnostics_keepalive_counts_change_only_when_enabled() {
     {
         let state = bridge.state.lock().await;
         let active = state.connections.get("disabled-keepalive").unwrap();
-        bridge.sample_path(active, None, || {
-            enabled_calls += 1;
-            Some(zero.clone())
-        });
+        bridge.sample_path(
+            active,
+            None,
+            || {
+                enabled_calls += 1;
+                Some(zero.clone())
+            },
+            false,
+        );
     }
     assert_eq!(enabled_calls, 1);
 }

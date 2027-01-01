@@ -117,7 +117,11 @@ pub(super) struct Trace {
     pub error_chain: Option<Vec<String>>,
     #[serde(skip)]
     pub epoch: u64,
+    #[serde(skip)]
+    pub keepalive_sampled_at: Option<Instant>,
 }
+
+const KEEPALIVE_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 
 fn authority(value: &str) -> Option<String> {
     let url = url::Url::parse(value).ok()?;
@@ -207,10 +211,23 @@ impl Trace {
         Some(change)
     }
 
-    pub fn update_keepalive(&mut self, stats: &ConnectionStats) -> Option<Self> {
+    pub fn update_keepalive(
+        &mut self,
+        stats: &ConnectionStats,
+        now: Instant,
+        force: bool,
+    ) -> Option<Self> {
         if self.epoch == 0 {
             return None;
         }
+        if !force
+            && self
+                .keepalive_sampled_at
+                .is_some_and(|last| now.saturating_duration_since(last) < KEEPALIVE_SAMPLE_INTERVAL)
+        {
+            return None;
+        }
+        self.keepalive_sampled_at = Some(now);
         let next = json!({
             "pingTx": stats.frame_tx.ping,
             "pingRx": stats.frame_rx.ping,
