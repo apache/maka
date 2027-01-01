@@ -453,6 +453,245 @@ async fn openrouter_discovery_requests_text_and_image_modalities() {
     );
 }
 
+#[tokio::test]
+async fn fireworks_discovery_supplements_account_models_with_inference_catalog() {
+    use super::RoutedTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::model::Error as ModelError;
+    use maka_agent_ports::provider::{Context, Discovery, Error};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let provider = binding("fireworks-ai");
+    let connection = Connection {
+        id: "conn-fireworks".into(),
+        revision: 1,
+        configuration: provider.configure(json!({})).unwrap(),
+    };
+    let credential = Some(Credential {
+        secret: "fw-test-key".into(),
+        refresh_at: None,
+    });
+    let account_route = |url: &str| -> Option<Result<(u16, Vec<u8>), ModelError>> {
+        match url {
+            "https://api.fireworks.ai/v1/accounts?pageSize=200" => Some(Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "accounts": [{"name": "accounts/acme"}]
+                }))
+                .unwrap(),
+            ))),
+            "https://api.fireworks.ai/v1/accounts/acme/models?filter=supports_serverless%3Dtrue&pageSize=200" => {
+                Some(Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "models": [{
+                            "name": "accounts/acme/models/custom-ft",
+                            "displayName": "Acme FT"
+                        }]
+                    }))
+                    .unwrap(),
+                )))
+            }
+            "https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200" => {
+                Some(Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "models": [{
+                            "name": "accounts/fireworks/models/deepseek-v4p1-flash",
+                            "displayName": "DeepSeek V4.1 Flash",
+                            "contextLength": 1_000_000,
+                            "supportsImageInput": false,
+                            "supportsTools": true
+                        }]
+                    }))
+                    .unwrap(),
+                )))
+            }
+            _ => None,
+        }
+    };
+
+    let transport = Arc::new(RoutedTransport::new(move |req| {
+        if let Some(response) = account_route(&req.url) {
+            return response;
+        }
+        if req.url == "https://api.fireworks.ai/inference/v1/models" {
+            return Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "accounts/fireworks/models/deepseek-v4p1-flash",
+                            "object": "model",
+                            "display_name": "Inference Name Should Not Replace Account Metadata",
+                            "context_length": 12_345
+                        },
+                        {
+                            "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+                            "object": "model",
+                            "context_length": 131_072
+                        }
+                    ]
+                }))
+                .unwrap(),
+            ));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    let discovery = || Discovery {
+        connection: connection.clone(),
+        credential: credential.clone(),
+        request_headers: Default::default(),
+    };
+    let discovered = provider
+        .discover(
+            discovery(),
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let [custom, base, router] = discovered.as_slice() else {
+        panic!("unexpected Fireworks inventory: {discovered:?}");
+    };
+    assert_eq!(custom.id, "accounts/acme/models/custom-ft");
+    assert_eq!(custom.display_name.as_deref(), Some("Acme FT"));
+    assert_eq!(base.id, "accounts/fireworks/models/deepseek-v4p1-flash");
+    assert_eq!(base.display_name.as_deref(), Some("DeepSeek V4.1 Flash"));
+    assert_eq!(base.context_window, Some(1_000_000));
+    let base_caps = base.capabilities.unwrap();
+    assert_eq!(base_caps.vision, Some(false));
+    assert_eq!(base_caps.function_calling, Some(true));
+    assert_eq!(
+        router.id,
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    );
+    assert_eq!(router.context_window, Some(131_072));
+    {
+        let requests = transport.requests.lock().unwrap();
+        let urls: Vec<_> = requests.iter().map(|req| req.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://api.fireworks.ai/v1/accounts?pageSize=200",
+                "https://api.fireworks.ai/v1/accounts/acme/models?filter=supports_serverless%3Dtrue&pageSize=200",
+                "https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200",
+                "https://api.fireworks.ai/inference/v1/models",
+            ]
+        );
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .headers
+                .iter()
+                .any(|(name, value)| name == "authorization" && value == "Bearer fw-test-key")
+        );
+    }
+    let prepared = provider
+        .prepare(Resolve {
+            service_tier: None,
+            connection: connection.clone(),
+            model: router.clone(),
+            overrides: None,
+            thinking_level: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.info.id, router.id);
+
+    for unavailable in [
+        Ok((403, Vec::new())),
+        Ok((404, Vec::new())),
+        Ok((200, b"<html>proxy error</html>".to_vec())),
+        Err(ModelError::Adapter("inference catalog unreachable".into())),
+    ] {
+        let transport = Arc::new(RoutedTransport::new(move |req| {
+            if let Some(response) = account_route(&req.url) {
+                return response;
+            }
+            if req.url == "https://api.fireworks.ai/inference/v1/models" {
+                return match &unavailable {
+                    Ok((status, body)) => Ok((*status, body.clone())),
+                    Err(_) => Err(ModelError::Adapter("inference catalog unreachable".into())),
+                };
+            }
+            panic!("unexpected Fireworks discovery URL: {}", req.url);
+        }));
+        let fallback = provider
+            .discover(
+                discovery(),
+                Context {
+                    transport,
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<_> = fallback.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "accounts/acme/models/custom-ft",
+                "accounts/fireworks/models/deepseek-v4p1-flash",
+            ]
+        );
+    }
+
+    let cancellation = CancellationToken::new();
+    let cancel_on_inference = cancellation.clone();
+    let cancelled_transport = Arc::new(RoutedTransport::new(move |req| {
+        if let Some(response) = account_route(&req.url) {
+            return response;
+        }
+        if req.url == "https://api.fireworks.ai/inference/v1/models" {
+            cancel_on_inference.cancel();
+            return Err(ModelError::Adapter("cancelled".into()));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    assert!(matches!(
+        provider
+            .discover(
+                discovery(),
+                Context {
+                    transport: cancelled_transport,
+                    cancellation,
+                    interaction: None,
+                },
+            )
+            .await,
+        Err(Error::Cancelled)
+    ));
+
+    let failed_accounts = Arc::new(RoutedTransport::new(|req| {
+        if req.url == "https://api.fireworks.ai/v1/accounts?pageSize=200" {
+            return Ok((401, Vec::new()));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    assert!(matches!(
+        provider
+            .discover(
+                discovery(),
+                Context {
+                    transport: failed_accounts.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await,
+        Err(Error::Http(401))
+    ));
+    assert_eq!(failed_accounts.requests.lock().unwrap().len(), 1);
+}
+
 fn snapshot() -> std::sync::Arc<maka_providers::catalog::Snapshot> {
     std::sync::Arc::new(maka_providers::catalog::Snapshot::bundled().unwrap())
 }

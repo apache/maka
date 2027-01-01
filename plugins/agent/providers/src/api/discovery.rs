@@ -198,7 +198,18 @@ pub(super) async fn discover(
             accounts_path,
             public_account,
             query,
-        } => pages::fireworks(&client, base, accounts_path, public_account, query).await,
+        } => {
+            pages::fireworks(
+                &client,
+                provider.id,
+                provider.facts.runtime_adapter.wire()?,
+                base,
+                accounts_path,
+                public_account,
+                query,
+            )
+            .await
+        }
         ModelDiscovery::Fallback { .. } => unreachable!("handled before authentication"),
     }
 }
