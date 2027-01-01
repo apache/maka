@@ -197,7 +197,12 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
-import { chatHeaderMenu, resolveChatSubtitleLine, showChatFilesEntry } from './chatWorkspaceChrome';
+import {
+  chatHeaderMenu,
+  contextPinFolded,
+  resolveChatSubtitleLine,
+  showChatFilesEntry,
+} from './chatWorkspaceChrome';
 import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
@@ -4471,14 +4476,20 @@ export function ChatScreen(
     const pillHeight = signal(26);
     const glassHeader = () => useLiquidGlass() && !ctrl.isRoom() && !pending;
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const left = () => Math.max(spacing.pageX, insets().left);
+    const right = () => Math.max(spacing.pageX, insets().right);
+    const activePinId = computed(() => contextPins().items[contextPage()]?.id);
+    const contextFolded = computed(() =>
+      contextPinFolded(activePinId(), folded(), windowSize().width - left() - right(), fontScale()),
+    );
     const tuckedPin = () => {
       if (!glassHeader() || !showLatest() || dropHint()) return false;
-      const id = contextPins().items[contextPage()]?.id;
+      const id = activePinId();
       return id === 'baka-work' || id === 'goal';
     };
     const headerEdge = () =>
       showContext() && !tuckedPin() && !dropHint() && contextPins().items.length
-        ? transcriptLayout().overlayTop + contextPageHeight(folded())
+        ? transcriptLayout().overlayTop + contextPageHeight(contextFolded())
         : insets().top;
     const omitContextPill = () =>
       platform.os === 'ios' && !contextPins().items.length && !dropHint();
@@ -4500,11 +4511,11 @@ export function ChatScreen(
       if (!props.active() || !showContext()) reading.end();
     });
     const foldedStatus = () =>
-      folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
+      (activePinId() === 'baka-work' || folded()) && !ctrl.forking() && !fitsTitleStatus()
+        ? titleStatus()
+        : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
-    const left = () => Math.max(spacing.pageX, insets().left);
-    const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
       left();
       right();
@@ -6322,7 +6333,7 @@ export function ChatScreen(
                   pins={contextPins().items}
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
-                  folded={folded()}
+                  folded={contextFolded()}
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}

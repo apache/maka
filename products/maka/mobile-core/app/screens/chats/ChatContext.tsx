@@ -64,6 +64,12 @@ export function ChatContext(props: {
 }) {
   const height = () => contextPageHeight(props.folded);
   const title = (pin: ContextPin) => (pin.work ? pin.title + ' · ' + pin.work.label : pin.title);
+  const caption = (pin: ContextPin) => {
+    if (!props.folded) return props.status ?? (props.inline ? undefined : pin.subtitle);
+    if (pin.work && props.status) return props.status + ' · ' + pin.detail;
+    if (pin.id.startsWith('child:')) return pin.detail;
+    return props.status ?? pin.detail;
+  };
   const multiple = () => props.pins.length > 1;
   const needsCount = (id: ContextPin['id']) => id === 'goal' || id === 'sides';
   const thumbHeight = () => Math.max(3, (height() - 16) / props.pins.length);
@@ -235,14 +241,7 @@ export function ChatContext(props: {
                           minWidth: 0,
                         }}
                       >
-                        {props.folded && pin().id.startsWith('child:')
-                          ? pin().detail
-                          : (props.status ??
-                            (props.folded
-                              ? pin().detail
-                              : props.inline
-                                ? undefined
-                                : pin().subtitle))}
+                        {caption(pin())}
                       </Text>
                     </View>
                     <If when={!props.folded}>

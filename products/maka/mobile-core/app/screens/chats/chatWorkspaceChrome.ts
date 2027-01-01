@@ -73,6 +73,15 @@ export function showChatFilesEntry(input: { isRoom: boolean; isBaka: boolean }):
   };
 }
 
+export function contextPinFolded(
+  id: string | undefined,
+  readingFolded: boolean,
+  availableWidth: number,
+  scale: number,
+) {
+  return id === 'baka-work' ? availableWidth >= 320 * scale : readingFolded;
+}
+
 export function chatHeaderMenu(
   actions: readonly MenuButtonItem[],
   primaryKey: string | undefined,
