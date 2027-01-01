@@ -56,13 +56,13 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
   const deviceName = signal(originalDeviceName);
   const editedName = signal<string | null>(null);
   const computerName = () => editedName() ?? ticket()?.hostName ?? '';
-  const nameInputStyle = {
+  const nameInputStyle = () => ({
     minHeight: 46,
     paddingHorizontal: 16,
     ...type.body,
     color: token('foreground'),
     backgroundColor: 'transparent',
-  } as const;
+  });
 
   const cancel = () => {
     if (isPairingBusy() || !ticket()) return;
@@ -173,7 +173,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 onSubmit={ios ? () => deviceNameInput?.focus() : undefined}
                 disabled={isPairingBusy()}
                 onChange={({ value }) => editedName.set(value)}
-                style={nameInputStyle}
+                style={nameInputStyle()}
               />
             </InsetGroup>
 
@@ -186,7 +186,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 placeholder={tr('iPhone')}
                 disabled={isPairingBusy()}
                 onChange={({ value }) => deviceName.set(value)}
-                style={nameInputStyle}
+                style={nameInputStyle()}
               />
             </InsetGroup>
 
