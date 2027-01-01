@@ -50,8 +50,8 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
   const value = () => draft()!;
   const edit = (patch: Partial<AccountDraft>) => draft.set({ ...value(), ...patch });
   const selected = signal('');
-  const token = work.secret(),
-    appToken = work.secret();
+  const token = work.secret('settings', 'management'),
+    appToken = work.secret('settings', 'management');
   const clear = () => {
     token.set('');
     appToken.set('');
@@ -81,10 +81,6 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
       const current = account();
       const draft = value();
       const bot = installation()!;
-      const primary = token(),
-        secondary = appToken();
-      clear();
-      const secret = credential(kind, primary, secondary);
       if (
         !(await confirmSettingAction(
           tr('Save account'),
@@ -99,12 +95,17 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
           ]
             .filter(Boolean)
             .join('\n'),
-        )) ||
-        !work.canWrite()
-      )
+        ))
+      ) {
+        clear();
         return;
+      }
+      if (!work.canWrite()) return;
+      const secret = credential(kind, token(), appToken());
       await submitAccount(rpc, target, current, { id, installationId: bot.id, draft, secret });
-      if (work.canWrite()) props.onBack();
+      if (!work.canWrite()) return;
+      clear();
+      props.onBack();
     }, tr('Check the channel settings and credentials.'));
   const remove = () =>
     void work.run(async () => {
