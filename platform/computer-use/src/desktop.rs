@@ -20,8 +20,14 @@
 use maka_agent_facts::tools::ToolError;
 use maka_capabilities::computer::{BrowserConnection, Desktop as Destination};
 use std::{path::PathBuf, sync::OnceLock};
-#[cfg(any(target_os = "linux", all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    all(test, feature = "native-desktop"),
+    target_os = "linux",
+    all(windows, feature = "native-desktop")
+))]
 mod bridge;
+#[cfg(any(test, feature = "native-desktop"))]
+mod compact;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 pub(crate) mod worker;
 
@@ -118,39 +124,86 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhysicalStop {
+pub enum PhysicalStop {
     Activity,
     Escape,
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
-#[derive(Default)]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 pub(crate) struct InterruptState {
+    cancel: CancellationToken,
     reason: std::sync::Mutex<Option<PhysicalStop>>,
 }
 
-#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[cfg(any(
+    test,
+    all(any(windows, target_os = "macos"), feature = "native-desktop")
+))]
 impl InterruptState {
-    pub(crate) fn record(&self, stop: PhysicalStop) {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            reason: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn record(&self, stop: PhysicalStop) {
         let mut slot = self.reason.lock().unwrap();
         // Preserve Escape over Activity so an emergency stop is never downgraded.
         if *slot != Some(PhysicalStop::Escape) {
             *slot = Some(stop);
         }
+        drop(slot);
+        self.cancel.cancel();
     }
 
-    pub(crate) fn get(&self) -> Option<PhysicalStop> {
+    fn get(&self) -> Option<PhysicalStop> {
         *self.reason.lock().unwrap()
     }
 }
 
+#[cfg(any(test, feature = "native-desktop"))]
+pub(crate) fn is_read_only_step(step: &maka_workspace_api::computer::DesktopStep) -> bool {
+    use maka_workspace_api::computer::DesktopStep as Step;
+    matches!(
+        step,
+        Step::Apps
+            | Step::Windows
+            | Step::Observe { .. }
+            | Step::Inspect { .. }
+            | Step::Wait { .. }
+    )
+}
+
+#[cfg(any(test, feature = "native-desktop"))]
+pub(crate) fn is_stale_observation<'a, I>(
+    requested_observation: Option<&str>,
+    same_target: bool,
+    current_observation: Option<&str>,
+    remaining_steps: I,
+) -> bool
+where
+    I: IntoIterator<Item = &'a maka_workspace_api::computer::DesktopStep>,
+{
+    let Some(requested) = requested_observation else {
+        return false;
+    };
+    if remaining_steps.into_iter().all(is_read_only_step) {
+        return false;
+    }
+    !same_target || current_observation != Some(requested)
+}
+
 #[cfg(any(test, all(windows, feature = "native-desktop")))]
-pub(crate) fn cancel_stop_reason(
-    physical: Option<PhysicalStop>,
-    cancelled: bool,
-) -> Option<&'static str> {
+fn cancel_stop_reason(physical: Option<PhysicalStop>, cancelled: bool) -> Option<&'static str> {
     match physical {
         Some(PhysicalStop::Escape) => Some("emergency"),
         Some(PhysicalStop::Activity) => Some("user_input"),
@@ -165,6 +218,12 @@ use maka_workspace_api::computer::{BrowserRequest, DesktopRequest};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+#[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
+mod physical_stop;
+#[cfg(all(feature = "native-desktop", target_os = "macos"))]
+pub use physical_stop::CUA_TAG;
+#[cfg(all(feature = "native-desktop", any(windows, target_os = "macos")))]
+pub use physical_stop::PhysicalStopMonitor;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 mod steps;
 #[cfg(all(feature = "native-desktop", any(windows, target_os = "linux")))]
@@ -314,11 +373,15 @@ mod interrupt_tests {
 
     #[test]
     fn physical_stop_distinguishes_escape_from_activity_and_preserves_escape() {
-        let state = InterruptState::default();
+        let parent = super::CancellationToken::new();
+        let foreground = parent.child_token();
+        let background = parent.child_token();
+        let state = InterruptState::new(foreground.clone());
         assert_eq!(cancel_stop_reason(state.get(), false), None);
         assert_eq!(cancel_stop_reason(state.get(), true), Some("cancelled"));
 
         state.record(PhysicalStop::Activity);
+        assert!(foreground.is_cancelled());
         assert_eq!(cancel_stop_reason(state.get(), true), Some("user_input"));
 
         state.record(PhysicalStop::Escape);
@@ -327,6 +390,101 @@ mod interrupt_tests {
         // Subsequent mouse/key activity must not downgrade a recorded Escape emergency stop.
         state.record(PhysicalStop::Activity);
         assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
+        assert!(!parent.is_cancelled());
+        assert!(!background.is_cancelled());
+    }
+
+    #[test]
+    fn stale_observation_allows_read_only_requests_and_guards_mutations() {
+        use super::is_stale_observation;
+        use maka_workspace_api::computer::{DesktopObserve, DesktopStep as Step, Target};
+
+        let read_only_batches: Vec<Vec<Step>> = vec![
+            vec![],
+            vec![Step::Observe {
+                include: DesktopObserve::Auto,
+            }],
+            vec![Step::Windows],
+            vec![Step::Apps],
+            vec![Step::Inspect {
+                rect: [0, 0, 100, 100],
+            }],
+            vec![Step::Wait { ms: 50 }],
+            vec![
+                Step::Windows,
+                Step::Observe {
+                    include: DesktopObserve::Screenshot,
+                },
+            ],
+            vec![
+                Step::Wait { ms: 10 },
+                Step::Observe {
+                    include: DesktopObserve::Ax,
+                },
+            ],
+        ];
+        for steps in &read_only_batches {
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                true,
+                Some("obs-cur"),
+                steps.iter(),
+            ));
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                false,
+                Some("obs-cur"),
+                steps.iter(),
+            ));
+            assert!(!is_stale_observation(
+                Some("obs-old"),
+                false,
+                None,
+                steps.iter(),
+            ));
+        }
+
+        let click = Step::Click {
+            target: Target::Point([10.0, 20.0]),
+            button: Default::default(),
+            count: None,
+        };
+        let mixed = vec![
+            Step::Observe {
+                include: DesktopObserve::Auto,
+            },
+            click,
+        ];
+        assert!(is_stale_observation(
+            Some("obs-old"),
+            true,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(is_stale_observation(
+            Some("obs-cur"),
+            false,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(is_stale_observation(
+            Some("obs-old"),
+            true,
+            None,
+            mixed.iter(),
+        ));
+        assert!(!is_stale_observation(
+            Some("obs-cur"),
+            true,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
+        assert!(!is_stale_observation(
+            None,
+            false,
+            Some("obs-cur"),
+            mixed.iter(),
+        ));
     }
 }
 

@@ -538,12 +538,274 @@ export interface UiThemeColors {
   readonly floatingRaised: string;
 }
 
+export type UiSurfaceLevel =
+  | 'canvas'
+  | 'panel'
+  | 'group'
+  | 'sheet'
+  | 'inline'
+  | 'floating'
+  | 'modal';
+
+export interface UiSurfaceRecipe {
+  readonly level: UiSurfaceLevel;
+  readonly background: string;
+  readonly border: string;
+  readonly borderWidth: number;
+  readonly elevation: 0 | 1 | 2 | 3;
+  readonly boxShadow: string | null;
+  readonly topHighlight: string | null;
+  readonly foregrounds: {
+    readonly text: string;
+    readonly secondary: string;
+    readonly muted: string;
+    readonly accentText: string;
+  };
+  readonly states: {
+    readonly rest: string;
+    readonly quiet: string;
+    readonly hover: string;
+    readonly selected: string;
+    readonly press: string;
+  };
+  readonly filledStates: {
+    readonly rest: string;
+    readonly hover: string;
+    readonly press: string;
+  };
+}
+
+export type UiLookId =
+  | 'default'
+  | 'paper'
+  | 'morandi'
+  | 'blueprint'
+  | 'terminal'
+  | 'mono'
+  | 'contrast'
+  | 'bauhaus'
+  | 'brutalist';
+
+export interface UiLookColors {
+  readonly background: string;
+  readonly foreground: string;
+  readonly primary: string;
+  readonly card?: string;
+  readonly border?: string;
+  readonly 'muted-foreground'?: string;
+  readonly 'shadow-color'?: string;
+}
+
+export interface UiLookThemeVars {
+  readonly 'font-sans'?: string | null;
+  readonly depth?: 'flat' | 'lifted';
+  readonly 'control-shape'?: 'pill' | 'rounded';
+  readonly contrast?: 'standard' | 'high';
+  readonly 'button-fill'?: 'ink' | 'accent';
+  readonly radius?: number;
+  readonly 'border-width'?: number;
+  readonly 'letter-spacing'?: number;
+  readonly 'shadow-x'?: number;
+  readonly 'shadow-y'?: number;
+  readonly 'shadow-blur'?: number;
+  readonly 'shadow-spread'?: number;
+  readonly 'shadow-opacity'?: number;
+}
+
+export interface UiLook {
+  readonly base: UiLookId;
+  readonly cssVars: {
+    readonly light: UiLookColors;
+    readonly dark: UiLookColors;
+    readonly theme: UiLookThemeVars;
+  };
+}
+
+export interface UiSemanticPalette {
+  readonly background: string;
+  readonly sidebar: string;
+  readonly surface: string;
+  readonly raised: string;
+  readonly text: string;
+  readonly secondary: string;
+  readonly muted: string;
+  readonly accent: string;
+  readonly accentHover: string;
+  readonly accentText: string;
+  readonly onAccent: string;
+  readonly action: string;
+  readonly actionHover: string;
+  readonly actionPress: string;
+  readonly onAction: string;
+  readonly brand: string;
+  readonly line: string;
+  readonly lineSoft: string;
+  readonly pressed: string;
+  readonly highlight: string;
+  readonly sidebarText: string;
+  readonly sidebarSecondary: string;
+  readonly sidebarMuted: string;
+  readonly sidebarAccentText: string;
+  readonly success: string;
+  readonly warning: string;
+  readonly danger: string;
+  readonly added: string;
+  readonly removed: string;
+  readonly scrim: string;
+  readonly shadow: string;
+}
+
+export interface UiMotionTokens {
+  readonly hoverIn: number;
+  readonly hoverOut: number;
+  readonly press: number;
+  readonly release: number;
+  readonly pressScale: number;
+  readonly pressScaleIcon: number;
+  readonly overlayEnter: number;
+  readonly overlayExit: number;
+  readonly panelEnter: number;
+  readonly panelExit: number;
+  readonly sheetEnter: number;
+  readonly sheetExit: number;
+  readonly toastEnter: number;
+  readonly toastExit: number;
+  readonly tooltipDelay: number;
+  readonly tooltipEnter: number;
+  readonly swapText: number;
+  readonly swapIcon: number;
+  readonly slide: number;
+  readonly collapse: number;
+  readonly listEnter: number;
+  readonly listExit: number;
+  readonly listCollapse: number;
+  readonly stagger: number;
+  readonly indicatorIn: number;
+  readonly indicatorOut: number;
+  readonly feedbackDelay: number;
+  readonly feedbackMin: number;
+  readonly shake: number;
+  readonly spin: number;
+  readonly pulse: number;
+  readonly weight: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  readonly toss: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  readonly ease: string;
+  readonly easeCurve: readonly [number, number, number, number];
+  readonly easeExit: string;
+  readonly easePop: string;
+  readonly easePopCurve: readonly [number, number, number, number];
+  readonly easeOut: string;
+  readonly easeSwap: string;
+  readonly easeDrawer: string;
+  readonly distanceEnter: number;
+  readonly scaleModal: number;
+  readonly scaleDropdownIn: number;
+  readonly scaleDropdownOut: number;
+  readonly scaleTooltip: number;
+}
+
+export interface UiFontSizes {
+  readonly micro: number;
+  readonly caption: number;
+  readonly small: number;
+  readonly secondary: number;
+  readonly body: number;
+  readonly subtitle: number;
+  readonly title: number;
+  readonly section: number;
+  readonly heading: number;
+  readonly display: number;
+}
+
+export type UiStatusDotTone = 'accent' | 'success' | 'warning' | 'danger' | 'muted';
+
+export interface UiStatusDotRecipe {
+  readonly size: number;
+  readonly radius: number;
+  readonly tone: UiStatusDotTone;
+  readonly color: string;
+}
+
+export interface UiNshCssVars {
+  readonly background: string;
+  readonly foreground: string;
+  readonly card: string;
+  readonly 'card-foreground': string;
+  readonly popover: string;
+  readonly 'popover-foreground': string;
+  readonly primary: string;
+  readonly 'primary-foreground': string;
+  readonly secondary: string;
+  readonly 'secondary-foreground': string;
+  readonly muted: string;
+  readonly 'muted-foreground': string;
+  readonly accent: string;
+  readonly 'accent-foreground': string;
+  readonly border: string;
+  readonly input: string;
+  readonly ring: string;
+}
+
+export interface UiNshThemePayload {
+  readonly cssVars: {
+    readonly light: UiNshCssVars;
+    readonly dark: UiNshCssVars;
+    readonly theme?: { readonly 'font-sans': string };
+  };
+}
+
+/**
+ * Complete static contract matching `ResolvedTheme` from `@maka-agent/ui/tokens`.
+ * Provided reactively by the active UI root through `UiContext.ui.theme.resolved()`.
+ */
+export interface UiResolvedTheme {
+  readonly look: UiLook;
+  readonly isCustomLook: boolean;
+  readonly appearance: 'light' | 'dark';
+  readonly dark: boolean;
+  readonly terminal: boolean;
+  readonly highContrast: boolean;
+  readonly reducedMotion: boolean;
+  readonly uiScale: number;
+  readonly fontWeight: number;
+  readonly fontFamily: string | undefined;
+  readonly colors: UiSemanticPalette;
+  readonly surfaces: Readonly<Record<UiSurfaceLevel, UiSurfaceRecipe>>;
+  readonly states: {
+    readonly quiet: string;
+    readonly hover: string;
+    readonly selected: string;
+    readonly press: string;
+    readonly focusRing: string;
+  };
+  readonly motion: UiMotionTokens;
+  readonly typography: {
+    readonly fontSizes: UiFontSizes;
+    readonly scaledFontSizes: UiFontSizes;
+    readonly baseFontWeight: number;
+    readonly letterSpacing: number;
+  };
+  readonly geometry: {
+    readonly elevation: 'flat' | 'lifted' | 'own';
+    readonly controlRadius: number;
+    readonly modalRadius: number;
+    readonly lineWidth: number;
+    readonly statusDots: Readonly<Record<UiStatusDotTone, UiStatusDotRecipe>>;
+  };
+  readonly nshTheme: UiNshThemePayload | null;
+}
+
 export interface UiTheme {
   isDark(): boolean;
   /** Semantic palette tokens whose property getters react to appearance and theme changes. */
   readonly colors: UiThemeColors;
   radius(n: number): number;
   lineWidth(): number;
+  /**
+   * Reactive accessor returning the active `ResolvedTheme` snapshot from the host UI root.
+   * Structurally identical to `ResolvedTheme` in `@maka-agent/ui/tokens`.
+   */
+  resolved?(): UiResolvedTheme;
 }
 
 export interface UiToastOptions {
@@ -559,10 +821,47 @@ export interface UiIconProps {
   readonly filled?: boolean;
 }
 
+/**
+ * Host-provided overlay coordination so independently bundled plugins share toast queues,
+ * modal escape/focus stacking, and hover-peek sidebar holds with the active UI root.
+ */
+export interface UiOverlays<Element = unknown> {
+  toast(input: UiToastOptions): void;
+  /** Reactive check for whether any modal dialog/sheet is currently open in the UI root. */
+  hasOpenModal?(insideDialog?: boolean): boolean;
+  /** Registers an open modal surface with the UI root; returns a release callback. */
+  trackModalSurface?(): () => void;
+  /** Keeps a floating hover-peek sidebar open while a popup or menu is open; returns a release callback. */
+  holdHoverSidebar?(): () => void;
+  /** Optional host-level overlay portal wrapper supplied by the UI root. */
+  renderOverlay?(content: () => Element): Element;
+}
+
+/**
+ * Host-provided reactive environment and accessibility context shared with UI plugins.
+ */
+export interface UiSharedContext {
+  readonly locale?: () => string;
+  readonly isRtl?: () => boolean;
+  readonly highContrast?: () => boolean;
+  readonly reducedMotion?: () => boolean;
+  readonly uiScale?: () => number;
+  readonly isTouchIdiom?: () => boolean;
+}
+
+/**
+ * Runtime UI contract provided by the active UI root via `UiContext.ui`.
+ * Pairs with the build-time `@maka-agent/ui` package so independently bundled first-party
+ * and third-party plugins share active theme resolution, icons, overlays, and root context.
+ */
 export interface UiToolkit<Element = unknown> {
+  /** Runtime contract version for capability negotiation. */
+  readonly contractVersion?: 1;
   readonly theme: UiTheme;
   icon(name: string, props?: UiIconProps): Element;
   toast(input: UiToastOptions): void;
+  readonly overlays?: UiOverlays<Element>;
+  readonly shared?: UiSharedContext;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {

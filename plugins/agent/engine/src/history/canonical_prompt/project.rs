@@ -560,6 +560,7 @@ impl Decode for MessageRecipe {
                 },
                 MessageRole::User => Self::User {
                     is_pinned_memory: r[MESSAGE_FLAGS] & PINNED_MEMORY != 0,
+                    degradable_media: r[MESSAGE_FLAGS] & DEGRADABLE_MEDIA != 0,
                     content: store.list(list),
                     provider_options,
                 },
@@ -592,6 +593,7 @@ impl Decode for ContentRecipe {
                         } else {
                             Some(store.read_text(r[4]).await?)
                         },
+                        degradable: false,
                     },
                     provider_options: store.read_json(r[5]).await?,
                 }),
@@ -608,6 +610,7 @@ impl Decode for ContentRecipe {
                             } else {
                                 Some(store.read_text(r[4]).await?)
                             },
+                            degradable: false,
                         },
                         provider_options: store.read_json(r[5]).await?,
                     })

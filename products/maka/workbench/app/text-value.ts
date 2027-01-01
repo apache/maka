@@ -133,6 +133,12 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
       return message('Only regular files can be opened in the default app.');
     case 'agent_files_private':
       return message('This conversation cannot read that path.');
+    case 'agent_files_permission_denied':
+      return message('Maka does not have permission to read that path.');
+    case 'agent_files_not_found':
+      return message('This path no longer exists.');
+    case 'agent_files_not_directory':
+      return message('This path is no longer a directory.');
     case 'files_hard_link':
       return message(
         'This file has multiple hard links. Saving would break the link between them.',

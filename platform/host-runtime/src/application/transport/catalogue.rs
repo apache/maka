@@ -38,6 +38,20 @@ pub struct Description {
     /// None is a checked declaration without a current executable registration.
     pub registration_epoch: Option<Uuid>,
 }
+impl Description {
+    fn validate_metadata(&self, name: &str) -> Result<()> {
+        if name.is_empty()
+            || self.registration_epoch.is_some_and(|epoch| epoch.is_nil())
+            || self.provider.validate().is_err()
+            || self.export.is_empty()
+            || self.contract.transport != Transport::Remote
+            || !matches!(self.contract.interface, Interface::Service { .. })
+        {
+            return Err("invalid Host endpoint description".into());
+        }
+        Ok(())
+    }
+}
 /// This catalogue is received over the embedding's authenticated bootstrap.
 /// It grants no admission and never constructs a Host Binding from metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,21 +121,25 @@ impl Catalogue {
     pub fn validate(&self) -> Result<()> {
         maka_plugin_core::with_validation_cache(|| {
             for (name, description) in &self.endpoints {
-                if name.is_empty()
-                    || description
-                        .registration_epoch
-                        .is_some_and(|epoch| epoch.is_nil())
-                    || description.provider.validate().is_err()
-                    || description.export.is_empty()
-                    || description.contract.transport != Transport::Remote
-                    || !matches!(description.contract.interface, Interface::Service { .. })
-                {
-                    return Err("invalid Host endpoint description".into());
-                }
+                description.validate_metadata(name)?;
                 description.contract.validate().map_err(|e| e.to_string())?;
             }
             Ok(())
         })
+    }
+
+    pub(crate) async fn checked_refresh(self, current: &Self) -> Result<Self> {
+        for (name, description) in &self.endpoints {
+            if current
+                .endpoints
+                .get(name)
+                .is_none_or(|old| old.contract != description.contract)
+            {
+                return self.checked().await;
+            }
+            description.validate_metadata(name)?;
+        }
+        Ok(self)
     }
 
     /// Schema compilation must not occupy the async caller's poll stack.
@@ -136,5 +154,50 @@ impl Catalogue {
     /// Only the trusted embedding publishes the actual captured catalogue.
     pub async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
         wire::write(writer, self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn catalogue(epoch: Uuid) -> Catalogue {
+        serde_json::from_value(json!({"endpoints": {"svc": {
+            "provider": [Uuid::from_u128(1)],
+            "export": "svc",
+            "registration_epoch": epoch,
+            "contract": {
+                "name": "example", "version": 1, "transport": "remote",
+                "interface": {"kind": "service", "methods": {
+                    "read": {"mode": "query", "input": {"type": "string"},
+                             "output": {"type": "integer"}, "resources": {}}
+                }}
+            }
+        }}}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refresh_checks_metadata_and_changed_schemas_before_accepting_new_registrations() {
+        let current = catalogue(Uuid::new_v4()).checked().await.unwrap();
+        let epoch = Uuid::new_v4();
+        let next = catalogue(epoch).checked_refresh(&current).await.unwrap();
+        assert_eq!(
+            next.describe("svc").unwrap().registration_epoch,
+            Some(epoch)
+        );
+        assert!(
+            catalogue(Uuid::nil())
+                .checked_refresh(&current)
+                .await
+                .is_err()
+        );
+
+        let mut changed = serde_json::to_value(&next).unwrap();
+        changed["endpoints"]["svc"]["contract"]["interface"]["methods"]["read"]["output"] =
+            json!({"type": "invalid"});
+        let changed: Catalogue = serde_json::from_value(changed).unwrap();
+        assert!(changed.checked_refresh(&current).await.is_err());
     }
 }

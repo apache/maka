@@ -507,7 +507,7 @@ impl Boundary {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn open_full_with_options(
+    pub(super) async fn open_full_with_options(
         mock: MockAiServer,
         baka: bool,
         access: &str,
@@ -1300,6 +1300,36 @@ impl Boundary {
             self.baka,
             external,
             false,
+            self.recall,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        self.owner = owner;
+        seeded
+    }
+
+    pub(crate) async fn reactivate_scheduled_with_seed<T>(
+        &mut self,
+        seed: impl AsyncFnOnce(&AgentStore, &Arc<RootStore>, Uuid, &str) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&state, &store, self.deployment, &self.ws_path).await;
+        let (host, services, owner) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.baka,
+            None,
+            true,
             self.recall,
             None,
             None,

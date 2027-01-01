@@ -167,6 +167,32 @@ pub struct OriginalDirectDispatch {
     pub caller_session: String,
 }
 
+impl Query for OriginalDirectDispatch {
+    type Output = Option<Value>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let request: Option<String> = db.query_row(
+            "SELECT request_json FROM agent_cross_root_outbox
+             WHERE owner=?1 AND op_id=?2 AND room IS NULL AND target_root=?3
+               AND json_extract(request_json,'$.operation.action.kind')='send'
+               AND json_extract(request_json,'$.operation.action.input.sessionId')=?4
+               AND json_extract(request_json,'$.operation.action.caller.sessionId')=?5
+               AND json_extract(request_json,'$.operation.action.input.onComplete')='deliver_to_user'",
+            params![
+                serde_json::to_string(&self.owner)?,
+                self.op_id.to_string(),
+                self.target_root,
+                self.worker_session,
+                self.caller_session,
+            ],
+            |row| row.get(0),
+        ).optional()?;
+        request
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+}
+
 impl OriginalDirectDispatch {
     pub fn verify(&self, db: &Connection) -> Result<(), StoreError> {
         let matches: bool = db.query_row(
@@ -175,7 +201,8 @@ impl OriginalDirectDispatch {
               AND json_extract(request_json, '$.operation.action.kind')='send'
               AND json_extract(request_json, '$.operation.action.input.sessionId')=?4
               AND json_extract(request_json, '$.operation.action.caller.sessionId')=?5
-              AND json_extract(request_json, '$.operation.action.input.onComplete') IS NOT 'none')",
+              AND json_extract(request_json, '$.operation.action.input.onComplete') IS NOT 'none'
+              AND json_extract(request_json, '$.operation.action.workerDelivery') IS NULL)",
             params![serde_json::to_string(&self.owner)?, self.op_id.to_string(),
                 self.target_root, self.worker_session, self.caller_session],
             |row| row.get(0),
@@ -544,7 +571,7 @@ impl Query for PendingWatches {
         let mut statement = db.prepare_cached(
             "SELECT w.session, w.message, w.route_json FROM agent_cross_root_watches w
              LEFT JOIN agent_queue_items q ON q.session=w.session AND q.message=w.message
-             WHERE w.owner=? AND (w.session, w.message)>(?,?) AND w.message NOT GLOB 'work/*' AND q.state IS NOT 'pending'
+             WHERE w.owner=? AND (w.session, w.message)>(?,?) AND w.message NOT GLOB 'work/*' AND w.message NOT GLOB 'delivery/*' AND q.state IS NOT 'pending'
              ORDER BY w.session, w.message LIMIT 64",
         )?;
         let mut rows = statement.query(params![
@@ -750,6 +777,24 @@ fn work_bound(
 }
 
 impl WorkTarget {
+    pub fn watch_answer(
+        &self,
+        db: &Connection,
+        op_id: Uuid,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        self.verify(db)?;
+        Watch {
+            session: self.session.clone(),
+            message: delivery_key(self.binding_id, op_id),
+            route: serde_json::to_value(WorkerDispatch {
+                op_id,
+                message: message.into(),
+            })?,
+        }
+        .insert(db, &self.owner)
+    }
+
     pub fn unbind(&self, db: &Connection) -> Result<(), StoreError> {
         let deleted = db.execute(
             "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?
@@ -764,6 +809,14 @@ impl WorkTarget {
         if deleted == 0 && WorkRoute::exists(db, &self.session)? {
             return Err(crate::store::invalid("cross_root_worker_not_bound"));
         }
+        db.execute(
+            "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message GLOB ?",
+            params![
+                serde_json::to_string(&self.owner)?,
+                self.session,
+                format!("delivery/{}/*", self.binding_id)
+            ],
+        )?;
         Ok(())
     }
 
@@ -781,6 +834,29 @@ impl WorkTarget {
         Ok(())
     }
 
+    pub fn verify_native(&self, db: &Connection) -> Result<bool, StoreError> {
+        let adopted: Option<i64> = db
+            .query_row(
+                "SELECT coalesce(json_extract(route_json,'$.adopted'), 0)
+                 FROM agent_cross_root_watches
+                 WHERE owner=? AND session=? AND message=?
+                   AND json_extract(route_json,'$.bindingId')=?",
+                params![
+                    serde_json::to_string(&self.owner)?,
+                    self.session,
+                    work_key(&self.root, &self.manager),
+                    self.binding_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match adopted {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Err(crate::store::invalid("cross_root_worker_not_bound")),
+        }
+    }
+
     pub fn is_rejection(error: &StoreError) -> bool {
         matches!(error.underlying(), StoreError::InvalidTransition(reason)
             if matches!(reason.as_str(), "baka_work_binding_conflict" | "cross_root_worker_not_bound"))
@@ -795,7 +871,61 @@ impl Query for WorkTarget {
     }
 }
 
+fn delivery_key(binding: Uuid, op: Uuid) -> String {
+    format!("delivery/{binding}/{op}")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerDispatch {
+    pub op_id: Uuid,
+    pub message: String,
+}
+
+pub struct PendingAnswers {
+    pub owner: RunOwner,
+    pub session: String,
+    pub binding_id: Uuid,
+    pub limit: usize,
+}
+
+impl Query for PendingAnswers {
+    type Output = Vec<(WorkerDispatch, crate::queue::MessageResolution)>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut query = db.prepare_cached(
+            "SELECT w.route_json, r.admission_sequence FROM agent_cross_root_watches w
+             LEFT JOIN agent_queue_items q ON q.session=w.session AND q.message=json_extract(w.route_json,'$.message')
+             LEFT JOIN agent_runs r ON r.run=q.accepted_run
+             WHERE w.owner=?1 AND w.session=?2 AND w.message GLOB ?3
+               AND q.state IS NOT 'pending' AND (q.state IS NOT 'delivered' OR r.terminal IS NOT NULL)
+             ORDER BY w.message LIMIT ?4"
+        )?;
+        let mut rows = query.query(params![
+            serde_json::to_string(&self.owner)?,
+            self.session,
+            format!("delivery/{}/*", self.binding_id),
+            self.limit,
+        ])?;
+        let mut entries = vec![];
+        while let Some(row) = rows.next()? {
+            let dispatch: WorkerDispatch = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let sequence: Option<i64> = row.get(1)?;
+            entries.push((sequence, dispatch));
+        }
+        entries.sort_by_key(|(sequence, _)| *sequence);
+        entries
+            .into_iter()
+            .map(|(_, dispatch)| {
+                let status = crate::queue::resolve(db, &self.session, &dispatch.message)?;
+                Ok((dispatch, status))
+            })
+            .collect()
+    }
+}
+
 pub struct PublishWork {
+    pub settled: Vec<Uuid>,
     pub owner: RunOwner,
     pub session: String,
     pub route: WorkRoute,
@@ -824,6 +954,12 @@ impl Statement for PublishWork {
         )? != 0;
         if changed {
             self.outgoing.insert(db, &self.owner, None)?;
+            for op in &self.settled {
+                db.execute(
+                    "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?",
+                    params![owner, self.session, delivery_key(route.binding_id, *op)],
+                )?;
+            }
             db.execute(
                 "UPDATE agent_cross_root_outbox SET next_attempt=NULL
                  WHERE owner=?1 AND op_id=?2 AND EXISTS (

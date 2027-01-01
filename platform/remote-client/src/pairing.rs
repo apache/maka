@@ -54,16 +54,20 @@ impl PendingPairing {
         let payload = ticket.payload();
         let mut profile = HostProfile::from_ticket(payload);
         saved.check_host_key(&profile)?;
+        crate::DialStage::Endpoint.enter();
         let endpoint = bind(identity, &payload.relays, authorization).await?;
+        crate::DialStage::enter_route(&endpoint, profile.host_peer_id());
         let connection = endpoint
             .connect_ticket(&ticket)
             .await
             .map_err(RemoteClientError::Transport)?;
+        crate::DialStage::PairInfo.enter();
         let sas = connection
             .export_sas()
             .map_err(RemoteClientError::Transport)?;
         let supports_pairing_info = connection.supports_pairing_info();
         let link = Link::peer(endpoint, connection);
+        crate::DialStage::note_path(&link);
         if supports_pairing_info {
             profile.set_platform(pairing_platform(&link).await?);
         }
@@ -179,6 +183,7 @@ impl HostProfile {
     ) -> Result<RemoteHostConnection, RemoteClientError> {
         let host_key = parse_peer_id(self.host_peer_id())?;
         let endpoint = bind(identity, self.relays(), authorization).await?;
+        crate::DialStage::enter_route(&endpoint, self.host_peer_id());
         let connection = endpoint.connect(&host_key).await.map_err(|cause| {
             if cause.is::<maka_remote_transport::PeerAccessRevoked>() {
                 return RemoteClientError::PeerAccessRevoked;

@@ -52,23 +52,23 @@ import { sideFollowUps, type SideFollowUp } from './sideQuestions';
 import { errorText, renderText } from './text';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  floatingElevation,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  layered,
-  lineWidth,
+  layeredColor,
   PILL,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  textTooltip,
-  fontWeights,
-  fontSizes,
-} from './ui';
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSelectedRowStyle,
+  resolveStatusDotColor,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 
 const INSET = 16;
 const MAX_INPUT_HEIGHT = 120;
@@ -106,6 +106,8 @@ export const sideCardDragContext = (): SideCardDragContext => {
  * It arrives from the side it stays on.
  */
 export function SideCardFrame(props: { children: JSX.Element }) {
+  const theme = () => useResolvedTheme();
+  const floatingShadow = () => (theme().terminal ? null : theme().surfaces.floating.boxShadow);
   const shown = createAnimatedValue(motionEnabled() ? 0 : 1);
   if (motionEnabled()) void shown.spring(1, { stiffness: 320, damping: 30 });
   cleanup(() => shown.stop());
@@ -114,13 +116,13 @@ export function SideCardFrame(props: { children: JSX.Element }) {
       style={{
         flexShrink: 1,
         minHeight: 0,
-        borderRadius: radius(14),
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        // Beside the conversation, in the tone of what stands beside it (the
-        // sidebar's); what is said inside steps back up to the panel's.
-        backgroundColor: C.chrome,
-        boxShadow: floatingElevation(),
+        borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 14),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        // Use surfaces.group instead of canvas chrome so mixed-polarity dark sidebars
+        // (e.g. Paper Light #101010) never collide with the card's panel-polarity text.
+        backgroundColor: theme().surfaces.group.background,
+        ...(floatingShadow() ? { boxShadow: floatingShadow()! } : {}),
         overflow: 'hidden',
         opacity: shown,
         transform: [
@@ -135,14 +137,19 @@ export function SideCardFrame(props: { children: JSX.Element }) {
 
 /** What a side question asks about: the passages, set apart by a rule. */
 export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ gap: 8 }}>
       <Each of={props.quotes} key={(_, index) => index}>
         {(quote) => (
-          <View style={{ borderLeftWidth: 2, borderColor: C.accent, paddingLeft: 10 }}>
+          <View style={{ borderLeftWidth: 2, borderColor: theme().colors.accent, paddingLeft: 10 }}>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary },
+                {
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  color: theme().colors.secondary,
+                },
                 { numberOfLines: 3, textOverflow: 'ellipsis', userSelect: 'text' },
               ]}
             >
@@ -155,12 +162,13 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
   );
 }
 
-function sideInputStyle() {
+function sideInputStyle(theme: ResolvedTheme) {
   return {
-    ...bodyTextStyle,
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme.terminal ? 16 : 22,
     padding: 0,
-    color: C.text,
-    placeholderColor: C.muted,
+    color: theme.colors.text,
+    placeholderColor: theme.colors.muted,
     backgroundColor: 'transparent',
   } as const;
 }
@@ -175,7 +183,8 @@ function InputRow(props: {
   submit(): void;
   action: JSX.Element;
 }) {
-  const height = signal<number>(bodyTextStyle.lineHeight);
+  const theme = () => useResolvedTheme();
+  const height = signal<number>(theme().terminal ? 16 : 22);
   return (
     <View
       style={{
@@ -201,7 +210,7 @@ function InputRow(props: {
           onChange={({ value }) => props.change(value)}
           onSubmit={props.submit}
           onContentSizeChange={({ size }) => height.set(Math.min(size.height, MAX_INPUT_HEIGHT))}
-          style={{ ...sideInputStyle(), height: height() }}
+          style={{ ...sideInputStyle(theme()), height: height() }}
         />
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>{props.action}</View>
@@ -270,7 +279,13 @@ export function SideAskCard(props: {
       <If when={failure() !== ''}>
         <Text
           style={[
-            { ...captionTextStyle, color: C.danger, paddingHorizontal: INSET, paddingBottom: 12 },
+            {
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+              paddingHorizontal: INSET,
+              paddingBottom: 12,
+            },
             { userSelect: 'text' },
           ]}
         >
@@ -283,12 +298,13 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const theme = () => useResolvedTheme();
   const drag = sideCardDragContext()();
   const canDrag = () => drag?.enabled() ?? false;
   const isDragging = () => drag?.dragging() ?? false;
   const label = () => props.title() || tr('Side question');
   const rise = createRiseMotion({
-    distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    distance: FONT_SIZES.secondary * STREAM_TOKENS.rise.distanceEm,
     initialVisible: true,
   });
   let lastLabel = untracked(label);
@@ -305,8 +321,8 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         alignItems: 'center',
         height: 40,
         paddingRight: 4,
-        borderBottomWidth: 1,
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <View
@@ -328,7 +344,7 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
           cursor: canDrag() ? (isDragging() ? 'grabbing' : 'grab') : undefined,
         }}
       >
-        <Icon name="ask" color={C.secondary} size={14} />
+        <Icon name="ask" color={theme().colors.secondary} size={14} />
         <View
           style={{
             flex: 1,
@@ -339,9 +355,10 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         >
           <Text
             style={{
-              ...captionTextStyle,
-              fontWeight: fontWeights.medium,
-              color: C.secondary,
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().colors.secondary,
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             }}
@@ -404,31 +421,53 @@ function Reaction(props: {
         </Each>
       </If>
       <Button
+        emphasis="bare"
         accessibilityLabel={props.label}
-        tooltip={props.labelled ? undefined : textTooltip(() => props.label)}
+        tooltip={props.labelled ? undefined : <Tooltip content={props.label} />}
         disabled={props.disabled}
         onPress={press}
         style={{
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'center',
           gap: 6,
           height: 28,
           paddingHorizontal: props.labelled ? 10 : 7,
-          borderRadius: radius(PILL),
-          backgroundColor: props.labelled ? C.card : 'transparent',
+          borderRadius: useResolvedTheme().terminal
+            ? 0
+            : resolveThemeNominalRadius(useResolvedTheme(), PILL),
+          backgroundColor: props.labelled
+            ? useResolvedTheme().surfaces.group.background
+            : 'transparent',
         }}
         hoverStyle={{
-          backgroundColor: props.labelled ? layered(C.card, 'hover') : stateLayer('hover'),
+          backgroundColor: props.labelled
+            ? layeredColor(
+                useResolvedTheme().surfaces.group.background,
+                useResolvedTheme().colors.text,
+                'hover',
+                useResolvedTheme().dark,
+                useResolvedTheme().highContrast,
+              )
+            : useResolvedTheme().states.hover,
         }}
         activeStyle={{
-          backgroundColor: props.labelled ? layered(C.card, 'press') : stateLayer('press'),
+          backgroundColor: props.labelled
+            ? layeredColor(
+                useResolvedTheme().surfaces.group.background,
+                useResolvedTheme().colors.text,
+                'press',
+                useResolvedTheme().dark,
+                useResolvedTheme().highContrast,
+              )
+            : useResolvedTheme().states.press,
         }}
-        focusStyle={quietFocusStyle()}
-        disabledStyle={controlDisabledStyle}
+        focusStyle={resolveFocusRingStyle(useResolvedTheme())}
+        disabledStyle={resolveDisabledStyle(useResolvedTheme())}
       >
         <Text
           style={{
-            fontSize: fontSizes.title,
+            fontSize: FONT_SIZES.title,
             lineHeight: 20,
             transform: [
               { scale },
@@ -441,7 +480,27 @@ function Reaction(props: {
           {props.emoji}
         </Text>
         <If when={props.labelled}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.label}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: (() => {
+                const t = useResolvedTheme();
+                const bg = t.surfaces.group.background;
+                return resolveReadableToneAcross(
+                  t.colors.secondary,
+                  [
+                    bg,
+                    layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast),
+                    layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast),
+                  ],
+                  { dark: t.dark, highContrast: t.highContrast },
+                );
+              })(),
+            }}
+          >
+            {props.label}
+          </Text>
         </If>
       </Button>
     </View>
@@ -499,9 +558,9 @@ export function SideReactions(props: {
         paddingTop: 8,
         paddingBottom: 8,
         // With the input under it, a band apart from the answer that scrolls above.
-        borderTopWidth: 1,
-        borderTopColor: C.lineSoft,
-        backgroundColor: C.panel,
+        borderTopWidth: useResolvedTheme().geometry.lineWidth,
+        borderTopColor: useResolvedTheme().colors.lineSoft,
+        backgroundColor: useResolvedTheme().surfaces.panel.background,
       }}
     >
       <Each of={sideFollowUps()} key={(item) => item.emoji}>
@@ -566,7 +625,13 @@ export function SideComposer(props: {
     session.submit({ text: session.draft() });
   };
   return (
-    <View style={{ borderTopWidth: 1, borderTopColor: C.lineSoft, backgroundColor: C.panel }}>
+    <View
+      style={{
+        borderTopWidth: useResolvedTheme().geometry.lineWidth,
+        borderTopColor: useResolvedTheme().colors.lineSoft,
+        backgroundColor: useResolvedTheme().surfaces.panel.background,
+      }}
+    >
       <If when={(props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: INSET, paddingTop: 10 }}>
           <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} send={send} />
@@ -603,8 +668,13 @@ export function SideComposer(props: {
         <Text
           style={[
             {
-              ...captionTextStyle,
-              color: failure() ? C.danger : C.warning,
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: resolveSurfaceStatusForeground(
+                useResolvedTheme(),
+                'panel',
+                failure() ? 'danger' : 'warning',
+              ),
               paddingHorizontal: INSET,
               paddingBottom: 12,
             },
@@ -633,37 +703,74 @@ export function SideNotes(props: {
   shown(): string | null;
   open(sessionId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const rowBackdrops = (t: ResolvedTheme) => {
+    const bg = t.surfaces.panel.background;
+    return [
+      bg,
+      resolveOpaqueLayer(resolveSelectedRowStyle(t, 'panel').backgroundColor, bg),
+      resolveOpaqueLayer(t.states.hover, bg),
+      resolveOpaqueLayer(t.states.press, bg),
+    ];
+  };
+  const arrowFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.accentText, rowBackdrops(t), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const secondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, rowBackdrops(t), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const waitingFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.warning, rowBackdrops(t), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <If when={props.questions().length > 0}>
       <View style={{ alignItems: 'flex-start', gap: 2, marginLeft: -8, marginBottom: 4 }}>
         <Each of={props.questions()} key={(item) => item.id}>
           {(item) => (
             <Button
+              emphasis="bare"
               accessibilityLabel={tr('Side question: {title}', { title: item().title })}
               onPress={() => props.open(item().id)}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 6,
                 maxWidth: '100%',
                 height: 28,
                 paddingHorizontal: 8,
-                borderRadius: radius(8),
+                borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 8),
                 ...(props.shown() === item().id
-                  ? selectedRowStyle()
+                  ? resolveSelectedRowStyle(theme(), 'panel')
                   : { backgroundColor: 'transparent' }),
               }}
-              hoverStyle={{ backgroundColor: stateLayer('hover') }}
-              activeStyle={{ backgroundColor: stateLayer('press') }}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().states.hover }}
+              activeStyle={{ backgroundColor: theme().states.press }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>↳</Text>
+              <Text style={{ ...captionStyle(), color: arrowFg() }}>↳</Text>
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
+                    ...captionStyle(),
                     flexShrink: 1,
-                    color: props.shown() === item().id ? C.text : C.secondary,
+                    color: props.shown() === item().id ? theme().colors.text : secondaryFg(),
                   },
                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                 ]}
@@ -676,16 +783,21 @@ export function SideNotes(props: {
                   <AgentLoader
                     state={() => 'waiting'}
                     size={13}
-                    surface={() => C.card}
+                    surface={() => theme().surfaces.group.background}
                     nudgeY={0}
                   />
-                  <Text style={{ ...captionTextStyle, color: C.warning }}>
+                  <Text style={{ ...captionStyle(), color: waitingFg() }}>
                     {sessionStatusCaption.waiting}
                   </Text>
                 </View>
               </If>
               <If when={item().activity === 'working'}>
-                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
+                <AgentLoader
+                  state={() => 'working'}
+                  size={13}
+                  surface={() => theme().surfaces.group.background}
+                  nudgeY={0}
+                />
               </If>
               <If
                 when={
@@ -695,7 +807,14 @@ export function SideNotes(props: {
                   props.shown() !== item().id
                 }
               >
-                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }} />
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    backgroundColor: resolveStatusDotColor(theme(), 'accent', 'panel'),
+                  }}
+                />
               </If>
             </Button>
           )}

@@ -39,7 +39,9 @@
 - **`Read("maka://session/<id>")`** — 直接把任意可读会话或 Room 渲染为精炼的 Markdown 对话摘要（跨页翻阅自动锚定同一 `through` 水位线），工具大输出按需通过 `maka://session/<id>/tool-results/<event-id>` 无损调阅。
 - **`SessionList` / `SessionRead`** — 检索会话，或单次读取会话元数据、当前/最近一次 `RunId` 状态、阻塞原因、待处理审批、排队消息与分页历史。
 - **`SessionCreate`** — 创建 Agent 会话或共享 Room（`kind: "room"`），支持 `forkFrom` 分支、托管 Git `worktree` 隔离或通过 `role` 直接套用 Agent Role。
-- **`SessionSend`** — 向 Room 发言（原子提交 `@mentions` 与 `replyTo`）或向 Agent 会话发消息/插话引导（Steer）。Agent 派发给子会话的消息默认开启 `onComplete: "notify_caller"`，完工后自动携带 `<worker_result>` 结论摘要唤醒调用方。
+- **`SessionSend`** — 向 Room 发言（原子提交 `@mentions` 与 `replyTo`）或向 Agent 会话发消息/插话引导（Steer）。Agent 派发给子会话的消息默认开启 `onComplete: "notify_caller"`，完工后自动携带 `<worker_result>` 结论摘要唤醒调用方。对于可独立回答的单条聊天请求，Baka 可向受管的委派 Worker 排队派发任务并指定 `onComplete: "deliver_to_user"`。Host 将符合条件的最终原文及 Worker 和 Run 来源一次性投递到原对话，无需唤醒 Baka。需复核的任务、不完整的结果和审批请求仍走原通知流程。
+  - 直达仅适用于单一请求产生的成功纯文本终稿，最多 64 KiB。带交付物、混合请求、输出不完整或缺少终稿时，保留原有复核流程。远端 Host 明确不支持直达时也会回到复核。用户接管任务后，原派发的直达授权失效。
+  - 用户下次在应用内发言时，`<delivered_worker_answers>` 会列出已展示的结果。将 `read` 传给 `SessionRead` 可读取原文，长文可用 `next` 继续翻页。追查执行过程时，按 `trace.tool` 和 `trace.input` 调用工具。本机用 `SessionRead` 定位原始记录，跨 Host 用带 Root 和历史位置的 `Read` 地址。
 - **`SessionRespond` / `SessionStop` / `SessionManage`** — 回复子会话提问与权限请求、终止运行、编辑待发队列、续跑已结束的原生模型轮次，以及改名/归档/恢复/删除会话。
 
 ### 断线后重试提交消息

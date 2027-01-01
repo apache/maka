@@ -36,7 +36,7 @@ pub(crate) const HISTORY_ITEMS_SQL: &str = "
         JOIN agent_facts f ON f.sequence=h.sequence
         JOIN contents b ON b.id=f.body_content_id
         WHERE h.namespace_id=?2 AND h.sequence<=?3";
-pub(crate) const HISTORY_LATEST_RUN_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const HISTORY_LATEST_RUN_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.run=agent_session_history.run AND r.realtime=1) ORDER BY sequence DESC LIMIT 1";
 pub(crate) const RUNS_REPLAY_COVERED_REV_SQL: &str = "SELECT MAX(f.revision) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?";
 
 pub(super) fn bind_u64(value: u64) -> Result<i64, StoreError> {

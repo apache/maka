@@ -69,6 +69,9 @@ pub enum Preparation {
     ToolContinuation {
         attempt: ModelAttemptId,
     },
+    RequiredToolFallback {
+        attempt: ModelAttemptId,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct CompactionAdoption {
@@ -81,7 +84,7 @@ pub struct PreparedStep {
     pub notifications: Vec<maka_agent_state::cells::PendingNotification>,
     pub request: RequestSpec,
     pub contents: Vec<ContentBlob>,
-    pub steering: Option<maka_agent_state::queue::Consume>,
+    pub steering: Option<maka_agent_state::queue::SteeringAdmission>,
     pub prompt: Option<Box<crate::prepared_prompt::PreparedPrompt>>,
 }
 pub struct AdmittedModelInput {

@@ -26,7 +26,7 @@ pub(crate) fn context() -> JObject<'static> {
 }
 
 /// `Build.VERSION.SDK_INT`.
-#[cfg_attr(not(feature = "location"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "location", feature = "speech")), allow(dead_code))]
 pub(crate) fn sdk(env: &mut JNIEnv<'_>) -> nsh::jni::errors::Result<i32> {
     env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
         .i()

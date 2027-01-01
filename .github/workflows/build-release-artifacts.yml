@@ -491,7 +491,6 @@ jobs:
       MAKA_UPDATE_REPO: ${{ github.repository }}
       MAKA_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
       FORGE_EXPERIMENTAL_WINDOWS: "1"
-      FORGE_NO_LLVM_FALLBACK: "1"
     steps:
       - uses: actions/checkout@v7
         with:

@@ -128,7 +128,6 @@ export function groupBakaWorkItems(items: readonly AgentWorkItem[]): BakaWorkGro
   for (const bucket of BAKA_WORK_BUCKETS) {
     const list = byBucket[bucket];
     if (!list.length) continue;
-    list.sort((a, b) => b.updatedAt - a.updatedAt || compareIds(a.id, b.id));
     buckets.push({ bucket, items: list });
   }
   const needsYou = byBucket.needs_you.length;

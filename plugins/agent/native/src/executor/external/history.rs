@@ -36,17 +36,36 @@ const READ_TOOL_NAME: &str = "Read";
 const INLINE_TRUNCATION_NOTICE: &str =
     "[Earlier conversation context was truncated to fit the inline budget.]";
 
+#[derive(Clone, Default)]
+pub(crate) struct ExternalHistoryDelivery {
+    pub(crate) fully_read: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) read_error: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ExternalHistoryDelivery {
+    pub(crate) fn is_fully_read(&self) -> bool {
+        self.fully_read.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn has_read_error(&self) -> bool {
+        self.read_error.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn should_confirm_on_completion(&self) -> bool {
+        self.is_fully_read() || !self.has_read_error()
+    }
+}
+
 pub(crate) enum PreparedHistory {
     Empty,
     Inline(String),
-    /// Oversized history bound as a task-scoped read-only resource; the flag
-    /// becomes `true` only after the caller reads contiguously from offset 0 to EOF.
-    Resource(Arc<std::sync::atomic::AtomicBool>),
+    /// Oversized history bound as a task-scoped read-only resource.
+    Resource(ExternalHistoryDelivery),
 }
 
 pub(crate) enum HistoryApplyOutcome {
     Immediate,
-    DeferredResource(Arc<std::sync::atomic::AtomicBool>),
+    DeferredResource(ExternalHistoryDelivery),
 }
 
 /// The Agent owner supplies canonical history and the actual queue consumer.
@@ -192,12 +211,12 @@ impl HistoryDelivery {
                             *message = inlined;
                         }
                     }
-                    PreparedHistory::Resource(fully_read) => {
+                    PreparedHistory::Resource(delivery) => {
                         let uri = ResourceAddress::ExternalHistory(task.to_string())
                             .canonical_path()
                             .map_err(|error| Error::Invalid(error.into()))?;
                         *message = format_resource_history(&uri, message);
-                        return Ok(HistoryApplyOutcome::DeferredResource(fully_read));
+                        return Ok(HistoryApplyOutcome::DeferredResource(delivery));
                     }
                 }
             }
@@ -331,12 +350,12 @@ mod tests {
                 match &self.prepared {
                     Some(Ok(text)) if text.is_empty() => Ok(PreparedHistory::Empty),
                     Some(Ok(text)) => Ok(PreparedHistory::Inline(text.clone())),
-                    Some(Err(())) => Ok(PreparedHistory::Resource(Arc::new(
-                        std::sync::atomic::AtomicBool::new(false),
-                    ))),
-                    None if !self.tail.complete => Ok(PreparedHistory::Resource(Arc::new(
-                        std::sync::atomic::AtomicBool::new(false),
-                    ))),
+                    Some(Err(())) => {
+                        Ok(PreparedHistory::Resource(ExternalHistoryDelivery::default()))
+                    }
+                    None if !self.tail.complete => {
+                        Ok(PreparedHistory::Resource(ExternalHistoryDelivery::default()))
+                    }
                     None if self.tail.text.is_empty() => Ok(PreparedHistory::Empty),
                     None => Ok(PreparedHistory::Inline(self.tail.text.clone())),
                 }

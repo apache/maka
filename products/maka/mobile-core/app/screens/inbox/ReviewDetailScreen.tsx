@@ -305,13 +305,13 @@ export function ReviewDetailScreen(props: {
               }
               source={hostName()}
               actionLabel={
-                network().online &&
-                !connection() &&
-                hostById(rootId) &&
-                !hostConnectionProgress(rootId)
-                  ? tr('Connect')
+                network().online && !connection() && hostById(rootId)
+                  ? hostConnectionProgress(rootId)
+                    ? tr('Reconnecting…')
+                    : tr('Connect')
                   : undefined
               }
+              actionDisabled={!!hostConnectionProgress(rootId)}
               onAction={() => void connectSavedHost(rootId)}
             />
           </If>

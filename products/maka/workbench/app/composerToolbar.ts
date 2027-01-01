@@ -28,6 +28,8 @@ export type ComposerToolbarWidget =
   | 'model';
 export type ComposerToolbarSlot = ComposerToolbarWidget | 'spacer';
 export type ContextUsageDisplay = 'always' | 'high' | 'off';
+export type BakaWorkerPillsMode = 'off' | 'when_sidebar_closed' | 'always';
+export const DEFAULT_BAKA_WORKER_PILLS_MODE: BakaWorkerPillsMode = 'when_sidebar_closed';
 
 export const DEFAULT_COMPOSER_TOOLBAR_LAYOUT: readonly ComposerToolbarSlot[] = [
   'permissions',
@@ -43,6 +45,13 @@ export const NARROW_COMPOSER_TOOLBAR_WIDTH = 520;
 
 const VALID_SLOTS = new Set<string>(DEFAULT_COMPOSER_TOOLBAR_LAYOUT);
 const VALID_CONTEXT_MODES = new Set<string>(['always', 'high', 'off']);
+const VALID_BAKA_WORKER_PILLS_MODES = new Set<string>(['off', 'when_sidebar_closed', 'always']);
+
+export function normalizeBakaWorkerPillsMode(raw: unknown): BakaWorkerPillsMode {
+  return typeof raw === 'string' && VALID_BAKA_WORKER_PILLS_MODES.has(raw)
+    ? (raw as BakaWorkerPillsMode)
+    : DEFAULT_BAKA_WORKER_PILLS_MODE;
+}
 
 export function normalizeComposerToolbarLayout(raw: unknown): ComposerToolbarSlot[] {
   if (!Array.isArray(raw)) return [...DEFAULT_COMPOSER_TOOLBAR_LAYOUT];
@@ -97,7 +106,7 @@ export function isDefaultComposerToolbarLayout(layout: readonly ComposerToolbarS
 }
 
 const STORAGE_KEY = 'composer-toolbar';
-type Field = 'layout' | 'contextUsage' | 'usageLimits' | 'rolePicker';
+type Field = 'layout' | 'contextUsage' | 'usageLimits' | 'rolePicker' | 'bakaWorkerPills';
 
 function createComposerToolbarOwner() {
   const supported = platform.idiom !== 'terminal';
@@ -105,6 +114,9 @@ function createComposerToolbarOwner() {
   const contextUsage = signal<ContextUsageDisplay>('always');
   const usageLimits = signal(true);
   const rolePicker = signal(true);
+  const bakaWorkerPills = signal<BakaWorkerPillsMode>(
+    supported ? DEFAULT_BAKA_WORKER_PILLS_MODE : 'off',
+  );
 
   const dirty = new Set<Field>();
   let loading: Promise<void> | null = null;
@@ -125,6 +137,7 @@ function createComposerToolbarOwner() {
             contextUsage: contextUsage(),
             usageLimits: usageLimits(),
             rolePicker: rolePicker(),
+            bakaWorkerPills: bakaWorkerPills(),
           });
           try {
             await Storage.setItem(STORAGE_KEY, payload);
@@ -150,6 +163,7 @@ function createComposerToolbarOwner() {
     contextUsage: () => contextUsage(),
     usageLimits: () => usageLimits(),
     rolePicker: () => rolePicker(),
+    bakaWorkerPills: () => bakaWorkerPills(),
     setLayout,
     moveWidget(widget: ComposerToolbarWidget, targetIndex: number) {
       setLayout(moveComposerToolbarSlot(layout(), widget, targetIndex));
@@ -174,6 +188,12 @@ function createComposerToolbarOwner() {
     setRolePicker(enabled: boolean) {
       dirty.add('rolePicker');
       rolePicker.set(enabled);
+      persist();
+    },
+    chooseBakaWorkerPills(mode: BakaWorkerPillsMode) {
+      if (!VALID_BAKA_WORKER_PILLS_MODES.has(mode)) return;
+      dirty.add('bakaWorkerPills');
+      bakaWorkerPills.set(mode);
       persist();
     },
     whenIdle: () => saving ?? Promise.resolve(),
@@ -201,6 +221,9 @@ function createComposerToolbarOwner() {
           }
           if (!dirty.has('rolePicker') && typeof parsed.rolePicker === 'boolean') {
             rolePicker.set(parsed.rolePicker);
+          }
+          if (!dirty.has('bakaWorkerPills') && 'bakaWorkerPills' in parsed) {
+            bakaWorkerPills.set(normalizeBakaWorkerPillsMode(parsed.bakaWorkerPills));
           }
         })
         .catch(() => undefined)

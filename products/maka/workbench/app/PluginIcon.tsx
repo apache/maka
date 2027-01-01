@@ -21,7 +21,7 @@ import { Image, View } from 'nsh';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon, isIconName } from './Icon';
 import { MakaMark } from './QuickBar';
-import { C } from './ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 type Mark = Parameters<typeof Icon>[0]['name'] | 'maka';
 
@@ -32,6 +32,7 @@ export function PluginIcon(props: {
   entry?: QuickEntry | undefined;
   muted: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const name = (): Mark =>
     props.entry?.icon ?? (props.icon && isMark(props.icon) ? props.icon : undefined) ?? 'app';
   const image = () => props.entry?.image?.();
@@ -55,7 +56,13 @@ export function PluginIcon(props: {
         else={
           <If
             when={name() === 'maka'}
-            else={<Icon name={name() as Exclude<Mark, 'maka'>} size={16} color={C.secondary} />}
+            else={
+              <Icon
+                name={name() as Exclude<Mark, 'maka'>}
+                size={16}
+                color={theme().surfaces.panel.foregrounds.secondary}
+              />
+            }
           >
             <MakaMark />
           </If>

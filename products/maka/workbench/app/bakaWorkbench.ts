@@ -26,7 +26,6 @@ import { sessionKey, type RootInfo, type ScopedSessionRef } from './scopedRoots'
 import { tr } from './locale';
 import {
   defaultCollapsedBoardWorkBuckets,
-  defaultCollapsedSidebarWorkBuckets,
   indexWorkMembers,
   observeBakaStream,
   toggleWorkBucket,
@@ -92,6 +91,7 @@ export function createBakaPanel(
 }
 
 export type BakaWorkbench = {
+  desktopCapsule(): boolean;
   panel: ReturnType<typeof createBakaPanel>;
   active(): boolean;
   enabled(rootId?: string): boolean;
@@ -115,18 +115,18 @@ export type BakaWorkbench = {
   openBaka(): void;
   newTask(): void;
   draftRootId(): string | null;
+  canManageTasks(): boolean;
   canNewTask(): boolean;
   openMember(ref: ScopedSessionRef): Promise<boolean>;
   itemFor(ref: ScopedSessionRef): WorkItem | undefined;
   bindDirect(manager: string, ref: ScopedSessionRef): Promise<void>;
   setMode(item: WorkItem, mode: WorkItem['mode']): void;
+  openTarget(item: WorkItem): ScopedSessionRef | null;
   openItem(item: WorkItem): void;
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;
   nativeWorkers(rootId: string): ReadonlySet<string> | undefined;
-  sidebarTasksCollapsed(): boolean;
-  toggleSidebarTasks(): void;
-  sidebarCollapsedBuckets(): ReadonlySet<WorkBucket>;
+  sidebarOpenBuckets(): ReadonlySet<WorkBucket>;
   toggleSidebarBucket(bucket: WorkBucket): void;
   boardCollapsedBuckets(): ReadonlySet<WorkBucket>;
   toggleBoardBucket(bucket: WorkBucket): void;
@@ -207,7 +207,7 @@ export function createBakaWorkCatalog(options: {
       return next;
     });
   };
-  const capabilities = signal(new Map<string, boolean>());
+  const capabilities = signal(new Map<string, 'disabled' | 'chat' | 'work'>());
   const report = (error: unknown) =>
     toast.show({
       tone: 'danger',
@@ -220,10 +220,15 @@ export function createBakaWorkCatalog(options: {
       async () => {
         const host = await options.resolveHost(root);
         if (closed) return null;
-        const head = await host.query('agent', 'bakaOutbox', { limit: 0 });
+        const { enabled } = await host.query('agent', 'bakaOutbox', { limit: 0 });
         if (closed) return null;
-        capabilities.update((old) => new Map(old).set(root, head.enabled));
-        if (head.enabled && !stopAppearance) {
+        const supported = enabled && (await host.hasMethod('agent', 'watchBakaWorkItems'));
+        if (closed) return null;
+        capabilities.update((old) =>
+          new Map(old).set(root, supported ? 'work' : enabled ? 'chat' : 'disabled'),
+        );
+        if (!enabled) return null;
+        if (!stopAppearance) {
           stopAppearance = observeBakaStream(
             () => host.subscribe('settings', 'watchAssistantPreferences', {}),
             (value) => {
@@ -235,12 +240,13 @@ export function createBakaWorkCatalog(options: {
             report,
           );
         }
-        return head.enabled ? host.subscribe('agent', 'watchBakaWorkItems', {}) : null;
+        return supported ? host.subscribe('agent', 'watchBakaWorkItems', {}) : null;
       },
       (snapshot) => publish(root, snapshot),
       (error) => {
         if (closed) return;
-        if (!capabilities().has(root)) capabilities.update((old) => new Map(old).set(root, false));
+        if (!capabilities().has(root))
+          capabilities.update((old) => new Map(old).set(root, 'disabled'));
         report(error);
       },
     );
@@ -299,6 +305,7 @@ export function createBakaWorkCatalog(options: {
     computers().get(id)?.name ??
     (id === options.localRootId ? tr('This computer') : tr('Unknown computer'));
   const change = async (root: string, input: Change) => {
+    if (capabilities().get(root) !== 'work') throw new UiError('The computer is unavailable.');
     const host = await options.resolveHost(root);
     if (input.kind === 'adopt' && !snapshots().get(root)?.sessionId) {
       const current = await host.query('agent', 'bakaWorkItems', {});
@@ -315,10 +322,7 @@ export function createBakaWorkCatalog(options: {
   const mutate = (input: Change) => {
     void change(options.managerRootId(), input).catch(reportChange);
   };
-  const sidebarTasksCollapsed = signal(false);
-  const sidebarCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(
-    defaultCollapsedSidebarWorkBuckets(),
-  );
+  const sidebarOpenBuckets = signal<ReadonlySet<WorkBucket>>(new Set());
   const boardCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(defaultCollapsedBoardWorkBuckets());
   type Archived = SessionActionTarget & { rootId: string };
   const archive = async (item: WorkItem) => {
@@ -402,7 +406,7 @@ export function createBakaWorkCatalog(options: {
     computers: () =>
       options
         .roots()
-        .filter((root) => capabilities().get(root.rootId) !== false)
+        .filter((root) => capabilities().get(root.rootId) !== 'disabled')
         .map(({ rootId }) => ({ rootId, name: computerName(rootId), online: online(rootId) })),
     itemsFor: (root: string) => snapshots().get(root)?.items ?? [],
     pendingCount: (root = options.managerRootId()) =>
@@ -413,7 +417,11 @@ export function createBakaWorkCatalog(options: {
     online,
     computerName,
     attentionCount: computed(() => items().filter((item) => item.bucket === 'needs_you').length),
-    available: (root = options.managerRootId()) => capabilities().get(root),
+    available(root = options.managerRootId()) {
+      const capability = capabilities().get(root);
+      return capability === undefined ? undefined : capability !== 'disabled';
+    },
+    canManageTasks: () => capabilities().get(options.managerRootId()) === 'work',
     managed: (ref: ScopedSessionRef) =>
       ref.kind === 'agent' && (snapshot()?.managed.has(sessionKey(ref)) ?? false),
     nativeWorkers: (root: string) => workForRoot(root)?.native,
@@ -435,11 +443,9 @@ export function createBakaWorkCatalog(options: {
     },
     setMode: (item: WorkItem, mode: WorkItem['mode']) =>
       mutate({ kind: 'set_mode', id: item.id, mode }),
-    sidebarTasksCollapsed: () => sidebarTasksCollapsed(),
-    toggleSidebarTasks: () => sidebarTasksCollapsed.set(!sidebarTasksCollapsed()),
-    sidebarCollapsedBuckets: () => sidebarCollapsedBuckets(),
+    sidebarOpenBuckets: () => sidebarOpenBuckets(),
     toggleSidebarBucket: (bucket: WorkBucket) =>
-      sidebarCollapsedBuckets.set(toggleWorkBucket(sidebarCollapsedBuckets(), bucket)),
+      sidebarOpenBuckets.set(toggleWorkBucket(sidebarOpenBuckets(), bucket)),
     boardCollapsedBuckets: () => boardCollapsedBuckets(),
     toggleBoardBucket: (bucket: WorkBucket) =>
       boardCollapsedBuckets.set(toggleWorkBucket(boardCollapsedBuckets(), bucket)),

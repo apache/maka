@@ -88,10 +88,9 @@ function Preferences(props: UiViewProps<JSX.Element>) {
     finishAdding(false);
     void (async () => {
       try {
-        await preferences.refresh({ force: true });
-        await preferences.selectConnection(id);
+        await preferences.autoSelectConnection(id);
       } catch {
-        // preferences.refresh/selectConnection already records error state.
+        // preferences.autoSelectConnection already records error state.
       }
     })();
     return true;

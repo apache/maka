@@ -74,6 +74,20 @@ test('pullRequestIdentity distinguishes same PR number across repositories and n
   );
 });
 
+test('selecting diff tabs records distinct worktrees but not the same tab twice', () => {
+  const target = { area: 'worktree', path: { bytesBase64: 'Zi50eHQ=' } };
+  const main = navStepForSelectedTab({ kind: 'diff', identity: 'main', model: { target } });
+  const linked = navStepForSelectedTab({
+    kind: 'diff',
+    identity: 'linked',
+    model: { target: { ...target, worktreePath: '/linked' } },
+  });
+
+  const next = appendNavStep([main], 0, linked, pathKey);
+  assert.deepEqual(next?.stack, [main, linked]);
+  assert.equal(appendNavStep(next.stack, next.index, linked, pathKey), null);
+});
+
 test('navStepForSelectedTab records plugin stage tabs so P -> F -> P -> Back returns to F', () => {
   let params = { view: 'board', filter: 'open' };
   const pluginTab = {

@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentScheduleSummary,
   AgentScheduledDetail,
   AgentScheduledEffect,
   AgentScheduledInput,
@@ -26,11 +27,13 @@ import type {
   AutomationDelivery,
   IntervalCadence,
   Misfire,
+  Outcome,
   Recurrence,
   Schedule,
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { pathBasename } from './pathUtils.ts';
+import { formatRoomPreviewText } from './roomMessage.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -79,6 +82,7 @@ export interface EditorDraft {
   maxFires: string;
   expiresDate: string;
   expiresTime: string;
+  mentions: string[];
 }
 
 export type DraftFieldErrorKey =
@@ -98,6 +102,7 @@ export type DraftFieldErrorKey =
 
 export type DraftValidationError =
   | 'Automation message required'
+  | 'Scheduled message required'
   | 'Choose a target conversation'
   | 'Enter a valid date'
   | 'Enter a valid time'
@@ -170,6 +175,142 @@ export function localTimeZone(): string {
   } catch {
     return 'UTC';
   }
+}
+
+export type ScheduleStatusLabelKey =
+  | 'Schedule active'
+  | 'Schedule paused'
+  | 'Schedule expired'
+  | 'Completed';
+
+export function scheduleStatusLabelKey(status: Status): ScheduleStatusLabelKey {
+  switch (status) {
+    case 'paused':
+      return 'Schedule paused';
+    case 'expired':
+      return 'Schedule expired';
+    case 'completed':
+      return 'Completed';
+    default:
+      return 'Schedule active';
+  }
+}
+
+export type ScheduleOutcomeLabelKey = 'Run succeeded' | 'Run failed' | 'Run blocked';
+
+export function scheduleOutcomeLabelKey(outcome: Outcome): ScheduleOutcomeLabelKey {
+  switch (outcome) {
+    case 'failed':
+      return 'Run failed';
+    case 'blocked':
+      return 'Run blocked';
+    default:
+      return 'Run succeeded';
+  }
+}
+
+type Translate = (key: string, values?: Readonly<Record<string, string | number>>) => string;
+
+const SCHEDULE_WEEKDAY_KEYS = [
+  'Weekday Mon short',
+  'Weekday Tue short',
+  'Weekday Wed short',
+  'Weekday Thu short',
+  'Weekday Fri short',
+  'Weekday Sat short',
+  'Weekday Sun short',
+] as const;
+
+const INTERVAL_UNIT_KEYS: Record<IntervalUnit, string> = {
+  seconds: 'Unit seconds',
+  minutes: 'Unit minutes',
+  hours: 'Unit hours',
+  days: 'Unit days',
+};
+
+export function formatIntervalTextLocalized(everySeconds: number, t: Translate): string {
+  const { amount, unit } = intervalToUnit(everySeconds);
+  return t('Every {amount} {unit}', { amount, unit: t(INTERVAL_UNIT_KEYS[unit]) });
+}
+
+export function formatDateTimeLocalized(at: number, locale: string, timeZone?: string): string {
+  const effectiveTz = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
+  try {
+    return new Date(at).toLocaleString(locale, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+      ...(effectiveTz ? { timeZone: effectiveTz } : {}),
+    });
+  } catch {
+    return new Date(at).toLocaleString(locale, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+  }
+}
+
+export function formatScheduleCaptionLocalized(
+  schedule: AgentScheduleSummary | Schedule,
+  timeZone: string,
+  localTz: string,
+  locale: string,
+  t: Translate,
+): string {
+  const tzSupported = isValidTimeZone(timeZone);
+  let base = '';
+  let showZoneTag = Boolean(timeZone && timeZone !== localTz);
+  switch (schedule.kind) {
+    case 'once':
+      if (tzSupported) {
+        base = t('Once · {time}', {
+          time: formatDateTimeLocalized(schedule.runAt, locale, timeZone),
+        });
+      } else {
+        base = t('Once · {time}', { time: formatDateTimeLocalized(schedule.runAt, locale) });
+        showZoneTag = false;
+      }
+      break;
+    case 'interval':
+      base =
+        schedule.cadence === 'after_completion'
+          ? `${formatIntervalTextLocalized(schedule.everySeconds, t)} · ${t('After completion')}`
+          : formatIntervalTextLocalized(schedule.everySeconds, t);
+      break;
+    case 'calendar': {
+      const clock = msToWallClock(schedule.anchorAt, timeZone);
+      if (!clock) {
+        base =
+          schedule.recurrence === 'daily'
+            ? t('Daily schedule')
+            : schedule.recurrence === 'weekly'
+              ? t('Weekly schedule')
+              : t('Monthly schedule');
+        break;
+      }
+      const time = formatTimeValue(clock);
+      if (schedule.recurrence === 'daily') {
+        base = t('Daily at {time}', { time });
+      } else if (schedule.recurrence === 'weekly') {
+        const day = t(SCHEDULE_WEEKDAY_KEYS[Math.max(0, Math.min(6, clock.weekday - 1))]);
+        base = t('Weekly on {day} at {time}', { day, time });
+      } else {
+        base = t('Monthly on day {day} at {time}', { day: clock.day, time });
+      }
+      break;
+    }
+    case 'cron':
+      base = `Cron · ${schedule.expression}`;
+      break;
+    case 'script':
+      base = t('Script · {interval}', {
+        interval: formatIntervalTextLocalized(schedule.everySeconds ?? 60, t),
+      });
+      break;
+  }
+  return showZoneTag ? `${base} (${timeZone})` : base;
 }
 
 const tzValidityCache = new Map<string, boolean>();
@@ -647,7 +788,10 @@ export function createEditorDraft(
   return {
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
-    sessionId: effect?.target.sessionId ?? defaultSessionId,
+    sessionId:
+      effect?.kind === 'room_message'
+        ? effect.roomId
+        : (effect?.target.sessionId ?? defaultSessionId),
     deliveryMode,
     busyBehavior,
     triggerKind,
@@ -669,6 +813,7 @@ export function createEditorDraft(
     maxFires: task?.maxFires != null ? String(task.maxFires) : '',
     expiresDate,
     expiresTime,
+    mentions: effect?.kind === 'room_message' ? [...(effect.mentions ?? [])] : [],
   };
 }
 
@@ -729,9 +874,14 @@ export function applyDraftTimeZoneChange(
 }
 
 export function isDraftDirty(current: EditorDraft, initial: EditorDraft): boolean {
-  return (Object.keys(initial) as (keyof EditorDraft)[]).some(
-    (key) => current[key] !== initial[key],
-  );
+  return (Object.keys(initial) as (keyof EditorDraft)[]).some((key) => {
+    if (key === 'mentions') {
+      const next = current.mentions;
+      const prev = initial.mentions;
+      return next.length !== prev.length || next.some((id) => !prev.includes(id));
+    }
+    return current[key] !== initial[key];
+  });
 }
 
 export function buildDraftSchedule(
@@ -912,28 +1062,12 @@ export function buildDraftSchedule(
   }
 }
 
-export function validateAndBuildInput(
+function validateTaskLimits(
   draft: EditorDraft,
-  session: AgentSession | undefined,
   existing: AgentScheduledDetail | null,
   nowMs: number,
-): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+): { errors: DraftErrors; maxFires?: number; expiresAt?: number } {
   const errors: DraftErrors = {};
-  if (!draft.intentBody.trim()) {
-    errors.intentBody = 'Automation message required';
-  }
-  const backend = session?.backend;
-  if (!session || !backend) {
-    errors.sessionId = 'Choose a target conversation';
-  }
-
-  const scheduleResult = buildDraftSchedule(
-    draft,
-    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
-    nowMs,
-  );
-  Object.assign(errors, scheduleResult.errors);
-
   let maxFires: number | undefined;
   const rawMax = draft.maxFires.trim();
   if (rawMax) {
@@ -983,6 +1117,32 @@ export function validateAndBuildInput(
       }
     }
   }
+  return { errors, maxFires, expiresAt };
+}
+
+export function validateAndBuildInput(
+  draft: EditorDraft,
+  session: AgentSession | undefined,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Automation message required';
+  }
+  const backend = session?.backend;
+  if (!session || !backend) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
 
   if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !session || !backend) {
     return { input: null, errors };
@@ -1022,8 +1182,54 @@ export function validateAndBuildInput(
         intentBody: draft.intentBody,
         effect,
         schedule: scheduleResult.schedule,
-        ...(maxFires !== undefined ? { maxFires } : {}),
-        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
+      },
+    },
+    errors: {},
+  };
+}
+
+export function validateAndBuildRoomInput(
+  draft: EditorDraft,
+  roomId: string,
+  existing: AgentScheduledDetail | null,
+  nowMs: number,
+): { input: AgentScheduledInput; errors: DraftErrors } | { input: null; errors: DraftErrors } {
+  const errors: DraftErrors = {};
+  if (!draft.intentBody.trim()) {
+    errors.intentBody = 'Scheduled message required';
+  }
+  if (!roomId.trim()) {
+    errors.sessionId = 'Choose a target conversation';
+  }
+  const scheduleResult = buildDraftSchedule(
+    draft,
+    existing ? { schedule: existing.task.schedule, timezone: existing.timezone } : null,
+    nowMs,
+  );
+  Object.assign(errors, scheduleResult.errors);
+  const limits = validateTaskLimits(draft, existing, nowMs);
+  Object.assign(errors, limits.errors);
+  if (Object.keys(errors).length > 0 || !scheduleResult.schedule || !roomId.trim()) {
+    return { input: null, errors };
+  }
+  const mentions = [...new Set(draft.mentions)];
+  return {
+    input: {
+      timezone: draft.timezone.trim(),
+      misfire: draft.misfire,
+      task: {
+        title: deriveAutomationTitle(draft.title, formatRoomPreviewText(draft.intentBody)),
+        intentBody: draft.intentBody,
+        effect: {
+          kind: 'room_message',
+          roomId,
+          ...(mentions.length > 0 ? { mentions } : {}),
+        },
+        schedule: scheduleResult.schedule,
+        ...(limits.maxFires !== undefined ? { maxFires: limits.maxFires } : {}),
+        ...(limits.expiresAt !== undefined ? { expiresAt: limits.expiresAt } : {}),
       },
     },
     errors: {},

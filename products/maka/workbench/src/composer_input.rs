@@ -39,8 +39,8 @@ use nsh_base::rich_editor::{
         TransactionOrigin,
     },
     view::{
-        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorEvent, RichEditorFile,
-        RichEditorPastedFiles, RichEditorStyles, RichEditorUnreadFile, rich_editor,
+        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditor, RichEditorApi, RichEditorEvent,
+        RichEditorFile, RichEditorPastedFiles, RichEditorStyles, RichEditorUnreadFile, rich_editor,
     },
 };
 use nsh_core::{

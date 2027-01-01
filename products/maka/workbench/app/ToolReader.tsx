@@ -25,34 +25,47 @@ import { TokenCount } from './TokenCount';
 import type { ToolChange, ToolProcess, ToolProjection, ToolRead, ToolSection } from './toolCards';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  layered,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietFocusStyle,
-  radius,
-  fontWeights,
-} from './ui';
+  layeredColor,
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const codeStyleOf = (t: ResolvedTheme) => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.small,
+  lineHeight: t.terminal ? 16 : 20,
+});
 import { Icon } from './Icon';
 import { codePieces, foldCodeLines } from './codePieces';
 
-const desktop = platform.idiom !== 'terminal';
+const desktop = () => !theme().terminal;
 
 /** What a tool printed, or what a change added, removed or warns about. */
 type Tone = 'added' | 'removed' | 'warning' | 'output';
 
 function toneColor(tone?: Tone | 'error') {
   return tone === 'removed' || tone === 'error'
-    ? C.danger
+    ? theme().colors.danger
     : tone === 'added'
-      ? C.success
+      ? theme().colors.success
       : tone === 'warning'
-        ? C.warning
-        : tone === 'output' && desktop
-          ? C.secondary
-          : C.text;
+        ? theme().colors.warning
+        : tone === 'output' && desktop()
+          ? theme().colors.secondary
+          : theme().colors.text;
 }
 
 function ToolText(props: {
@@ -73,7 +86,7 @@ function ToolText(props: {
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Text
           style={[
-            { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+            { ...captionStyleOf(theme()), color: theme().colors.muted, flex: 1, minWidth: 0 },
             { numberOfLines: 1, textOverflow: 'ellipsis', userSelect: 'none' },
           ]}
         >
@@ -108,7 +121,7 @@ function CodeText(props: {
   const color = () => toneColor(props.tone);
   const width = signal(0);
   const items = () =>
-    desktop
+    desktop()
       ? codePieces(props.text, props.gutter, props.wrap ? width() : undefined)
       : [{ index: 0, text: props.text, gutter: props.gutter }];
   const pieces = () => (
@@ -119,7 +132,7 @@ function CodeText(props: {
             <Text
               accessibilityElementsHidden
               style={[
-                { ...codeTextStyle, color: C.muted, textAlign: 'right' },
+                { ...codeStyleOf(theme()), color: theme().colors.muted, textAlign: 'right' },
                 { pointerEvents: 'none', userSelect: 'none' },
               ]}
             >
@@ -127,7 +140,7 @@ function CodeText(props: {
             </Text>
             <View
               style={[
-                { width: 1, alignSelf: 'stretch', backgroundColor: C.lineSoft },
+                { width: 1, alignSelf: 'stretch', backgroundColor: theme().colors.lineSoft },
                 { pointerEvents: 'none' },
               ]}
             />
@@ -135,7 +148,7 @@ function CodeText(props: {
           <Text
             style={[
               {
-                ...codeTextStyle,
+                ...codeStyleOf(theme()),
                 color: color(),
                 ...(props.wrap ? { flex: 1, minWidth: 0 } : {}),
               },
@@ -143,7 +156,7 @@ function CodeText(props: {
             ]}
           >
             <If when={props.prompt && piece().index === 0}>
-              <Text style={[{ color: C.muted }, { userSelect: 'none' }]}>$ </Text>
+              <Text style={[{ color: theme().colors.muted }, { userSelect: 'none' }]}>$ </Text>
             </If>
             {piece().text}
           </Text>
@@ -155,7 +168,12 @@ function CodeText(props: {
     <If
       when={props.text !== ''}
       else={
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.muted },
+            { userSelect: 'none' },
+          ]}
+        >
           {props.emptyText ?? tr('Empty recorded text.')}
         </Text>
       }
@@ -200,21 +218,31 @@ function Read(props: {
             <If when={props.path?.()}>
               <Text
                 style={[
-                  { ...captionTextStyle, color: C.muted, flexShrink: 1, minWidth: 0 },
+                  {
+                    ...captionStyleOf(theme()),
+                    color: theme().colors.muted,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1, textOverflow: 'ellipsis-start', userSelect: 'text' },
                 ]}
               >
                 {props.path?.()}
               </Text>
-              <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+              <Text
+                style={[
+                  { ...captionStyleOf(theme()), color: theme().colors.muted },
+                  { userSelect: 'none' },
+                ]}
+              >
                 {' · '}
               </Text>
             </If>
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.muted,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.muted,
                   flexShrink: props.path?.() ? 0 : 1,
                   minWidth: 0,
                 },
@@ -229,12 +257,22 @@ function Read(props: {
         <CodeText text={value.content} gutter={gutter} userScroll={props.userScroll} />
       </View>
       <If when={value.partialLine}>
-        <Text style={[{ ...captionTextStyle, color: C.warning }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.warning },
+            { userSelect: 'none' },
+          ]}
+        >
           {tr('This original result contains part of a line.')}
         </Text>
       </If>
       <If when={value.hasMore}>
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.muted },
+            { userSelect: 'none' },
+          ]}
+        >
           {tr('More lines are available.')}
         </Text>
       </If>
@@ -260,14 +298,16 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
     (['failed', 'timed_out', 'orphaned'].includes(value.status) || exited);
   const output = value.output;
   return (
-    <View style={{ gap: desktop ? 12 : 8 }}>
+    <View style={{ gap: desktop() ? 12 : 8 }}>
       <View style={{ minWidth: 0 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <View style={{ flexDirection: 'row', flex: 1, minWidth: 0 }}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Shell')} · </Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+              {tr('Shell')} ·{' '}
+            </Text>
             <Text
               style={[
-                { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+                { ...captionStyleOf(theme()), color: theme().colors.muted, flex: 1, minWidth: 0 },
                 // A long working folder keeps its last folders in view.
                 { numberOfLines: 1, textOverflow: 'ellipsis-start', userSelect: 'text' },
               ]}
@@ -281,15 +321,19 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
             source={props.source}
           />
         </View>
-        <CodeText text={value.command} prompt wrap={desktop} userScroll={props.userScroll} />
+        <CodeText text={value.command} prompt wrap={desktop()} userScroll={props.userScroll} />
       </View>
       <ToolFieldDivider />
       <If when={value.status !== 'completed' || exited}>
         <Text
           style={[
             {
-              ...captionTextStyle,
-              color: failed ? C.danger : value.status === 'cancelled' ? C.warning : C.muted,
+              ...captionStyleOf(theme()),
+              color: failed
+                ? theme().colors.danger
+                : value.status === 'cancelled'
+                  ? theme().colors.warning
+                  : theme().colors.muted,
             },
             { userSelect: 'none' },
           ]}
@@ -299,12 +343,22 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
         </Text>
       </If>
       <If when={value.failure !== null}>
-        <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            { ...bodyStyleOf(theme()), color: theme().colors.danger },
+            { userSelect: 'text' },
+          ]}
+        >
           {value.failure}
         </Text>
       </If>
       <If when={output === null}>
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.muted },
+            { userSelect: 'none' },
+          ]}
+        >
           {tr('No output recorded.')}
         </Text>
       </If>
@@ -316,7 +370,7 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
                 <CodeText
                   text={output.stdout}
                   tone="output"
-                  wrap={desktop}
+                  wrap={desktop()}
                   userScroll={props.userScroll}
                 />
               </View>
@@ -333,11 +387,16 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
               source={props.source}
               userScroll={props.userScroll}
               tone="warning"
-              wrap={desktop}
+              wrap={desktop()}
             />
           </If>
           <If when={output.stdoutTruncated || output.stderrTruncated}>
-            <Text style={[{ ...captionTextStyle, color: C.warning }, { userSelect: 'none' }]}>
+            <Text
+              style={[
+                { ...captionStyleOf(theme()), color: theme().colors.warning },
+                { userSelect: 'none' },
+              ]}
+            >
               {tr('The recorded process output is truncated.')}
             </Text>
           </If>
@@ -368,14 +427,24 @@ function Process(props: { value: ToolProcess; source: ToolSource; userScroll(): 
             />
           </If>
           <If when={output.truncated}>
-            <Text style={[{ ...captionTextStyle, color: C.warning }, { userSelect: 'none' }]}>
+            <Text
+              style={[
+                { ...captionStyleOf(theme()), color: theme().colors.warning },
+                { userSelect: 'none' },
+              ]}
+            >
               {tr('The recorded terminal output is truncated.')}
             </Text>
           </If>
         </View>
       ) : null}
       <If when={output?.redacted}>
-        <Text style={[{ ...captionTextStyle, color: C.warning }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.warning },
+            { userSelect: 'none' },
+          ]}
+        >
           {tr('The Host redacted parts of this recorded output.')}
         </Text>
       </If>
@@ -395,7 +464,11 @@ function FileDiff(props: {
   return (
     <If
       when={props.before !== props.after}
-      else={<Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No text changes')}</Text>}
+      else={
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+          {tr('No text changes')}
+        </Text>
+      }
     >
       <View accessibilityLabel={tr('File changes')}>
         <DiffView
@@ -405,13 +478,19 @@ function FileDiff(props: {
           layout="unified"
           indicators="classic"
           lineNumbers={props.lineNumbers ?? false}
-          fontSize={codeTextStyle.fontSize}
-          lineHeight={codeTextStyle.lineHeight}
+          fontSize={codeStyleOf(theme()).fontSize}
+          lineHeight={codeStyleOf(theme()).lineHeight}
           softWrap
-          style={{ height: height(), borderRadius: radius(6), overflow: 'hidden' }}
+          style={{
+            height: height(),
+            borderRadius: resolveThemeNominalRadius(theme(), 6),
+            overflow: 'hidden',
+          }}
           onScroll={({ offset, contentSize }) => {
             if (contentSize.height > 0)
-              height.set(Math.min(240, Math.max(codeTextStyle.lineHeight, contentSize.height)));
+              height.set(
+                Math.min(240, Math.max(codeStyleOf(theme()).lineHeight, contentSize.height)),
+              );
             if (offset.y !== previousOffset) {
               previousOffset = offset.y;
               props.userScroll();
@@ -425,7 +504,12 @@ function FileDiff(props: {
 
 function FilePath(props: { path: string }) {
   return (
-    <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+    <Text
+      style={[
+        { ...captionStyleOf(theme()), color: theme().colors.secondary },
+        { userSelect: 'text' },
+      ]}
+    >
       {props.path}
     </Text>
   );
@@ -442,10 +526,12 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
               <View style={{ gap: 6 }}>
                 <FilePath path={file().path} />
                 <If when={file().operation === 'delete'}>
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete file')}</Text>
+                  <Text style={{ ...captionStyleOf(theme()), color: theme().colors.danger }}>
+                    {tr('Delete file')}
+                  </Text>
                 </If>
                 <If when={file().operation === 'create' && file().hunks.length === 0}>
-                  <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
                     {tr('Empty file.')}
                   </Text>
                 </If>
@@ -453,7 +539,9 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
                   {(hunk) => (
                     <View style={{ gap: 4 }}>
                       <If when={hunk().context !== ''}>
-                        <Text style={{ ...codeTextStyle, color: C.muted }}>{hunk().context}</Text>
+                        <Text style={{ ...codeStyleOf(theme()), color: theme().colors.muted }}>
+                          {hunk().context}
+                        </Text>
                       </If>
                       <FileDiff
                         path={file().path}
@@ -501,7 +589,12 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
   }
   if (value.operation === 'patch')
     return (
-      <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'none' }]}>
+      <Text
+        style={[
+          { ...captionStyleOf(theme()), color: theme().colors.secondary },
+          { userSelect: 'none' },
+        ]}
+      >
         {tr('Patch applied')}
       </Text>
     );
@@ -523,13 +616,18 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="check" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'none' }]}>
+        <Icon name="check" color={theme().colors.accentText} />
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.secondary },
+            { userSelect: 'none' },
+          ]}
+        >
           {summary().filter(Boolean).join(' · ')}
         </Text>
       </View>
       <If when={value.operation === 'write' && value.previous === null}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
           {tr('Previous contents were not included in this original result.')}
         </Text>
       </If>
@@ -538,7 +636,7 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
           value.operation === 'edit' && value.matchedVia !== null && value.matchedVia !== 'exact'
         }
       >
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
           {tr('The editor matched a normalized version of the requested text.')}
         </Text>
       </If>
@@ -567,7 +665,7 @@ function Sections(props: {
           };
           const isCode = () => section().style === 'code' && tokens() === undefined;
           const folded = () =>
-            desktop &&
+            desktop() &&
             isCode() &&
             (props.field === 'arguments' || section().fold === true) &&
             plainText() !== ''
@@ -597,7 +695,12 @@ function Sections(props: {
                 when={isCode()}
                 else={
                   <>
-                    <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                    <Text
+                      style={[
+                        { ...captionStyleOf(theme()), color: theme().colors.muted },
+                        { userSelect: 'none' },
+                      ]}
+                    >
                       {section().label}
                     </Text>
                     <If
@@ -605,7 +708,7 @@ function Sections(props: {
                       else={
                         <Text
                           style={[
-                            { ...bodyTextStyle, color: toneColor(section().tone) },
+                            { ...bodyStyleOf(theme()), color: toneColor(section().tone) },
                             { userSelect: 'text' },
                           ]}
                         >
@@ -634,13 +737,14 @@ function Sections(props: {
                   copyText={plainText()}
                   copyLabel={tr('Copy {label}', { label: section().label })}
                   tone={codeTone()}
-                  wrap={desktop}
+                  wrap={desktop()}
                   emptyText={tr('(empty)')}
                   source={props.source}
                   userScroll={props.userScroll}
                 />
                 <If when={folded() && folded()!.hiddenLines > 0}>
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={foldLabel()}
                     onPress={() => expanded.set(!expanded())}
                     style={{
@@ -651,23 +755,47 @@ function Sections(props: {
                       minHeight: 28,
                       paddingHorizontal: 10,
                       paddingVertical: 4,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.cardRaised,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      backgroundColor: theme().colors.raised,
                       marginTop: 8,
                     }}
-                    hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
-                    activeStyle={{ backgroundColor: layered(C.cardRaised, 'press') }}
-                    focusStyle={quietFocusStyle()}
+                    hoverStyle={{
+                      backgroundColor: layeredColor(
+                        theme().colors.raised,
+                        theme().colors.text,
+                        'hover',
+                        theme().dark,
+                        theme().highContrast,
+                      ),
+                    }}
+                    activeStyle={{
+                      backgroundColor: layeredColor(
+                        theme().colors.raised,
+                        theme().colors.text,
+                        'press',
+                        theme().dark,
+                        theme().highContrast,
+                      ),
+                    }}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+                        {
+                          ...captionStyleOf(theme()),
+                          color: theme().colors.secondary,
+                          fontWeight: FONT_WEIGHTS.medium,
+                        },
                         { userSelect: 'none' },
                       ]}
                     >
                       {foldLabel()}
                     </Text>
-                    <Icon name={expanded() ? 'up' : 'down'} size={12} color={C.secondary} />
+                    <Icon
+                      name={expanded() ? 'up' : 'down'}
+                      size={12}
+                      color={theme().colors.secondary}
+                    />
                   </Button>
                 </If>
               </If>
@@ -713,10 +841,10 @@ export function ToolReader(props: {
     case 'failure':
       return (
         <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-          <Icon name="statusError" color={C.danger} />
+          <Icon name="statusError" color={theme().colors.danger} />
           <Text
             style={[
-              { ...bodyTextStyle, color: C.text, flex: 1, minWidth: 0 },
+              { ...bodyStyleOf(theme()), color: theme().colors.text, flex: 1, minWidth: 0 },
               { userSelect: 'text' },
             ]}
           >

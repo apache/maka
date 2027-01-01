@@ -19,19 +19,20 @@
 
 import { Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
+import {
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSecondaryTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
-import {
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  quietFocusStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-} from './ui';
 
 export type SessionMenuAction =
   | 'children'
@@ -67,10 +68,21 @@ export function SessionMenuItems(props: {
   groupActionDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
+  const theme = () => useResolvedTheme();
   const archived = () => Boolean(props.session?.archived);
   const pinned = () => Boolean(props.session?.pinned);
   const appliedRole = () => Boolean(props.session?.appliedRole);
   const hasSystemPrompt = () => Boolean(props.session?.hasSystemPrompt);
+  const floatingTone = (role: 'danger' | 'secondary' | 'muted' | 'text') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const raw = role === 'danger' ? t.colors.danger : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [bg, resolveOpaqueLayer(t.surfaces.floating.states.hover, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const Item = (item: {
     action: SessionMenuAction | (() => void);
     label: string;
@@ -88,21 +100,30 @@ export function SessionMenuItems(props: {
         if (typeof action === 'function') action();
         else props.select(action);
       }}
-      style={{ ...menuRowStyle(), minWidth: 220 }}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      style={{ ...resolveMenuRowStyle(theme()), minWidth: 220 }}
+      hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
-      <Icon name={item.icon} color={item.danger ? C.danger : C.secondary} />
+      <Icon
+        name={item.icon}
+        color={item.danger ? floatingTone('danger') : floatingTone('secondary')}
+      />
       <Text
         accessibilityElementsHidden
-        style={{ ...captionTextStyle, color: item.danger ? C.danger : C.text }}
+        style={{
+          ...resolveSecondaryTextStyle(theme()),
+          color: item.danger ? floatingTone('danger') : floatingTone('text'),
+        }}
       >
         {item.text}
       </Text>
       <If when={!!item.detail}>
         <View style={{ flex: 1 }} />
-        <Text accessibilityElementsHidden style={{ ...menuDetailTextStyle, color: C.muted }}>
+        <Text
+          accessibilityElementsHidden
+          style={{ ...resolveMenuDetailTextStyle(theme()), color: floatingTone('muted') }}
+        >
           {item.detail}
         </Text>
       </If>
@@ -127,7 +148,7 @@ export function SessionMenuItems(props: {
         />
       </If>
       <If when={props.besideAvailable || Boolean(props.handoff)}>
-        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       </If>
       <Item
         action={pinned() ? 'unpin' : 'pin'}
@@ -178,7 +199,7 @@ export function SessionMenuItems(props: {
           disabled={props.groupActionDisabled}
         />
       </If>
-      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       <If when={props.childrenAvailable}>
         <Item
           action="children"
@@ -206,7 +227,7 @@ export function SessionMenuItems(props: {
         icon="compaction"
         disabled={archived()}
       />
-      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuSeparator style={resolveMenuSeparatorStyle(theme())} />
       <Item
         action={archived() ? 'restore' : 'archive'}
         label={archived() ? tr('Restore conversation') : tr('Archive conversation')}

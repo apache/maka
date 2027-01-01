@@ -71,7 +71,8 @@ impl Owner {
                 .data_writer()
                 .map_err(|error| error.to_string())?,
             self.run_owner(),
-        ))
+        )
+        .with_local_root(&self.data_source.state_domain))
     }
 
     pub async fn room_state(
@@ -127,39 +128,58 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
     ) -> Result<RoomSearchResult, String> {
         self.scoped_session(scope, &input.session_id).await?;
-        let matches = self
+        let page = self
             .rooms()?
-            .search(&input.session_id, input.query, input.limit.unwrap_or(32))
+            .search(
+                &input.session_id,
+                input.query,
+                input.limit.unwrap_or(32),
+                input.before_sequence,
+            )
             .await
             .map_err(|error| error.to_string())?;
         Ok(RoomSearchResult {
-            items: matches
+            items: page
+                .items
                 .into_iter()
                 .map(|m| RoomSearchMatchView {
                     message: m.message.into(),
                     snippet: m.snippet,
                 })
                 .collect(),
+            next_before_sequence: page.next_before_sequence,
         })
     }
 
     pub async fn room_manage(
         self: &Arc<Self>,
         input: RoomManage,
-        _operation: &maka_plugin_core::operation::RecoveryRef,
+        operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<RoomManageResult>, String> {
-        self.room_manage_mapped(input, scope, |result| result).await
+        self.room_manage_mapped(input, operation, scope, |result| result)
+            .await
     }
 
     pub(super) async fn room_manage_mapped<T: serde::Serialize + std::marker::Send + 'static>(
         self: &Arc<Self>,
         input: RoomManage,
+        operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
         if input.session_id.starts_with("maka://root/") {
             return self.manage_joined(input, scope, map).await;
+        }
+        if matches!(input.action, RoomManageAction::StopMessage { .. })
+            && scope.identity.agent().is_some()
+        {
+            return Err("Only humans can stop Room message tasks".into());
+        }
+        if matches!(input.action, RoomManageAction::SetDefaultResponder { .. })
+            && scope.identity.agent().is_some()
+        {
+            return Err("Only the Room owner can change its default responder".into());
         }
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived && !matches!(input.action, RoomManageAction::PreviewRemoval) {
@@ -301,6 +321,56 @@ impl Owner {
                     .prepare_result(move |_| {
                         Ok(MapStmt(statement, move |topic| {
                             map(RoomManageResult::TopicUpdated { topic })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::SetMuted { muted } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can mute Room notifications".into());
+                }
+                let statement = room.set_muted_statement(input.session_id, muted);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |muted| {
+                            map(RoomManageResult::MutedUpdated { muted })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::SetDefaultResponder { member_session_id } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only the Room owner can change its default responder".into());
+                }
+                let local_root = &self.data_source.state_domain;
+                let normalized = match member_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    None => None,
+                    Some(raw) => {
+                        let (root, id) = session_target(None, raw)?;
+                        match root.filter(|root| root != local_root) {
+                            Some(root) => Some(
+                                ResourceAddress::Session {
+                                    session_id: id,
+                                    through: None,
+                                    before: None,
+                                }
+                                .format_qualified(&root)?,
+                            ),
+                            None => Some(id),
+                        }
+                    }
+                };
+                let statement = room.set_default_responder_statement(input.session_id, normalized);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |default_responder| {
+                            map(RoomManageResult::DefaultResponderUpdated { default_responder })
                         }))
                     })
                     .map_err(|error| error.to_string())?;
@@ -455,6 +525,41 @@ impl Owner {
                                 message: Box::new(message.into()),
                             })
                         }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::StopMessage {
+                message_id,
+                member_session_id,
+            } => {
+                if let Some(member) = &member_session_id
+                    && member.trim().is_empty()
+                {
+                    return Err("Member session ID must not be empty".into());
+                }
+                let control_seed =
+                    serde_json::to_vec(operation).expect("admitted operation reference");
+                let statement = room.stop_message_statement(
+                    input.session_id,
+                    message_id,
+                    member_session_id,
+                    control_seed,
+                    at,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |res: maka_agent_state::room::StoppedRoomMessage| {
+                                map(RoomManageResult::MessageStopped {
+                                    message: Box::new(res.message.into()),
+                                    retracted: res.retracted,
+                                    stopped: res.stopped,
+                                    skipped_shared: res.skipped_shared,
+                                })
+                            },
+                        ))
                     })
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
@@ -779,11 +884,72 @@ impl Owner {
 
     pub(super) async fn send_room_relay(
         self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        relay: Option<RoomRelay>,
+    ) -> Result<NativeMutation<SendResult>, String> {
+        self.send_room_relay_with_scheduled(input, operation, scope, relay, None)
+            .await
+    }
+
+    pub(super) async fn send_scheduled_room_message(
+        self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        message_id: String,
+    ) -> Result<SendResult, String> {
+        match self
+            .send_room_relay_with_scheduled(input, operation, scope, None, Some(message_id))
+            .await?
+        {
+            NativeMutation::Returned(result) => Ok(result),
+            _ => Err("agent_room_scheduled_commit_missing".into()),
+        }
+    }
+
+    async fn send_room_relay_with_scheduled(
+        self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        relay: Option<RoomRelay>,
+        scheduled_message_id: Option<String>,
+    ) -> Result<NativeMutation<SendResult>, String> {
+        let scheduled = scheduled_message_id.is_some();
+        let (writer, statement) = self
+            .prepare_room_post(input, operation, scope, relay, scheduled_message_id)
+            .await?;
+        if scheduled {
+            let result =
+                writer
+                    .write(statement)
+                    .await
+                    .map_err(|error| match error.underlying() {
+                        StoreError::InvalidTransition(reason)
+                            if reason == "Chat is not mounted in this Room" =>
+                        {
+                            "agent_room_chat_not_mounted".to_owned()
+                        }
+                        _ => error.to_string(),
+                    })?;
+            return Ok(NativeMutation::Returned(result));
+        }
+        let change = writer
+            .prepare_result(|_| Ok(statement))
+            .map_err(|error| error.to_string())?;
+        Ok(NativeMutation::Computed { change })
+    }
+
+    async fn prepare_room_post(
+        self: &Arc<Self>,
         mut input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         mut relay: Option<RoomRelay>,
-    ) -> Result<NativeMutation<SendResult>, String> {
+        scheduled_message_id: Option<String>,
+    ) -> Result<(maka_event_log::root_store::DataWriter, RoomPost), String> {
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
             return Err("agent_session_unavailable".into());
@@ -806,14 +972,22 @@ impl Owner {
         let writer = self.message_writer(scope)?;
         let room = RoomStore::new(writer.clone(), self.run_owner());
         let reference = serde_json::to_vec(operation).expect("admitted operation reference");
-        let message_id = maka_operation_id::room_post(&input.session_id, &reference)
-            .ok_or("agent_session_unavailable")?;
+        let scheduled = scheduled_message_id.is_some();
+        let message_id = match scheduled_message_id {
+            Some(message_id) => message_id,
+            None => maka_operation_id::room_post(&input.session_id, &reference)
+                .ok_or("agent_session_unavailable")?,
+        };
         let caller_agent = scope.identity.agent();
-        let author = match &relay {
-            Some(relay) => relay.author.clone(),
-            None => caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
-                execution: execution.clone(),
-            }),
+        let author = if scheduled {
+            RoomAuthor::Scheduled
+        } else {
+            match &relay {
+                Some(relay) => relay.author.clone(),
+                None => caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
+                    execution: execution.clone(),
+                }),
+            }
         };
 
         if !matches!(
@@ -843,7 +1017,49 @@ impl Owner {
                 _ => {}
             }
         }
-        input.mentions = local;
+        // A draft or an old window can still name an earlier check of a plan.
+        let own = caller_agent
+            .and_then(|execution| local.iter().position(|id| *id == execution.session_id))
+            .map(|index| local.remove(index));
+        input.mentions = room
+            .seats(&input.session_id, local)
+            .await
+            .map_err(|error| error.to_string())?;
+        input.mentions.extend(own);
+        let is_human_author = matches!(
+            author,
+            RoomAuthor::Human | RoomAuthor::GuestHuman { .. } | RoomAuthor::RemoteHuman { .. }
+        );
+        let is_guest_human = matches!(author, RoomAuthor::GuestHuman { .. });
+        let mut default_responder_target: Option<String> = None;
+        let mut default_local_target: Option<String> = None;
+        let mut default_remote_target: Option<(String, String)> = None;
+        if is_human_author
+            && !relay.as_ref().is_some_and(|r| r.chat_only)
+            && input.mentions.is_empty()
+            && remote.is_empty()
+            && input.reply_to.is_none()
+            && let Some(default_target) = room
+                .active_default_responder(&input.session_id)
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            let (root, id) = session_target(None, &default_target)?;
+            match root.filter(|root| root != local_root) {
+                Some(root) => {
+                    if !is_guest_human {
+                        default_responder_target = Some(default_target);
+                        default_remote_target = Some((root, id));
+                    }
+                }
+                None => {
+                    default_responder_target = Some(id.clone());
+                    default_local_target = Some(id);
+                }
+            }
+        }
+        let has_remote_wake = !remote.is_empty() || default_remote_target.is_some();
+        let has_local_wake = !input.mentions.is_empty() || default_local_target.is_some();
         let at = now();
         let artifacts = ArtifactStore::new(writer.clone());
         let relay_uploads = relay
@@ -870,7 +1086,7 @@ impl Owner {
                         at,
                         scope,
                         &artifacts,
-                        !remote.is_empty(),
+                        has_remote_wake,
                     )
                     .await?;
                 let digests: Vec<String> = sources
@@ -928,7 +1144,7 @@ impl Owner {
         };
 
         // Only inspect durable steps for Agent-to-Agent hop count when this post actually wakes recipients.
-        let hop_count = if input.mentions.is_empty() && remote.is_empty() {
+        let hop_count = if !has_local_wake && !has_remote_wake {
             None
         } else if let Some(relay) = &relay {
             Some(relay.hop)
@@ -947,25 +1163,27 @@ impl Owner {
         // Fetch compact Room context once so every mentioned Agent wakes up already oriented.
         // Never fetch or export Room history across Roots for incognito Rooms.
         let is_incognito = session.configuration.incognito;
-        let context_snapshot =
-            if !input.mentions.is_empty() || (!remote.is_empty() && !is_incognito) {
-                let mut extra = input.mentions.clone();
-                if let Some(exec) = caller_agent {
-                    extra.push(exec.session_id.clone());
-                }
-                if let Some(replied) = &replied
-                    && let RoomAuthor::Session { execution } = &replied.author
-                {
-                    extra.push(execution.session_id.clone());
-                }
-                Some(
-                    room.context_snapshot(&input.session_id, RECENT_CONTEXT_MESSAGES, extra)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                )
-            } else {
-                None
-            };
+        let context_snapshot = if has_local_wake || (has_remote_wake && !is_incognito) {
+            let mut extra = input.mentions.clone();
+            if let Some(target) = &default_local_target {
+                extra.push(target.clone());
+            }
+            if let Some(exec) = caller_agent {
+                extra.push(exec.session_id.clone());
+            }
+            if let Some(replied) = &replied
+                && let RoomAuthor::Session { execution } = &replied.author
+            {
+                extra.push(execution.session_id.clone());
+            }
+            Some(
+                room.context_snapshot(&input.session_id, RECENT_CONTEXT_MESSAGES, extra)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
 
         let names: HashMap<&str, &RoomMember> = context_snapshot
             .as_ref()
@@ -1009,6 +1227,7 @@ impl Owner {
                     text: quote_text,
                     label: Some(format!("Reply to {replied_author} · {}", replied.id)),
                     source_turn_id: None,
+                    source_snapshot: None,
                     source_message_id: Some(replied.id.clone()),
                     source: None,
                     note: None,
@@ -1031,13 +1250,19 @@ impl Owner {
         // responsive in collaborative Rooms. Callers may pass Queue to wait until the active turn ends.
         let effective_delivery = input.delivery.unwrap_or(SendDelivery::Steer);
 
-        let mut deliveries = Vec::with_capacity(input.mentions.len());
-        let mut targets = Vec::with_capacity(input.mentions.len());
+        let local_wake_targets: Vec<String> = input
+            .mentions
+            .iter()
+            .chain(default_local_target.iter())
+            .cloned()
+            .collect();
+        let mut deliveries = Vec::with_capacity(local_wake_targets.len());
+        let mut targets = Vec::with_capacity(local_wake_targets.len());
         let room_title = session.configuration.title.clone();
         let room_workspace = session.configuration.workspace.path.clone();
 
         let chat_only = relay.as_ref().is_some_and(|r| r.chat_only);
-        for target in &input.mentions {
+        for target in &local_wake_targets {
             if chat_only {
                 deliveries.push(RoomDelivery::Rejected {
                     session_id: target.clone(),
@@ -1160,7 +1385,7 @@ impl Owner {
                 )) => {
                     // A multi-target post settles under each target's SQL fence. Never
                     // retain one session mutex while preparing another target.
-                    if input.mentions.len() > 1 {
+                    if local_wake_targets.len() > 1 {
                         statement.order = None;
                     }
                     targets.push((
@@ -1184,6 +1409,7 @@ impl Owner {
                         reason: match reason {
                             SendRejection::ModelUnavailable => "agent_model_unavailable",
                             SendRejection::WorkspaceUnavailable => "agent_workspace_unavailable",
+                            SendRejection::McpTrustRequired => "agent_mcp_trust_required",
                             SendRejection::SkillsUnavailable => "agent_skills_unavailable",
                             SendRejection::TurnStopped => "agent_turn_stopped",
                             SendRejection::OriginalOperationUnsettled => {
@@ -1200,7 +1426,8 @@ impl Owner {
                 }),
             }
         }
-        let mut outgoing_requests = Vec::with_capacity(remote.len());
+        let mut outgoing_requests =
+            Vec::with_capacity(remote.len() + usize::from(default_remote_target.is_some()));
         let remote_author = match &author {
             RoomAuthor::Session { execution } => RoomAuthor::Remote {
                 root_id: local_root.clone(),
@@ -1209,17 +1436,25 @@ impl Owner {
             author => author.clone(),
         };
         let mut all_mentions_for_remote = input.mentions.clone();
-        let qualified_remotes: Vec<(String, String, String)> = remote
+        let qualified_remotes: Vec<(String, String, String, bool)> = remote
             .into_iter()
-            .map(|(root, target)| {
+            .map(|(root, target)| (root, target, true))
+            .chain(
+                default_remote_target
+                    .into_iter()
+                    .map(|(root, target)| (root, target, false)),
+            )
+            .map(|(root, target, is_explicit)| {
                 let address = ResourceAddress::Session {
                     session_id: target.clone(),
                     through: None,
                     before: None,
                 }
                 .format_qualified(&root)?;
-                all_mentions_for_remote.push(address.clone());
-                Ok((root, target, address))
+                if is_explicit {
+                    all_mentions_for_remote.push(address.clone());
+                }
+                Ok((root, target, address, is_explicit))
             })
             .collect::<Result<_, String>>()?;
         let reply_quote_prefix =
@@ -1231,8 +1466,10 @@ impl Owner {
                     let header = quote.label.as_deref().unwrap_or("Reply");
                     format!("> [{header}] {}\n\n", truncate_inline(&quote.text, 400))
                 });
-        for (root, target, address) in qualified_remotes {
-            input.mentions.push(address.clone());
+        for (root, target, address, is_explicit) in qualified_remotes {
+            if is_explicit {
+                input.mentions.push(address.clone());
+            }
             let self_mention = matches!(&author, RoomAuthor::Remote { root_id, session_id }
                 if *root_id == root && *session_id == target);
             if hop_limit_exceeded || self_mention {
@@ -1302,14 +1539,19 @@ impl Owner {
                     },
                 },
             })?;
-            let member = room
-                .remote_member_statement(
-                    input.session_id.clone(),
-                    root.clone(),
-                    target.clone(),
-                    Some(UnixMillis(at.try_into().map_err(|_| "invalid clock")?)),
+            let member = if is_explicit {
+                Some(
+                    room.remote_member_statement(
+                        input.session_id.clone(),
+                        root.clone(),
+                        target.clone(),
+                        Some(UnixMillis(at.try_into().map_err(|_| "invalid clock")?)),
+                    )
+                    .with_metadata(None, self.peer_root_name(&root)),
                 )
-                .with_metadata(None, self.peer_root_name(&root));
+            } else {
+                None
+            };
             outgoing_requests.push((request, member));
             deliveries.push(RoomDelivery::RemotePending {
                 root_id: root,
@@ -1338,25 +1580,36 @@ impl Owner {
             deliveries,
             published_evidence,
         };
-        let change = writer
-            .prepare_result(|_| {
-                Ok(RoomPost {
-                    room,
-                    post,
-                    landmark,
-                    hop: hop_count.unwrap_or(0),
-                    owner: self.run_owner(),
-                    source: relay.map(|relay| relay.source),
-                    outgoing_requests,
-                    relay_uploads,
-                    room_copies,
-                    artifacts,
-                    writer: writer.clone(),
-                    targets,
-                })
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(NativeMutation::Computed { change })
+        let statement = RoomPost {
+            room,
+            post,
+            landmark,
+            hop: hop_count.unwrap_or(0),
+            owner: self.run_owner(),
+            source: relay.map(|relay| relay.source),
+            default_responder_target,
+            outgoing_requests,
+            relay_uploads,
+            room_copies,
+            artifacts,
+            writer: writer.clone(),
+            targets,
+        };
+        Ok((writer, statement))
+    }
+
+    #[cfg(test)]
+    async fn execute_room_relay_for_test(
+        self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        relay: RoomRelay,
+    ) -> Result<SendResult, String> {
+        let (writer, statement) = self
+            .prepare_room_post(input, operation, scope, Some(relay), None)
+            .await?;
+        writer.write(statement).await.map_err(|e| e.to_string())
     }
 }
 
@@ -1501,8 +1754,9 @@ pub(super) fn guest_envelope(
 ) -> String {
     let mut out = format!("<room_context>\nScope: room-only\nRoom: {room}\n");
     let reply = serde_json::json!({"sessionId":room,"replyTo":post.id,"message":"..."});
+    let mention = serde_json::json!({"sessionId":room,"replyTo":post.id,"mentions":["<member_id>"],"message":"..."});
     out.push_str(&format!(
-        "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
+        "Reply with SessionSend({reply})\nTo wake another member, pass the Member <id> listed below in mentions (e.g. SessionSend({mention})); plain-text @Name in message does not wake members. Do not write maka://session/ links with opaque Member IDs in message.\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
     let me = member_index.by_id.get(self_member_id).copied();
@@ -1570,6 +1824,100 @@ fn guest_envelope_identifies_only_the_recipient_even_beyond_the_roster_limit() {
     assert_eq!(envelope.matches("(you)").count(), 1);
 }
 
+#[test]
+fn guest_envelope_instructs_guest_agents_to_use_structured_mentions() {
+    use maka_agent_state::room::projection::{ProjectedMember, RoomProjection};
+
+    let page = RoomProjection {
+        members: vec![ProjectedMember {
+            id: "guest_agent_1".into(),
+            name: "Baka".into(),
+            owner_name: None,
+            avatar_id: None,
+        }],
+        ..Default::default()
+    };
+    let post = serde_json::from_value(serde_json::json!({
+        "id":"post", "sequence":1, "at":1, "author":"human", "text":"hello",
+        "mentions":[], "deliveries":[], "reactions":[], "attachments":[], "pinned":false
+    }))
+    .unwrap();
+    let members = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
+    let envelope = guest_envelope("room", &page, &post, &members, "guest_agent_1");
+    assert!(
+        envelope.contains(r#""mentions":["<member_id>"]"#),
+        "expected structured mentions example: {envelope}"
+    );
+    assert!(envelope.contains("Member guest_agent_1"));
+    assert!(
+        envelope.contains("plain-text @Name in message does not wake members"),
+        "expected plain-text warning: {envelope}"
+    );
+    assert!(
+        envelope.contains("Do not write maka://session/ links with opaque Member IDs in message"),
+        "expected forbidden session-link instruction: {envelope}"
+    );
+}
+
+#[test]
+fn room_context_envelope_demonstrates_structured_mentions_with_root_id() {
+    let snap = RoomContextSnapshot {
+        topic: String::new(),
+        owner_display_name: None,
+        members: Vec::new(),
+        pinned: Vec::new(),
+        recent: Vec::new(),
+        has_earlier: false,
+    };
+    let names: HashMap<&str, &RoomMember> = HashMap::new();
+    let qualified = build_room_context_envelope(
+        "room",
+        "message",
+        "Room",
+        "",
+        &snap,
+        None,
+        "self",
+        &[],
+        &names,
+        Some("root"),
+    );
+    let qualified_hint = qualified
+        .lines()
+        .find(|line| line.contains("To wake another member"))
+        .expect("expected structured mentions hint");
+    assert!(
+        qualified_hint.contains(r#""mentions":["<id>"]"#),
+        "expected structured mentions example: {qualified}"
+    );
+    assert!(
+        qualified_hint.contains(r#""rootId":"root""#),
+        "expected rootId in structured mentions example: {qualified}"
+    );
+    assert!(
+        qualified_hint.contains("plain-text @Name in message does not wake members"),
+        "expected plain-text warning: {qualified}"
+    );
+
+    let local = build_room_context_envelope(
+        "room",
+        "message",
+        "Room",
+        "",
+        &snap,
+        None,
+        "self",
+        &[],
+        &names,
+        None,
+    );
+    let local_hint = local
+        .lines()
+        .find(|line| line.contains("To wake another member"))
+        .expect("expected structured mentions hint");
+    assert!(!local_hint.contains("rootId"));
+}
+
 pub(super) fn truncate_inline(text: &str, max_chars: usize) -> String {
     let collapsed = text.trim();
     if collapsed.chars().count() <= max_chars {
@@ -1627,11 +1975,13 @@ fn build_room_context_envelope(
         ));
     }
 
-    // Active Roster summary.
+    // Active Roster summary. Earlier checks of a plan follow its seat, only to name their messages.
+    let mut plans = HashSet::new();
     let roster: Vec<String> = snap
         .members
         .iter()
         .filter(|m| !m.unavailable)
+        .filter(|m| m.plan.as_ref().is_none_or(|plan| plans.insert(&plan.id)))
         .take(16)
         .map(|m| format_member_tag(m, target_root, target_id, qualify_root))
         .collect();
@@ -1696,6 +2046,24 @@ fn build_room_context_envelope(
             "To reply to this Room, call SessionSend({reply_hint}).\n"
         ));
     }
+    let mention_hint = match qualify_root {
+        Some(root) => serde_json::json!({
+            "rootId": root,
+            "sessionId": room_id,
+            "replyTo": source_message_id,
+            "mentions": ["<id>"],
+            "message": "...",
+        }),
+        None => serde_json::json!({
+            "sessionId": room_id,
+            "replyTo": source_message_id,
+            "mentions": ["<id>"],
+            "message": "...",
+        }),
+    };
+    out.push_str(&format!(
+        "To wake another member, pass their ID from Participants in mentions (e.g. SessionSend({mention_hint})); plain-text @Name in message does not wake members.\n"
+    ));
     out.push_str("</room_context>");
     out
 }
@@ -1872,7 +2240,8 @@ struct RoomPost {
     post: Post,
     owner: RunOwner,
     source: Option<RelaySource>,
-    outgoing_requests: Vec<(Outgoing, RemoteMemberStatement)>,
+    default_responder_target: Option<String>,
+    outgoing_requests: Vec<(Outgoing, Option<RemoteMemberStatement>)>,
     relay_uploads: Vec<PreparedUpload>,
     room_copies: Vec<CopyArtifact>,
     artifacts: ArtifactStore,
@@ -1928,6 +2297,16 @@ impl Statement for RoomPost {
         if let Some(RelaySource::Member(member)) = &self.source {
             member.verify_post(connection, &post.mentions)?;
         }
+        let default_active = match &self.default_responder_target {
+            Some(target) => {
+                self.room
+                    .is_active_default_responder_in_tx(connection, &post.session, target)?
+            }
+            None => true,
+        };
+        if !default_active {
+            post.deliveries.clear();
+        }
         for upload in &self.relay_uploads {
             let uploaded = upload.execute(connection)?;
             changed |= uploaded.changed;
@@ -1941,39 +2320,56 @@ impl Statement for RoomPost {
             changed |= copied.changed;
             notification = notification.combine(copied.notification);
         }
-        for (index, statement) in &self.targets {
-            let admitted = creation::creation_sql(
-                connection,
-                || statement.execute(connection),
-                |error| RoomTarget::isolated_rejection(error).then(|| error.to_string()),
-            )?;
-            match admitted {
-                Ok(queued) => {
-                    changed |= queued.changed;
-                    notification = notification.combine(queued.notification);
-                }
-                Err(reason) => {
-                    post.deliveries[*index] = RoomDelivery::Rejected {
-                        session_id: post.deliveries[*index].session_id().to_owned(),
-                        reason,
-                    };
+        if default_active {
+            for (index, statement) in &self.targets {
+                let admitted = creation::creation_sql(
+                    connection,
+                    || statement.execute(connection),
+                    |error| RoomTarget::isolated_rejection(error).then(|| error.to_string()),
+                )?;
+                match admitted {
+                    Ok(queued) => {
+                        changed |= queued.changed;
+                        notification = notification.combine(queued.notification);
+                    }
+                    Err(reason) => {
+                        post.deliveries[*index] = RoomDelivery::Rejected {
+                            session_id: post.deliveries[*index].session_id().to_owned(),
+                            reason,
+                        };
+                    }
                 }
             }
         }
+        let implicit_guest_target = default_active
+            .then_some(self.default_responder_target.as_ref())
+            .flatten()
+            .filter(|target| target.starts_with("guest_agent_"))
+            .cloned();
+        let skip_auto_enroll = default_active
+            .then_some(self.default_responder_target.as_ref())
+            .flatten()
+            .cloned();
         let session_id = post.session.clone();
         let posted = self
             .room
             .post_statement(post)
             .with_hop(self.hop)
+            .with_implicit_guest_target(implicit_guest_target)
+            .with_skip_auto_enroll(skip_auto_enroll)
             .execute(connection)?;
         if let Some(landmark) = &self.landmark {
             notification = notification.combine(landmark.execute(connection)?.notification);
         }
-        for (outgoing, member) in &self.outgoing_requests {
-            let member = member.execute(connection)?;
-            outgoing.insert(connection, &self.owner, Some(&session_id))?;
-            notification = notification.combine(member.notification);
-            changed = true;
+        if default_active {
+            for (outgoing, member) in &self.outgoing_requests {
+                if let Some(member) = member {
+                    let member = member.execute(connection)?;
+                    notification = notification.combine(member.notification);
+                }
+                outgoing.insert(connection, &self.owner, Some(&session_id))?;
+                changed = true;
+            }
         }
         let receipt = SendResult::Posted {
             session_id,
@@ -2088,5 +2484,1489 @@ fn home_avatar_target(
         RoomAvatarTarget::GuestHuman { .. } | RoomAvatarTarget::GuestAgent { .. } => {
             Err("Room owners cannot modify guest avatars".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settings_test_support::{Boundary, Script, mock_ai};
+    use maka_agent_api::contract::{RoomManage, RoomManageAction};
+    use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_capabilities::call::{Identity, Issuer};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    fn recovery_ref() -> maka_plugin_core::operation::RecoveryRef {
+        maka_plugin_core::operation::RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "domain".into(),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+            export: "agent".into(),
+            method: "roomManage".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: "fp".into(),
+            contract: maka_plugin_core::operation::RecoveryContract::for_method(
+                &crate::contract(),
+                "roomManage",
+            )
+            .unwrap(),
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        }
+    }
+
+    struct SqlQuery<F>(F);
+    impl<T, F> maka_event_log::connection::Query for SqlQuery<F>
+    where
+        F: FnOnce(&rusqlite::Connection) -> Result<T, maka_event_log::StoreError>
+            + std::marker::Send
+            + 'static,
+        T: std::marker::Send + 'static,
+    {
+        type Output = T;
+        fn execute(self, c: &rusqlite::Connection) -> Result<T, maka_event_log::StoreError> {
+            (self.0)(c)
+        }
+    }
+
+    struct InsertJoinedRoom(String, String, String, String, String);
+    impl maka_event_log::writeback::Statement for InsertJoinedRoom {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "INSERT INTO agent_joined_remote_rooms
+                    (membership_id, join_id, invite_id, home_root_id, home_peer_id, room_id,
+                     room_title, home_name, mode, routes_json,
+                     human_display_name, state, last_read_through, draft_json, joined_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'remote_room', 'Remote', 'peer', 'collaborate', '{}',
+                         'Human', 'active', 0, NULL, 1, 1)",
+                rusqlite::params![self.0, self.1, self.2, self.3, self.4],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_identity_cannot_stop_room_message_tasks() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+        let fx = Boundary::open(mock, false).await;
+        let scope = Issuer::default()
+            .issue(
+                Identity::Agent {
+                    execution: ExecutionIdentity {
+                        session_id: "s_agent".into(),
+                        turn_id: Uuid::new_v4().to_string(),
+                        run_id: RunId::new(),
+                    },
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let result = fx
+            .owner
+            .room_manage(
+                RoomManage {
+                    session_id: "s_room".into(),
+                    action: RoomManageAction::StopMessage {
+                        message_id: "m-stop".into(),
+                        member_session_id: None,
+                    },
+                },
+                &recovery_ref(),
+                &scope,
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("agent identity must not stop Room message tasks"),
+        };
+        assert_eq!(error, "Only humans can stop Room message tasks");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_message_is_rejected_in_joined_rooms() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+        let fx = Boundary::open(mock, false).await;
+        let home_root = Uuid::new_v4().to_string();
+        let peer = Uuid::new_v4().to_string();
+        let membership = Uuid::new_v4().to_string();
+        let join = Uuid::new_v4().to_string();
+        fx.owner
+            .store
+            .data_writer()
+            .unwrap()
+            .write(InsertJoinedRoom(
+                membership,
+                join,
+                Uuid::new_v4().to_string(),
+                home_root.clone(),
+                peer,
+            ))
+            .await
+            .unwrap();
+        let scope = Issuer::default()
+            .issue(Identity::Native, CancellationToken::new())
+            .unwrap();
+        let result = fx
+            .owner
+            .room_manage(
+                RoomManage {
+                    session_id: format!("maka://root/{home_root}/session/remote_room"),
+                    action: RoomManageAction::StopMessage {
+                        message_id: "m-stop".into(),
+                        member_session_id: None,
+                    },
+                },
+                &recovery_ref(),
+                &scope,
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("joined Rooms reject StopMessage"),
+        };
+        assert!(
+            error.contains("joined Room"),
+            "unexpected rejection: {error}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn default_responder_routes_unmentioned_human_posts_and_clears_when_member_leaves() {
+        let room_slot: Arc<tokio::sync::RwLock<Option<String>>> =
+            Arc::new(tokio::sync::RwLock::new(None));
+        let room_for_ai = Arc::clone(&room_slot);
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, _| {
+            let room_for_ai = Arc::clone(&room_for_ai);
+            async move {
+                let user = super::settings_test_support::last_user(&req);
+                if user.contains("trigger agent post")
+                    && super::settings_test_support::last_tool(&req).is_none()
+                    && let Some(room_id) = room_for_ai.read().await.clone()
+                {
+                    return super::settings_test_support::tool_call(
+                        "call_room_post".into(),
+                        "SessionSend",
+                        serde_json::json!({
+                            "sessionId": room_id,
+                            "message": "agent speaking without mention",
+                        }),
+                    );
+                }
+                super::settings_test_support::reply("acknowledged")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Default Bot Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        assert_eq!(room["kind"], "created", "{room}");
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        *room_slot.write().await = Some(room_id.clone());
+
+        let agent_a = fx
+            .create_session_with_tools("Bot A", &["SessionSend"])
+            .await;
+        let agent_b = fx
+            .create_session_with_tools("Bot B", &["SessionSend"])
+            .await;
+        let added = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "add_members",
+                        "memberSessionIds": [agent_a, agent_b],
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(added["kind"], "members_added", "{added}");
+
+        let initial_state = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert!(initial_state.get("defaultResponder").is_none());
+
+        let unmentioned_without_default = fx
+            .mutate(
+                "send",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "message": "quiet note before default",
+                }),
+            )
+            .await;
+        assert_eq!(unmentioned_without_default["kind"], "posted");
+        assert_eq!(
+            unmentioned_without_default["deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let agent_scope = Issuer::default()
+            .issue(
+                Identity::Agent {
+                    execution: ExecutionIdentity {
+                        session_id: agent_a.clone(),
+                        turn_id: Uuid::new_v4().to_string(),
+                        run_id: RunId::new(),
+                    },
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let agent_err = match fx
+            .owner
+            .room_manage(
+                RoomManage {
+                    session_id: room_id.clone(),
+                    action: RoomManageAction::SetDefaultResponder {
+                        member_session_id: Some(agent_a.clone()),
+                    },
+                },
+                &recovery_ref(),
+                &agent_scope,
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("agents must not change the room default responder"),
+        };
+        assert!(agent_err.contains("default responder"), "{agent_err}");
+
+        let reject_human = fx
+            .owner
+            .rooms()
+            .unwrap()
+            .set_default_responder_statement(room_id.clone(), Some("human".into()));
+        assert!(
+            fx.owner
+                .store
+                .data_writer()
+                .unwrap()
+                .write(reject_human)
+                .await
+                .is_err()
+        );
+
+        let set_a = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "set_default_responder",
+                        "memberSessionId": agent_a,
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(set_a["kind"], "default_responder_updated", "{set_a}");
+        assert_eq!(set_a["defaultResponder"], agent_a);
+
+        let state_a = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert_eq!(state_a["defaultResponder"], agent_a);
+
+        let routed_to_a = fx
+            .mutate(
+                "send",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "message": "hello default bot",
+                }),
+            )
+            .await;
+        assert_eq!(routed_to_a["kind"], "posted", "{routed_to_a}");
+        let deliveries_a = routed_to_a["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries_a.len(), 1, "{routed_to_a}");
+        assert_eq!(deliveries_a[0]["sessionId"], agent_a);
+        assert_eq!(deliveries_a[0]["kind"], "accepted");
+        fx.wait_done(
+            &agent_a,
+            &serde_json::json!({ "messageId": deliveries_a[0]["messageId"] }),
+        )
+        .await;
+
+        let history_after_default = fx
+            .query(
+                "history",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "position": { "kind": "tail" },
+                }),
+            )
+            .await;
+        let default_post = history_after_default["page"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == routed_to_a["messageId"])
+            .expect("default-routed post should appear in room history");
+        assert_eq!(
+            default_post["mentions"].as_array().unwrap().len(),
+            0,
+            "implicit default routing must not fabricate persisted explicit mentions: {default_post}"
+        );
+
+        let explicit_b = fx
+            .mutate(
+                "send",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "message": "ping B directly",
+                    "mentions": [agent_b],
+                }),
+            )
+            .await;
+        let deliveries_b = explicit_b["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries_b.len(), 1, "{explicit_b}");
+        assert_eq!(deliveries_b[0]["sessionId"], agent_b);
+        fx.wait_done(
+            &agent_b,
+            &serde_json::json!({ "messageId": deliveries_b[0]["messageId"] }),
+        )
+        .await;
+
+        let reply_no_mention = fx
+            .mutate(
+                "send",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "message": "replying to quiet note",
+                    "replyTo": unmentioned_without_default["messageId"],
+                }),
+            )
+            .await;
+        assert_eq!(
+            reply_no_mention["deliveries"].as_array().unwrap().len(),
+            0,
+            "{reply_no_mention}"
+        );
+
+        let trigger_b = fx
+            .send(&agent_b, serde_json::json!("trigger agent post"))
+            .await;
+        fx.wait_done(&agent_b, &trigger_b).await;
+
+        let room_history = fx
+            .query(
+                "history",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "position": { "kind": "tail" },
+                }),
+            )
+            .await;
+        let agent_post = room_history["page"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["content"]["text"] == "agent speaking without mention")
+            .unwrap_or_else(|| panic!("agent post missing from room history: {room_history}"));
+        assert_eq!(
+            agent_post["deliveries"].as_array().unwrap().len(),
+            0,
+            "agent posts must never wake default responder: {agent_post}"
+        );
+
+        let set_b = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "set_default_responder",
+                        "memberSessionId": agent_b,
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(set_b["defaultResponder"], agent_b);
+
+        let removed_b = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "remove_members",
+                        "memberSessionIds": [agent_b],
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(removed_b["kind"], "members_removed", "{removed_b}");
+
+        let state_after_remove = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert!(state_after_remove.get("defaultResponder").is_none());
+
+        let set_a_again = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "set_default_responder",
+                        "memberSessionId": agent_a,
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(set_a_again["defaultResponder"], agent_a);
+
+        let observed_a = fx
+            .query("observe", serde_json::json!({ "sessionId": agent_a }))
+            .await;
+        let rev_before_archive: i64 = fx
+            .owner
+            .store
+            .data_writer()
+            .unwrap()
+            .query(SqlQuery({
+                let room_id = room_id.clone();
+                move |c: &rusqlite::Connection| {
+                    let plan: Vec<String> = c
+                        .prepare(
+                            "EXPLAIN QUERY PLAN
+                             UPDATE agent_rooms
+                             SET default_responder = NULL
+                             WHERE (owner, session) IN (
+                                 SELECT owner, session FROM agent_room_members WHERE member_session = ?1
+                             )
+                               AND default_responder = ?1",
+                        )?
+                        .query_map(["s_probe"], |row| row.get::<_, String>(3))?
+                        .collect::<Result<_, _>>()?;
+                    assert!(
+                        plan.iter().any(|p| p.contains("agent_room_members_member")),
+                        "archive cleanup query must use agent_room_members_member index: {plan:?}"
+                    );
+                    assert!(
+                        !plan.iter().any(|p| p.contains("SCAN agent_rooms")),
+                        "archive cleanup query must not full-scan agent_rooms: {plan:?}"
+                    );
+                    c.query_row(
+                        "SELECT revision FROM agent_rooms WHERE session = ?1",
+                        [room_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                }
+            }))
+            .await
+            .unwrap();
+        let mut commits = fx
+            .owner
+            .store
+            .session(&room_id)
+            .await
+            .unwrap()
+            .subscribe_commits()
+            .unwrap();
+        commits.borrow_and_update();
+        let archived_a = fx
+            .mutate(
+                "changeSession",
+                serde_json::json!({
+                    "sessionId": agent_a,
+                    "expectedRevision": observed_a["session"]["revision"],
+                    "action": "archive",
+                }),
+            )
+            .await;
+        assert_eq!(archived_a["kind"], "changed", "{archived_a}");
+
+        let rev_after_archive: i64 = fx
+            .owner
+            .store
+            .data_writer()
+            .unwrap()
+            .query(SqlQuery({
+                let room_id = room_id.clone();
+                move |c: &rusqlite::Connection| {
+                    c.query_row(
+                        "SELECT revision FROM agent_rooms WHERE session = ?1",
+                        [room_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rev_after_archive,
+            rev_before_archive + 2,
+            "archiving a default responder must bump revision once for archive and once for clearing default_responder"
+        );
+        let notified_room =
+            tokio::time::timeout(std::time::Duration::from_secs(2), commits.changed())
+                .await
+                .is_ok_and(|res| res.is_ok());
+        assert!(
+            notified_room,
+            "archiving a local default responder must emit Notification::METADATA for its room"
+        );
+
+        let state_after_archive = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert!(state_after_archive.get("defaultResponder").is_none());
+
+        fx.shutdown().await;
+    }
+
+    struct OpenedByPlan(String, u64);
+    impl maka_event_log::writeback::Statement for OpenedByPlan {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "UPDATE session_control SET created_at=?2,
+                     configuration=json_set(configuration, '$.scheduleId', 'task-1') WHERE id=?1",
+                rusqlite::params![self.0, self.1],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn mention_of_an_earlier_check_wakes_the_plan_once() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+            seen.lock().unwrap().push(format!("{request:?}"));
+            async { super::settings_test_support::reply("ok") }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Plan Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let writer = fx.owner.store.data_writer().unwrap();
+        let mut checks = Vec::new();
+        for at in [1, 2] {
+            let check = fx
+                .create_session_with_tools("Patrol", &["SessionSend"])
+                .await;
+            writer.write(OpenedByPlan(check.clone(), at)).await.unwrap();
+            checks.push(check);
+        }
+        for (check, message) in checks.iter().zip(["first", "second"]) {
+            fx.mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": { "kind": "add_members", "memberSessionIds": [check] }
+                }),
+            )
+            .await;
+            let posted = fx
+                .mutate(
+                    "send",
+                    serde_json::json!({
+                        "sessionId": room_id,
+                        "message": message,
+                        "mentions": [checks[0]],
+                    }),
+                )
+                .await;
+            let deliveries = posted["deliveries"].as_array().unwrap();
+            assert_eq!(deliveries.len(), 1, "{posted}");
+            assert_eq!(deliveries[0]["sessionId"], *check, "{posted}");
+            fx.wait_done(
+                check,
+                &serde_json::json!({ "messageId": deliveries[0]["messageId"] }),
+            )
+            .await;
+        }
+        let requests = requests.lock().unwrap();
+        let context = requests
+            .iter()
+            .rev()
+            .find_map(|request| request.split("Participants: ").nth(1))
+            .expect("the plan is told who is in the Room");
+        let participants = context.split("\\n").next().unwrap();
+        assert_eq!(participants.matches("Patrol").count(), 1, "{participants}");
+        assert!(participants.contains(&checks[1]), "{participants}");
+    }
+
+    #[tokio::test]
+    async fn default_responder_concurrent_removal_does_not_wake_or_readd_member() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+            super::settings_test_support::reply("ok")
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Race Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let agent_a = fx
+            .create_session_with_tools("Bot A", &["SessionSend"])
+            .await;
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": { "kind": "add_members", "memberSessionIds": [agent_a] }
+            }),
+        )
+        .await;
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": { "kind": "set_default_responder", "memberSessionId": agent_a }
+            }),
+        )
+        .await;
+
+        let scope = Issuer::default()
+            .issue(Identity::Native, CancellationToken::new())
+            .unwrap();
+        let writer = fx.owner.store.data_writer().unwrap();
+        let rooms = fx.owner.rooms().unwrap();
+        let key = format!("race_wake_{}", Uuid::new_v4());
+        let origin = maka_agent_facts::message::MessageOrigin::Room {
+            root_id: None,
+            session_id: room_id.clone(),
+            message_id: "m_race_1".into(),
+            author: maka_agent_facts::room::RoomAuthor::Human,
+            reply_to: None,
+            mentions: Vec::new(),
+            hop_count: Some(0),
+        };
+        let send_input = maka_agent_api::contract::Send {
+            session_id: room_id.clone(),
+            message: "in-flight message".into(),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            stage_context: None,
+            backend: None,
+            delivery: Some(maka_agent_api::contract::SendDelivery::Steer),
+            expected_run_id: None,
+            on_complete: None,
+            mentions: Vec::new(),
+            reply_to: None,
+        };
+        let admission = match fx
+            .owner
+            .prepare_room_wake(
+                &agent_a,
+                &send_input,
+                "in-flight message".to_owned().into(),
+                &origin,
+                &key,
+                &recovery_ref(),
+                &scope,
+            )
+            .await
+            .unwrap()
+        {
+            super::send::PreparedSend::Ready {
+                value: super::send::QueuedSend { message_id, .. },
+                statement,
+            } => (message_id, *statement),
+            _ => panic!("expected PreparedSend::Ready"),
+        };
+
+        // Owner removes agent_a after the send prepared its wake but before RoomPost commits.
+        let removed = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": { "kind": "remove_members", "memberSessionIds": [agent_a] }
+                }),
+            )
+            .await;
+        assert_eq!(removed["kind"], "members_removed", "{removed}");
+
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let statement = super::RoomPost {
+            room: rooms,
+            post: maka_agent_state::room::Post {
+                session: room_id.clone(),
+                id: "m_race_1".into(),
+                at: maka_agent_facts::durable::UnixMillis(1000),
+                author: maka_agent_facts::room::RoomAuthor::Human,
+                content: "in-flight message".to_owned().into(),
+                reply_to: None,
+                mentions: Vec::new(),
+                deliveries: vec![maka_agent_facts::room::RoomDelivery::Accepted {
+                    session_id: agent_a.clone(),
+                    message_id: admission.0,
+                }],
+                published_evidence: Vec::new(),
+            },
+            landmark: None,
+            hop: 0,
+            owner: fx.owner.run_owner(),
+            source: None,
+            default_responder_target: Some(agent_a.clone()),
+            outgoing_requests: Vec::new(),
+            relay_uploads: Vec::new(),
+            room_copies: Vec::new(),
+            artifacts,
+            writer: writer.clone(),
+            targets: vec![(
+                0,
+                super::RoomTarget {
+                    admission: admission.1,
+                    copies: Vec::new(),
+                    uploads: Vec::new(),
+                    artifacts: maka_agent_state::artifacts::ArtifactStore::new(writer.clone()),
+                    writer: writer.clone(),
+                },
+            )],
+        };
+        let committed = writer.write(statement).await.unwrap();
+        match committed {
+            maka_agent_api::contract::SendResult::Posted { deliveries, .. } => {
+                assert!(
+                    deliveries.is_empty(),
+                    "removed default responder must not receive deliveries: {deliveries:?}"
+                );
+            }
+            _ => panic!("expected SendResult::Posted"),
+        }
+
+        let state = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert!(state.get("defaultResponder").is_none(), "{state}");
+        assert!(
+            !state["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["sessionId"] == agent_a),
+            "in-flight default post must not re-add removed member: {state}"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn default_responder_guest_scope_chat_only_rebind_detach_and_remote_cleanup() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+            super::settings_test_support::reply("acknowledged")
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Guest & Remote Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let agent_local = fx
+            .create_session_with_tools("Local Agent", &["SessionSend"])
+            .await;
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": { "kind": "add_members", "memberSessionIds": [agent_local] }
+            }),
+        )
+        .await;
+
+        let remote_root = "b".repeat(64);
+        let remote_session = "remote_1".to_owned();
+        let remote_uri = format!("maka://root/{remote_root}/session/{remote_session}");
+        let added_remote = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "add_remote_member",
+                        "rootId": remote_root,
+                        "sessionId": remote_session,
+                        "memberTitle": "Remote Agent",
+                        "rootName": "Build Host",
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(added_remote["kind"], "members_added", "{added_remote}");
+
+        let rooms = fx.owner.rooms().unwrap();
+        let collab_hash = [1u8; 32];
+        let chat_only_hash = [2u8; 32];
+        rooms
+            .issue_invite(maka_agent_state::room::invite::Invite {
+                id: "inv_collab".into(),
+                room: room_id.clone(),
+                hash: collab_hash,
+                label: "collab".into(),
+                mode: "collaborate".into(),
+                max_uses: 5,
+                expires_at: u64::MAX / 2,
+            })
+            .await
+            .unwrap();
+        rooms
+            .issue_invite(maka_agent_state::room::invite::Invite {
+                id: "inv_chat".into(),
+                room: room_id.clone(),
+                hash: chat_only_hash,
+                label: "chat_only".into(),
+                mode: "chat_only".into(),
+                max_uses: 5,
+                expires_at: u64::MAX / 2,
+            })
+            .await
+            .unwrap();
+        let collab_membership = rooms
+            .redeem(
+                "inv_collab".into(),
+                collab_hash,
+                maka_agent_state::room::invite::Redemption {
+                    peer: "peer_collab".into(),
+                    join_id: "join_collab".into(),
+                    name: "Alice".into(),
+                    agent: Some(maka_agent_state::room::invite::AgentHint {
+                        title: "Alice Agent".into(),
+                        session_id: "guest_local_1".into(),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let chat_only_membership = rooms
+            .redeem(
+                "inv_chat".into(),
+                chat_only_hash,
+                maka_agent_state::room::invite::Redemption {
+                    peer: "peer_chat".into(),
+                    join_id: "join_chat".into(),
+                    name: "Bob".into(),
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let guest_agent_member = format!("guest_agent_{collab_membership}");
+
+        // 1. Remote default responder: owner wakes remote without fabricating mentions;
+        //    guest human skips cross-root default routing and projection hides unreachable remote.
+        let set_remote = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": { "kind": "set_default_responder", "memberSessionId": remote_uri }
+                }),
+            )
+            .await;
+        assert_eq!(set_remote["defaultResponder"], remote_uri);
+
+        let owner_to_remote = fx
+            .mutate(
+                "send",
+                serde_json::json!({ "sessionId": room_id, "message": "owner ping remote default" }),
+            )
+            .await;
+        let remote_deliveries = owner_to_remote["deliveries"].as_array().unwrap();
+        assert_eq!(remote_deliveries.len(), 1, "{owner_to_remote}");
+        assert_eq!(remote_deliveries[0]["kind"], "remote_pending");
+        assert_eq!(remote_deliveries[0]["sessionId"], remote_session);
+
+        let collab_proj_remote = rooms
+            .project(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            collab_proj_remote.default_responder, None,
+            "guest projection must hide unreachable cross-root default responder"
+        );
+
+        let scope = Issuer::default()
+            .issue(Identity::Native, CancellationToken::new())
+            .unwrap();
+        let collab_member = rooms
+            .membership("peer_collab", &collab_membership)
+            .await
+            .unwrap();
+        let guest_remote_post = fx
+            .owner
+            .execute_room_relay_for_test(
+                maka_agent_api::contract::Send {
+                    session_id: room_id.clone(),
+                    message: "guest post with remote default".into(),
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    stage_context: None,
+                    backend: None,
+                    delivery: Some(maka_agent_api::contract::SendDelivery::Queue),
+                    expected_run_id: None,
+                    on_complete: None,
+                    mentions: Vec::new(),
+                    reply_to: None,
+                },
+                &recovery_ref(),
+                &scope,
+                super::cross_root::RoomRelay {
+                    source: super::cross_root::RelaySource::Member(collab_member.clone()),
+                    author: maka_agent_facts::room::RoomAuthor::GuestHuman {
+                        membership_id: collab_membership.clone(),
+                        display_name: "Alice".into(),
+                    },
+                    hop: 0,
+                    chat_only: false,
+                    uploads: Vec::new(),
+                    attachment_refs: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        match guest_remote_post {
+            maka_agent_api::contract::SendResult::Posted { deliveries, .. } => {
+                assert!(
+                    deliveries.is_empty(),
+                    "guest human must not trigger cross-root remote default responder: {deliveries:?}"
+                );
+            }
+            _ => panic!("unexpected guest remote post result"),
+        }
+
+        let wm_before_remove_remote = collab_member
+            .watermark(&fx.owner.store.data_writer().unwrap())
+            .await
+            .unwrap();
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "remove_remote_member",
+                    "rootId": remote_root,
+                    "sessionId": remote_session,
+                }
+            }),
+        )
+        .await;
+        let state_after_remote_remove = fx
+            .query("roomState", serde_json::json!({ "sessionId": room_id }))
+            .await;
+        assert!(state_after_remote_remove.get("defaultResponder").is_none());
+        let wm_after_remove_remote = collab_member
+            .watermark(&fx.owner.store.data_writer().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            wm_after_remove_remote.revision > wm_before_remove_remote.revision,
+            "removing remote default responder must advance guest watermark revision"
+        );
+
+        // 2. Local default responder: projected to collaborate guest, hidden from chat_only guest,
+        //    woken by collaborate guest post, suppressed for chat_only guest post.
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": { "kind": "set_default_responder", "memberSessionId": agent_local }
+            }),
+        )
+        .await;
+
+        let collab_proj_local = rooms
+            .project(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert!(
+            collab_proj_local.default_responder.is_some(),
+            "collaborate guest should see projected local default responder"
+        );
+        let chat_only_proj = rooms
+            .project(
+                "peer_chat",
+                &chat_only_membership,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            chat_only_proj.default_responder, None,
+            "chat_only guest projection must hide default responder"
+        );
+
+        let collab_local_post = fx
+            .owner
+            .execute_room_relay_for_test(
+                maka_agent_api::contract::Send {
+                    session_id: room_id.clone(),
+                    message: "collab guest wakes local default".into(),
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    stage_context: None,
+                    backend: None,
+                    delivery: Some(maka_agent_api::contract::SendDelivery::Queue),
+                    expected_run_id: None,
+                    on_complete: None,
+                    mentions: Vec::new(),
+                    reply_to: None,
+                },
+                &recovery_ref(),
+                &scope,
+                super::cross_root::RoomRelay {
+                    source: super::cross_root::RelaySource::Member(collab_member.clone()),
+                    author: maka_agent_facts::room::RoomAuthor::GuestHuman {
+                        membership_id: collab_membership.clone(),
+                        display_name: "Alice".into(),
+                    },
+                    hop: 0,
+                    chat_only: false,
+                    uploads: Vec::new(),
+                    attachment_refs: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let woken_msg_id = match collab_local_post {
+            maka_agent_api::contract::SendResult::Posted { deliveries, .. } => {
+                assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+                match &deliveries[0] {
+                    maka_agent_facts::room::RoomDelivery::Accepted {
+                        session_id,
+                        message_id,
+                    } => {
+                        assert_eq!(session_id, &agent_local);
+                        message_id.clone()
+                    }
+                    other => panic!("expected Accepted delivery, got {other:?}"),
+                }
+            }
+            _ => panic!("unexpected collab local post"),
+        };
+        fx.wait_done(
+            &agent_local,
+            &serde_json::json!({ "messageId": woken_msg_id }),
+        )
+        .await;
+
+        let chat_only_member = rooms
+            .membership("peer_chat", &chat_only_membership)
+            .await
+            .unwrap();
+        let chat_only_post = fx
+            .owner
+            .execute_room_relay_for_test(
+                maka_agent_api::contract::Send {
+                    session_id: room_id.clone(),
+                    message: "chat_only guest must not wake default".into(),
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    stage_context: None,
+                    backend: None,
+                    delivery: Some(maka_agent_api::contract::SendDelivery::Queue),
+                    expected_run_id: None,
+                    on_complete: None,
+                    mentions: Vec::new(),
+                    reply_to: None,
+                },
+                &recovery_ref(),
+                &scope,
+                super::cross_root::RoomRelay {
+                    source: super::cross_root::RelaySource::Member(chat_only_member),
+                    author: maka_agent_facts::room::RoomAuthor::GuestHuman {
+                        membership_id: chat_only_membership.clone(),
+                        display_name: "Bob".into(),
+                    },
+                    hop: 0,
+                    chat_only: true,
+                    uploads: Vec::new(),
+                    attachment_refs: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        match chat_only_post {
+            maka_agent_api::contract::SendResult::Posted { deliveries, .. } => {
+                assert!(deliveries.is_empty(), "{deliveries:?}")
+            }
+            _ => panic!("unexpected chat_only post"),
+        }
+
+        // 3. Guest agent as default responder: implicit outbox wake without persisted mention,
+        //    pure rename preserves default, rebind / Detach / revoke clear default.
+        let set_guest_agent = fx
+            .mutate(
+                "roomManage",
+                serde_json::json!({
+                    "sessionId": room_id,
+                    "action": {
+                        "kind": "set_default_responder",
+                        "memberSessionId": guest_agent_member,
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(set_guest_agent["defaultResponder"], guest_agent_member);
+
+        let owner_to_guest_agent = fx
+            .mutate(
+                "send",
+                serde_json::json!({ "sessionId": room_id, "message": "owner wakes default guest agent" }),
+            )
+            .await;
+        let ga_deliveries = owner_to_guest_agent["deliveries"].as_array().unwrap();
+        assert_eq!(ga_deliveries.len(), 1, "{owner_to_guest_agent}");
+        assert_eq!(ga_deliveries[0]["kind"], "accepted");
+        assert_eq!(ga_deliveries[0]["sessionId"], guest_agent_member);
+
+        // Pure rename (same session_hint) keeps default_responder intact.
+        rooms
+            .project(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::projection::RoomRequest::UpdateAgentBinding {
+                    agent_title: Some("Alice Agent Renamed".into()),
+                    agent_session_hint: Some("guest_local_1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rooms
+                .active_default_responder(&room_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(guest_agent_member.as_str()),
+            "pure guest agent rename must preserve default_responder"
+        );
+
+        // Rebinding to a different session clears default_responder so the guest cannot hijack it.
+        rooms
+            .project(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::projection::RoomRequest::UpdateAgentBinding {
+                    agent_title: Some("Alice Other Agent".into()),
+                    agent_session_hint: Some("guest_local_2".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rooms.active_default_responder(&room_id).await.unwrap(),
+            None,
+            "rebinding guest agent to a new session must clear default_responder"
+        );
+
+        // Re-set default to guest_agent, then Detach via CoreRequest -> must clear default.
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "set_default_responder",
+                    "memberSessionId": guest_agent_member,
+                }
+            }),
+        )
+        .await;
+        rooms
+            .guest_core(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::core::CoreRequest::Detach {
+                    session_id: "guest_local_2".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rooms.active_default_responder(&room_id).await.unwrap(),
+            None,
+            "CoreRequest::Detach must clear default_responder"
+        );
+
+        // Re-bind, re-set default, then revoke guest membership -> must clear default.
+        rooms
+            .project(
+                "peer_collab",
+                &collab_membership,
+                maka_agent_state::room::projection::RoomRequest::UpdateAgentBinding {
+                    agent_title: Some("Alice Agent 3".into()),
+                    agent_session_hint: Some("guest_local_3".into()),
+                },
+            )
+            .await
+            .unwrap();
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "set_default_responder",
+                    "memberSessionId": guest_agent_member,
+                }
+            }),
+        )
+        .await;
+        rooms.revoke_member(&collab_membership, None).await.unwrap();
+        assert_eq!(
+            rooms.active_default_responder(&room_id).await.unwrap(),
+            None,
+            "revoking guest membership must clear default_responder"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_send_requires_structured_mentions_to_wake_teammate() {
+        let target_ids = Arc::new(std::sync::Mutex::new(Option::<(String, String)>::None));
+        let target_ids_cb = Arc::clone(&target_ids);
+        let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_prompts_cb = Arc::clone(&seen_prompts);
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let prompt = super::settings_test_support::last_user(&req).to_owned();
+            let after_tools = super::settings_test_support::tools_after_last_user(&req);
+            seen_prompts_cb.lock().unwrap().push(prompt.clone());
+            let ids = target_ids_cb.lock().unwrap().clone();
+            async move {
+                let body = prompt
+                    .rsplit_once("</room_context>")
+                    .map_or(prompt.as_str(), |(_, tail)| tail);
+                if after_tools == 0
+                    && let Some((room_id, teammate)) = ids
+                {
+                    if body.contains("TRIGGER_PLAIN") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-plain-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@Teammate please check",
+                            }),
+                        );
+                    }
+                    if body.contains("TRIGGER_MENTIONS") {
+                        return super::settings_test_support::tool_call(
+                            format!("call-mentions-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": room_id,
+                                "message": "@Teammate please check",
+                                "mentions": [teammate],
+                            }),
+                        );
+                    }
+                }
+                super::settings_test_support::reply("acknowledged")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+
+        let room = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "kind": "room",
+                    "title": "Structured Mention Room",
+                    "labels": [],
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                }),
+            )
+            .await;
+        let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+
+        let sender = fx
+            .create_session_with_tools("Sender", &["SessionSend"])
+            .await;
+        let teammate = fx
+            .create_session_with_tools("Teammate", &["SessionSend"])
+            .await;
+
+        *target_ids.lock().unwrap() = Some((room_id.clone(), teammate.clone()));
+
+        fx.mutate(
+            "roomManage",
+            serde_json::json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_members",
+                    "memberSessionIds": [sender, teammate]
+                }
+            }),
+        )
+        .await;
+
+        let rooms = fx.owner.rooms().unwrap();
+
+        let trigger_sender = |marker: &str| {
+            let fx = &fx;
+            let room_id = room_id.clone();
+            let sender = sender.clone();
+            let marker = marker.to_owned();
+            async move {
+                let sent = fx
+                    .mutate(
+                        "send",
+                        serde_json::json!({
+                            "sessionId": room_id,
+                            "message": marker,
+                            "mentions": [sender],
+                        }),
+                    )
+                    .await;
+                let delivery_msg = sent["deliveries"][0]["messageId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                fx.wait_done(&sender, &serde_json::json!({ "messageId": delivery_msg }))
+                    .await;
+            }
+        };
+
+        let latest_room_message = || {
+            let rooms = rooms.clone();
+            let room_id = room_id.clone();
+            async move {
+                rooms
+                    .page(room_id, None, maka_agent_facts::room::RoomPosition::Tail, 1)
+                    .await
+                    .unwrap()
+                    .items
+                    .pop()
+                    .expect("expected latest room message")
+            }
+        };
+
+        trigger_sender("TRIGGER_PLAIN").await;
+        let plain_post = latest_room_message().await;
+        assert_eq!(plain_post.content.text, "@Teammate please check");
+        assert!(plain_post.mentions.is_empty());
+        assert!(
+            plain_post.deliveries.is_empty(),
+            "plain-text @Name must not wake teammate: {:?}",
+            plain_post.deliveries
+        );
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert!(
+            prompts.iter().any(|p| {
+                p.contains("To wake another member, pass their ID from Participants in mentions")
+                    && p.contains("plain-text @Name in message does not wake members")
+            }),
+            "expected room_context structured mentions hint: {prompts:?}"
+        );
+
+        trigger_sender("TRIGGER_MENTIONS").await;
+        let mentioned_post = latest_room_message().await;
+        assert_eq!(mentioned_post.content.text, "@Teammate please check");
+        assert_eq!(mentioned_post.mentions, vec![teammate.clone()]);
+        assert_eq!(
+            mentioned_post.deliveries.len(),
+            1,
+            "{:?}",
+            mentioned_post.deliveries
+        );
+        let woken_teammate_msg = match &mentioned_post.deliveries[0] {
+            maka_agent_facts::room::RoomDelivery::Accepted {
+                session_id,
+                message_id,
+            } => {
+                assert_eq!(session_id, &teammate);
+                message_id.clone()
+            }
+            other => panic!("expected Accepted delivery for teammate, got {other:?}"),
+        };
+        fx.wait_done(
+            &teammate,
+            &serde_json::json!({ "messageId": woken_teammate_msg }),
+        )
+        .await;
+
+        fx.shutdown().await;
     }
 }

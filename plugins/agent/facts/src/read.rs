@@ -24,8 +24,9 @@ mod shell;
 mod source;
 mod tool_result;
 pub use page::{
-    IncrementalPageResult, IncrementalPageScan, PageBudget, ReadPage, StreamPosition, TextPageScan,
-    json_char_utf16_len,
+    DEFAULT_COMPACT_BODY_BYTES, IncrementalPageResult, IncrementalPageScan, PageBudget, ReadPage,
+    StreamPosition, TextPageScan, compact_wire_byte_cost, json_char_utf16_len,
+    json_string_body_utf16_len,
 };
 pub use resource::{
     EXTERNAL_HISTORY_RESOURCE_PREFIX, QualifiedResourceAddress, ResourceAddress,
@@ -33,7 +34,9 @@ pub use resource::{
 };
 pub use shell::{ReadMetadata, read_shell_page};
 pub(crate) use source::projection_page_with_budget_and_prefix;
-pub use source::{IncrementalUtf8Page, Utf8Page, json_page, projection_page};
+pub use source::{
+    IncrementalSourceStream, IncrementalUtf8Page, PageSource, Utf8Page, json_page, projection_page,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -87,9 +90,32 @@ pub struct ReadRequest {
     start: Start,
     limit: Option<NonZeroUsize>,
     explicit_offset: bool,
+    compact_body_bytes: Option<usize>,
+    complete_from_start: bool,
+}
+
+pub fn compact_event_digest(event_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(event_id.as_bytes())[..16])
 }
 
 impl ReadRequest {
+    pub(crate) fn compact_with_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.compact_body_bytes = Some(max_body_bytes);
+        self
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.compact_body_bytes.is_some()
+    }
+
+    pub fn compact_digest(&self) -> Option<String> {
+        self.is_compact()
+            .then(|| crate::archive::ToolResultAddress::parse(self.path()).ok())
+            .flatten()
+            .map(|address| compact_event_digest(address.event_id()))
+    }
+
     pub fn has_explicit_line_range(&self) -> bool {
         self.explicit_offset
             || self.limit.is_some()
@@ -120,6 +146,9 @@ impl ReadInput {
                 start: Start::Line(self.offset.unwrap_or(0)),
                 limit: self.limit,
                 explicit_offset: self.offset.is_some(),
+                compact_body_bytes: None,
+                complete_from_start: self.offset.is_none_or(|line| line == 0)
+                    && self.limit.is_none(),
             });
         }
         let invalid = || ReadError::InvalidContinuation;
@@ -132,8 +161,12 @@ impl ReadInput {
         .map_err(|_| invalid())?;
         let mut position = None;
         let mut digest = None;
+        let mut compact = false;
+        let mut head = false;
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
+                "compact" if !compact && value == "1" => compact = true,
+                "head" if !head && value == "1" => head = true,
                 "at" if position.is_none()
                     && !value.is_empty()
                     && value.bytes().all(|c| c.is_ascii_digit()) =>
@@ -159,6 +192,12 @@ impl ReadInput {
         if self.offset.is_some()
             || path.is_empty()
             || path.starts_with(PREFIX)
+            || (compact && crate::archive::ToolResultAddress::parse(&path).is_err())
+            || (head
+                && !matches!(
+                    ResourceAddress::parse(&path),
+                    Ok(Some(ResourceAddress::Session { .. }))
+                ))
             || url.fragment().is_some()
         {
             return Err(invalid());
@@ -171,6 +210,8 @@ impl ReadInput {
             },
             limit: self.limit,
             explicit_offset: false,
+            compact_body_bytes: compact.then_some(page::DEFAULT_COMPACT_BODY_BYTES),
+            complete_from_start: head && self.limit.is_none(),
         })
     }
 }
@@ -204,6 +245,14 @@ impl ReadRequest {
 
     pub fn is_continuation(&self) -> bool {
         matches!(self.start, Start::Continuation { .. })
+    }
+
+    pub fn started_at_head(&self) -> bool {
+        self.complete_from_start
+    }
+
+    pub fn mark_partial_slice(&mut self) {
+        self.complete_from_start = false;
     }
 
     pub fn start_line(&self) -> Option<usize> {

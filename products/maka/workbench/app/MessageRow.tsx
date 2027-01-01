@@ -49,6 +49,12 @@ import type {
 import type { InlineCitation } from './answerCitations';
 import { MarkdownBody } from './MarkdownBody';
 import type { SpecRetryControl } from './spec/session';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -86,6 +92,7 @@ import {
   raisedShadow,
   fontSizes,
   menuDetailTextStyle,
+  isDark,
 } from './ui';
 import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
@@ -126,6 +133,16 @@ export function originLabel(origin: MessageOrigin | null | undefined): string | 
         objective: origin.objective.replace(/\s+/g, ' ').trim(),
       })
     : null;
+}
+
+/** True when a user body row renders its own body content rather than a note/activity divider. */
+export function isStandardBodyUserRow(row: Pick<Row, 'role' | 'field' | 'origin'>): boolean {
+  return (
+    row.role === 'user' &&
+    row.field === 'body' &&
+    originLabel(row.origin) === null &&
+    !activityMessage(row.origin)
+  );
 }
 
 function sessionTitle(sessionId: string, senders?: MessageSenders): string {
@@ -249,6 +266,8 @@ export function MessageRow(props: {
   localQuickReply?: boolean;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
   hasSources?(): boolean;
   sourcesOpen?(): boolean;
   openSources?(): void;
@@ -269,6 +288,8 @@ export function MessageRow(props: {
   ownerKey?: () => string;
   toolMaxHeight: () => number;
   toolProgress?(id: string): ToolActivity['phase'] | null;
+  /** The person is about to open or close this row in place. */
+  onOpen?(open: boolean): void;
   onToolReading?(key: string): void;
   inspectTool?(key: string): void;
   finalActions?(
@@ -310,6 +331,7 @@ export function MessageRow(props: {
   multiSelectId?: () => string;
   /** True only when a message genuinely arrives live after session hydration. */
   isLive?: () => boolean;
+  galleryOwner?: string | (() => string | undefined);
   testID?: string;
 }) {
   const host = useHost();
@@ -365,6 +387,18 @@ export function MessageRow(props: {
     return 'standard';
   });
 
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
+  const plainHighlight = () => plainSearch()?.highlight() ?? null;
+  const failureText = () => row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
+  const failureRuns = () => {
+    const active = plainHighlight();
+    if (!active || active.ranges.length === 0) return null;
+    return splitHighlightRuns(failureText(), active.ranges, active.current);
+  };
   const fallbackExpanded = signal(false);
   const fallbackSourceMode = signal(false);
   const expanded = () => (props.viewState?.expanded ?? fallbackExpanded)();
@@ -377,6 +411,8 @@ export function MessageRow(props: {
   };
   const setExpanded = (action: MessageRowToggle) => {
     if (!ownsRow(action)) return;
+    // A tool's details keep their own reading place.
+    if (row().tool == null && row().role !== 'tool_call') props.onOpen?.(action.value);
     animateDisclosure();
     (props.viewState?.expanded ?? fallbackExpanded).set(action.value);
   };
@@ -434,9 +470,10 @@ export function MessageRow(props: {
       ? origin
       : null;
   };
-  const renderActivity = () => {
-    const remoteLabel = (rootId: string, id: string) =>
-      id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
+  const ActivityMessageRow = () => {
+    const rootName = (rootId: string) => senders?.rootName?.(rootId) ?? roomRootLabel([], rootId);
+    const remoteLabel = (rootId: string, id: string) => id + ' · ' + rootName(rootId);
+    const shortRemoteSession = (id: string) => (id.length > 16 ? `…${id.slice(-8)}` : id);
     const title = () => {
       const task = scheduled();
       if (task)
@@ -446,6 +483,13 @@ export function MessageRow(props: {
       const rawOrigin = row().origin;
       if (rawOrigin?.kind === 'work_facts_delta') return tr('Task update');
       if (rawOrigin?.kind === 'room_space') return `${tr('Room spaces')} · ${rawOrigin.spaceId}`;
+      if (rawOrigin?.kind === 'cross_root') {
+        const root = rootName(rawOrigin.rootId);
+        const label = rawOrigin.sessionId
+          ? `${root} · ${shortRemoteSession(rawOrigin.sessionId)}`
+          : root;
+        return tr('From {title}', { title: label });
+      }
       if (rawOrigin?.kind === 'room') {
         const roomName = rawOrigin.rootId
           ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
@@ -464,13 +508,24 @@ export function MessageRow(props: {
                 )
               : rawOrigin.author.kind === 'remote'
                 ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                : sessionTitle(rawOrigin.author.execution.sessionId, senders);
+                : rawOrigin.author.kind === 'scheduled'
+                  ? tr('Scheduled')
+                  : sessionTitle(rawOrigin.author.execution.sessionId, senders);
         return tr('From room agent', {
           room: roomName,
           sender,
         });
       }
       return senderLabel(sender()!, senders);
+    };
+    const tooltip = () => {
+      const rawOrigin = row().origin;
+      if (rawOrigin?.kind === 'cross_root' && rawOrigin.sessionId) {
+        return tr('From {title}', {
+          title: `${rootName(rawOrigin.rootId)} · ${rawOrigin.sessionId}`,
+        });
+      }
+      return title();
     };
     const preview = computed(() => {
       const value = row();
@@ -506,6 +561,8 @@ export function MessageRow(props: {
         sessionId={props.sessionId}
         row={row}
         sourceId={sourceId()}
+        galleryOwner={props.galleryOwner}
+        bindSearch={props.bindSearch}
         compact
         fullColor
         text={text}
@@ -517,7 +574,7 @@ export function MessageRow(props: {
       <View style={{ width: '100%', minWidth: 0 }}>
         <Disclosure
           label={preview() ? `${title()} · ${preview()}` : title()}
-          tooltip={title()}
+          tooltip={tooltip()}
           icon={scheduled() || row().origin?.kind === 'work_facts_delta' ? 'activity' : 'split'}
           open={expanded()}
           terminalInset={controlStyle().paddingHorizontal}
@@ -557,7 +614,7 @@ export function MessageRow(props: {
                   ...captionTextStyle,
                   minWidth: 0,
                   maxWidth: preview() ? '48%' : undefined,
-                  flexShrink: 1,
+                  flexShrink: preview() ? 0 : 1,
                   color: expanded() ? C.text : C.secondary,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -592,10 +649,10 @@ export function MessageRow(props: {
               when={original()}
               else={
                 <If
-                  when={sender()}
+                  when={sender() || row().origin?.kind === 'cross_root'}
                   else={
                     <Text style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}>
-                      <SourceText row={row} sourceId={sourceId()} />
+                      <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                     </Text>
                   }
                 >
@@ -606,7 +663,7 @@ export function MessageRow(props: {
               <FullAgentMessage
                 original={original()!}
                 sourceId={sourceId()}
-                render={sender() ? agentMarkdown : undefined}
+                render={sender() || row().origin?.kind === 'cross_root' ? agentMarkdown : undefined}
               />
             </If>
             <If when={(row().attachments?.length ?? 0) > 0}>
@@ -615,6 +672,7 @@ export function MessageRow(props: {
                 sessionId={props.sessionId}
                 through={row().metadataThrough ?? through()}
                 position={row().position}
+                galleryOwner={props.galleryOwner}
                 attachments={row().attachments!}
                 preview={previewImage}
                 openAttachment={openAttachment}
@@ -625,7 +683,7 @@ export function MessageRow(props: {
       </View>
     );
   };
-  const renderStandard = () => {
+  const StandardMessageRow = () => {
     const text = computed(() => row().text);
     const thinking = () => row().field === 'thinking' || row().role === 'thinking';
     const firstLine = computed(() => (thinking() ? /\S[^\r\n]*/.exec(text()) : null));
@@ -692,7 +750,7 @@ export function MessageRow(props: {
     const menu = baseMenu;
     const selection = createMessageSelection();
     if (scrollTick) {
-      let lastTick = scrollTick();
+      let lastTick = untracked(scrollTick);
       effect(() => {
         const nextTick = scrollTick();
         if (nextTick !== lastTick) {
@@ -897,7 +955,11 @@ export function MessageRow(props: {
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} />
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  highlight={plainHighlight}
+                                />
                               </Text>
                             </View>
                           );
@@ -908,9 +970,11 @@ export function MessageRow(props: {
                           retrySpec={props.retrySpec}
                           citations={citations}
                           bindToc={props.bindToc}
+                          bindSearch={props.bindSearch}
                           sessionId={props.sessionId}
                           row={row}
                           sourceId={sourceId()}
+                          galleryOwner={props.galleryOwner}
                           fillingPrefix={fillingPrefix}
                           openLink={openLink}
                           userScroll={userScroll}
@@ -942,7 +1006,11 @@ export function MessageRow(props: {
                           }
                         >
                           <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </View>
                       );
@@ -1127,14 +1195,46 @@ export function MessageRow(props: {
                       <If when={platform.idiom === 'terminal'}>
                         <Icon name="thinking" color={C.muted} />
                       </If>
-                      <Text
-                        style={[
-                          { ...disclosureTitleStyle, color: C.secondary },
-                          { numberOfLines: 1, textOverflow: 'ellipsis' },
-                        ]}
-                      >
-                        {preview()}
-                      </Text>
+                      {(() => {
+                        const titleRuns = computed(() => {
+                          const titleText = preview();
+                          const active = props.highlightPreview?.(titleText, rowKey(row()));
+                          if (!active || active.ranges.length === 0) return null;
+                          return splitHighlightRuns(titleText, active.ranges, active.current);
+                        });
+                        return (
+                          <Text
+                            style={[
+                              { ...disclosureTitleStyle, color: C.secondary },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            <If when={titleRuns() !== null} else={preview()}>
+                              <Each
+                                of={titleRuns() ?? []}
+                                key={(run) => `${run.offset}:${run.text.length}`}
+                              >
+                                {(run) => (
+                                  <Text
+                                    style={
+                                      run().kind === 'plain'
+                                        ? undefined
+                                        : {
+                                            backgroundColor: searchMatchBackground(
+                                              isDark(),
+                                              run().kind === 'current',
+                                            ),
+                                          }
+                                    }
+                                  >
+                                    {run().text}
+                                  </Text>
+                                )}
+                              </Each>
+                            </If>
+                          </Text>
+                        );
+                      })()}
                     </Disclosure>
                     <If when={streamingThought() !== null}>
                       <ThinkingPeek
@@ -1155,6 +1255,7 @@ export function MessageRow(props: {
                             <MarkdownBody
                               retrySpec={props.retrySpec}
                               citations={citations}
+                              bindSearch={props.bindSearch}
                               sessionId={props.sessionId}
                               row={row}
                               sourceId={sourceId()}
@@ -1170,7 +1271,11 @@ export function MessageRow(props: {
                               { userSelect: 'text' },
                             ]}
                           >
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </If>
                       </View>
@@ -1273,6 +1378,7 @@ export function MessageRow(props: {
                         sessionId={props.sessionId}
                         through={row().metadataThrough ?? through()}
                         position={row().position}
+                        galleryOwner={props.galleryOwner}
                         attachments={row().attachments!}
                         preview={previewImage}
                         openAttachment={openAttachment}
@@ -1362,19 +1468,25 @@ export function MessageRow(props: {
                             : undefined
                         }
                         menu={menu ? withMenu : undefined}
-                        onCollapse={selection.clear}
+                        onToggle={(open) => {
+                          if (!open) selection.clear();
+                          props.onOpen?.(open);
+                        }}
+                        highlightPreview={props.highlightPreview}
                       >
                         <SkillMessage
                           row={row}
                           presentation={userPresentation}
                           sourceId={sourceId()}
                           sessionId={props.sessionId}
+                          galleryOwner={props.galleryOwner}
                           virtualized={userMarkdownVirtualized() ? undefined : false}
                           openSession={props.openSession}
                           openLink={openLink}
                           userScroll={userScroll}
                           menu={menu ? withMenu : undefined}
                           selection={selection}
+                          bindSearch={props.bindSearch}
                         />
                       </UserMessageBody>
                     </View>
@@ -1550,8 +1662,8 @@ export function MessageRow(props: {
             <If
               when={rowKind() === 'failure'}
               else={
-                <If when={rowKind() === 'activity'} else={renderStandard()}>
-                  {renderActivity()}
+                <If when={rowKind() === 'activity'} else={<StandardMessageRow />}>
+                  <ActivityMessageRow />
                 </If>
               }
             >
@@ -1575,7 +1687,29 @@ export function MessageRow(props: {
                     ]}
                   >
                     {/* Host reasons start in lower case: "model HTTP request failed …". */}
-                    {row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase())}
+                    <If when={failureRuns() !== null} else={failureText()}>
+                      <Each
+                        of={failureRuns() ?? []}
+                        key={(run) => `${run.offset}:${run.text.length}`}
+                      >
+                        {(run) => (
+                          <Text
+                            style={
+                              run().kind === 'plain'
+                                ? undefined
+                                : {
+                                    backgroundColor: searchMatchBackground(
+                                      isDark(),
+                                      run().kind === 'current',
+                                    ),
+                                  }
+                            }
+                          >
+                            {run().text}
+                          </Text>
+                        )}
+                      </Each>
+                    </If>
                     {(repeats?.() ?? 1) > 1
                       ? ` · ${tr('Failed {count} times', { count: repeats!() })}`
                       : ''}

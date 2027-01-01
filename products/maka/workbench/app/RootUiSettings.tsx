@@ -17,44 +17,62 @@
  * under the License.
  */
 
-import { inputAction, List, platform, signal, Text, View, windowSize } from 'nsh';
+import { inputAction, List, signal, Text, View, windowSize } from 'nsh';
+import {
+  Button,
+  lookRadius,
+  PILL,
+  Popover,
+  proportionalLineHeight,
+  resolveThemeCornerRadius,
+  UiIcon,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import {
   settingsControlActiveStyle,
   settingsControlHoverStyle,
   settingsControlSurfaceStyle,
   SettingsRow,
 } from './SettingsPage';
-import { Popover } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
-import { Icon } from './Icon';
 import { tr } from './locale';
 import { rootUiTitle, type RootUiSettingsOwner } from './rootUiSettingsState';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  inputBorderRadius,
-  inputTextStyle,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  PILL,
-  quietFocusStyle,
-  radius,
-} from './ui';
 
 export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const open = signal(false);
   const title = () => {
     const choice = owner.current();
     return choice ? rootUiTitle(choice) : tr('Choose interface');
   };
+  const captionStyle = () => {
+    const size = theme().typography.fontSizes.secondary;
+    return {
+      fontSize: size,
+      lineHeight: proportionalLineHeight(size, theme().terminal),
+    };
+  };
+  const detailStyle = () => {
+    const size = theme().typography.fontSizes.small;
+    return {
+      fontSize: size,
+      lineHeight: proportionalLineHeight(size, theme().terminal),
+    };
+  };
+  const floatingRadius = () =>
+    theme().terminal ? 0 : resolveThemeCornerRadius(theme(), { kind: 'floating' });
+  const rowRadius = () =>
+    theme().terminal
+      ? 0
+      : resolveThemeCornerRadius(theme(), {
+          kind: 'concentric',
+          outer: floatingRadius(),
+          inset: 8,
+        });
   return (
     <SettingsRow
       label={tr('Interface')}
@@ -74,63 +92,66 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           align="start"
           offset={8}
           margin={8}
-          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{
-            ...floatingStyle(),
             width: 420,
             maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
             gap: 8,
           }}
           trigger={
             <Button
+              emphasis="default"
+              surface="group"
               accessibilityLabel={tr('Choose interface')}
               disabled={owner.disabled()}
               style={{
                 ...settingsControlSurfaceStyle(),
-                minHeight: platform.idiom === 'terminal' ? 16 : 28,
-                ...(platform.idiom === 'terminal' ? {} : { height: 28 }),
-                paddingLeft: platform.idiom === 'terminal' ? 0 : 10,
-                paddingRight: platform.idiom === 'terminal' ? 0 : 8,
-                borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
+                minHeight: theme().terminal ? 16 : 28,
+                ...(theme().terminal ? {} : { height: 28 }),
+                paddingLeft: theme().terminal ? 0 : 10,
+                paddingRight: theme().terminal ? 0 : 8,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
                 flexDirection: 'row',
                 gap: 6,
                 alignItems: 'center',
               }}
               hoverStyle={settingsControlHoverStyle()}
               activeStyle={settingsControlActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{title()}</Text>
-              <Icon name="down" color={C.muted} size={14} />
+              <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.text }}>
+                {title()}
+              </Text>
+              <UiIcon
+                name="down"
+                color={() => theme().surfaces.group.foregrounds.muted}
+                size={14}
+              />
             </Button>
           }
         >
           <If when={open()}>
             <Input
               accessibilityLabel={tr('Search interfaces')}
-              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+              autoFocus={!shared.isTouchIdiom()}
               value={owner.query()}
               onChange={({ value }) => owner.query.set(value)}
               placeholder={tr('Search interfaces…')}
               style={{
-                ...inputTextStyle,
-                ...(platform.idiom === 'terminal' ||
-                platform.idiom === 'phone' ||
-                platform.idiom === 'pad'
-                  ? {}
-                  : { fontSize: fontSizes.secondary, lineHeight: 18 }),
-                color: C.text,
-                placeholderColor: C.muted,
-                backgroundColor: C.background,
-                height:
-                  platform.idiom === 'terminal'
-                    ? 16
-                    : platform.idiom === 'phone' || platform.idiom === 'pad'
-                      ? 36
-                      : 30,
-                paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
-                borderRadius: inputBorderRadius(),
+                fontSize: shared.isTouchIdiom()
+                  ? 16
+                  : theme().terminal
+                    ? theme().typography.fontSizes.body
+                    : theme().typography.fontSizes.secondary,
+                lineHeight: theme().terminal
+                  ? 16
+                  : shared.isTouchIdiom()
+                    ? 22
+                    : proportionalLineHeight(theme().typography.fontSizes.secondary, false),
+                color: theme().colors.text,
+                placeholderColor: theme().surfaces.inline.foregrounds.muted,
+                backgroundColor: theme().colors.background,
+                height: theme().terminal ? 16 : shared.isTouchIdiom() ? 36 : 30,
+                paddingHorizontal: theme().terminal ? 0 : 10,
+                borderRadius: rowRadius(),
               }}
             />
             <List
@@ -143,13 +164,20 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 flexShrink: 1,
               }}
               empty={
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text
+                  style={{ ...captionStyle(), color: theme().surfaces.floating.foregrounds.muted }}
+                >
                   {tr('No matching interfaces.')}
                 </Text>
               }
             >
               {(choice) => (
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
+                  fullWidth
+                  hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                  activeStyle={{ backgroundColor: theme().surfaces.floating.states.press }}
                   accessibilityLabel={tr('Use interface {name}', { name: rootUiTitle(choice()) })}
                   selected={owner.selected(choice())}
                   disabled={owner.disabled()}
@@ -158,15 +186,17 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     return owner.choose(request);
                   }, owner.action(choice()))}
                   style={{
-                    ...controlStyle(),
                     height: 56,
+                    paddingHorizontal: theme().terminal ? 0 : 8,
+                    paddingVertical: theme().terminal ? 0 : 4,
+                    borderRadius: rowRadius(),
                     flexDirection: 'row',
                     gap: 8,
                     alignItems: 'center',
                   }}
-                  selectedStyle={menuRowHoverStyle()}
-                  focusStyle={menuRowHoverStyle()}
-                  disabledStyle={controlDisabledStyle}
+                  selectedStyle={{
+                    backgroundColor: theme().surfaces.floating.states.selected,
+                  }}
                 >
                   <ChoiceIndicator
                     kind="radio"
@@ -174,10 +204,20 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     disabled={owner.disabled()}
                   />
                   <View style={{ flex: 1, minWidth: 0, gap: 4, pointerEvents: 'none' }}>
-                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                    <Text
+                      style={{
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.text,
+                      }}
+                    >
                       {rootUiTitle(choice())}
                     </Text>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                    <Text
+                      style={{
+                        ...detailStyle(),
+                        color: theme().surfaces.floating.foregrounds.muted,
+                      }}
+                    >
                       {choice().instance.package.id}
                     </Text>
                   </View>

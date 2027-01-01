@@ -18,13 +18,7 @@
  */
 
 import type { RichEditorClasses, RichEditorStyles } from 'nsh/base';
-import {
-  C,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+import { FONT_WEIGHTS, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 export const NOTES_EDITOR_CLASSES: RichEditorClasses = {
   taskCheckbox:
@@ -33,9 +27,13 @@ export const NOTES_EDITOR_CLASSES: RichEditorClasses = {
 };
 
 export function buildNotesEditorStyles(fullscreen: boolean): RichEditorStyles {
+  const theme = useResolvedTheme();
+  const r = (n: number) => (theme.terminal ? 0 : lookRadius(theme.look, n));
+  const lw = theme.geometry.lineWidth;
+  const fg = theme.surfaces.panel.foregrounds;
   return {
     root: {
-      color: C.text,
+      color: fg.text,
       fontSize: 15,
       lineHeight: 26,
     },
@@ -48,114 +46,115 @@ export function buildNotesEditorStyles(fullscreen: boolean): RichEditorStyles {
       paddingBottom: 180,
     },
     placeholder: {
-      color: C.muted,
+      color: fg.muted,
     },
     bulletMarker: {
-      color: C.muted,
+      color: fg.muted,
     },
     orderedMarker: {
-      color: C.muted,
+      color: fg.muted,
     },
     selectedNode: {
-      borderRadius: radius(8),
-      borderWidth: lineWidth(),
-      borderColor: C.accent,
+      borderRadius: r(8),
+      borderWidth: lw,
+      borderColor: theme.colors.accent,
     },
+    // Translucent state overlay so cell text remains legible under selection tint.
     selectedCell: {
-      backgroundColor: stateLayer('selected'),
+      backgroundColor: theme.states.selected,
     },
     tableGrip: {
-      backgroundColor: C.line,
+      backgroundColor: theme.colors.line,
     },
     tableResizeHandle: {
-      backgroundColor: C.accent,
+      backgroundColor: theme.colors.accent,
     },
     tableDropIndicator: {
-      backgroundColor: C.accent,
+      backgroundColor: theme.colors.accent,
     },
     nodes: {
       paragraph: {
         fontSize: 15,
         lineHeight: 26,
-        color: C.text,
+        color: fg.text,
         marginBottom: 10,
       },
       'heading[level=1]': {
         fontSize: 28,
         lineHeight: 36,
-        fontWeight: fontWeights.bold,
+        fontWeight: FONT_WEIGHTS.bold,
         letterSpacing: -0.5,
-        color: C.text,
+        color: fg.text,
         marginTop: 24,
         marginBottom: 12,
         paddingBottom: 6,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: lw,
+        borderBottomColor: theme.colors.lineSoft,
       },
       'heading[level=2]': {
         fontSize: 22,
         lineHeight: 30,
-        fontWeight: fontWeights.semibold,
+        fontWeight: FONT_WEIGHTS.semibold,
         letterSpacing: -0.35,
-        color: C.text,
+        color: fg.text,
         marginTop: 22,
         marginBottom: 10,
         paddingBottom: 4,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: lw,
+        borderBottomColor: theme.colors.lineSoft,
       },
       'heading[level=3]': {
         fontSize: 18,
         lineHeight: 26,
-        fontWeight: fontWeights.semibold,
+        fontWeight: FONT_WEIGHTS.semibold,
         letterSpacing: -0.2,
-        color: C.text,
+        color: fg.text,
         marginTop: 18,
         marginBottom: 8,
       },
       'heading[level=4]': {
         fontSize: 16,
         lineHeight: 24,
-        fontWeight: fontWeights.semibold,
-        color: C.text,
+        fontWeight: FONT_WEIGHTS.semibold,
+        color: fg.text,
         marginTop: 14,
         marginBottom: 6,
       },
       'heading[level=5]': {
         fontSize: 14,
         lineHeight: 22,
-        fontWeight: fontWeights.semibold,
-        color: C.secondary,
+        fontWeight: FONT_WEIGHTS.semibold,
+        color: fg.secondary,
         marginTop: 12,
         marginBottom: 4,
       },
       'heading[level=6]': {
         fontSize: 13,
         lineHeight: 20,
-        fontWeight: fontWeights.semibold,
+        fontWeight: FONT_WEIGHTS.semibold,
         letterSpacing: 0.3,
-        color: C.muted,
+        color: fg.muted,
         marginTop: 10,
         marginBottom: 4,
       },
       blockquote: {
         borderLeftWidth: 3,
-        borderLeftColor: C.accent,
+        borderLeftColor: theme.colors.accent,
         paddingLeft: 14,
         paddingVertical: 4,
         marginTop: 8,
         marginBottom: 12,
-        color: C.secondary,
+        color: fg.secondary,
         fontStyle: 'italic',
       },
       codeBlock: {
         fontFamily: 'monospace',
         fontSize: 13,
         lineHeight: 20,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        borderRadius: radius(8),
+        backgroundColor: theme.surfaces.group.background,
+        borderWidth: lw,
+        borderColor: theme.colors.lineSoft,
+        borderRadius: r(8),
         paddingHorizontal: 14,
         paddingVertical: 12,
         marginTop: 8,
@@ -184,33 +183,33 @@ export function buildNotesEditorStyles(fullscreen: boolean): RichEditorStyles {
       },
       horizontalRule: {
         height: 1,
-        backgroundColor: C.line,
+        backgroundColor: theme.colors.line,
         marginVertical: 18,
       },
       table: {
         marginVertical: 12,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: radius(6),
+        borderWidth: lw,
+        borderColor: theme.colors.line,
+        borderRadius: r(6),
       },
       tableHeader: {
-        fontWeight: fontWeights.semibold,
-        backgroundColor: C.card,
+        fontWeight: FONT_WEIGHTS.semibold,
+        backgroundColor: theme.surfaces.group.background,
         paddingHorizontal: 10,
         paddingVertical: 7,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        borderWidth: lw,
+        borderColor: theme.colors.lineSoft,
       },
       tableCell: {
         paddingHorizontal: 10,
         paddingVertical: 7,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        borderWidth: lw,
+        borderColor: theme.colors.lineSoft,
       },
     },
     marks: {
       bold: {
-        fontWeight: fontWeights.bold,
+        fontWeight: FONT_WEIGHTS.bold,
       },
       italic: {
         fontStyle: 'italic',
@@ -220,23 +219,23 @@ export function buildNotesEditorStyles(fullscreen: boolean): RichEditorStyles {
       },
       strike: {
         textDecorationLine: 'line-through',
-        color: C.muted,
+        color: fg.muted,
       },
       code: {
         fontFamily: 'monospace',
         fontSize: 13,
-        backgroundColor: C.card,
-        borderRadius: radius(4),
+        backgroundColor: theme.surfaces.group.background,
+        borderRadius: r(4),
         paddingHorizontal: 4,
-        color: C.accentText,
+        color: theme.surfaces.group.foregrounds.accentText,
       },
       link: {
-        color: C.accentText,
+        color: fg.accentText,
         textDecorationLine: 'underline',
       },
       highlight: {
-        backgroundColor: stateLayer('selected'),
-        borderRadius: radius(3),
+        backgroundColor: theme.states.selected,
+        borderRadius: r(3),
         paddingHorizontal: 2,
       },
     },

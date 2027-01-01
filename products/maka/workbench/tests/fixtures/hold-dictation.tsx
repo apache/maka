@@ -23,7 +23,7 @@ import { Button } from 'nsh/base';
 import { dictationPreferences } from '../../app/dictationPreferences';
 import { Toaster } from '../../app/Feedback';
 import {
-  HoldDictationOverlay,
+  DictationContent,
   holdDictation,
   holdDictationWindowContext,
 } from '../../app/holdDictation';
@@ -50,8 +50,20 @@ function Fixture() {
   const mode = host.dictationStoragePrefix();
   const initialHold = !mode.startsWith('optout-');
 
+  const testLocales = ['fr', 'de', 'it', 'zh-CN', 'en'] as const;
+  let localeIndex = 0;
   cleanup(keymap.bind('f6', () => richReadonly.set(true), { when: 'always', overFocused: true }));
   cleanup(keymap.bind('f7', () => plainDisabled.set(true), { when: 'always', overFocused: true }));
+  cleanup(
+    keymap.bind(
+      'f8',
+      () => {
+        currentLocale.set(testLocales[localeIndex % testLocales.length]!);
+        localeIndex += 1;
+      },
+      { when: 'always', overFocused: true },
+    ),
+  );
 
   void (async () => {
     await dictationPreferences.initialize();
@@ -64,7 +76,16 @@ function Fixture() {
   return (
     <View style={{ flex: 1, padding: 16, gap: 12 }}>
       <Text>{ready() ? 'fixture-ready' : 'fixture-loading'}</Text>
-      <Text>{'hold-phase:' + holdDictation.overlayPhase()}</Text>
+      <View style={{ flexDirection: 'row', gap: 12 }}>
+        <Text>{'hold-phase:' + holdDictation.overlayPhase()}</Text>
+        <Text>{'hold-locale:' + currentLocale()}</Text>
+        <Text>
+          {'hold-preview:' +
+            holdDictation.livePreview().stableText +
+            '|' +
+            holdDictation.livePreview().unstableTail}
+        </Text>
+      </View>
       <Text>{'rich-draft:' + richDraft()}</Text>
       <Text>{'rich-sel:' + richSel().start + ':' + richSel().end}</Text>
       <Text>{'rich-focused:' + String(richFocused())}</Text>
@@ -106,7 +127,6 @@ function Fixture() {
           onChange={({ value }) => quickDraft.set(value)}
           style={{ width: 360, height: 32 }}
         />
-        <HoldDictationOverlay windowId="quick-launcher" />
       </holdDictationWindowContext.Provider>
 
       <WorkbenchInput
@@ -137,7 +157,13 @@ function Fixture() {
         <Text>Focus plain input</Text>
       </Button>
 
-      <HoldDictationOverlay windowId="main" />
+      <If when={holdDictation.active()}>
+        <View
+          style={{ position: 'absolute', top: 12, left: 12, width: 420, pointerEvents: 'none' }}
+        >
+          <DictationContent />
+        </View>
+      </If>
       <Toaster />
     </View>
   );

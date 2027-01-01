@@ -39,6 +39,7 @@ import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
 import type { AnimatedValue } from 'nsh';
 import { platform, reduceMotion, windowSize } from 'nsh';
 import { activityMessage, type Row } from './history';
+import type { BindSearchHighlight, PreviewSearchHighlighter } from './conversationFindCore';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
@@ -46,6 +47,7 @@ import {
   canonicalCallForTool,
   groupHasAgentMessages,
   groupLatestToolPresentation,
+  resolvedWorkKinds,
   groupThought,
   resolveActiveGroupTitle,
   shouldSuppressRedundantWorkingGroup,
@@ -95,6 +97,7 @@ import {
   activityPresentation,
   activityTitle,
   rendererTitle,
+  resolveToolPresentation,
   type ToolRendererLookup,
 } from './toolActivityPresentation';
 import { cardFamily, type ToolFamily } from './toolCards';
@@ -210,7 +213,9 @@ function liveStepRow(value: Row | undefined): boolean {
 }
 
 function stepKind(value: Row | undefined): StepKind | undefined {
-  if (value?.tool) return { kind: 'tool', presentation: value.tool.call?.presentation ?? null };
+  if (value?.tool) {
+    return { kind: 'tool', presentation: resolveToolPresentation(value.tool.call) ?? null };
+  }
   if (value?.field === 'thinking') return { kind: 'thought' };
   if (value?.role === 'user' && activityMessage(value.origin)) return { kind: 'message' };
   return undefined;
@@ -1135,6 +1140,8 @@ function ActivityLog(props: {
   resumed(): void;
   /** Whether the activity list is scrolled to its end, following or not. */
   settled?(atEnd: boolean): void;
+  bindSearch?(rowId: string): BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
 }) {
   const state = props.state;
   const lease = ++state.lease;
@@ -1339,6 +1346,8 @@ function ActivityLog(props: {
                     <MessageRow
                       item={row}
                       ownerKey={ownedId}
+                      bindSearch={props.bindSearch?.(ownedId())}
+                      highlightPreview={props.highlightPreview}
                       viewState={props.rowState(ownedId())}
                       toolMaxHeight={bodyMaxHeight}
                       toolProgress={props.toolProgress}
@@ -1411,6 +1420,8 @@ type TurnPanelProps = {
   resumed(): void;
   settled?(atEnd: boolean): void;
   nested?: boolean;
+  bindSearch?(rowId: string): BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
 };
 
 type TurnRecommendations = NonNullable<Row['recommendations']>;
@@ -1753,7 +1764,7 @@ function activityVerbs(
   const work = groupWork(group, row);
   const ids = work ? group.rowIds.filter((id) => liveStepRow(row(id))) : group.rowIds;
   const kinds = [
-    ...(work?.kinds ?? []),
+    ...resolvedWorkKinds(work),
     ...ids.flatMap((id) => {
       const kind = stepKind(row(id));
       return kind ? [kind] : [];

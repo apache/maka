@@ -495,9 +495,15 @@ impl RemoteExternalCall {
                             let tx = tx.clone();
                             let active_calls = active_calls.clone();
                             let settlement = settlement.clone();
+                            let finish_signal = finish_signal.clone();
                             tokio::spawn(async move {
                                 let (value, fatal) = tools.invoke(name, arguments, call_cancel).await;
                                 active_calls.lock().unwrap().remove(&call_id);
+                                if finish_signal.is_cancelled() {
+                                    let _ = tx
+                                        .send(OutboundFrame::control(ExternalClientFrame::FinishTurn))
+                                        .await;
+                                }
                                 let _ = tx
                                     .send(OutboundFrame::control(ExternalClientFrame::ToolResult {
                                         call_id,

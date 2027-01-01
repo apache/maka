@@ -24,13 +24,12 @@ import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  textTooltip,
-} from '../../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  lookRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export interface CodeRefCallbacks {
   host: Host;
@@ -121,14 +120,21 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
       })();
     });
 
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+    const caption = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+
     return (
       <View
         style={{
           marginVertical: 8,
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
-          backgroundColor: C.card,
+          borderRadius: r(12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
+          backgroundColor: theme().surfaces.group.background,
           overflow: 'hidden',
         }}
       >
@@ -136,43 +142,62 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
           when={filePath().length > 0}
           else={
             <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="code" size={14} color={C.muted} />
+              <Icon name="code" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={pathDraft()}
                 onChange={({ value }) => pathDraft.set(value)}
                 onSubmit={commitPath}
                 placeholder={tr('Workspace path (e.g. src/main.rs:1-30)…')}
-                style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
+                style={{
+                  ...caption(),
+                  flex: 1,
+                  minWidth: 0,
+                  color: theme().surfaces.group.foregrounds.text,
+                }}
               />
               <Button
+                emphasis="subtle"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Link code snippet')}
                 onPress={commitPath}
                 style={{
+                  minHeight: 0,
                   height: 28,
                   paddingHorizontal: 10,
-                  borderRadius: radius(8),
-                  backgroundColor: C.raised,
+                  paddingVertical: 0,
+                  borderRadius: r(8),
                   justifyContent: 'center',
                 }}
               >
                 <Text
-                  style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  style={{
+                    ...caption(),
+                    color: theme().surfaces.group.foregrounds.text,
+                    fontWeight: FONT_WEIGHTS.medium,
+                  }}
                 >
                   {tr('Link')}
                 </Text>
               </Button>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Remove code ref')}
                 onPress={() => props.deleteNode()}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 28,
                   height: 28,
-                  borderRadius: radius(8),
+                  borderRadius: r(8),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={14} color={C.muted} />
+                <Icon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
           }
@@ -185,34 +210,50 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 paddingHorizontal: 10,
                 paddingVertical: 6,
                 gap: 6,
-                borderBottomWidth: lineWidth(),
-                borderBottomColor: C.lineSoft,
-                backgroundColor: C.raised,
+                borderBottomWidth: theme().geometry.lineWidth,
+                borderBottomColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.inline.background,
               }}
             >
-              <Icon name="code" size={13} color={C.accentText} />
+              <Icon name="code" size={13} color={theme().surfaces.inline.foregrounds.accentText} />
               <Button
+                emphasis="bare"
+                surface="group"
                 accessibilityLabel={tr('Open {path}', { path: filePath() })}
-                tooltip={textTooltip(() => tr('Open in Files tab'))}
+                tooltip={<Tooltip content={tr('Open in Files tab')} />}
                 onPress={() => callbacks.openCodeLink(`${filePath()}:${startLine()}-${endLine()}`)}
-                style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'flex-start',
+                  gap: 6,
+                }}
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                    {
+                      ...caption(),
+                      color: theme().surfaces.inline.foregrounds.text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                    },
                     { numberOfLines: 1 },
                   ]}
                 >
                   {filePath()}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text style={{ ...caption(), color: theme().surfaces.inline.foregrounds.muted }}>
                   {`L${startLine()}-${endLine()}`}
                 </Text>
               </Button>
               <If when={snippet() !== null}>
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Quote snippet to Session')}
-                  tooltip={textTooltip(() => tr('Quote snippet to Session'))}
+                  tooltip={<Tooltip content={tr('Quote snippet to Session')} />}
                   onPress={() =>
                     callbacks.quoteCode({
                       path: filePath(),
@@ -222,35 +263,48 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                     })
                   }
                   style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                     width: 24,
                     height: 24,
-                    borderRadius: radius(6),
+                    borderRadius: r(6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="ask" size={13} color={C.accentText} />
+                  <Icon
+                    name="ask"
+                    size={13}
+                    color={theme().surfaces.inline.foregrounds.accentText}
+                  />
                 </Button>
               </If>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Remove code ref')}
                 onPress={() => props.deleteNode()}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 24,
                   height: 24,
-                  borderRadius: radius(6),
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={13} color={C.muted} />
+                <Icon name="trash" size={13} color={theme().surfaces.inline.foregrounds.muted} />
               </Button>
             </View>
             <View style={{ padding: 10 }}>
               <If
                 when={snippet() !== null}
                 else={
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.muted }}>
                     {loadState() === 'loading'
                       ? tr('Loading source…')
                       : tr('Source unavailable in this workspace.')}
@@ -259,9 +313,9 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
+                    ...caption(),
                     fontFamily: 'monospace',
-                    color: C.secondary,
+                    color: theme().surfaces.group.foregrounds.secondary,
                   }}
                 >
                   {snippet()!}

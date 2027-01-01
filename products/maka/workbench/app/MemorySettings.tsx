@@ -45,7 +45,7 @@ import {
   type MemoryRecord,
   type MemorySettingsOwner,
 } from './memorySettingsState';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 
 const terminal = platform.idiom === 'terminal';
 const actions = {
@@ -72,10 +72,21 @@ function memoryMeta(record: MemoryRecord): string {
   return parts.join(' · ');
 }
 
+function pinCounts(owner: MemorySettingsOwner) {
+  const page = owner.page();
+  return page ? { count: page.pinnedCount ?? 0, max: page.maxPinned || 20 } : null;
+}
+
 function MemoryEditor(props: { owner: MemorySettingsOwner }) {
   const owner = props.owner;
   const edit = () => owner.draft()!;
   const expiryValid = () => parseExpiryDate(edit().expiresDate).ok;
+  const pinDescription = () => {
+    const counts = pinCounts(owner);
+    return counts
+      ? tr('Keep this memory pinned at the top of Baka conversations ({count}/{max}).', counts)
+      : undefined;
+  };
   return (
     <>
       <SettingsTextArea
@@ -89,13 +100,7 @@ function MemoryEditor(props: { owner: MemorySettingsOwner }) {
       />
       <SettingsSwitch
         label={tr('Pin memory')}
-        description={tr(
-          'Keep this memory pinned at the top of Baka conversations ({count}/{max}).',
-          {
-            count: owner.page()?.pinnedCount ?? 0,
-            max: owner.page()?.maxPinned || 20,
-          },
-        )}
+        description={pinDescription()}
         checked={edit().pinned}
         onPress={() => owner.changePinned(!edit().pinned)}
         disabled={owner.busy()}
@@ -134,6 +139,7 @@ function MemoryEditor(props: { owner: MemorySettingsOwner }) {
 
 function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const item = () => props.item;
   const busy = () => owner.busy() || owner.fetching() || !!owner.draft();
   return (
@@ -146,8 +152,27 @@ function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }
         }}
       >
         <RowLine />
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{memoryMeta(item())}</Text>
-        <Text style={{ ...bodyTextStyle, color: C.text }}>{item().content}</Text>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.secondary,
+            lineHeight: proportionalLineHeight(
+              theme().typography.fontSizes.secondary,
+              theme().terminal,
+            ),
+            color: theme().surfaces.group.foregrounds.muted,
+          }}
+        >
+          {memoryMeta(item())}
+        </Text>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.body,
+            lineHeight: theme().terminal ? 16 : 24,
+            color: theme().surfaces.group.foregrounds.text,
+          }}
+        >
+          {item().content}
+        </Text>
       </View>
       <View style={actions}>
         <SettingsButton
@@ -174,18 +199,19 @@ function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }
 
 export function MemorySettings(props: { owner: MemorySettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const disabled = () => owner.busy() || owner.loading();
   const waiting = () => disabled() || owner.fetching();
-  const filterChoices = () => [
-    { value: 'all', title: tr('All') },
-    {
-      value: 'pinned',
-      title: tr('Pinned ({count}/{max})', {
-        count: owner.page()?.pinnedCount ?? 0,
-        max: owner.page()?.maxPinned || 20,
-      }),
-    },
-  ];
+  const filterChoices = () => {
+    const counts = pinCounts(owner);
+    return [
+      { value: 'all', title: tr('All') },
+      {
+        value: 'pinned',
+        title: counts ? tr('Pinned ({count}/{max})', counts) : tr('Pinned'),
+      },
+    ];
+  };
   return (
     <>
       <SettingsBody>
@@ -214,7 +240,16 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                 label={tr('Baka memories')}
                 line={false}
                 strongLabel
-                leading={<Icon name="pin" color={disabled() ? C.muted : C.secondary} />}
+                leading={
+                  <Icon
+                    name="pin"
+                    color={
+                      disabled()
+                        ? theme().surfaces.group.foregrounds.muted
+                        : theme().surfaces.group.foregrounds.secondary
+                    }
+                  />
+                }
                 trailing={
                   <SettingsButton
                     icon="plus"
@@ -242,7 +277,7 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                 disabled={waiting()}
               />
               <If when={owner.problem()}>
-                <SettingsProblem message={owner.problem()} retry={owner.refresh} />
+                <SettingsProblem message={owner.problem()} retry={owner.refresh} surface="group" />
               </If>
               <If when={owner.draft()}>
                 <MemoryEditor owner={owner} />
@@ -274,7 +309,7 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                         onPress={() => owner.select(row())}
                         trailing={
                           <If when={isSelected()}>
-                            <Icon name="check" color={C.text} />
+                            <Icon name="check" color={theme().surfaces.group.foregrounds.text} />
                           </If>
                         }
                       />
@@ -292,7 +327,17 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                       disabled={waiting() || owner.pageNumber() === 1}
                       onPress={() => owner.stepPage(false)}
                     />
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{
+                        fontSize: theme().typography.fontSizes.secondary,
+                        lineHeight: proportionalLineHeight(
+                          theme().typography.fontSizes.secondary,
+                          theme().terminal,
+                        ),
+                        color: theme().surfaces.group.foregrounds.muted,
+                        fontVariant: ['tabular-nums'],
+                      }}
+                    >
                       {tr('Page {page}', { page: owner.pageNumber() })}
                     </Text>
                     <SettingsButton

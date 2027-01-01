@@ -159,6 +159,14 @@ export function isNonNativeDiscoveryBackend(
   return backend != null && backend.kind !== 'model';
 }
 
+export function discoveryOutcome(
+  run: { outcome: string; message: string } | undefined,
+): 'Discovery failed' | 'Discovery blocked' | 'Discovery no report' | 'Discovery reported' {
+  if (run?.outcome === 'failed') return 'Discovery failed';
+  if (run?.outcome === 'blocked') return 'Discovery blocked';
+  return run?.message === 'No report' ? 'Discovery no report' : 'Discovery reported';
+}
+
 export function isDiscoveryPlanEditable(detail: AgentScheduledDetail | null | undefined): boolean {
   const status = detail?.task.status;
   return status === 'active' || status === 'paused';

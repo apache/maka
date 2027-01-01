@@ -487,6 +487,8 @@ export interface WindowAttributes {
   workspaces: Workspaces;
   /** Whether it takes the pointer. */
   pointerEvents: WindowPointerEvents;
+  /** Fill of the native root behind its content. Null restores its own style. */
+  backgroundColor: string | null;
   /** Its background is transparent. */
   transparent: boolean;
   /** The system material behind its content. */

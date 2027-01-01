@@ -73,10 +73,8 @@ import type {
   StageViewProps,
 } from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
-import { Icon, isIconName } from '../Icon';
 import { currentLocale, localizedPresentation } from '../locale';
-import { getToastStore } from '../toastStore';
-import { C, isDark, lineWidth, radius } from '../ui';
+import { createWorkbenchUiRuntime } from '../uiRuntime';
 import {
   allocateDesktopLeaseOwner,
   createDesktopKeyMappingHandle,
@@ -778,38 +776,7 @@ export function createPlugins(
         abandon: (id) => bindings.abandon(id),
       } as UiOperations,
       runtime,
-      ui: {
-        theme: {
-          isDark,
-          colors: C,
-          radius,
-          lineWidth,
-        },
-        icon(name, props) {
-          const resolved = isIconName(name) ? name : 'app';
-          return Icon({
-            name: resolved,
-            get size() {
-              return props?.size;
-            },
-            get filled() {
-              return props?.filled;
-            },
-            get color() {
-              const color = props?.color;
-              return typeof color === 'function' ? color() : (color ?? C.secondary);
-            },
-          });
-        },
-        toast(input) {
-          getToastStore().show({
-            tone: input.tone,
-            title: input.title,
-            message: input.message,
-            durationMs: input.durationMs,
-          });
-        },
-      },
+      ui: createWorkbenchUiRuntime(),
       desktop: {
         statusItems: (() => {
           let handle = statusHandles.get(entry.key);

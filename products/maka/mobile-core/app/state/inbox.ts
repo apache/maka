@@ -39,6 +39,7 @@ import {
   savedHosts,
   showToast,
 } from './hostPool';
+import { workspaceLeaf } from './filePath';
 import { hapticNotification } from './preferences';
 import { refreshAllSessions } from './sessions';
 import { catalogInput, readCatalog } from './sessionCatalog';
@@ -265,7 +266,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
         if (!current(host)) return;
         if (!pending?.entries?.length) return;
         const items: InboxItem[] = [];
-        const workspaceName = session.workspace?.path?.split('/').filter(Boolean).pop() || '';
+        const workspaceName = workspaceLeaf(session.workspace?.path) || '';
         for (const summary of pending.entries) {
           const record = await hostQuery<AgentInteractionRecord | null>(
             'agent',

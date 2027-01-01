@@ -27,14 +27,13 @@ import { sendBlockNotice } from '../../composer/ui/sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { CompactInputBar } from '../../../../products/maka/workbench/app/QuickBar';
 import {
-  C,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  lineWidth,
   PILL,
-  radius,
-  fontSizes,
-  fontWeights,
-} from '../../../../products/maka/workbench/app/ui';
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 /** The conversation's input in the popup's top bar, where the launcher's input was. */
 export function CompactComposer(props: {
@@ -44,6 +43,7 @@ export function CompactComposer(props: {
   chooseModel(): void;
   attach(node: InputRef): void;
 }) {
+  const theme = () => useResolvedTheme();
   let editor: InputRef;
   const running = () => (props.session()?.run() ?? null) !== null;
   const unavailable = () => props.session()?.modelDetails().kind === 'unavailable';
@@ -98,18 +98,18 @@ export function CompactComposer(props: {
                       style={{
                         paddingHorizontal: 8,
                         paddingVertical: 4,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.card,
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
+                        borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                        backgroundColor: theme().surfaces.group.background,
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.lineSoft,
                       }}
                     >
                       <Text
                         style={{
-                          fontSize: fontSizes.small,
+                          fontSize: FONT_SIZES.small,
                           lineHeight: 16,
-                          fontWeight: fontWeights.medium,
-                          color: C.secondary,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: theme().colors.secondary,
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                         }}

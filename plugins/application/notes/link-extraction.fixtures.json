@@ -1,0 +1,207 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "basic wikilinks and aliases with Unicode case-insensitive dedup",
+      "markdown": "---\ntitle: Home\ntags: [wiki]\n---\nSee [[Roadmap]] and [[roadmap|Q1 Plan]] plus [[Projects/Alpha|Alpha]] and [[Über]] / [[über]].\n",
+      "expectedLinks": ["Roadmap", "Projects/Alpha", "Über"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "Roadmap"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Projects/Alpha"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Über"
+        }
+      ]
+    },
+    {
+      "name": "markdown note:// links including angle brackets, uppercase scheme, query/fragment, and percent encoding",
+      "markdown": "Check [Spec](note://projects/design%20spec#overview?tab=1) and [Upper](<NOTE://inbox/Daily Note#today>) and [Dup](note://projects/design%20spec).\n",
+      "expectedLinks": ["projects/design spec", "inbox/Daily Note"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "projects/design spec"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "inbox/Daily Note"
+        }
+      ]
+    },
+    {
+      "name": "mixed wikilink and note:// dedup preserves first occurrence and skips image syntax",
+      "markdown": "![cover](note://assets/cover) [Plan](note://projects/plan) and [[projects/plan|Plan]] and [[Notes/New]].\n",
+      "expectedLinks": ["projects/plan", "Notes/New"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "projects/plan"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "projects/plan"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Notes/New"
+        }
+      ]
+    },
+    {
+      "name": "skips frontmatter with dots delimiter and fenced code blocks with matching markers only",
+      "markdown": "---\ntitle: \"[[FrontmatterLink]]\"\n...\n````md\n[[InFourBacktickFence]]\n```\n[[StillInsideFence]]\n[x](note://inside-fence)\n````\n   ~~~\n[[InTildeFence]]\n   ~~~\nAfter [[OutsideFence]] and [Real](note://outside/real).\n",
+      "expectedLinks": ["OutsideFence", "outside/real"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "OutsideFence"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "outside/real"
+        }
+      ]
+    },
+    {
+      "name": "skips inline code spans (single and multi backtick) and escaped brackets while keeping valid links after unclosed backticks",
+      "markdown": "Inline `[[InCode]]` and ``[a](note://in-code) `tick` `` and \\[[EscapedWiki]] and \\[Escaped](note://escaped) and 中文\\你[[AfterUtf8Escape]] and `unclosed [[AfterUnclosedBacktick]].\n",
+      "expectedLinks": ["AfterUtf8Escape", "AfterUnclosedBacktick"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterUtf8Escape"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterUnclosedBacktick"
+        }
+      ]
+    },
+    {
+      "name": "nested brackets in markdown link labels and fault-tolerant invalid percent sequences",
+      "markdown": "See [Spec [v2]](note://docs/100%ZZ/plan) and [Nested `code]` label](note://docs/with-code) and [External](https://example.com).\n",
+      "expectedLinks": ["docs/100%ZZ/plan", "docs/with-code"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "docs/100%ZZ/plan"
+        },
+        {
+          "syntax": "note_uri",
+          "target": "docs/with-code"
+        }
+      ]
+    },
+    {
+      "name": "ignores empty, root-only, or malformed note:// and wikilink targets",
+      "markdown": "[Empty](note://) [Slash](note:///) [Frag](note://#only-frag) [[]] [[ | alias]] [[  ]] [Good](note:///trim/me/).\n",
+      "expectedLinks": ["trim/me"],
+      "expectedTyped": [
+        {
+          "syntax": "note_uri",
+          "target": "trim/me"
+        }
+      ]
+    },
+    {
+      "name": "backtick info string with backtick does not open a fence",
+      "markdown": "```foo`bar\n[[NotInFence]]\n",
+      "expectedLinks": ["NotInFence"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "NotInFence"
+        }
+      ]
+    },
+    {
+      "name": "frontmatter delimiters reject trailing whitespace on opening and closing lines",
+      "markdown": "---   \ntitle: [[KeepOpening]]\n---\n[[KeepBody]]\n",
+      "expectedLinks": ["KeepOpening", "KeepBody"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "KeepOpening"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "KeepBody"
+        }
+      ]
+    },
+    {
+      "name": "frontmatter closing delimiter with trailing whitespace does not close until exact delimiter",
+      "markdown": "---\ntitle: [[InsideFm]]\n---   \n[[StillInsideFm]]\n...\n[[AfterExactClose]]\n",
+      "expectedLinks": ["AfterExactClose"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterExactClose"
+        }
+      ]
+    },
+    {
+      "name": "skips fenced code blocks nested inside blockquotes",
+      "markdown": "> ```md\n> [[InQuotedFence]]\n> [x](note://quoted-fence)\n> ```\n> [[AfterQuotedFence]]\n",
+      "expectedLinks": ["AfterQuotedFence"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterQuotedFence"
+        }
+      ]
+    },
+    {
+      "name": "skips 4-space and tab indented code blocks after blank lines while keeping nested list items",
+      "markdown": "Intro\n\n    [[InFourSpaceCode]]\n\t[x](note://in-tab-code)\n\n- list item\n    - [[NestedListLink]]\n\n[[AfterIndented]]\n",
+      "expectedLinks": ["NestedListLink", "AfterIndented"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "NestedListLink"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterIndented"
+        }
+      ]
+    },
+    {
+      "name": "skips multi-line inline code spans within a paragraph while keeping links after blank line or unclosed backticks",
+      "markdown": "Start `code\n[[InMultilineCode]]\n[x](note://in-multiline-code) end` and [[AfterMultilineCode]].\n\nStill `unclosed across\nparagraph\n\n[[AfterBlankLine]]\n",
+      "expectedLinks": ["AfterMultilineCode", "AfterBlankLine"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "AfterMultilineCode"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "AfterBlankLine"
+        }
+      ]
+    },
+    {
+      "name": "strips heading anchors from wikilinks and ignores local-only anchors",
+      "markdown": "See [[projects/roadmap#Q1 Milestones|Q1 Plan]], [[Design Doc#Architecture]], and [[#Local Section]].\n",
+      "expectedLinks": ["projects/roadmap", "Design Doc"],
+      "expectedTyped": [
+        {
+          "syntax": "wikilink",
+          "target": "projects/roadmap"
+        },
+        {
+          "syntax": "wikilink",
+          "target": "Design Doc"
+        }
+      ]
+    }
+  ]
+}

@@ -17,13 +17,24 @@
  * under the License.
  */
 
-import { cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { cleanup, effect, platform, Scroll, signal, Text, untracked, View } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  resolveInputBorderRadius,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type {
   AgentCreated,
   AgentSession,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { HostProvider, searchSessions, useHost, type Host, type Output } from './host';
+import { HostProvider, searchRoomAgents, useHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -40,18 +51,7 @@ import {
 } from './roomJoinState';
 import { roomResult, workspaceTailName } from './roomMessage';
 import type { RootInfo } from './scopedRoots';
-import {
-  ActionButton,
-  bodyTextStyle,
-  Button,
-  C,
-  captionTextStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
-  radius,
-  stateLayer,
-} from './ui';
+
 import { Input } from './Workbench';
 import { WorkspacePicker } from './WorkspacePicker';
 
@@ -65,15 +65,20 @@ type Props = {
 };
 type Choice = 'human' | 'baka' | 'existing' | 'new';
 type Preview = Output<'agent', 'previewRoomInvite'>;
-const field = () => ({
-  ...inputTextStyle,
-  color: C.text,
-  backgroundColor: C.raised,
-  borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: inputBorderRadius(),
-  padding: 10,
-});
+function useFieldStyle() {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  return () => ({
+    fontSize: isTouch() ? 16 : FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : isTouch() ? 22 : 20,
+    color: theme().colors.text,
+    backgroundColor: theme().colors.raised,
+    borderWidth: theme().geometry.lineWidth,
+    borderColor: theme().colors.line,
+    borderRadius: resolveInputBorderRadius(theme()),
+    padding: 10,
+  });
+}
 const row = { flexDirection: 'row', alignItems: 'center', gap: 10 } as const;
 
 export function RoomJoin(props: Props) {
@@ -89,6 +94,26 @@ export function RoomJoin(props: Props) {
 }
 
 function JoinDialog(props: Props & { uri: string }) {
+  const theme = () => useResolvedTheme();
+  const field = useFieldStyle();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const sheetTone = (role: 'secondary' | 'muted' | 'danger' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    return resolveReadableToneAcross(
+      t.colors[role],
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(t.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const initialRootId = defaultJoinRootId(props.roots(), props.activeRootId(), props.localRootId);
   const selectedRootId = signal(initialRootId);
   const selectedRoot = () => props.roots().find((root) => root.rootId === selectedRootId());
@@ -324,6 +349,7 @@ function JoinDialog(props: Props & { uri: string }) {
     const selected = () => choice() === value;
     return (
       <Button
+        emphasis="bare"
         accessibilityLabel={label}
         selected={selected()}
         disabled={busy()}
@@ -335,17 +361,22 @@ function JoinDialog(props: Props & { uri: string }) {
         }}
         style={{
           ...row,
-          borderRadius: radius(10),
+          justifyContent: 'flex-start',
+          borderRadius: resolveThemeNominalRadius(theme(), 10),
           padding: 10,
-          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+          backgroundColor: selected() ? theme().states.selected : 'transparent',
         }}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
-        activeStyle={{ backgroundColor: stateLayer('press') }}
+        hoverStyle={{ backgroundColor: theme().states.hover }}
+        activeStyle={{ backgroundColor: theme().states.press }}
       >
-        <Icon name={icon} size={17} color={selected() ? C.accentText : C.secondary} />
-        <Text style={{ ...bodyTextStyle, color: C.text, flex: 1 }}>{label}</Text>
+        <Icon
+          name={icon}
+          size={17}
+          color={selected() ? sheetTone('accentText') : sheetTone('secondary')}
+        />
+        <Text style={{ ...bodyStyle(), color: theme().colors.text, flex: 1 }}>{label}</Text>
         <If when={selected()}>
-          <Icon name="check" size={16} color={C.accentText} />
+          <Icon name="check" size={16} color={sheetTone('accentText')} />
         </If>
       </Button>
     );
@@ -363,7 +394,7 @@ function JoinDialog(props: Props & { uri: string }) {
         }}
       >
         <DialogHeader
-          icon={<Icon name="rooms" size={20} color={C.accentText} />}
+          icon={<Icon name="rooms" size={20} color={sheetTone('accentText')} />}
           title={
             preview()
               ? tr('{room} · from {host}', { room: preview()!.title, host: preview()!.hostName })
@@ -374,7 +405,14 @@ function JoinDialog(props: Props & { uri: string }) {
         <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 8 }}>
           <If when={shouldShowJoinHostPicker(props.roots())}>
             <View style={{ gap: 4 }}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Join from')}</Text>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: sheetTone('secondary'),
+                }}
+              >
+                {tr('Join from')}
+              </Text>
               <View style={{ gap: 2 }}>
                 <Each of={props.roots()} key={(root) => root.rootId}>
                   {(root) => {
@@ -383,38 +421,47 @@ function JoinDialog(props: Props & { uri: string }) {
                     const statusKey = () => joinHostStatusKey(root());
                     return (
                       <Button
+                        emphasis="bare"
                         accessibilityLabel={root().name}
                         selected={selected()}
                         disabled={joining() || !available()}
                         onPress={() => selectHost(root())}
                         style={{
                           ...row,
-                          borderRadius: radius(10),
+                          justifyContent: 'flex-start',
+                          borderRadius: resolveThemeNominalRadius(theme(), 10),
                           padding: 10,
                           opacity: available() ? 1 : 0.55,
-                          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                          backgroundColor: selected() ? theme().states.selected : 'transparent',
                         }}
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        hoverStyle={{ backgroundColor: theme().states.hover }}
+                        activeStyle={{ backgroundColor: theme().states.press }}
                       >
                         <View
                           style={{
                             width: 8,
                             height: 8,
                             borderRadius: 4,
-                            backgroundColor: available() ? C.success : C.muted,
+                            backgroundColor: available()
+                              ? theme().colors.success
+                              : theme().colors.muted,
                           }}
                         />
-                        <Text style={{ ...bodyTextStyle, color: C.text, flex: 1 }}>
+                        <Text style={{ ...bodyStyle(), color: theme().colors.text, flex: 1 }}>
                           {root().name}
                         </Text>
                         <If when={statusKey()}>
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          <Text
+                            style={{
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: sheetTone('muted'),
+                            }}
+                          >
                             {tr(statusKey()!)}
                           </Text>
                         </If>
                         <If when={selected()}>
-                          <Icon name="check" size={16} color={C.accentText} />
+                          <Icon name="check" size={16} color={sheetTone('accentText')} />
                         </If>
                       </Button>
                     );
@@ -439,12 +486,19 @@ function JoinDialog(props: Props & { uri: string }) {
                 }}
                 readonly={busy()}
                 style={field()}
-                focusStyle={{ borderColor: C.accent }}
+                focusStyle={{ borderColor: theme().colors.accent }}
               />
             }
           >
             <View style={{ gap: 4 }}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Display name')}</Text>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: sheetTone('secondary'),
+                }}
+              >
+                {tr('Display name')}
+              </Text>
               <Input
                 accessibilityLabel={tr('Display name')}
                 placeholder={tr('Display name')}
@@ -452,13 +506,20 @@ function JoinDialog(props: Props & { uri: string }) {
                 value={name() ?? defaultName()}
                 onChange={({ value }) => name.set(value)}
                 style={field()}
-                focusStyle={{ borderColor: C.accent }}
+                focusStyle={{ borderColor: theme().colors.accent }}
               />
             </View>
             <If
               when={preview()?.mode === 'collaborate'}
               else={
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Chat only')}</Text>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: sheetTone('secondary'),
+                  }}
+                >
+                  {tr('Chat only')}
+                </Text>
               }
             >
               <If when={activeHost()}>
@@ -469,8 +530,8 @@ function JoinDialog(props: Props & { uri: string }) {
                       <If when={choice() === 'baka'}>
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            color: C.secondary,
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: sheetTone('secondary'),
                             paddingHorizontal: 10,
                             paddingBottom: 6,
                           }}
@@ -493,7 +554,8 @@ function JoinDialog(props: Props & { uri: string }) {
                     {option('new', 'plus', tr('New conversation'))}
                     <If when={choice() === 'new'}>
                       <View style={{ ...row, paddingHorizontal: 10 }}>
-                        <ActionButton
+                        <Button
+                          emphasis="default"
                           label={folder()}
                           icon="folder"
                           disabled={busy() || !!created()}
@@ -508,7 +570,11 @@ function JoinDialog(props: Props & { uri: string }) {
                         />
                       </View>
                       <Text
-                        style={{ ...captionTextStyle, color: C.secondary, paddingHorizontal: 10 }}
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: sheetTone('secondary'),
+                          paddingHorizontal: 10,
+                        }}
                       >
                         {!role() || role()!.permissions === 'inherit'
                           ? tr('This agent will run with full access.')
@@ -518,7 +584,12 @@ function JoinDialog(props: Props & { uri: string }) {
                   </View>
                   <If when={choice() !== 'human'}>
                     <View style={{ gap: 4, paddingTop: 4 }}>
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: sheetTone('secondary'),
+                        }}
+                      >
                         {tr('Agent display name')}
                       </Text>
                       <Input
@@ -528,7 +599,7 @@ function JoinDialog(props: Props & { uri: string }) {
                         value={agentName()}
                         onChange={({ value }) => agentName.set(value)}
                         style={field()}
-                        focusStyle={{ borderColor: C.accent }}
+                        focusStyle={{ borderColor: theme().colors.accent }}
                       />
                     </View>
                   </If>
@@ -537,13 +608,15 @@ function JoinDialog(props: Props & { uri: string }) {
             </If>
           </If>
           <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+            <Text style={{ ...resolveSecondaryTextStyle(theme()), color: sheetTone('danger') }}>
+              {error()}
+            </Text>
           </If>
         </Scroll>
         <DialogFooter>
-          <ActionButton tone="quiet" label={tr('Cancel')} disabled={joining()} onPress={close} />
-          <ActionButton
-            tone="primary"
+          <Button emphasis="quiet" label={tr('Cancel')} disabled={joining()} onPress={close} />
+          <Button
+            emphasis="primary"
             label={preview() ? tr('Join room') : tr('Preview')}
             disabled={!canSubmit()}
             onPress={() => void submit()}
@@ -586,6 +659,8 @@ function SessionSearch(props: {
   selected(): AgentSession | null;
   select(session: AgentSession): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const field = useFieldStyle();
   const host = useHost();
   const query = signal('');
   const sessions = signal<AgentSession[]>([]);
@@ -597,7 +672,7 @@ function SessionSearch(props: {
     });
     error.set('');
     sessions.set([]);
-    void searchSessions(host, 'agent', query()).then(
+    void searchRoomAgents((input) => host.query('agent', 'list', input), query()).then(
       (list) => {
         if (current)
           sessions.set(list.filter((s) => !s.archived && !s.incognito && s.id !== props.baka()));
@@ -607,6 +682,20 @@ function SessionSearch(props: {
       },
     );
   });
+  const sheetAccent = () => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    return resolveReadableToneAcross(
+      t.colors.accentText,
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(t.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <View style={{ paddingHorizontal: 10, gap: 4 }}>
       <Input
@@ -615,36 +704,57 @@ function SessionSearch(props: {
         value={query()}
         onChange={({ value }) => query.set(value)}
         style={field()}
-        focusStyle={{ borderColor: C.accent }}
+        focusStyle={{ borderColor: theme().colors.accent }}
       />
       <If when={error()}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+        <Text
+          style={{
+            ...resolveSecondaryTextStyle(theme()),
+            color: resolveReadableToneForeground(
+              theme().colors.danger,
+              theme().surfaces.sheet.background,
+              theme(),
+            ),
+          }}
+        >
+          {error()}
+        </Text>
       </If>
       <Each of={sessions()} key={(session) => session.id}>
         {(session) => {
           const selected = () => props.selected()?.id === session().id;
           return (
             <Button
+              emphasis="bare"
               accessibilityLabel={session().title}
               accessibilityDescription={session().homeRoomTitle ?? undefined}
               selected={selected()}
               onPress={() => props.select(session())}
               style={{
                 ...row,
-                borderRadius: radius(8),
+                justifyContent: 'flex-start',
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 paddingHorizontal: 10,
                 paddingVertical: 7,
-                backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                backgroundColor: selected() ? theme().states.selected : 'transparent',
               }}
-              hoverStyle={{ backgroundColor: stateLayer('hover') }}
-              activeStyle={{ backgroundColor: stateLayer('press') }}
+              hoverStyle={{ backgroundColor: theme().states.hover }}
+              activeStyle={{ backgroundColor: theme().states.press }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.text, flex: 1, numberOfLines: 1 }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.body,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  color: theme().colors.text,
+                  flex: 1,
+                  numberOfLines: 1,
+                }}
+              >
                 {session().title}
               </Text>
               <RoomHomeLabel title={() => session().homeRoomTitle} />
               <If when={selected()}>
-                <Icon name="check" size={14} color={C.accentText} />
+                <Icon name="check" size={14} color={sheetAccent()} />
               </If>
             </Button>
           );

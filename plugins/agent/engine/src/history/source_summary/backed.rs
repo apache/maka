@@ -518,8 +518,15 @@ impl View {
             .source
             .open(usize::try_from(record.message).map_err(io::Error::other)?);
         let message = messages.next().await?.ok_or_else(overflow)?;
-        let content = match (record.kind, message) {
-            (0, MessageRecipe::User { content, .. }) => content,
+        let (content, degradable) = match (record.kind, message) {
+            (
+                0,
+                MessageRecipe::User {
+                    content,
+                    degradable_media,
+                    ..
+                },
+            ) => (content, degradable_media),
             (1, MessageRecipe::Assistant { content, .. }) => {
                 let mut parts =
                     content.open(usize::try_from(record.outer).map_err(io::Error::other)?);
@@ -532,7 +539,7 @@ impl View {
                         "frozen summary assistant media locator changed",
                     ));
                 };
-                content
+                (content, true)
             }
             (2, MessageRecipe::Tool { content, .. }) => {
                 let mut results =
@@ -546,7 +553,7 @@ impl View {
                         "frozen summary tool media locator changed",
                     ));
                 };
-                content
+                (content, true)
             }
             _ => {
                 return Err(io::Error::other(
@@ -556,7 +563,16 @@ impl View {
         };
         let mut cursor = content.open(usize::try_from(record.content).map_err(io::Error::other)?);
         match cursor.next().await? {
-            Some(part @ ContentRecipe::Media { .. }) => Ok(part),
+            Some(ContentRecipe::Media {
+                mut media,
+                provider_options,
+            }) => {
+                media.degradable |= degradable;
+                Ok(ContentRecipe::Media {
+                    media,
+                    provider_options,
+                })
+            }
             _ => Err(io::Error::other(
                 "frozen summary content media locator changed",
             )),
@@ -1071,6 +1087,7 @@ pub(super) async fn fit(
             });
             let user = MessageRecipe::User {
                 is_pinned_memory: false,
+                degradable_media: false,
                 content: Arc::new(Contents {
                     view: view.clone(),
                     length,

@@ -48,7 +48,11 @@ pub fn resolve(mode: Mode, cwd: &Path) -> Result<(Sandbox, Sandbox), Error> {
     }
     let base = Sandbox::Managed {
         filesystem,
-        network: Network::Denied,
+        network: match mode {
+            Mode::WorkspaceWrite => Network::Allowed,
+            Mode::ReadOnly => Network::Denied,
+            Mode::DangerFullAccess => unreachable!("handled above"),
+        },
     };
     let mut rules = vec![
         Rule::subtree(cwd.join(".git"), Access::Read),

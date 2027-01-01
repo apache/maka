@@ -34,7 +34,7 @@ import {
   SettingsSwitch,
 } from './SettingsPage';
 import { themeLabel } from './ThemeEditor';
-import { C, radius } from './ui';
+import { resolveThemeCornerRadius, useResolvedTheme } from '@maka-agent/ui';
 
 type Preview = { id: string; preview: string };
 type GroupId = (typeof appIconGroups)[number]['id'] | 'custom';
@@ -54,6 +54,7 @@ function groupIcons(options: Preview[]) {
 }
 
 export function AppIconSettings() {
+  const theme = () => useResolvedTheme();
   const groups = signal<ReturnType<typeof groupIcons>>([]);
   const target = signal<IconMode>(colorScheme() === 'dark' ? 'dark' : 'light');
   const split = () => appIcons.choices().dark !== undefined;
@@ -119,7 +120,9 @@ export function AppIconSettings() {
           description={tr('appIcon.importHelp')}
           disabled={busy()}
           onPress={importIcon}
-          trailing={<Icon name="plus" size={16} color={C.secondary} />}
+          trailing={
+            <Icon name="plus" size={16} color={theme().surfaces.group.foregrounds.secondary} />
+          }
         />
       </SettingsSection>
       <If when={!!(error() || appIcons.problem())}>
@@ -152,11 +155,16 @@ export function AppIconSettings() {
                               height: 16,
                               alignItems: 'center',
                               justifyContent: 'center',
-                              borderRadius: radius(8),
-                              backgroundColor: C.accent,
+                              borderRadius: theme().terminal
+                                ? 0
+                                : resolveThemeCornerRadius(theme(), {
+                                    kind: 'capsule',
+                                    height: 16,
+                                  }),
+                              backgroundColor: theme().colors.accent,
                             }}
                           >
-                            <Icon name="check" size={12} color={C.onAccent} />
+                            <Icon name="check" size={12} color={theme().colors.onAccent} />
                           </View>
                         </If>
                       </View>

@@ -65,8 +65,9 @@ impl Owner {
         };
         if !supports_usage
             || !self
-                .settings
-                .external
+                .executors
+                .runtimes()
+                .configuration
                 .as_ref()
                 .is_some_and(|config| config.runtime_enabled(&parsed))
         {
@@ -109,7 +110,8 @@ impl Owner {
             source: self.data_source.clone(),
             path: vec!["external".into()],
         };
-        let state = if !self.executors.contains("external") {
+        let runtimes = self.executors.runtimes();
+        let state = if !runtimes.enabled() {
             ExternalAgentsState::Disabled
         } else if inspect {
             ExternalAgentsState::Enabled
@@ -140,8 +142,8 @@ impl Owner {
         };
         Ok(ExternalAgents {
             target,
-            configured: self.settings.external.is_some(),
-            runtimes: maka_agent_api::external::runtime_options(self.settings.external.as_ref()),
+            configured: runtimes.configuration.is_some(),
+            runtimes: maka_agent_api::external::runtime_options(runtimes.configuration.as_ref()),
             state,
         })
     }
@@ -182,9 +184,9 @@ impl Owner {
                     Err(error)
                 } else {
                     let empty = std::collections::BTreeMap::new();
-                    let configured = self
-                        .settings
-                        .external
+                    let runtimes = self.executors.runtimes();
+                    let configured = runtimes
+                        .configuration
                         .as_ref()
                         .map_or(&empty, |configuration| &configuration.acp_agents);
                     let candidates = crate::executor::external::mark_configured(

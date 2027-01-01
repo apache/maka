@@ -18,7 +18,7 @@
  */
 //! Source-qualified Find and landmarks over one actual historical tree.
 use super::snapshot::navigation::{FindInput, LocalFindPage, LocalFound, LocalLandmark};
-use super::source_tree::{HistoryDataSource, SourceTree, location, qualify};
+use super::source_tree::{HistoryDataSource, SourceTree, TranscriptFilter, location, qualify};
 use super::sql::{bind_u64, read_u64};
 use super::*;
 use crate::{
@@ -39,6 +39,8 @@ pub struct SourceFind {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
+    pub fields: Option<Vec<Field>>,
+    pub transcript_filter: TranscriptFilter,
 }
 pub struct SourceFound {
     pub position: HistoryRowAddress,
@@ -98,6 +100,8 @@ impl SourceTree {
                 case_sensitive: input.case_sensitive,
                 whole_word: input.whole_word,
                 include_internal: input.include_internal,
+                fields: input.fields.clone(),
+                transcript_filter: input.transcript_filter.clone(),
                 work,
             };
             let page = match &section.source {
@@ -358,6 +362,8 @@ impl Query for LiveFind {
                 case_sensitive: input.case_sensitive,
                 whole_word: input.whole_word,
                 include_internal: input.include_internal,
+                fields: input.fields,
+                transcript_filter: input.transcript_filter,
             },
             &stop,
             input.min_admission,

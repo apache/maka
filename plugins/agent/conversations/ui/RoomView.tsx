@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, computed, platform, signal, type JSX } from 'nsh';
+import { batch, cleanup, computed, platform, signal, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
@@ -80,6 +80,11 @@ export function RoomView(props: {
   renderSide?: RoomSidePaneFactory;
   sideAskMode?: WorkspaceViewInput['selectionAskMode'];
   deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
+  registerFind?(owner: {
+    sessionId(): string | null;
+    canFind(): boolean;
+    openFind(): boolean;
+  }): () => void;
 }) {
   const input = props.input;
   const selected = input.sessionId;
@@ -236,6 +241,19 @@ export function RoomView(props: {
     openLink: resources.openLink,
     openAttachment: resources.openAttachment,
   });
+  if (props.registerFind) {
+    const canFind = () => input.visible() && !input.blocked?.();
+    const openFind = () => {
+      if (!canFind()) return false;
+      return rooms.openFind();
+    };
+    const unregister = props.registerFind({
+      sessionId: () => selected(),
+      canFind,
+      openFind,
+    });
+    cleanup(unregister);
+  }
   const sidePanes = computed(() => {
     const id = sideId();
     const factory = props.renderSide;
@@ -297,6 +315,7 @@ export function RoomView(props: {
       </HostProvider>
     ),
     open: rooms.open,
+    viewing: rooms.viewing,
     evictRoom: rooms.evictRoom,
     get openBeside() {
       return canOpenSide() && !input.blocked() ? openBeside : undefined;
@@ -367,7 +386,16 @@ export function RoomView(props: {
         of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
         key={(viewer) => viewer}
       >
-        {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
+        {(viewer) => {
+          const current = viewer();
+          return (
+            <ImageViewer
+              images={current.gallery ? current.gallery.images : [current.image]}
+              selection={current.selection}
+              close={current.close}
+            />
+          );
+        }}
       </Each>
     </HostProvider>
   );

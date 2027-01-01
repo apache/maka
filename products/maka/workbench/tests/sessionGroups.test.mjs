@@ -23,9 +23,7 @@ import {
   browserOrder,
   desktopSidebarGroups,
   mergeGroupedSessions,
-  projectSessionLimit,
   projectUnreadSessions,
-  withinLimit,
 } from '../app/conversationGroups.ts';
 import {
   createSessionGroupCreationCache,
@@ -114,15 +112,14 @@ test('group mode surfaces empty ungrouped drop target when showEmptyUngrouped is
   );
 });
 
-test('custom groups respect the 6-row fold limit, keep unread rows visible, and support projectUnreadSessions', () => {
+test('a custom group lists its unread sessions and stays a starting point when collapsed', () => {
   const customGroups = [{ id: 'g-1', name: 'Sprint' }];
-  const sessions = Array.from({ length: 8 }, (_, index) =>
+  const sessions = Array.from({ length: 9 }, (_, index) =>
     makeSession(`s-${index + 1}`, {
       groupId: 'g-1',
       hasUnread: index === 7,
     }),
   );
-
   const [group] = desktopSidebarGroups(sessions, [], [], {
     mode: 'group',
     customGroups,
@@ -130,16 +127,11 @@ test('custom groups respect the 6-row fold limit, keep unread rows visible, and 
     attachBubbles: false,
   });
 
-  assert.equal(projectSessionLimit(group), 6);
-  const shown = withinLimit(group, group.sessions, projectSessionLimit(group), new Set(['s-8']));
-  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8']);
   assert.deepEqual(
     projectUnreadSessions(group, sessions).map((s) => s.id),
     ['s-8'],
   );
-  assert.deepEqual(browserOrder([group], new Set(['custom:g-1']), 's-1', new Set(), new Set()), [
-    's-1',
-  ]);
+  assert.deepEqual(browserOrder([group], new Set(['custom:g-1']), 's-1'), ['s-1']);
 });
 
 test('explicitly grouped unpinned child session appears in its custom group without bubble duplication', () => {
@@ -167,12 +159,12 @@ test('explicitly grouped unpinned child session appears in its custom group with
   );
 });
 
-test('mergeGroupedSessions preserves recency order so newer grouped child stays above the 6-row fold', () => {
+test('mergeGroupedSessions preserves recency order so a newer grouped child comes first', () => {
   const customGroups = [{ id: 'g-1', name: 'Work' }];
-  const loadedRoots = Array.from({ length: 6 }, (_, index) =>
+  const loadedRoots = Array.from({ length: 8 }, (_, index) =>
     makeSession(`root-${index + 1}`, {
       groupId: 'g-1',
-      updatedAt: 600 - index * 100,
+      updatedAt: 800 - index * 100,
     }),
   );
   const newestChild = makeSession('child-new', {
@@ -189,9 +181,7 @@ test('mergeGroupedSessions preserves recency order so newer grouped child stays 
     withEmpty: false,
     attachBubbles: false,
   });
-  const visible = withinLimit(group, group.sessions, projectSessionLimit(group));
-  assert.equal(visible[0], 'child-new');
-  assert.equal(visible.length, 6);
+  assert.deepEqual(group.sessions, ['child-new', ...loadedRoots.map(({ id }) => id)]);
 });
 
 function makeFakeOps(overrides = {}) {

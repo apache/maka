@@ -34,15 +34,15 @@ import {
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
-  C,
-  controlHoverStyle,
-  floatingElevation,
-  floatingShadow,
-  lineWidth,
-  quietFocusStyle,
-  radius,
-  fontSizes,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  resolveFloatingElevation,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { errorMessage } from '../../../../products/maka/workbench/app/text';
 import type {
   ComputerCorner,
@@ -64,6 +64,7 @@ export function ComputerStage(props: {
   renderFrame(target: () => ComputerTarget, selected: () => boolean): JSX.Element;
   onPresent(target: ComputerTarget): void;
 }) {
+  const theme = () => useResolvedTheme();
   const stage = props.controller;
   const candidates = computed(() => stage.targets().filter((target) => props.frameSize(target.id)));
   const hovered = signal(false);
@@ -180,11 +181,26 @@ export function ComputerStage(props: {
       maxWidth: Math.max(0, card.width - 16),
     };
   };
+  const floatingTone = (role: 'secondary' | 'accentText' | 'warning') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const raw = role === 'warning' ? t.colors.warning : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.floating.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.press, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const iconButton = (): ViewStyle => ({
     width: 28,
     height: 28,
+    minHeight: 28,
     padding: 5,
-    borderRadius: radius(7),
+    borderRadius: resolveThemeNominalRadius(theme(), 7),
     alignItems: 'center',
     justifyContent: 'center',
   });
@@ -276,6 +292,7 @@ export function ComputerStage(props: {
                   return (
                     <If when={size() !== undefined}>
                       <Button
+                        emphasis="bare"
                         accessibilityLabel={target().title}
                         onLayout={startEntrance}
                         onPress={inputAction(interact, target().id)}
@@ -294,21 +311,27 @@ export function ComputerStage(props: {
                           transform: [{ scale }],
                           padding: 0,
                           alignItems: 'stretch',
-                          backgroundColor: C.background,
-                          borderRadius: radius(16),
-                          boxShadow: floatingShadow(`0 6px 20px ${C.shadow}`),
+                          backgroundColor: theme().colors.background,
+                          borderRadius: resolveThemeNominalRadius(theme(), 16),
+                          ...(theme().terminal || theme().geometry.elevation === 'flat'
+                            ? {}
+                            : {
+                                boxShadow:
+                                  resolveFloatingElevation(theme()) ??
+                                  `0 6px 20px ${theme().colors.shadow}`,
+                              }),
                           transitionProperty: 'opacity',
                           transitionDuration: reduceMotion() ? 0 : 200,
                           transitionTimingFunction: 'ease-out',
                         }}
                         hoverStyle={{ opacity: 0.95 }}
                         activeStyle={{ opacity: 0.85 }}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <View
                           style={{
                             flexGrow: 1,
-                            borderRadius: radius(16),
+                            borderRadius: resolveThemeNominalRadius(theme(), 16),
                             overflow: 'hidden',
                             filter: visible() || reduceMotion() ? 'blur(0px)' : 'blur(18px)',
                             transitionProperty: 'filter',
@@ -327,6 +350,7 @@ export function ComputerStage(props: {
           </If>
           <If when={stage.finished() && stage.hidden()}>
             <Button
+              emphasis="bare"
               accessibilityLabel={tr('Preview')}
               onPress={inputAction(stage.toggleHidden, null)}
               style={{
@@ -338,21 +362,24 @@ export function ComputerStage(props: {
                 gap: 6,
                 paddingHorizontal: 12,
                 height: 34,
-                borderRadius: radius(17),
-                backgroundColor: C.floating,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                boxShadow: floatingElevation(),
+                minHeight: 34,
+                borderRadius: resolveThemeNominalRadius(theme(), 17),
+                backgroundColor: theme().surfaces.floating.background,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                ...(resolveFloatingElevation(theme())
+                  ? { boxShadow: resolveFloatingElevation(theme()) }
+                  : {}),
               }}
-              hoverStyle={controlHoverStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
               activeStyle={{ opacity: 0.8 }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="check" size={14} color={C.accentText} />
-              <Text style={{ fontSize: fontSizes.caption, color: C.secondary }}>
+              <Icon name="check" size={14} color={floatingTone('accentText')} />
+              <Text style={{ fontSize: FONT_SIZES.caption, color: floatingTone('secondary') }}>
                 {tr('computer.title')}
               </Text>
-              <Icon name="expand" size={14} color={C.secondary} />
+              <Icon name="expand" size={14} color={floatingTone('secondary')} />
             </Button>
           </If>
           <If when={!stage.finished() || (!stage.hidden() && ready().length > 0)}>
@@ -366,12 +393,14 @@ export function ComputerStage(props: {
                 ...toolbarPosition(),
                 zIndex: 6,
                 padding: 4,
-                borderRadius: radius(10),
+                borderRadius: resolveThemeNominalRadius(theme(), 10),
                 // It floats over the conversation, so it is drawn as what floats is.
-                backgroundColor: C.floating,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                boxShadow: floatingElevation(),
+                backgroundColor: theme().surfaces.floating.background,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                ...(resolveFloatingElevation(theme())
+                  ? { boxShadow: resolveFloatingElevation(theme()) }
+                  : {}),
                 opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
                 transitionProperty: 'opacity',
                 transitionDuration: reduceMotion() ? 0 : 150,
@@ -390,8 +419,8 @@ export function ComputerStage(props: {
                 >
                   <Text
                     style={{
-                      fontSize: fontSizes.caption,
-                      color: error() ? C.warning : C.secondary,
+                      fontSize: FONT_SIZES.caption,
+                      color: error() ? floatingTone('warning') : floatingTone('secondary'),
                     }}
                   >
                     {tr(
@@ -404,7 +433,15 @@ export function ComputerStage(props: {
                   </Text>
                   <If when={!stage.hidden() && error()}>
                     <Text
-                      style={{ fontSize: fontSizes.micro, color: C.secondary, numberOfLines: 3 }}
+                      style={{
+                        fontSize: FONT_SIZES.micro,
+                        color: resolveReadableToneForeground(
+                          theme().surfaces.floating.foregrounds.secondary,
+                          theme().surfaces.floating.background,
+                          theme(),
+                        ),
+                        numberOfLines: 3,
+                      }}
                     >
                       {error()}
                     </Text>
@@ -413,19 +450,20 @@ export function ComputerStage(props: {
               </If>
               <If when={!stage.finished() && !stage.hidden() && error()}>
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('computer.retry_live_view')}
                   onPress={stage.retry}
                   style={iconButton()}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="refresh" size={14} color={C.secondary} />
+                  <Icon name="refresh" size={14} color={floatingTone('secondary')} />
                 </Button>
               </If>
               <If when={!stage.hidden() && presented() !== null}>
                 <Text
                   style={{
-                    fontSize: fontSizes.micro,
-                    color: C.secondary,
+                    fontSize: FONT_SIZES.micro,
+                    color: floatingTone('secondary'),
                     maxWidth: 120,
                     flexShrink: 1,
                     numberOfLines: 1,
@@ -436,32 +474,37 @@ export function ComputerStage(props: {
                 </Text>
                 <If when={stage.live()}>
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={tr(
                       stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target',
                     )}
                     onPress={inputAction(stage.togglePin, null)}
                     style={iconButton()}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
                     <Icon
                       name="pin"
                       size={14}
-                      color={stage.pinned() ? C.accentText : C.secondary}
+                      color={
+                        stage.pinned() ? floatingTone('accentText') : floatingTone('secondary')
+                      }
                     />
                   </Button>
                   <If when={!stage.following()}>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('computer.follow_agent')}
                       onPress={inputAction(stage.follow, null)}
                       style={iconButton()}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name="play" size={14} color={C.secondary} />
+                      <Icon name="play" size={14} color={floatingTone('secondary')} />
                     </Button>
                   </If>
                 </If>
               </If>
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr(
                   stage.finished()
                     ? 'Collapse'
@@ -471,9 +514,13 @@ export function ComputerStage(props: {
                 )}
                 onPress={inputAction(stage.toggleHidden, null)}
                 style={iconButton()}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
+                <Icon
+                  name={stage.hidden() ? 'expand' : 'close'}
+                  size={14}
+                  color={floatingTone('secondary')}
+                />
               </Button>
             </View>
           </If>
