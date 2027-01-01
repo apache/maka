@@ -1120,6 +1120,7 @@ function MainTabShell() {
         <NotesScreen
           target={route}
           backLabel={route.backLabel}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onOpen={(noteId) => nav.push({ name: 'notes', rootId: route.rootId, noteId })}
           onOpenAllNotes={
             route.noteId ? () => nav.push({ name: 'notes', rootId: route.rootId }) : undefined
@@ -1405,6 +1406,7 @@ function MainTabShell() {
       return (
         <NotesScreen
           target={route}
+          active={() => activeTab() === 2 && settingsNav.routes().at(-1) === route}
           onOpen={(noteId) => settingsNav.push({ ...route, noteId })}
           onBack={() => settingsNav.pop()}
         />
