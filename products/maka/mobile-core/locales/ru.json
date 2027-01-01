@@ -1521,5 +1521,7 @@
   "Delete this note?": "Удалить эту заметку?",
   "This action cannot be undone.": "Это действие нельзя отменить.",
   "Could not delete note.": "Не удалось удалить заметку.",
-  "Load latest": "Загрузить последнюю"
+  "Load latest": "Загрузить последнюю",
+  "[Draft] {text}": "[Черновик] {text}",
+  "Retry local storage": "Повторить доступ к локальному хранилищу"
 }

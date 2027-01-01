@@ -1521,5 +1521,7 @@
   "Delete this note?": "Diese Notiz löschen?",
   "This action cannot be undone.": "Diese Aktion kann nicht rückgängig gemacht werden.",
   "Could not delete note.": "Notiz konnte nicht gelöscht werden.",
-  "Load latest": "Neueste Version laden"
+  "Load latest": "Neueste Version laden",
+  "[Draft] {text}": "[Entwurf] {text}",
+  "Retry local storage": "Lokalen Speicher erneut versuchen"
 }

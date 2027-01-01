@@ -135,7 +135,7 @@ import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen'
 import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
 import type { ConnectionCatalog } from './state/settings/models';
-import { seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
+import { pruneOfflineDrafts, seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
 import type { SideDraftRequest } from './state/sideQuestions';
 import {
   activeHostInfo,
@@ -162,10 +162,12 @@ import {
   rememberConversation,
   resumeConversation,
   initialComputer,
+  restoredLocal,
   hostById,
   hostConnectionState,
   savedHosts,
 } from './state/hostPool';
+import { watchOffline, localHosts, localItem, offlineHost } from './state/offline';
 import { conversationBookmark } from './state/lastConversation';
 import type { RoomComputer } from './state/roomInvite';
 import { notificationBinding } from './state/notificationPolicy';
@@ -380,7 +382,9 @@ function MainTabShell() {
   const nativeTabs = isAvailable && platform.os === 'ios';
   const chatsTab = nativeTabs ? 1 : 0;
   const homeTab = nativeTabs ? 0 : 1;
-  const activeTab = signal(0);
+  const restored = restoredLocal();
+  const initial = restored && localItem(restored);
+  const activeTab = signal(initial ? chatsTab : 0);
   const runningOpen = signal(false);
   const newChatOpen = signal(false);
   const choosingLinkHost = signal(0);
@@ -392,9 +396,20 @@ function MainTabShell() {
     tabEpoch++;
     activeTab.set(index);
   };
-  const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
+  const chatsNav = createNavStack<ChatsRoute>(
+    initial ? [{ name: 'list' }, { name: 'chat', item: initial }] : [{ name: 'list' }],
+  );
+  function homeRoute(rootId?: string): ChatsRoute {
+    const saved = hostById(rootId ?? bakaRoot() ?? '');
+    const host = saved
+      ? offlineHost(saved)
+      : localHosts().find((h) => !rootId || h.owner.rootId === rootId);
+    const chat = host?.chats.filter((c) => c.baka).sort((a, b) => b.savedAt - a.savedAt)[0];
+    const item = host && chat && localItem({ id: host.id, sessionId: chat.sessionId });
+    return item ? { name: 'chat', item } : { name: 'baka', rootId };
+  }
   const homeNav = createNavStack<ChatsRoute>([
-    nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
+    nativeTabs ? homeRoute(initialComputer()) : { name: 'pending' },
   ]);
   const homeRoot = computed(() => {
     const page = homeNav.routes()[0];
@@ -414,7 +429,7 @@ function MainTabShell() {
   const switchComputer = (rootId: string) => {
     if (!hostById(rootId)) return;
     hapticSelection();
-    homeNav.setRoutes([{ name: 'baka', rootId }]);
+    homeNav.setRoutes([homeRoute(rootId)]);
     selectTab(homeTab);
   };
   effect(() => {
@@ -425,7 +440,12 @@ function MainTabShell() {
     const { rootId, session } = root.item;
     const host = hostById(rootId);
     const active = activeHostBakaSessionId(rootId);
-    if (host && (!active || active === session.id)) return;
+    const cached =
+      root.item.localId &&
+      localHosts().some(
+        (h) => h.id === root.item.localId && (!host || h.owner.peer === host.peerId),
+      );
+    if ((cached || (!root.item.localId && host)) && (!active || active === session.id)) return;
     // NavStack keeps the pages (and unsent drafts) of the same route objects.
     homeNav.setRoutes([{ name: 'baka', rootId: host?.rootId }, ...routes.slice(1)]);
   });
@@ -461,7 +481,8 @@ function MainTabShell() {
       const { rootId, session } = route.item;
       if (nativeTabs && !session.incognito) {
         const home = homeNav.routes()[0] === route;
-        rememberConversation(conversationBookmark(hostById(rootId), home ? undefined : session.id));
+        const bookmark = conversationBookmark(hostById(rootId), home ? undefined : session.id);
+        if (bookmark || !route.item.localId) rememberConversation(bookmark);
       }
       viewingSession({ rootId, sessionId: session.id });
     } else if (route?.name === 'review')
@@ -469,6 +490,25 @@ function MainTabShell() {
     else viewingSession();
   });
   cleanup(() => viewingSession());
+  effect(() => {
+    const owners = localHosts();
+    for (const nav of [chatsNav, homeNav]) {
+      const routes = nav.routes();
+      const valid = routes.filter(
+        (route) =>
+          route.name !== 'chat' ||
+          !route.item.localId ||
+          (nav === homeNav && route === routes[0]) ||
+          owners.some(
+            (h) =>
+              h.id === route.item.localId &&
+              (!hostById(route.item.rootId) ||
+                hostById(route.item.rootId)?.peerId === h.owner.peer),
+          ),
+      );
+      if (valid.length !== routes.length) nav.setRoutes(valid);
+    }
+  });
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
@@ -549,6 +589,10 @@ function MainTabShell() {
     hapticSelection();
   };
 
+  function owned(item: ScopedSession): ScopedSession {
+    const localId = offlineHost(hostById(item.rootId))?.id;
+    return localId ? { ...item, localId } : item;
+  }
   const scoped = (rootId: string, hostName: string, session: AgentSession): ScopedSession => ({
     key: rootId + '::' + session.id,
     rootId,
@@ -632,7 +676,11 @@ function MainTabShell() {
           : replace || replaceMirror
             ? routes.slice(0, -1)
             : routes;
-      if (generation == null && hasOfflineMirror(hostById(rootId))) {
+      if (
+        generation == null &&
+        hasOfflineMirror(hostById(rootId)) &&
+        (platform.os !== 'ios' || item.session.kind === 'room')
+      ) {
         if (link) closeCodeBlock();
         nav.setRoutes([
           ...parentRoutes,
@@ -654,12 +702,12 @@ function MainTabShell() {
       }
       if (!current()) return;
       if (link) closeCodeBlock();
-      const destination: ChatsRoute = { name: 'chat', item, main };
+      const destination: ChatsRoute = { name: 'chat', item: owned(item), main };
       if (replace && !pending && !fromCatalogRoot && !link && !replaceMirror) {
         nav.setRoutes(
           replaceMemberRoutes(routes, item, main, (chatItem, opts) => ({
             name: 'chat',
-            item: chatItem,
+            item: owned(chatItem),
             ...(opts?.main ? { main: opts.main } : {}),
             ...(opts?.syntheticMain ? { syntheticMain: true } : {}),
           })),
@@ -670,7 +718,7 @@ function MainTabShell() {
         nav.setRoutes([
           ...parentRoutes,
           ...(main && !replaceMirror
-            ? [{ name: 'chat', item: main, syntheticMain: true } as const]
+            ? [{ name: 'chat', item: owned(main), syntheticMain: true } as const]
             : []),
           destination,
         ]);
@@ -885,7 +933,7 @@ function MainTabShell() {
   });
 
   const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {
-    if (activeHostInfo(ref.rootId)) {
+    if (hasAgentEndpoint(activeHostInfo(ref.rootId))) {
       openConversation(
         ref.rootId,
         ref.sessionId,
@@ -1007,7 +1055,7 @@ function MainTabShell() {
           choose={switchComputer}
           onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
-          open={(item) => homeNav.replace({ name: 'chat', item })}
+          open={(item) => homeNav.replace({ name: 'chat', item: owned(item) })}
         />
       );
     if (route.name === 'roomInvite') {
@@ -1174,7 +1222,7 @@ function MainTabShell() {
           }
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
-          onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
+          onBakaRestarted={(item) => nav.replace({ name: 'chat', item: owned(item) })}
           onHomeRoom={({ homeRoom, homeRoomSessionId }) => {
             if (!homeRoom || !homeRoomSessionId) return;
             const { rootId, hostName } = route.item;
@@ -1301,6 +1349,10 @@ function MainTabShell() {
           if (activeHostInfo(room.rootId)?.generation !== generation) return;
           const destination = joinedRoomRoute(room, computer);
           if (destination) nav.push(destination);
+        }}
+        onOpenLocal={(ref) => {
+          const item = localItem(ref);
+          if (item) nav.push({ name: 'chat', item });
         }}
         onOpenMirror={(rootId) => nav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
@@ -1860,7 +1912,8 @@ function MirrorPage(props: {
   const transcriptTitle = signal('');
   effect(() => {
     const ref = props.ref;
-    if (ref && props.active() && activeHostInfo(ref.rootId)) untracked(() => props.live(ref));
+    if (ref && props.active() && hasAgentEndpoint(activeHostInfo(ref.rootId)))
+      untracked(() => props.live(ref));
   });
   const title = () => {
     if (props.ref) {
@@ -1932,6 +1985,7 @@ export function App() {
   effect(() => {
     if (!isPairingModalOpen() || !hasPairedHosts()) pairingModalPresented.set(false);
   });
+  if (platform.os === 'ios') watchOffline(pruneOfflineDrafts);
   startHostPool();
   startSessionsStore();
   startInboxStore();

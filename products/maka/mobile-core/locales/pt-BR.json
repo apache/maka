@@ -1521,5 +1521,7 @@
   "Delete this note?": "Excluir esta nota?",
   "This action cannot be undone.": "Esta ação não pode ser desfeita.",
   "Could not delete note.": "Não foi possível excluir a nota.",
-  "Load latest": "Carregar mais recente"
+  "Load latest": "Carregar mais recente",
+  "[Draft] {text}": "[Rascunho] {text}",
+  "Retry local storage": "Tentar o armazenamento local novamente"
 }

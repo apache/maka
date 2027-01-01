@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { localChat, offlineHost, saveText, type LocalRef } from './offline';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -47,6 +48,7 @@ import {
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
+  hasAgentEndpoint,
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
@@ -365,16 +367,53 @@ const draftMap = signal<Record<string, Draft>>({});
 const predictionTurns = new Map<string, { turnId: string; kind: 'dismissed' | 'original' }>();
 let nextQuoteId = 0;
 
-export function getDraft(rootId: string, sessionId: string): Draft {
-  return draftMap()[conversationKey(rootId, sessionId)] ?? emptyDraft;
+const tracked = new Map<string, string>();
+export function pruneOfflineDrafts(ids: Set<string>) {
+  for (const [key, id] of tracked) if (!ids.has(id)) tracked.delete(key);
+  const removed = Object.keys(draftMap()).filter(
+    (k) => k.startsWith('[') && !ids.has(JSON.parse(k)[0]),
+  );
+  if (!removed.length) return;
+  const next = { ...draftMap() };
+  for (const key of removed) delete next[key];
+  draftMap.set(next);
+}
+function draftKey(rootId: string, sessionId: string, id = offlineHost(hostById(rootId))?.id) {
+  return id ? JSON.stringify([id, sessionId]) : conversationKey(rootId, sessionId);
+}
+export function getDraft(rootId: string, sessionId: string, id?: string): Draft {
+  return draftMap()[draftKey(rootId, sessionId, id)] ?? emptyDraft;
+}
+export function trackText(rootId: string, ref: LocalRef) {
+  const key = draftKey(rootId, ref.sessionId, ref.id);
+  if (tracked.has(key)) return;
+  tracked.set(key, ref.id);
+  const restored = localChat(ref)?.draft;
+  if (restored)
+    draftMap.update((all) => {
+      const current = all[key] ?? emptyDraft;
+      return current.input.text
+        ? all
+        : { ...all, [key]: { ...current, input: { text: restored } } };
+    });
+}
+export function editLocal(rootId: string, ref: LocalRef, text: string) {
+  updateDraft(rootId, ref.sessionId, (d) => ({ ...d, input: { text } }), ref.id);
 }
 
-function updateDraft(rootId: string, sessionId: string, update: (draft: Draft) => Draft) {
-  const key = conversationKey(rootId, sessionId);
+function updateDraft(
+  rootId: string,
+  sessionId: string,
+  update: (draft: Draft) => Draft,
+  id = untracked(() => offlineHost(hostById(rootId))?.id),
+) {
+  const key = draftKey(rootId, sessionId, id);
   draftMap.update((prev) => {
     const current = prev[key] ?? emptyDraft;
     const next = update(current);
     if (next === current) return prev;
+    if (id && tracked.has(key) && next.input.text !== current.input.text)
+      saveText({ id, sessionId }, next.input.text);
     const drafts = { ...prev };
     if (next.input.text || next.quotes.length || next.links.length || next.reply || next.sending)
       drafts[key] = next;
@@ -783,6 +822,7 @@ export async function sendDraft(
   try {
     const connection = activeHostInfo(rootId);
     if (!connection) return fail(tr('Computer is offline'));
+    if (!hasAgentEndpoint(connection)) return fail(tr('Unavailable'));
     const selected = await sendBackend(rootId, connection, backend);
     if (activeHostInfo(rootId)?.generation !== connection.generation)
       return fail(tr('Computer is offline'));
@@ -2134,7 +2174,7 @@ export function createConversationController(
   const canDeliver = () =>
     hasDraftContent() &&
     !sending() &&
-    !!activeHostInfo(rootId) &&
+    hasAgentEndpoint(activeHostInfo(rootId)) &&
     draftAttachments(key).every((attachment) => attachment.kind === 'ready');
 
   const submit = async (snapshot: DraftContent, delivery: SendDelivery, retryId?: number) => {
@@ -2159,6 +2199,7 @@ export function createConversationController(
     };
 
     if (!connection) return failPreflight(tr('Computer is offline'));
+    if (!hasAgentEndpoint(connection)) return failPreflight(tr('Unavailable'));
     const { generation } = connection;
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
     try {
@@ -2321,7 +2362,11 @@ export function createConversationController(
     return snapshot ? submit(snapshot, delivery) : false;
   };
   const canSendTemplate = () =>
-    active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
+    active() &&
+    hasAgentEndpoint(activeHostInfo(rootId)) &&
+    !isRoom() &&
+    !sending() &&
+    !runControlBusy();
   const sendTemplate = async (source: TemplateSource, text: string) => {
     if (!canSendTemplate()) return false;
     const delivery = templateDelivery(source, settledObservation());

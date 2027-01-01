@@ -18,6 +18,13 @@
  */
 
 import {
+  offlineFailure,
+  retryIndex,
+  localHosts,
+  type LocalRef,
+  offlineHost,
+} from '../../state/offline';
+import {
   announce,
   lifecycle,
   type AnimatedValue,
@@ -63,6 +70,7 @@ import {
   hostListStatus,
   connectSavedHost,
   hostStatusKind,
+  hostById,
   hostStatusText,
   hostConnectionProgress,
   retryDisconnectedHosts,
@@ -81,6 +89,7 @@ import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
+  hostSessions,
   deleteSession,
   manageRoom,
   chatSection,
@@ -604,6 +613,13 @@ function SessionRow(props: {
       .join(' · ');
 
   const members = signal<RoomMember[]>([]);
+  const draftLabel = computed(() => {
+    if (s().incognito) return;
+    const text = offlineHost(hostById(props.item.rootId))?.chats.find(
+      (c) => c.sessionId === s().id,
+    )?.draft;
+    return text && tr('[Draft] {text}', { text });
+  });
   const memberSummary = () =>
     members()
       .map((member) => member.title)
@@ -972,7 +988,8 @@ function SessionRow(props: {
             }}
           >
             {[
-              unavailable() && generation() === undefined && tr('Offline'),
+              draftLabel(),
+              platform.os !== 'ios' && unavailable() && generation() === undefined && tr('Offline'),
               attribution(),
               memberSummary(),
             ]
@@ -1409,6 +1426,7 @@ export type ChatListRows = {
 };
 
 export function ChatListScreen(props: {
+  onOpenLocal: (ref: LocalRef) => void;
   hasBakaTab: boolean;
   active: () => boolean;
   bottomPadding: number;
@@ -1975,6 +1993,22 @@ export function ChatListScreen(props: {
   const pullRefreshing = signal(false);
   const pullKeepEmpty = signal(false);
   const serverEmpty = () => (scopedHosts().length === 0 ? directoryStatus() : undefined);
+  const offlineChats = computed(() =>
+    hasFilters()
+      ? []
+      : localHosts()
+          .flatMap((h) => {
+            const root = h.owner.rootId;
+            if (selectedScopeRootId() && selectedScopeRootId() !== root) return [];
+            const saved = savedHosts().find((host) => host.rootId === root);
+            if (saved && saved.peerId !== h.owner.peer) return [];
+            const known = new Set(hostSessions(root).map((item) => item.session.id));
+            return h.chats
+              .filter((chat) => !known.has(chat.sessionId))
+              .map((chat) => ({ id: h.id, name: h.name, chat }));
+          })
+          .sort((a, b) => b.chat.savedAt - a.chat.savedAt),
+  );
   const showEmpty = () =>
     !hasAnySessions() &&
     (!unreadView() || inbox.ready() || scopedHosts().length === 0) &&
@@ -2806,10 +2840,37 @@ export function ChatListScreen(props: {
             onRequestRename={openRename}
           />
 
-          <If when={initialLoading() && !pullRefreshing()}>
+          <If when={offlineFailure() === 'index'}>
+            <ActionButton
+              variant="quiet"
+              title={tr('Retry local storage')}
+              onPress={() => void retryIndex()}
+            />
+          </If>
+          <If when={offlineChats().length}>
+            <InsetGroup>
+              <Each of={offlineChats()} key={(entry) => entry.id + ':' + entry.chat.sessionId}>
+                {(entry, index) => (
+                  <GroupRow
+                    title={entry().chat.baka ? 'Baka · ' + entry().name : entry().name}
+                    subtitle={
+                      entry().chat.draft
+                        ? tr('[Draft] {text}', { text: entry().chat.draft })
+                        : entry().chat.preview
+                    }
+                    divider={index() + 1 < offlineChats().length}
+                    onPress={() =>
+                      props.onOpenLocal({ id: entry().id, sessionId: entry().chat.sessionId })
+                    }
+                  />
+                )}
+              </Each>
+            </InsetGroup>
+          </If>
+          <If when={!offlineChats().length && initialLoading() && !pullRefreshing()}>
             <ListSkeleton />
           </If>
-          <If when={refreshingEmptyList() && !pullRefreshing()}>
+          <If when={!offlineChats().length && refreshingEmptyList() && !pullRefreshing()}>
             <Text
               style={{
                 ...type.footnote,
@@ -2820,7 +2881,7 @@ export function ChatListScreen(props: {
               {tr('Loading…')}
             </Text>
           </If>
-          <If when={showEmpty() ? serverEmpty() : undefined}>
+          <If when={!offlineChats().length && showEmpty() ? serverEmpty() : undefined}>
             {(status) => (
               <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
                 <EmptyState
@@ -2836,7 +2897,7 @@ export function ChatListScreen(props: {
               </View>
             )}
           </If>
-          <If when={showEmpty() && !serverEmpty()}>
+          <If when={!offlineChats().length && showEmpty() && !serverEmpty()}>
             <View
               style={compactEmpty() ? {} : { flex: 1, justifyContent: 'center', paddingBottom: 40 }}
             >
@@ -2865,6 +2926,7 @@ export function ChatListScreen(props: {
           </If>
           <If
             when={
+              !offlineChats().length &&
               !hasAnySessions() &&
               !initialLoading() &&
               !refreshingEmptyList() &&

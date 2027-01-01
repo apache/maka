@@ -1521,5 +1521,7 @@
   "Delete this note?": "Delete this note?",
   "This action cannot be undone.": "This action cannot be undone.",
   "Could not delete note.": "Could not delete note.",
-  "Load latest": "Load latest"
+  "Load latest": "Load latest",
+  "[Draft] {text}": "[Draft] {text}",
+  "Retry local storage": "Retry local storage"
 }

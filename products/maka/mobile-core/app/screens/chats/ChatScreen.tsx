@@ -76,6 +76,26 @@ import {
   type AgentSession,
 } from '../../bridge';
 import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
+import {
+  historyPatch,
+  type Projection,
+  visibleHistory,
+  compareOrders,
+  localKey,
+  type Order,
+  type CachedMessage,
+} from '../../state/offlineHistory';
+import {
+  offlineHost,
+  saveHistory,
+  localHosts,
+  localPage,
+  localChat,
+  offlineFailure,
+  saveText,
+  retryIndex,
+} from '../../state/offline';
+
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
@@ -106,6 +126,8 @@ import {
   draftQuote,
   createConversationController,
   getDraft,
+  editLocal,
+  trackText,
   historyAddressKey,
   historyQuote,
   quoteLimit,
@@ -1449,6 +1471,119 @@ export function ChatScreen(
   });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
   const historyTurns = computed(() => groupHistoryTurns(historyRows(), replies()));
+  const ownerAtOpen = props.item.localId ?? offlineHost(hostById(rootId))?.id;
+  const localId = computed(() => {
+    if (pending || session().incognito || session().kind !== 'agent') return;
+    const current = hostById(rootId);
+    if (!ownerAtOpen) return offlineHost(current)?.id;
+    const host = localHosts().find((h) => h.id === ownerAtOpen);
+    if (host && (!current || current.peerId === host.owner.peer)) return host.id;
+  });
+  const localRows = signal<CachedMessage[]>([]);
+  const moreLocal = signal(false);
+  const retryLocal = signal(0);
+  let failedPage: { before?: Order } | undefined;
+  const localFailed = () => {
+    const failure = offlineFailure();
+    return failure === 'index' || (failure?.id === localId() && failure?.sessionId === sessionId);
+  };
+  const retryStorage = () => {
+    if (offlineFailure() === 'index') return void retryIndex();
+    const id = localId();
+    if (!id) return;
+    offlineFailure.set(undefined);
+    saveText({ id, sessionId }, draft().input.text, true);
+    if (failedPage) void earlierLocal(failedPage.before);
+    retryLocal.update((n) => n + 1);
+  };
+  let readingLocal = false;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
+  async function earlierLocal(before?: Order) {
+    const id = localId();
+    if (!id || readingLocal) return;
+    readingLocal = true;
+    try {
+      const result = await localPage({ id, sessionId }, before);
+      if (disposed || !result || id !== localId()) return;
+      if (before && localRows()[0]?.order !== before) return;
+      localRows.update((old) => (before ? [...result.rows, ...old] : result.rows));
+      failedPage = undefined;
+      moreLocal.set(result.more);
+    } catch {
+      if (!disposed && id === localId()) {
+        failedPage = { before };
+        offlineFailure.set({ id, sessionId });
+      }
+    } finally {
+      readingLocal = false;
+    }
+  }
+  effect(() => {
+    const id = localId();
+    if (!id) {
+      localRows.set([]);
+      moreLocal.set(false);
+      return;
+    }
+    untracked(() => {
+      trackText(rootId, { id, sessionId });
+      if (localChat({ id, sessionId })) void earlierLocal();
+    });
+  });
+  let previousProjection: Projection | undefined;
+  let projectionRevision = 0;
+  effect(() => {
+    const id = localId();
+    retryLocal();
+    const fence = ctrl.historyFence();
+    if (
+      !id ||
+      !props.active() ||
+      !fence ||
+      generation() !== fence.generation ||
+      !ctrl.historyLoaded()
+    )
+      return;
+    const home = !!props.bakaHome || isBaka() || !!localChat({ id, sessionId })?.baka;
+    if (home && (baka()?.generation !== fence.generation || bakaCursor() != null)) return;
+    const rows = historyTurns();
+    const first = ctrl.chunks()[0];
+    const complete = !ctrl.hasMoreBefore();
+    if (!complete && !first) return;
+    const next: Projection = {
+      rows: visibleHistory(rows),
+      baka: home,
+      start: first && first.offset === 0 ? [first.order.path, first.order.itemIndex, 0] : undefined,
+      complete,
+    };
+    const revision = ++projectionRevision;
+    void saveHistory(
+      { id, sessionId },
+      () => {
+        if (
+          revision !== projectionRevision ||
+          generation() !== fence.generation ||
+          localId() !== id
+        )
+          return;
+        return historyPatch(previousProjection, next);
+      },
+      () => {
+        if (!disposed && localId() === id && generation() === fence.generation) {
+          previousProjection = next;
+          const head = next.rows[0]?.order;
+          localRows.update((old) =>
+            !complete && head
+              ? [...old.filter((row) => compareOrders(row.order, head) < 0), ...next.rows]
+              : next.rows,
+          );
+        }
+      },
+    );
+  });
   let previousQuietKeys = new Set<string>();
   const turns = computed(() => {
     if (!isBaka()) return historyTurns();
@@ -1462,6 +1597,25 @@ export function ChatScreen(
       ? ctrl.roomMessages().map((message) => ({ kind: 'room' as const, key: message.id, message }))
       : turns(),
   );
+  const displayRows = computed(() => {
+    const rows = transcript();
+    if (!localRows().length || ctrl.isRoom()) return rows;
+    const first = ctrl.chunks()[0]?.order;
+    const cold =
+      !ctrl.historyLoaded() ||
+      ((props.bakaHome || previousProjection?.baka) && !baka() && !turns().some((t) => t.baka));
+    const cached = cold
+      ? localRows()
+      : ctrl.hasMoreBefore() && first
+        ? localRows().filter((m) => compareOrders(m.order, [first.path, first.itemIndex, 0]) < 0)
+        : [];
+    const prefix = cached.map((message) => ({
+      kind: 'local' as const,
+      key: localKey(message.order),
+      message,
+    }));
+    return cold ? prefix : [...prefix, ...rows];
+  });
   const isRunning = () => ctrl.runTarget() !== null;
   const announceConnection = connectionAnnouncements(announce);
   effect(() => {
@@ -1477,7 +1631,7 @@ export function ChatScreen(
     );
   });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
-  const draft = () => getDraft(rootId, sessionId);
+  const draft = () => getDraft(rootId, sessionId, localId());
   const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
@@ -1485,7 +1639,11 @@ export function ChatScreen(
   const display = computed(() => sessionMentions(composerSource()));
   const composerText = () => display().text;
   const editComposer = (text: string) =>
-    sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+    sideDraft
+      ? sideDraft.text.set(text)
+      : localId()
+        ? editLocal(rootId, { id: localId()!, sessionId }, text)
+        : setDraft(rootId, sessionId, text);
   let insertion: ReturnType<typeof insertMentionText>;
   const insertComposer = (range: Selection, text: string) => {
     if (!inputRef) return;
@@ -2577,7 +2735,16 @@ export function ChatScreen(
     });
   };
   const loadEarlierFromDrag = () => {
-    if (props.active() && pagingDrag !== undefined && pagingDrag === generation()) startEarlier();
+    if (
+      (!hostOnline() || !ctrl.historyLoaded()) &&
+      props.active() &&
+      moreLocal() &&
+      localRows().length
+    ) {
+      followLatest.set(false);
+      void earlierLocal(localRows()[0].order);
+    } else if (props.active() && pagingDrag !== undefined && pagingDrag === generation())
+      startEarlier();
   };
 
   const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
@@ -4073,7 +4240,8 @@ export function ChatScreen(
     }
   };
   const titleStatus = computed(() => {
-    if (!hostOnline()) return props.bakaHome ? null : hostStatusText(rootId);
+    if (!hostOnline())
+      return platform.os === 'ios' || props.bakaHome ? null : hostStatusText(rootId);
     if (props.bakaHome && (choices().length || inlineInteractions().length))
       return tr('Waiting for your response');
     const run = ctrl.runTarget();
@@ -4400,7 +4568,10 @@ export function ChatScreen(
     const insets = safeAreaInsets();
     const arrival = props.bakaHome?.feedback();
     const transcriptOpacity =
-      arrival && (connecting(arrival) || arrival === 'confirmed') && !reduceMotion()
+      !props.item.localId &&
+      arrival &&
+      (connecting(arrival) || arrival === 'confirmed') &&
+      !reduceMotion()
         ? createAnimatedValue(0)
         : undefined;
     if (transcriptOpacity) {
@@ -4690,7 +4861,7 @@ export function ChatScreen(
       if (!inlineAvailable() || props.covered || !isBaka() || !ctrl.historyLoaded()) return;
       const page = baka();
       if (!page || liveFence()?.generation !== page.generation) return;
-      const rows = transcript();
+      const rows = displayRows();
       const through = visibleBakaRead(
         page.generation,
         sessionId,
@@ -4718,8 +4889,8 @@ export function ChatScreen(
         ctrl.roomWindow() ||
         !followLatest() ||
         awaySince() !== null ||
-        visibleRows().at(-1)?.index !== transcript().length - 1 ||
-        visibleRows().at(-1)?.key !== transcript().at(-1)?.key
+        visibleRows().at(-1)?.index !== displayRows().length - 1 ||
+        visibleRows().at(-1)?.key !== displayRows().at(-1)?.key
       )
         return;
       const fence = liveFence();
@@ -4758,7 +4929,7 @@ export function ChatScreen(
       detailsOpen.set(null);
       tocOpen.set(false);
       pagingDrag = undefined;
-      const find = () => transcript().findIndex((item) => item.key === key);
+      const find = () => displayRows().findIndex((item) => item.key === key);
       let index = page ? -1 : find();
       const replace = index < 0;
       if (replace) {
@@ -5551,7 +5722,7 @@ export function ChatScreen(
       clearSections();
       followLatest.set(false);
       const animated = !reduceMotion() && !screenReaderEnabled();
-      const index = transcript().length - 1;
+      const index = displayRows().length - 1;
       // Pin to the last row's trailing edge so measuring virtual rows can't move the target.
       if (index >= 0) {
         list.scrollToIndex({
@@ -5704,7 +5875,7 @@ export function ChatScreen(
           onResponderTerminate={endStroke}
           onResponderTerminationRequest={() => !strokeMode()}
           testID="chat-transcript"
-          each={transcript()}
+          each={displayRows()}
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
           style={{ flex: 1, opacity: transcriptOpacity }}
@@ -5725,6 +5896,10 @@ export function ChatScreen(
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
+            if (!openedTranscript && displayRows()[0]?.kind === 'local') {
+              openedTranscript = true;
+              transcriptRef()?.scrollToEnd({ animated: false });
+            }
             if (props.bakaHome) contentHeight.set(size.height);
             stroke?.layout();
             folded.set(reading.contentHeight(folded(), size.height));
@@ -5795,6 +5970,7 @@ export function ChatScreen(
                     hostOnline() &&
                     ctrl.loading() &&
                     !ctrl.historyLoaded() &&
+                    !localRows().length &&
                     !hasLivePreview() &&
                     !hasInteractions() &&
                     !ctrl.error()
@@ -5838,12 +6014,20 @@ export function ChatScreen(
                   ]}
                   onJump={({ row, depth }) => {
                     const index = Number(row.split(':', 2)[1]);
-                    const item = transcript()[index];
+                    const item = displayRows()[index];
                     if (!props.active() || !item || row !== 'chat-row:' + index + ':' + item.key)
                       return;
                     pagingDrag = undefined;
                     jumpToIndex(index, false, depth);
                   }}
+                />
+              </If>
+              <If when={localFailed()}>
+                <ActionButton
+                  variant="quiet"
+                  compact
+                  title={tr('Retry local storage')}
+                  onPress={retryStorage}
                 />
               </If>
               <If when={searching() ? null : ctrl.roomWindow()?.page.before}>
@@ -6036,7 +6220,11 @@ export function ChatScreen(
             };
             const turnRow = () => {
               const current = row();
-              return current.kind === 'room' ? null : current;
+              return current.kind === 'agent' ? current : null;
+            };
+            const localRow = () => {
+              const current = row();
+              return current.kind === 'local' ? current.message : undefined;
             };
             const rowGap = () =>
               isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap();
@@ -6225,7 +6413,25 @@ export function ChatScreen(
                     </View>
                   )}
                 </If>
-                <MessageCaption row={row()} />
+                <If when={localRow()}>
+                  {(message) => (
+                    <View
+                      style={{
+                        alignSelf: message().mine ? 'flex-end' : 'stretch',
+                        backgroundColor: message().mine ? token('inline-card') : undefined,
+                        padding: message().mine ? 12 : 0,
+                        borderRadius: spacing.groupRadius,
+                      }}
+                    >
+                      <Text style={{ ...type.body, color: token('foreground') }}>
+                        {message().text}
+                      </Text>
+                    </View>
+                  )}
+                </If>
+                <If when={turnRow() ?? roomRow()}>
+                  {(visible) => <MessageCaption row={visible()} />}
+                </If>
               </View>
             );
           }}
@@ -6642,7 +6848,7 @@ export function ChatScreen(
             <BakaTaskButton groups={workGroups()} onPress={() => workSheetOpen.set(true)} />
           </If>
           <If when={hasChatSettings()}>
-            <If when={props.bakaHome && !transcript().length}>
+            <If when={props.bakaHome && !displayRows().length}>
               <PinnedPrompts />
             </If>
             <PredictionRow

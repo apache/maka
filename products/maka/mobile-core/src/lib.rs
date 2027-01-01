@@ -21,6 +21,7 @@ pub mod attachments;
 pub mod bridge;
 pub mod dictation_unavailable;
 pub mod media;
+pub mod offline;
 pub mod platform;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};

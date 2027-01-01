@@ -31,6 +31,8 @@ mod media;
 #[cfg(target_os = "ios")]
 mod notification_actions;
 #[cfg(target_os = "ios")]
+mod offline;
+#[cfg(target_os = "ios")]
 mod paste;
 #[cfg(target_os = "ios")]
 mod rotors;
@@ -105,6 +107,37 @@ mod ios_platform {
 
     pub(crate) struct IosPlatform;
 
+    pub(crate) fn protect_directory(directory: &Path, complete: bool) -> Result<(), String> {
+        use objc2_foundation::{
+            NSDictionary, NSFileManager, NSFileProtectionComplete,
+            NSFileProtectionCompleteUntilFirstUserAuthentication, NSFileProtectionKey, NSNumber,
+            NSString, NSURL, NSURLIsExcludedFromBackupKey,
+        };
+        let path = NSString::from_str(directory.to_str().ok_or("Invalid private directory")?);
+        // SAFETY: Foundation declares the protection attribute as NSString and
+        // the URL exclusion flag as NSNumber. New files inherit directory protection.
+        unsafe {
+            let attributes = NSDictionary::from_slices(
+                &[NSFileProtectionKey],
+                &[if complete {
+                    NSFileProtectionComplete.as_ref()
+                } else {
+                    NSFileProtectionCompleteUntilFirstUserAuthentication.as_ref()
+                }],
+            );
+            NSFileManager::defaultManager()
+                .setAttributes_ofItemAtPath_error(&attributes, &path)
+                .map_err(|e| e.to_string())?;
+            NSURL::fileURLWithPath_isDirectory(&path, true)
+                .setResourceValue_forKey_error(
+                    Some(&NSNumber::numberWithBool(true)),
+                    NSURLIsExcludedFromBackupKey,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     impl MobilePlatform for IosPlatform {
         fn diagnostic_environment(&self) -> serde_json::Value {
             let result = std::cell::OnceCell::new();
@@ -126,30 +159,11 @@ mod ios_platform {
         }
 
         fn protect_diagnostics(&self, directory: &Path) -> Result<(), String> {
-            use objc2_foundation::{
-                NSDictionary, NSFileManager, NSFileProtectionCompleteUntilFirstUserAuthentication,
-                NSFileProtectionKey, NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey,
-            };
-            let path =
-                NSString::from_str(directory.to_str().ok_or("Invalid diagnostics directory")?);
-            // SAFETY: Foundation declares the protection attribute as NSString and
-            // the URL exclusion flag as NSNumber. New files inherit directory protection.
-            unsafe {
-                let attributes = NSDictionary::from_slices(
-                    &[NSFileProtectionKey],
-                    &[NSFileProtectionCompleteUntilFirstUserAuthentication.as_ref()],
-                );
-                NSFileManager::defaultManager()
-                    .setAttributes_ofItemAtPath_error(&attributes, &path)
-                    .map_err(|e| e.to_string())?;
-                NSURL::fileURLWithPath_isDirectory(&path, true)
-                    .setResourceValue_forKey_error(
-                        Some(&NSNumber::numberWithBool(true)),
-                        NSURLIsExcludedFromBackupKey,
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(())
+            protect_directory(directory, false)
+        }
+
+        fn offline_keys(&self) -> Option<&dyn maka_mobile_core::offline::DeviceKeys> {
+            Some(self)
         }
 
         fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
