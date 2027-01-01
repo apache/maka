@@ -49,6 +49,7 @@ import {
 import { showToast } from '../../state/hostPool';
 import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
+import { fitReplyImage } from './replyGallery';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;
@@ -585,7 +586,15 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
         <If when={hasImages()}>
           <View
             style={
-              multipleImages() ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }
+              multipleImages()
+                ? {
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    justifyContent: 'flex-end',
+                    maxWidth: 212,
+                    gap: 4,
+                  }
+                : { alignItems: 'flex-end', gap: 4 }
             }
           >
             <Each of={props.items}>
@@ -670,12 +679,8 @@ function HistoryImage(props: {
   const size = () => {
     const image = loaded()?.size;
     if (props.multiple) return { width: 104, height: 104 };
-    if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
-    const ratio = Math.max(0.5, Math.min(2, image.width / image.height));
-    const longest = Math.min(240, Math.max(image.width, image.height));
-    return ratio >= 1
-      ? { width: longest, height: longest / ratio }
-      : { width: longest * ratio, height: longest };
+    const fitted = image && fitReplyImage(image, image.width < image.height ? 132 : 240, 220);
+    return fitted ?? { width: 180, height: 120 };
   };
   const file = () => {
     const value = url();
@@ -700,7 +705,7 @@ function HistoryImage(props: {
           minHeight: 44,
           maxWidth: '100%',
           overflow: 'hidden',
-          borderRadius: 10,
+          borderRadius: props.multiple ? 10 : 18,
           borderCurve: 'continuous',
           borderWidth: 0.5,
           borderColor: token('glass-border'),
@@ -742,7 +747,7 @@ function HistoryImage(props: {
               style={{
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: props.multiple ? 'cover' : 'contain',
                 pointerEvents: 'none',
               }}
             />

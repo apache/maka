@@ -1391,6 +1391,7 @@ export function HistoryQuotes(props: {
   quotes: SentQuote[];
   onLocate?: (quote: SentQuote) => void;
 }) {
+  const ios = platform.os === 'ios';
   const canLocate = (entry: SentQuote) =>
     !!props.onLocate && canLocateSentQuote(entry, props.sessionId);
   return (
@@ -1407,18 +1408,44 @@ export function HistoryQuotes(props: {
           class={canLocate(entry()) ? 'active:opacity-70' : ''}
           style={{
             minHeight: canLocate(entry()) ? 44 : undefined,
-            paddingLeft: 8,
-            paddingVertical: 2,
             gap: 2,
-            borderLeftWidth: 3,
-            borderLeftColor: token('muted-foreground'),
+            ...(ios
+              ? {
+                  paddingVertical: 6,
+                  paddingLeft: 14,
+                  paddingRight: 10,
+                  borderRadius: 10,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('quote-inset'),
+                }
+              : {
+                  paddingLeft: 8,
+                  paddingVertical: 2,
+                  borderLeftWidth: 3,
+                  borderLeftColor: token('muted-foreground'),
+                }),
           }}
         >
+          <If when={ios}>
+            <View
+              style={{
+                position: 'absolute',
+                left: 6,
+                top: 6,
+                bottom: 6,
+                width: 2.5,
+                borderRadius: 2,
+                backgroundColor: token('primary'),
+                pointerEvents: 'none',
+              }}
+            />
+          </If>
           <Text
             style={{
               ...type.caption,
-              fontWeight: '600',
-              color: token('foreground'),
+              fontSize: ios ? 11 : type.caption.fontSize,
+              fontWeight: ios ? '500' : '600',
+              color: token(ios ? 'muted-foreground' : 'foreground'),
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             }}
@@ -1428,8 +1455,8 @@ export function HistoryQuotes(props: {
           <Text
             style={{
               ...type.footnote,
-              color: entry().note ? token('muted-foreground') : token('foreground'),
-              numberOfLines: 3,
+              color: ios || entry().note ? token('muted-foreground') : token('foreground'),
+              numberOfLines: ios ? 2 : 3,
               textOverflow: 'ellipsis',
             }}
           >

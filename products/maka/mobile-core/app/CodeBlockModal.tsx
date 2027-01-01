@@ -21,6 +21,7 @@ import {
   announce,
   cleanup,
   Clipboard,
+  fontScale,
   Keyboard,
   platform,
   reduceMotion,
@@ -64,24 +65,13 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
       console.warn('Could not copy text', cause);
       result = 'failed' as const;
     }
-    const feedback = copyFeedback(result);
+    const feedback = copyFeedback(
+      platform.os === 'ios' && result === 'requested' ? 'failed' : result,
+    );
     if (feedback.impact) hapticImpact(feedback.impact);
     return feedback.message;
   } finally {
     copying.set(false);
-  }
-}
-
-function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
-  if (codeBlockOpen()) return;
-  if (id === 'expand') {
-    Keyboard.dismiss();
-    hapticSelection();
-    reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
-  } else if (id === 'copyCode') {
-    void copyText(code.code).then((result) => {
-      if (result) showToast(tr(result));
-    });
   }
 }
 
@@ -122,11 +112,86 @@ export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: strin
       }
     },
   };
-  return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
+  return (
+    <ContextMenu {...menu} trigger={<Markdown {...props} inlineCopy={platform.os === 'ios'} />} />
+  );
 }
 
-export function Markdown(props: TextViewProps) {
-  // NSH fixes the action button at 24pt and skips the renderer for its built-in "copy".
+function CodeCopyLabel(props: { result?: CopyResult }) {
+  const compact = () => fontScale() > 1.3;
+  const failed = () => props.result === 'Copy failed';
+  const label = (copied: boolean) => {
+    const color = () =>
+      token(copied ? 'approval-accepted' : failed() ? 'glass-destructive' : 'foreground');
+    return (
+      <View
+        class="transition-opacity duration-150 motion-reduce:transition-none"
+        style={{
+          position: 'absolute',
+          top: 0,
+          bottom: 0,
+          left: 0,
+          right: 0,
+          flexDirection: 'row',
+          gap: 4,
+          alignItems: 'center',
+          justifyContent: 'center',
+          opacity: copied === (props.result === 'Copied') ? 1 : 0,
+        }}
+      >
+        <Icon name={copied ? 'check' : failed() ? 'warning' : 'copy'} size={17} color={color()} />
+        <If when={!compact()}>
+          <Text
+            adjustsFontSizeToFit
+            style={{
+              ...type.footnote,
+              fontWeight: '500',
+              numberOfLines: 1,
+              flexShrink: 1,
+              color: color(),
+            }}
+          >
+            {copied ? tr('Copied') : failed() ? tr('Copy failed') : tr('Copy')}
+          </Text>
+        </If>
+      </View>
+    );
+  };
+  return (
+    <View
+      accessibilityElementsHidden
+      style={{ width: compact() ? 34 : 88 * fontScale(), height: 24, pointerEvents: 'none' }}
+    >
+      {label(false)}
+      {label(true)}
+    </View>
+  );
+}
+
+export function Markdown(props: TextViewProps & { inlineCopy?: boolean }) {
+  const feedback = signal<{ key: number; result: CopyResult }>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(timer);
+  });
+  const codeAction = async ({ id, code, zoomSource, blockKey }: TextViewCodeActionEvent) => {
+    if (codeBlockOpen()) return;
+    if (id === 'expand') {
+      Keyboard.dismiss();
+      hapticSelection();
+      reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
+    } else if (id === 'copyCode') {
+      const result = await copyText(code.code);
+      if (disposed || !result) return;
+      if (!props.inlineCopy) return showToast(tr(result));
+      announce(tr(result));
+      clearTimeout(timer);
+      feedback.set({ key: blockKey, result });
+      timer = setTimeout(() => feedback.set(undefined), 1600);
+    }
+  };
   return (
     <TextView
       {...props}
@@ -141,15 +206,23 @@ export function Markdown(props: TextViewProps) {
         ]
       }
       onCodeBlockAction={codeAction}
-      renderCodeBlockAction={({ id }) => (
-        <View
-          testID={id === 'expand' ? 'chat-code' : undefined}
-          hitSlop={{ top: 10, bottom: 10 }}
-          style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
-        >
-          <Icon name={id === 'expand' ? 'expand' : 'copy'} size={17} color={token('foreground')} />
-        </View>
-      )}
+      renderCodeBlockAction={({ id, blockKey }) =>
+        props.inlineCopy && id === 'copyCode' ? (
+          <CodeCopyLabel result={feedback()?.key === blockKey ? feedback()?.result : undefined} />
+        ) : (
+          <View
+            testID={id === 'expand' ? 'chat-code' : undefined}
+            hitSlop={{ top: 10, bottom: 10 }}
+            style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
+          >
+            <Icon
+              name={id === 'expand' ? 'expand' : 'copy'}
+              size={17}
+              color={token('foreground')}
+            />
+          </View>
+        )
+      }
     />
   );
 }

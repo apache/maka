@@ -1007,9 +1007,25 @@ function CollapsibleActivity(props: {
 
 function UserBubble(props: {
   children?: JSX.Element;
+  attachments?: () => JSX.Element;
+  hasAttachments?: boolean;
+  hasContent?: boolean;
   onHeight?: (height: number) => void;
   motionKey?: string;
 }) {
+  const ios = platform.os === 'ios';
+  const grouped = () => ios && props.hasAttachments;
+  const bubble = () => ({
+    flexShrink: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: ios ? 20 : 18,
+    borderTopRightRadius: grouped() ? 8 : undefined,
+    borderBottomRightRadius: ios ? 6 : undefined,
+    borderCurve: 'continuous' as const,
+    backgroundColor: token('user-bubble-tint'),
+    gap: ios ? 8 : 4,
+  });
   return (
     <View
       onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
@@ -1023,17 +1039,22 @@ function UserBubble(props: {
       <View
         sharedBounds={props.motionKey}
         sharedTransition={sendTransition}
-        style={{
-          flexShrink: 1,
-          paddingHorizontal: 14,
-          paddingVertical: 10,
-          borderRadius: 18,
-          borderCurve: 'continuous',
-          backgroundColor: token('user-bubble-tint'),
-          gap: 4,
-        }}
+        style={grouped() ? { flexShrink: 1, alignItems: 'flex-end', gap: 4 } : bubble()}
       >
-        {props.children}
+        <If
+          when={grouped()}
+          else={
+            <>
+              {props.children}
+              {props.attachments?.()}
+            </>
+          }
+        >
+          {props.attachments?.()}
+          <If when={props.hasContent}>
+            <View style={{ ...bubble(), maxWidth: '100%' }}>{props.children}</View>
+          </If>
+        </If>
       </View>
     </View>
   );
@@ -3321,7 +3342,11 @@ export function ChatScreen(
         passages={passages().get(props.publication.part)}
         options={{ preserveLineBreaks: true }}
         styles={{
-          paragraph: { ...type.body, color: token('foreground') },
+          paragraph: {
+            ...type.body,
+            lineHeight: platform.os === 'ios' ? 24 : type.body.lineHeight,
+            color: token('foreground'),
+          },
         }}
         onShareFile={shareWorkspaceFile}
         media={imagesFor(props.turn.first)}
@@ -3664,6 +3689,37 @@ export function ChatScreen(
         }
       >
         <UserBubble
+          attachments={() => (
+            <If when={props.turn.attachments}>
+              {(attachmentRow) => (
+                <HistoryAttachments
+                  items={attachmentRow().items}
+                  source={(_, attachmentIndex) => {
+                    const fence = ctrl.historyFence();
+                    if (fence) {
+                      return {
+                        kind: 'history',
+                        through: fence.through ?? 0,
+                        position: attachmentRow().position,
+                        attachmentIndex,
+                      };
+                    }
+                  }}
+                  onPreview={openRemotePreview}
+                  thumbnails={
+                    platform.os === 'ios'
+                      ? {
+                          visible: visibleRowKeys().has(props.turn.key),
+                          inlineAttachment: attachmentPreview.inlineAttachment,
+                        }
+                      : undefined
+                  }
+                />
+              )}
+            </If>
+          )}
+          hasAttachments={!!props.turn.attachments?.items.length}
+          hasContent={!!(props.turn.bodies.length || props.turn.quotes?.length)}
           onHeight={measureHead}
           motionKey={
             props.turn.first.messageId
@@ -3707,33 +3763,6 @@ export function ChatScreen(
               </UserMessageBody>
             )}
           </Each>
-          <If when={props.turn.attachments}>
-            {(attachmentRow) => (
-              <HistoryAttachments
-                items={attachmentRow().items}
-                source={(_, attachmentIndex) => {
-                  const fence = ctrl.historyFence();
-                  if (fence) {
-                    return {
-                      kind: 'history',
-                      through: fence.through ?? 0,
-                      position: attachmentRow().position,
-                      attachmentIndex,
-                    };
-                  }
-                }}
-                onPreview={openRemotePreview}
-                thumbnails={
-                  platform.os === 'ios'
-                    ? {
-                        visible: visibleRowKeys().has(props.turn.key),
-                        inlineAttachment: attachmentPreview.inlineAttachment,
-                      }
-                    : undefined
-                }
-              />
-            )}
-          </If>
         </UserBubble>
       </If>
     );
