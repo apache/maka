@@ -3133,5 +3133,62 @@ test('Wave 11 40-theme WCAG contrast matrix (WorkspaceBrowser dark-sidebar selec
         );
       }
     }
+
+    // 7. App disconnected settings fallback view on canvas surface (incl. Paper Light #101010 / #333333)
+    const disconnectedCanvasBg = theme.surfaces.canvas.background;
+    const disconnectedCanvasSolved = resolveInteractiveSurfaceTextColors(theme, 'canvas');
+    const retryBtn = resolveButtonRecipe(theme, { emphasis: 'subtle', surface: 'canvas' });
+    for (const [role, fg] of [
+      ['text', disconnectedCanvasSolved.text],
+      ['muted', disconnectedCanvasSolved.muted],
+      ['accent', disconnectedCanvasSolved.accent],
+    ]) {
+      assert.ok(
+        contrast(fg, disconnectedCanvasBg) >= minText,
+        `${label}: App disconnected canvas ${role} on ${disconnectedCanvasBg} (${contrast(fg, disconnectedCanvasBg).toFixed(2)} < ${minText})`,
+      );
+    }
+    for (const [st, rawBg] of [
+      ['rest', retryBtn.backgroundColor ?? disconnectedCanvasBg],
+      ['hover', retryBtn.hoverBackgroundColor ?? disconnectedCanvasBg],
+      ['press', retryBtn.pressBackgroundColor ?? disconnectedCanvasBg],
+    ]) {
+      const bg = resolveOpaqueLayer(rawBg, disconnectedCanvasBg);
+      assert.ok(
+        contrast(disconnectedCanvasSolved.accent, bg) >= minText,
+        `${label}: App disconnected Retry button accent on real ${st} (${bg}, ${contrast(disconnectedCanvasSolved.accent, bg).toFixed(2)} < ${minText})`,
+      );
+    }
+
+    // 8. App reconnecting banner on raised backdrop over panel
+    const raisedBg = resolveOpaqueLayer(theme.colors.raised, panelBg);
+    const raisedSolved = resolveInteractiveSurfaceTextColors(theme, 'panel', {
+      backdrop: theme.colors.raised,
+    });
+    assert.ok(
+      contrast(raisedSolved.warning, raisedBg) >= minText,
+      `${label}: App reconnecting warning on raised (${raisedBg}, ${contrast(raisedSolved.warning, raisedBg).toFixed(2)} < ${minText})`,
+    );
+
+    // 9. Surface-solved danger/warning & section headers across sheet, floating, and panel
+    //    (covers InteractionComposer, SessionInspector, MessageRow, TurnPanel on Blueprint Dark & Morandi Dark)
+    for (const surface of ['sheet', 'floating', 'panel']) {
+      const hostBg = theme.surfaces[surface].background;
+      const solved = resolveInteractiveSurfaceTextColors(theme, surface);
+      for (const [role, fg] of [
+        ['danger', solved.danger],
+        ['warning', solved.warning],
+      ]) {
+        assert.ok(
+          contrast(fg, hostBg) >= minText,
+          `${label}: ${surface} solved ${role} on ${hostBg} (${contrast(fg, hostBg).toFixed(2)} < ${minText})`,
+        );
+      }
+      const secHeader = resolveSectionHeaderStyle(theme, surface);
+      assert.ok(
+        contrast(secHeader.color, hostBg) >= minText,
+        `${label}: ${surface} sectionHeader on ${hostBg} (${contrast(secHeader.color, hostBg).toFixed(2)} < ${minText})`,
+      );
+    }
   }
 });

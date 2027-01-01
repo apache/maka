@@ -370,7 +370,7 @@ export function SessionInspector(props: {
   const panelColor = () => theme().surfaces[panelSurface()].background;
   const panelText = () => resolveInteractiveSurfaceTextColors(theme(), panelSurface());
   const floatingText = () => resolveInteractiveSurfaceTextColors(theme(), 'floating');
-  const sectionTitleStyle = () => resolveSectionHeaderStyle(theme());
+  const sectionTitleStyle = () => resolveSectionHeaderStyle(theme(), panelSurface());
   const divider = () => (
     <View style={{ height: 1, backgroundColor: theme().colors.lineSoft, marginHorizontal: 12 }} />
   );
@@ -572,7 +572,7 @@ export function SessionInspector(props: {
             <Text
               style={{
                 ...resolveMenuDetailTextStyle(theme()),
-                color: theme().colors.danger,
+                color: panelText().danger,
               }}
             >
               {props.scanError!()}
@@ -954,7 +954,7 @@ export function SessionInspector(props: {
                 <Text
                   style={{
                     ...resolveSecondaryTextStyle(theme()),
-                    color: theme().colors.danger,
+                    color: panelText().danger,
                   }}
                 >
                   {repositoryError()}
@@ -1197,7 +1197,7 @@ export function SessionInspector(props: {
                 <Text
                   style={{
                     ...resolveSecondaryTextStyle(theme()),
-                    color: theme().colors.danger,
+                    color: panelText().danger,
                   }}
                 >
                   {changesError()}

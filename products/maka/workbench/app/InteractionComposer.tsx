@@ -1328,8 +1328,10 @@ export function InteractionComposer({
                           ...bodyTextStyle(),
                           color:
                             quickToolsTargetState() === 'reconnecting'
-                              ? useResolvedTheme().colors.warning
-                              : useResolvedTheme().colors.secondary,
+                              ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet')
+                                  .warning
+                              : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet')
+                                  .secondary,
                         }}
                       >
                         {quickToolsTargetState() === 'reconnecting'
@@ -1394,7 +1396,13 @@ export function InteractionComposer({
                         sourceJSON: sourceIdentity(),
                       })}
                     />
-                    <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.danger }}>
+                    <Text
+                      style={{
+                        ...bodyTextStyle(),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet')
+                          .danger,
+                      }}
+                    >
                       {argumentError()}
                     </Text>
                   </If>
@@ -1634,7 +1642,10 @@ export function InteractionComposer({
           <If when={error()}>
             <Text
               style={[
-                { ...bodyTextStyle(), color: useResolvedTheme().colors.danger },
+                {
+                  ...bodyTextStyle(),
+                  color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').danger,
+                },
                 { userSelect: 'text' },
               ]}
             >
@@ -1647,7 +1658,12 @@ export function InteractionComposer({
             </Text>
           </If>
           <If when={needsRefresh()}>
-            <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.warning }}>
+            <Text
+              style={{
+                ...bodyTextStyle(),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').warning,
+              }}
+            >
               {tr('This request is no longer pending. Refresh to see the result.')}
             </Text>
             <View style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>

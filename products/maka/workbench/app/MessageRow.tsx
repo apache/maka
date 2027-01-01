@@ -241,7 +241,9 @@ function FullAgentMessage(props: {
           <Text
             style={{
               ...resolveSecondaryTextStyle(useResolvedTheme()),
-              color: failure() ? useResolvedTheme().colors.danger : useResolvedTheme().colors.text,
+              color: failure()
+                ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').danger
+                : useResolvedTheme().surfaces.panel.foregrounds.text,
               userSelect: 'text',
             }}
             textSource={failure() ? undefined : { id: props.sourceId, offset: 0 }}
@@ -1747,14 +1749,20 @@ export function MessageRow(props: {
                         flexShrink: 0,
                       }}
                     >
-                      <Icon name="statusError" color={useResolvedTheme().colors.warning} />
+                      <Icon
+                        name="statusError"
+                        color={
+                          resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').warning
+                        }
+                      />
                     </View>
                   </If>
                   <Text
                     style={[
                       {
                         ...resolveSecondaryTextStyle(useResolvedTheme()),
-                        color: useResolvedTheme().colors.warning,
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                          .warning,
                         flex: 1,
                         minWidth: 0,
                       },

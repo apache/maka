@@ -3939,7 +3939,12 @@ function App(
                 }}
               >
                 <Text
-                  style={{ fontSize: FONT_SIZES.small, color: useResolvedTheme().colors.warning }}
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
                 >
                   {tr('Reconnecting…')}
                 </Text>
@@ -4072,7 +4077,12 @@ function App(
                 }}
               >
                 <Text
-                  style={{ fontSize: FONT_SIZES.small, color: useResolvedTheme().colors.warning }}
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
                 >
                   {tr('Reconnecting…')}
                 </Text>
@@ -4259,7 +4269,8 @@ function App(
                         style={{
                           fontSize: FONT_SIZES.body,
                           fontWeight: FONT_WEIGHTS.medium,
-                          color: useResolvedTheme().colors.text,
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .text,
                         }}
                       >
                         {(() => {
@@ -4274,7 +4285,8 @@ function App(
                       <Text
                         style={{
                           ...resolveMenuDetailTextStyle(useResolvedTheme()),
-                          color: useResolvedTheme().colors.muted,
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .muted,
                         }}
                       >
                         {(() => {
@@ -4293,7 +4305,7 @@ function App(
                       <If when={settingsPendingError() != null}>
                         <Button
                           emphasis="subtle"
-                          surface="panel"
+                          surface="canvas"
                           accessibilityLabel={tr('Retry')}
                           onPress={() => settingsPendingRuntime()?.retryUpdates()}
                           style={resolveControlStyle(useResolvedTheme())}
@@ -4304,7 +4316,7 @@ function App(
                               ...bodyTextStyle(),
                               color: resolveInteractiveSurfaceTextColors(
                                 useResolvedTheme(),
-                                'panel',
+                                'canvas',
                               ).accent,
                             }}
                           >

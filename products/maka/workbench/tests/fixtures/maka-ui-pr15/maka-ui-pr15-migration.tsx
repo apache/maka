@@ -39,18 +39,13 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MakaUiProvider,
-  PILL,
   presetLooks,
   resolveDisclosureContentInset,
-  resolveFocusRingStyle,
   resolveInteractiveSurfaceTextColors,
   resolveReadingTextStyle,
   resolveSecondaryTextStyle,
-  resolveSectionHeaderStyle,
   resolveSheetStyle,
-  resolveSidebarSelectedRowInteractiveColors,
   resolveTheme,
-  resolveThemeNominalRadius,
   resolveToolbarControlStyle,
   resolveViewSegmentRecipe,
   Surface,
@@ -73,7 +68,6 @@ import { Icon, isIconName } from '../../../app/Icon';
 import { InteractionComposer } from '../../../app/InteractionComposer';
 import { SessionInspector, type InspectorTab } from '../../../app/SessionInspector';
 import type { SessionLink } from '../../../app/sessionLinks';
-import { SidebarStatusMark } from '../../../app/SidebarStatusMark';
 import { ViewSegment, ViewSegmentGroup } from '../../../app/ViewSegment';
 import { WorkbenchTitleBar } from '../../../app/Workbench';
 
@@ -272,8 +266,6 @@ const SAMPLE_LINKS: SessionLink[] = [
 
 function Pr15WorkbenchShowcase() {
   const mode = signal<PresetMode>(initialPresetFromParams());
-  const selectedSession = signal<'sess-wave11' | 'sess-audit' | 'automations'>('sess-wave11');
-  const moreOpen = signal(false);
   const activeView = signal<'conversation' | 'transcript' | 'changes'>('conversation');
   const disclosureOpen = signal(true);
   const inspectorTab = signal<InspectorTab>('assets');
@@ -312,26 +304,17 @@ function Pr15WorkbenchShowcase() {
     openExternal: async () => {},
   } as unknown as Host;
 
-  const sidebarSel = computed(() => resolveSidebarSelectedRowInteractiveColors(theme()));
-  const canvasText = computed(() => resolveInteractiveSurfaceTextColors(theme(), 'canvas'));
   const panelText = computed(() => resolveInteractiveSurfaceTextColors(theme(), 'panel'));
+  const canvasText = computed(() => resolveInteractiveSurfaceTextColors(theme(), 'canvas'));
   const viewSegRecipe = computed(() => resolveViewSegmentRecipe(theme(), 'panel'));
 
   const styleProbe = computed(() => {
     const t = theme();
-    const sel = sidebarSel();
     const canvasDark = darkBackground(t.surfaces.canvas.background);
-    const selRestDark = darkBackground(sel.restBg);
-    const selHoverDark = darkBackground(sel.hoverBg);
-    const selPressDark = darkBackground(sel.pressBg);
     return [
       `canvas:${t.surfaces.canvas.background}`,
       `canvasDark:${canvasDark ? 1 : 0}`,
-      `selUsesSheet:${sel.usesSheet ? 1 : 0}`,
-      `selRestDark:${selRestDark ? 1 : 0}`,
-      `selHoverDark:${selHoverDark ? 1 : 0}`,
-      `selPressDark:${selPressDark ? 1 : 0}`,
-      `selText:${sel.textColor}`,
+      `canvasText:${canvasText().text}`,
       `segSelected:${viewSegRecipe().selectedTextColor}`,
     ].join('|');
   });
@@ -346,532 +329,252 @@ function Pr15WorkbenchShowcase() {
             testID="pr15-migration-root"
             style={{
               flex: 1,
-              flexDirection: 'row',
+              flexDirection: 'column',
               backgroundColor: theme().surfaces.canvas.background,
             }}
           >
-            {/* Left Sidebar (canvas surface: tests Paper Light #101010 dark sidebar isolation) */}
-            <Surface
-              level="canvas"
-              style={{
-                width: 268,
-                flexShrink: 0,
-                borderRightWidth: theme().geometry.lineWidth,
-                borderRightColor: theme().surfaces.canvas.border,
-                flexDirection: 'column',
-                paddingBottom: 12,
-              }}
-            >
-              <WorkbenchTitleBar
-                showToggle={false}
-                expanded={true}
-                peeking={false}
-                toggle={() => {}}
+            {/* Real migrated WorkbenchTitleBar */}
+            <WorkbenchTitleBar showToggle={false} expanded={true} peeking={false} toggle={() => {}}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.body,
+                  fontWeight: FONT_WEIGHTS.semibold,
+                  color: canvasText().text,
+                }}
               >
-                <Text
-                  style={{
-                    fontSize: FONT_SIZES.body,
-                    fontWeight: FONT_WEIGHTS.semibold,
-                    color: theme().surfaces.canvas.foregrounds.text,
-                  }}
-                >
-                  Maka Workbench
-                </Text>
-              </WorkbenchTitleBar>
+                Maka Workbench
+              </Text>
+            </WorkbenchTitleBar>
 
-              <View style={{ paddingHorizontal: 10, paddingTop: 4, gap: 6 }}>
-                <Button
-                  testID="sidebar-new-session"
-                  emphasis="default"
-                  surface="canvas"
-                  onPress={() => selectedSession.set('sess-wave11')}
-                  style={{
-                    justifyContent: 'flex-start',
-                    paddingHorizontal: 10,
-                    minHeight: 30,
-                    gap: 8,
-                  }}
-                >
-                  <Icon name="plus" size={14} color={canvasText().secondary} />
-                  <Text
-                    style={{
-                      fontSize: FONT_SIZES.secondary,
-                      fontWeight: FONT_WEIGHTS.medium,
-                      color: canvasText().text,
-                    }}
-                  >
-                    New session
-                  </Text>
-                </Button>
-
-                <Text
-                  style={{
-                    ...resolveSectionHeaderStyle(theme(), 'canvas'),
-                    paddingHorizontal: 8,
-                    paddingTop: 8,
-                  }}
-                >
-                  SESSIONS
-                </Text>
-
-                {/* Row 1: Selected multi-child stacked session row + '...' action button */}
+            <View style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}>
+              {/* Center Conversation Panel */}
+              <Surface
+                level="panel"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'column',
+                }}
+              >
+                {/* Header with real ViewSegmentGroup + Theme controls */}
                 <View
                   style={{
                     flexDirection: 'row',
                     alignItems: 'center',
-                    gap: 4,
+                    justifyContent: 'space-between',
+                    paddingHorizontal: 16,
+                    paddingVertical: 10,
+                    borderBottomWidth: theme().geometry.lineWidth,
+                    borderBottomColor: theme().surfaces.panel.border,
+                    gap: 8,
                   }}
                 >
-                  <Button
-                    testID="sidebar-row-wave11"
-                    emphasis={selectedSession() === 'sess-wave11' ? 'bare' : 'subtle'}
-                    surface="canvas"
-                    selected={selectedSession() === 'sess-wave11'}
-                    onPress={() => selectedSession.set('sess-wave11')}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'column',
-                      alignItems: 'stretch',
-                      justifyContent: 'center',
-                      paddingHorizontal: 8,
-                      paddingVertical: 6,
-                      minHeight: 44,
-                      borderRadius: resolveThemeNominalRadius(theme(), 8),
-                      backgroundColor:
-                        selectedSession() === 'sess-wave11' ? sidebarSel().restBg : 'transparent',
-                    }}
-                    hoverStyle={
-                      selectedSession() === 'sess-wave11'
-                        ? { backgroundColor: sidebarSel().hoverBg }
-                        : undefined
-                    }
-                    activeStyle={
-                      selectedSession() === 'sess-wave11'
-                        ? { backgroundColor: sidebarSel().pressBg }
-                        : undefined
-                    }
-                    focusVisibleStyle={resolveFocusRingStyle(theme())}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <SidebarStatusMark
-                        kind={() => 'working'}
-                        selected={() => selectedSession() === 'sess-wave11'}
-                      />
-                      <Text
-                        style={{
-                          flex: 1,
-                          fontSize: FONT_SIZES.secondary,
-                          fontWeight: FONT_WEIGHTS.medium,
-                          color:
-                            selectedSession() === 'sess-wave11'
-                              ? sidebarSel().textColor
-                              : canvasText().text,
-                        }}
-                      >
-                        Wave 11 Zero-Legacy Migration
-                      </Text>
-                    </View>
-                    <Text
-                      style={{
-                        fontSize: FONT_SIZES.caption,
-                        color:
-                          selectedSession() === 'sess-wave11'
-                            ? sidebarSel().mutedColor
-                            : canvasText().muted,
-                        paddingLeft: 18,
-                      }}
-                    >
-                      10 core workbench files · 40 themes
-                    </Text>
-                  </Button>
-
-                  <Button
-                    testID="sidebar-row-more"
-                    emphasis="bare"
-                    surface="canvas"
-                    accessibilityLabel="Session actions"
-                    onPress={() => moreOpen.set(!moreOpen())}
-                    style={{
-                      width: 24,
-                      height: 24,
-                      minHeight: 24,
-                      paddingHorizontal: 0,
-                      paddingVertical: 0,
-                      borderRadius: resolveThemeNominalRadius(theme(), 6),
-                      backgroundColor:
-                        selectedSession() === 'sess-wave11'
-                          ? moreOpen()
-                            ? sidebarSel().hoverBg
-                            : sidebarSel().restBg
-                          : 'transparent',
-                    }}
-                    hoverStyle={{
-                      backgroundColor:
-                        selectedSession() === 'sess-wave11'
-                          ? sidebarSel().hoverBg
-                          : theme().surfaces.canvas.states.hover,
-                    }}
-                    activeStyle={{
-                      backgroundColor:
-                        selectedSession() === 'sess-wave11'
-                          ? sidebarSel().pressBg
-                          : theme().surfaces.canvas.states.press,
-                    }}
-                  >
-                    <Icon
-                      name="more"
-                      size={14}
-                      color={
-                        selectedSession() === 'sess-wave11'
-                          ? sidebarSel().secondaryColor
-                          : canvasText().secondary
-                      }
+                  <ViewSegmentGroup accessibilityLabel="Conversation view mode" surface="panel">
+                    <ViewSegment
+                      testID="seg-conversation"
+                      label="Conversation"
+                      surface="panel"
+                      selected={activeView() === 'conversation'}
+                      onPress={() => activeView.set('conversation')}
                     />
-                  </Button>
+                    <ViewSegment
+                      testID="seg-transcript"
+                      label="Transcript"
+                      surface="panel"
+                      selected={activeView() === 'transcript'}
+                      onPress={() => activeView.set('transcript')}
+                    />
+                    <ViewSegment
+                      testID="seg-changes"
+                      label="Changes"
+                      surface="panel"
+                      selected={activeView() === 'changes'}
+                      onPress={() => activeView.set('changes')}
+                    />
+                  </ViewSegmentGroup>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    {(['light', 'dark', 'paper-mixed', 'high-contrast'] as PresetMode[]).map(
+                      (m) => (
+                        <Button
+                          testID={`theme-${m}`}
+                          emphasis={mode() === m ? 'primary' : 'default'}
+                          surface="panel"
+                          onPress={() => mode.set(m)}
+                          style={{
+                            ...resolveToolbarControlStyle(theme()),
+                            height: 26,
+                            minHeight: 26,
+                            paddingVertical: 0,
+                            paddingHorizontal: 8,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: FONT_SIZES.caption,
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: mode() === m ? theme().colors.onAction : panelText().text,
+                            }}
+                          >
+                            {m}
+                          </Text>
+                        </Button>
+                      ),
+                    )}
+                  </View>
                 </View>
 
-                {/* Row 2: Unselected session row */}
-                <Button
-                  testID="sidebar-row-audit"
-                  emphasis={selectedSession() === 'sess-audit' ? 'bare' : 'subtle'}
-                  surface="canvas"
-                  selected={selectedSession() === 'sess-audit'}
-                  onPress={() => selectedSession.set('sess-audit')}
-                  style={{
-                    flexDirection: 'column',
-                    alignItems: 'stretch',
-                    justifyContent: 'center',
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
-                    minHeight: 44,
-                    borderRadius: resolveThemeNominalRadius(theme(), 8),
-                    backgroundColor:
-                      selectedSession() === 'sess-audit' ? sidebarSel().restBg : 'transparent',
-                  }}
-                  hoverStyle={
-                    selectedSession() === 'sess-audit'
-                      ? { backgroundColor: sidebarSel().hoverBg }
-                      : undefined
-                  }
-                  activeStyle={
-                    selectedSession() === 'sess-audit'
-                      ? { backgroundColor: sidebarSel().pressBg }
-                      : undefined
-                  }
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <SidebarStatusMark
-                      kind={() => 'unread'}
-                      selected={() => selectedSession() === 'sess-audit'}
-                    />
-                    <Text
-                      style={{
-                        flex: 1,
-                        fontSize: FONT_SIZES.secondary,
-                        fontWeight: FONT_WEIGHTS.medium,
-                        color:
-                          selectedSession() === 'sess-audit'
-                            ? sidebarSel().textColor
-                            : canvasText().text,
-                      }}
-                    >
-                      WCAG Contrast Audit Report
-                    </Text>
-                  </View>
+                {/* Probe bar for deterministic QuickJS verification */}
+                <View style={{ paddingHorizontal: 16, paddingTop: 8, gap: 2 }}>
                   <Text
+                    testID="pr15-theme-probe"
                     style={{
                       fontSize: FONT_SIZES.caption,
-                      color:
-                        selectedSession() === 'sess-audit'
-                          ? sidebarSel().mutedColor
-                          : canvasText().muted,
-                      paddingLeft: 18,
+                      color: theme().surfaces.panel.foregrounds.muted,
                     }}
                   >
-                    71/71 unit tests passing
+                    {`theme:${mode()}|dark:${theme().dark ? 1 : 0}|hc:${theme().highContrast ? 1 : 0}|term:${theme().terminal ? 1 : 0}`}
                   </Text>
-                </Button>
-
-                {/* Row 3: Automations */}
-                <Button
-                  testID="sidebar-row-automations"
-                  emphasis={selectedSession() === 'automations' ? 'bare' : 'subtle'}
-                  surface="canvas"
-                  selected={selectedSession() === 'automations'}
-                  onPress={() => selectedSession.set('automations')}
-                  style={{
-                    justifyContent: 'flex-start',
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
-                    minHeight: 32,
-                    gap: 8,
-                    borderRadius: resolveThemeNominalRadius(theme(), 8),
-                    backgroundColor:
-                      selectedSession() === 'automations' ? sidebarSel().restBg : 'transparent',
-                  }}
-                  hoverStyle={
-                    selectedSession() === 'automations'
-                      ? { backgroundColor: sidebarSel().hoverBg }
-                      : undefined
-                  }
-                  activeStyle={
-                    selectedSession() === 'automations'
-                      ? { backgroundColor: sidebarSel().pressBg }
-                      : undefined
-                  }
-                >
-                  <Icon
-                    name="activity"
-                    size={14}
-                    color={
-                      selectedSession() === 'automations'
-                        ? sidebarSel().secondaryColor
-                        : canvasText().secondary
-                    }
-                  />
                   <Text
+                    testID="pr15-state-probe"
                     style={{
-                      fontSize: FONT_SIZES.secondary,
-                      fontWeight: FONT_WEIGHTS.medium,
-                      color:
-                        selectedSession() === 'automations'
-                          ? sidebarSel().textColor
-                          : canvasText().text,
+                      fontSize: FONT_SIZES.caption,
+                      color: theme().surfaces.panel.foregrounds.muted,
                     }}
                   >
-                    Automations
+                    {`view:${activeView()}|disc:${disclosureOpen() ? 1 : 0}|tab:${inspectorTab()}|open:${openedTarget()}|sub:${submittedCount()}`}
                   </Text>
-                </Button>
-              </View>
-            </Surface>
+                  <Text
+                    testID="pr15-style-probe"
+                    style={{
+                      fontSize: FONT_SIZES.caption,
+                      color: theme().surfaces.panel.foregrounds.muted,
+                    }}
+                  >
+                    {styleProbe()}
+                  </Text>
+                </View>
 
-            {/* Center Conversation Panel */}
-            <Surface
-              level="panel"
-              style={{
-                flex: 1,
-                minWidth: 0,
-                flexDirection: 'column',
-              }}
-            >
-              {/* Header with ViewSegmentGroup + Theme controls */}
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  paddingHorizontal: 16,
-                  paddingVertical: 10,
-                  borderBottomWidth: theme().geometry.lineWidth,
-                  borderBottomColor: theme().surfaces.panel.border,
-                  gap: 8,
-                }}
-              >
-                <ViewSegmentGroup accessibilityLabel="Conversation view mode" surface="panel">
-                  <ViewSegment
-                    testID="seg-conversation"
-                    label="Conversation"
-                    surface="panel"
-                    selected={activeView() === 'conversation'}
-                    onPress={() => activeView.set('conversation')}
-                  />
-                  <ViewSegment
-                    testID="seg-transcript"
-                    label="Transcript"
-                    surface="panel"
-                    selected={activeView() === 'transcript'}
-                    onPress={() => activeView.set('transcript')}
-                  />
-                  <ViewSegment
-                    testID="seg-changes"
-                    label="Changes"
-                    surface="panel"
-                    selected={activeView() === 'changes'}
-                    onPress={() => activeView.set('changes')}
-                  />
-                </ViewSegmentGroup>
-
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  {(['light', 'dark', 'paper-mixed', 'high-contrast'] as PresetMode[]).map((m) => (
-                    <Button
-                      testID={`theme-${m}`}
-                      emphasis={mode() === m ? 'primary' : 'default'}
-                      surface="panel"
-                      onPress={() => mode.set(m)}
+                <Scroll style={{ flex: 1 }}>
+                  <View style={{ padding: 16, gap: 14 }}>
+                    <Text
                       style={{
-                        ...resolveToolbarControlStyle(theme()),
-                        height: 26,
-                        minHeight: 26,
-                        paddingVertical: 0,
-                        paddingHorizontal: 8,
+                        ...resolveReadingTextStyle(theme()),
+                        color: theme().surfaces.panel.foregrounds.text,
                       }}
                     >
-                      <Text
-                        style={{
-                          fontSize: FONT_SIZES.caption,
-                          fontWeight: FONT_WEIGHTS.medium,
-                          color: mode() === m ? theme().colors.onAction : panelText().text,
-                        }}
+                      Wave 11 completes the Maka Design System migration across all 10 remaining
+                      workbench shell and conversation files, bringing repository-wide non-test
+                      legacy ui.tsx imports to zero.
+                    </Text>
+
+                    {/* Real migrated Disclosure component */}
+                    <View style={{ gap: 6 }}>
+                      <Disclosure
+                        label="Inspect Wave 11 verification results"
+                        open={disclosureOpen()}
+                        icon="terminal"
+                        onPress={() => disclosureOpen.set(!disclosureOpen())}
                       >
-                        {m}
-                      </Text>
-                    </Button>
-                  ))}
-                </View>
-              </View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <Text
+                            style={{
+                              ...resolveSecondaryTextStyle(theme()),
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: panelText().text,
+                            }}
+                          >
+                            Verified 10 production files
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: FONT_SIZES.caption,
+                              color: panelText().muted,
+                              fontVariant: ['tabular-nums'],
+                            }}
+                          >
+                            0 legacy imports · 40 themes
+                          </Text>
+                        </View>
+                      </Disclosure>
 
-              {/* Probe bar for deterministic QuickJS verification */}
-              <View style={{ paddingHorizontal: 16, paddingTop: 8, gap: 2 }}>
-                <Text
-                  testID="pr15-theme-probe"
-                  style={{
-                    fontSize: FONT_SIZES.caption,
-                    color: theme().surfaces.panel.foregrounds.muted,
-                  }}
-                >
-                  {`theme:${mode()}|dark:${theme().dark ? 1 : 0}|hc:${theme().highContrast ? 1 : 0}|term:${theme().terminal ? 1 : 0}`}
-                </Text>
-                <Text
-                  testID="pr15-state-probe"
-                  style={{
-                    fontSize: FONT_SIZES.caption,
-                    color: theme().surfaces.panel.foregrounds.muted,
-                  }}
-                >
-                  {`sel:${selectedSession()}|view:${activeView()}|disc:${disclosureOpen() ? 1 : 0}|more:${moreOpen() ? 1 : 0}|tab:${inspectorTab()}|open:${openedTarget()}|sub:${submittedCount()}`}
-                </Text>
-                <Text
-                  testID="pr15-style-probe"
-                  style={{
-                    fontSize: FONT_SIZES.caption,
-                    color: theme().surfaces.panel.foregrounds.muted,
-                  }}
-                >
-                  {styleProbe()}
-                </Text>
-              </View>
-
-              <Scroll style={{ flex: 1 }}>
-                <View style={{ padding: 16, gap: 14 }}>
-                  {/* Assistant reading block */}
-                  <Text
-                    style={{
-                      ...resolveReadingTextStyle(theme()),
-                      color: theme().surfaces.panel.foregrounds.text,
-                    }}
-                  >
-                    Wave 11 completes the Maka Design System migration across all 10 remaining
-                    workbench shell and conversation files, bringing repository-wide non-test legacy
-                    ui.tsx imports to zero.
-                  </Text>
-
-                  {/* Real migrated Disclosure component */}
-                  <View style={{ gap: 6 }}>
-                    <Disclosure
-                      label="Inspect Wave 11 verification results"
-                      open={disclosureOpen()}
-                      icon="terminal"
-                      onPress={() => disclosureOpen.set(!disclosureOpen())}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        <Text
+                      {disclosureOpen() ? (
+                        <View
+                          testID="disclosure-details"
                           style={{
-                            ...resolveSecondaryTextStyle(theme()),
-                            fontWeight: FONT_WEIGHTS.medium,
-                            color: panelText().text,
+                            marginLeft: resolveDisclosureContentInset(theme()),
+                            padding: 12,
+                            gap: 4,
+                            ...resolveSheetStyle(theme(), { radius: 10 }),
                           }}
                         >
-                          Verified 10 production files
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: FONT_SIZES.caption,
-                            color: panelText().muted,
-                            fontVariant: ['tabular-nums'],
-                          }}
-                        >
-                          0 legacy imports · 40 themes
-                        </Text>
-                      </View>
-                    </Disclosure>
+                          <Text
+                            style={{
+                              fontSize: FONT_SIZES.secondary,
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: theme().surfaces.sheet.foregrounds.text,
+                            }}
+                          >
+                            Legacy import ratchet locked to 100% of production directories
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: FONT_SIZES.caption,
+                              color: theme().surfaces.sheet.foregrounds.secondary,
+                            }}
+                          >
+                            Workbench, WorkspaceBrowser, Conversation, SessionSurface,
+                            SessionInspector, MessageRow, ToolCard, TurnPanel, InteractionComposer,
+                            App
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
 
-                    {disclosureOpen() ? (
-                      <View
-                        testID="disclosure-details"
-                        style={{
-                          marginLeft: resolveDisclosureContentInset(theme()),
-                          padding: 12,
-                          gap: 4,
-                          ...resolveSheetStyle(theme(), { radius: 10 }),
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: FONT_SIZES.secondary,
-                            fontWeight: FONT_WEIGHTS.medium,
-                            color: theme().surfaces.sheet.foregrounds.text,
-                          }}
-                        >
-                          Legacy import ratchet locked to 100% of production directories
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: FONT_SIZES.caption,
-                            color: theme().surfaces.sheet.foregrounds.secondary,
-                          }}
-                        >
-                          Workbench, WorkspaceBrowser, Conversation, SessionSurface,
-                          SessionInspector, MessageRow, ToolCard, TurnPanel, InteractionComposer,
-                          App
-                        </Text>
-                      </View>
-                    ) : null}
+                    {/* Real migrated InteractionComposer */}
+                    <InteractionComposer
+                      sessionId="sess-wave11"
+                      requestId={SAMPLE_INTERACTION.requestId}
+                      control={async () => {
+                        submittedCount.set(submittedCount() + 1);
+                        return {
+                          kind: 'recorded',
+                          record: SAMPLE_INTERACTION,
+                        };
+                      }}
+                      focusComposer={() => {}}
+                      confirming={() => false}
+                    />
                   </View>
+                </Scroll>
+              </Surface>
 
-                  {/* Real migrated InteractionComposer */}
-                  <InteractionComposer
-                    sessionId="sess-wave11"
-                    requestId={SAMPLE_INTERACTION.requestId}
-                    control={async () => {
-                      submittedCount.set(submittedCount() + 1);
-                      return {
-                        kind: 'recorded',
-                        record: SAMPLE_INTERACTION,
-                      };
-                    }}
-                    focusComposer={() => {}}
-                    confirming={() => false}
-                  />
-                </View>
-              </Scroll>
-            </Surface>
-
-            {/* Right Inspector Column (real migrated SessionInspector) */}
-            <Surface
-              level="sheet"
-              style={{
-                width: 320,
-                flexShrink: 0,
-                borderLeftWidth: theme().geometry.lineWidth,
-                borderLeftColor: theme().surfaces.sheet.border,
-              }}
-            >
-              <SessionInspector
-                embedded={true}
-                sessionId="sess-wave11"
-                floating={false}
-                answerSources={() => []}
-                links={() => SAMPLE_LINKS}
-                openSessionLink={async (target) => {
-                  openedTarget.set(target);
+              {/* Right Inspector Column (real migrated SessionInspector) */}
+              <Surface
+                level="sheet"
+                style={{
+                  width: 320,
+                  flexShrink: 0,
+                  borderLeftWidth: theme().geometry.lineWidth,
+                  borderLeftColor: theme().surfaces.sheet.border,
                 }}
-                openLink={async (target) => {
-                  openedTarget.set(target);
-                }}
-                onTabChange={(tab) => inspectorTab.set(tab)}
-              />
-            </Surface>
+              >
+                <SessionInspector
+                  embedded={true}
+                  sessionId="sess-wave11"
+                  floating={false}
+                  answerSources={() => []}
+                  links={() => SAMPLE_LINKS}
+                  openSessionLink={async (target) => {
+                    openedTarget.set(target);
+                  }}
+                  openLink={async (target) => {
+                    openedTarget.set(target);
+                  }}
+                  onTabChange={(tab) => inspectorTab.set(tab)}
+                />
+              </Surface>
+            </View>
           </View>
         </MakaUiProvider>
       </HostProvider>

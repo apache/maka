@@ -1430,7 +1430,13 @@ function ActivityLog(props: {
         </If>
       </If>
       <If when={error()}>
-        <Text style={{ color: useResolvedTheme().colors.danger }}>{error()}</Text>
+        <Text
+          style={{
+            color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').danger,
+          }}
+        >
+          {error()}
+        </Text>
       </If>
     </View>
   );
