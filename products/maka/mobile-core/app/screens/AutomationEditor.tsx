@@ -78,6 +78,7 @@ function Field(props: {
   placeholder?: string;
   prose?: boolean;
   numeric?: boolean;
+  divider?: boolean;
 }) {
   if (platform.os === 'ios') {
     return (
@@ -88,6 +89,8 @@ function Field(props: {
         edit={props.onChange}
         multiline={props.multiline}
         prose={props.prose}
+        inline={props.prose && !props.multiline}
+        divider={props.divider}
         keyboard={props.numeric ? 'number-pad' : undefined}
       />
     );
@@ -381,6 +384,7 @@ export function AutomationEditor(props: {
     <Field
       label={label}
       value={String(draft()[key])}
+      divider={key !== 'intentBody' && key !== 'expiresTime'}
       prose={key === 'title' || key === 'intentBody'}
       numeric={key === 'intervalAmount' || key === 'scriptIntervalAmount' || key === 'maxFires'}
       multiline={multiline}
@@ -603,6 +607,7 @@ export function AutomationEditor(props: {
                   <If when={draft().repeatKind === 'monthly'}>
                     <Field
                       label={tr('Day of month')}
+                      divider
                       numeric
                       value={draft().repeatDayOfMonth ? String(draft().repeatDayOfMonth) : ''}
                       onChange={(value) => {

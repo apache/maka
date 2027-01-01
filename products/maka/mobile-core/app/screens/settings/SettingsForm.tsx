@@ -213,17 +213,23 @@ export function SettingField(props: {
   edit: (value: string) => void;
   multiline?: boolean;
   prose?: boolean;
+  inline?: boolean;
   secret?: boolean;
   disabled?: boolean;
   keyboard?: 'number-pad' | 'url';
   divider?: boolean;
 }) {
   const ios = platform.os === 'ios';
+  const insets = safeAreaInsets();
   let field: InputRef | undefined;
   const accessoryId = 'setting-field-' + ++nextAccessoryId;
   const accessory = () => ios && (props.multiline || props.keyboard === 'number-pad');
   const inline = () =>
-    ios && !props.multiline && fontScale() < 1.5 && windowSize().width >= 340 * fontScale();
+    ios &&
+    !props.multiline &&
+    (props.inline || props.keyboard === 'number-pad') &&
+    fontScale() < 1.5 &&
+    windowSize().width >= 340 * fontScale();
   const focused = signal(false);
   const composing = signal(false);
   const clearable = () =>
@@ -287,7 +293,7 @@ export function SettingField(props: {
             ...(ios && props.multiline
               ? { maxHeight: Math.max(220, 3 * type.body.lineHeight * fontScale()) }
               : {}),
-            ...(clearable() && !inline() ? { paddingRight: 32 } : {}),
+            ...(ios && !props.multiline ? { paddingRight: 32 } : {}),
             minHeight: props.multiline ? 110 : ios ? spacing.rowMinHeight : 34,
             color: token('foreground'),
           }}
@@ -304,7 +310,9 @@ export function SettingField(props: {
               height: spacing.rowMinHeight,
               alignItems: 'center',
               justifyContent: 'center',
-              ...(inline() ? { marginRight: -12 } : { position: 'absolute', right: 4, bottom: 10 }),
+              position: 'absolute',
+              right: 4,
+              bottom: inline() ? undefined : 10,
             }}
           >
             <View
@@ -328,7 +336,7 @@ export function SettingField(props: {
           style={{
             backgroundColor: token('grouped-bg'),
             alignItems: 'flex-end',
-            paddingRight: spacing.pageX,
+            paddingRight: Math.max(spacing.pageX, insets().right),
           }}
         >
           <Button

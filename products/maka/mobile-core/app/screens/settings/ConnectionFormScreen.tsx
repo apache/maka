@@ -352,6 +352,7 @@ export function ConnectionFormScreen(
         <GroupRow title={tr('Provider')} value={provider()?.descriptor.label} divider />
         <SettingField
           label={tr('Name')}
+          inline
           prose
           value={name()}
           edit={name.set}

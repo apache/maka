@@ -782,6 +782,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingField
           label={tr('Name')}
+          inline
           prose
           value={draft()!.name}
           edit={(name) => {

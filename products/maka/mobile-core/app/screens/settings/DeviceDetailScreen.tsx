@@ -309,6 +309,9 @@ export function DeviceDetailScreen(props: {
                           }}
                         />
                       </View>
+                      <If when={platform.os === 'ios'}>
+                        <GroupDivider inset={0} />
+                      </If>
                       <View style={{ gap: 4 }}>
                         <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                           {tr('Relay Bearer token')}
