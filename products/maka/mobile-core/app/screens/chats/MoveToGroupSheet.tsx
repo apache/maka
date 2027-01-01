@@ -17,8 +17,17 @@
  * under the License.
  */
 
-import { cleanup, effect, List, signal, token, untracked, View, windowSize } from 'nsh';
-import { Sheet } from 'nsh/base';
+import {
+  cleanup,
+  effect,
+  List,
+  safeAreaInsets,
+  signal,
+  token,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import {
   hostMutate,
   hostQuery,
@@ -32,7 +41,7 @@ import { activeHostInfo, showToast } from '../../state/hostPool';
 import { refreshHostSessions } from '../../state/sessions';
 import { spacing } from '../../theme/tokens';
 import { BannerNotice, GroupFooter, GroupHeader, GroupRow, Icon } from '../../ui';
-import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { ConversationSheet } from './ChatSheet';
 import { canMoveToGroup } from './chatListSelection';
 
 export { canMoveToGroup };
@@ -50,7 +59,7 @@ export function MoveToGroupSheet(props: {
   onClose: () => void;
 }) {
   const { rootId, sessionId, generation } = props;
-  const layout = sheetInsets();
+  const insets = safeAreaInsets();
   const choices = signal<Destination[]>([]);
   const selected = signal<string | null>(null);
   const phase = signal<'loading' | 'ready' | 'saving' | 'failed'>('loading');
@@ -153,25 +162,15 @@ export function MoveToGroupSheet(props: {
     showToast(tr('Moved to {group}', { group: group.name }));
   };
   return (
-    <Sheet
-      open
-      accessibilityLabel={tr('Move to group')}
-      detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
-      closeOnSwipe={!saving()}
-      closeOnBackdropPress={!saving()}
-      closeOnEscape={!saving()}
-      onOpenChange={({ open }) => {
-        if (!open && !saving()) props.onClose();
+    <ConversationSheet
+      title={saving() ? tr('Saving…') : tr('Move to group')}
+      dismissAction="cancel"
+      largeOnly={windowSize().height <= 430}
+      busy={saving()}
+      onClose={() => {
+        if (!saving()) props.onClose();
       }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{ backgroundColor: token('grouped-bg'), ...layout.extraGutters() }}
     >
-      <SheetHeader
-        title={saving() ? tr('Saving…') : tr('Move to group')}
-        action={tr('Cancel')}
-        disabled={saving()}
-        onPress={props.onClose}
-      />
       <If when={notice()}>
         {(message) => (
           <BannerNotice
@@ -189,7 +188,7 @@ export function MoveToGroupSheet(props: {
         keyExtractor={(group) => (group.id === null ? 'ungrouped' : 'group:' + group.id)}
         estimatedItemSize={spacing.rowMinHeight}
         style={{ flex: 1 }}
-        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        contentStyle={{ paddingBottom: insets().bottom + 16 }}
         header={
           <View>
             <GroupHeader title={tr('Computer: {name}', { name: props.hostName })} />
@@ -227,6 +226,6 @@ export function MoveToGroupSheet(props: {
           </View>
         )}
       </List>
-    </Sheet>
+    </ConversationSheet>
   );
 }

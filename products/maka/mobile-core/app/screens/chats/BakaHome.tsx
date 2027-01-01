@@ -275,7 +275,7 @@ export function BakaTitle(props: {
           ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
           : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
-        { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
+        { id: 'settings', label: tr('Settings'), icon: 'gearshape' },
       ]}
       onSelect={({ id }) => {
         if (id.startsWith('read:')) void markRead(id);

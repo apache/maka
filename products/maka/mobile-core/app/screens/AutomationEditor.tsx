@@ -28,15 +28,18 @@ import {
   computed,
   cleanup,
   effect,
+  keyboardFrame,
+  List,
   platform,
   reduceMotion,
+  safeAreaInsets,
   Scroll,
   signal,
   Text,
   token,
   View,
 } from 'nsh';
-import { Dialog, Input, MenuButton } from 'nsh/base';
+import { createNavStack, Dialog, Input, MenuButton, NavPage, NavStack } from 'nsh/base';
 import {
   applyDraftTimeZoneChange,
   buildDraftSchedule,
@@ -65,7 +68,15 @@ import {
   type CatalogWindow,
 } from '../state/sessionCatalogCore';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, BannerNotice, Icon, GroupRow, InsetGroup } from '../ui';
+import {
+  ActionButton,
+  BannerNotice,
+  CatalogSearch,
+  Icon,
+  GroupRow,
+  GroupDivider,
+  InsetGroup,
+} from '../ui';
 import { confirmDiscard } from '../ui/SheetHeader';
 import { SettingField } from './settings/SettingsForm';
 import type { AutomationScope } from './AutomationsScreen';
@@ -78,7 +89,6 @@ function Field(props: {
   placeholder?: string;
   prose?: boolean;
   numeric?: boolean;
-  divider?: boolean;
 }) {
   if (platform.os === 'ios') {
     return (
@@ -90,7 +100,6 @@ function Field(props: {
         multiline={props.multiline}
         prose={props.prose}
         inline={props.prose && !props.multiline}
-        divider={props.divider}
         keyboard={props.numeric ? 'number-pad' : undefined}
       />
     );
@@ -129,6 +138,58 @@ function Choice(props: {
         accessible={false}
       />
     </MenuButton>
+  );
+}
+
+function TimeZonePage(props: { selected: string; select: (zone: string) => void }) {
+  const insets = safeAreaInsets();
+  const query = signal('');
+  const zones = computed(() => {
+    const filter = query().trim().toLowerCase().replaceAll(' ', '_');
+    return supportedTimeZones().filter((zone) => zone.toLowerCase().includes(filter));
+  });
+  return (
+    <NavPage
+      title={tr('Time zone')}
+      style={{
+        flex: 1,
+        backgroundColor: token('surface'),
+        paddingBottom: 'env(keyboard-inset-height)',
+      }}
+    >
+      <CatalogSearch
+        style={{ position: 'absolute', width: 0, height: 0 }}
+        placeholder={tr('Time zone')}
+        onQuery={({ value }) => query.set(value)}
+      />
+      <If when={zones().length === 0}>
+        <GroupRow title={tr('No matches')} />
+      </If>
+      <List
+        each={zones()}
+        keyExtractor={(zone) => zone}
+        estimatedItemSize={spacing.rowMinHeight}
+        keyboardDismissMode="interactive"
+        keyboardShouldPersistTaps="handled"
+        style={{ flex: 1 }}
+        contentStyle={{ paddingBottom: keyboardFrame().height > 0 ? 0 : insets().bottom }}
+      >
+        {(zone) => (
+          <GroupRow
+            title={zone()}
+            selected={zone() === props.selected}
+            multiline
+            divider
+            trailing={
+              <If when={zone() === props.selected}>
+                <Icon name="check" color={token('primary')} size={20} />
+              </If>
+            }
+            onPress={() => props.select(zone())}
+          />
+        )}
+      </List>
+    </NavPage>
   );
 }
 
@@ -174,6 +235,8 @@ export function AutomationEditor(props: {
   const testing = signal(false);
   const test = signal('');
   const catalog = signal<CatalogWindow>();
+  const targets = computed(() => catalog()?.sessions.filter(isAutomationTargetSession) ?? []);
+  const listError = signal('');
   let listSeq = 0;
   const loading = signal(false);
   const expandedSessions = signal(false);
@@ -208,7 +271,7 @@ export function AutomationEditor(props: {
         generation,
       );
     loading.set(true);
-    error.set('');
+    listError.set('');
     try {
       const head = catalog();
       if (head?.after) {
@@ -228,7 +291,7 @@ export function AutomationEditor(props: {
       const page = await read();
       if (current()) catalog.set(catalogHead(page));
     } catch (cause) {
-      if (current()) error.set(String(cause));
+      if (current()) listError.set(String(cause));
     } finally {
       if (current()) loading.set(false);
     }
@@ -272,8 +335,12 @@ export function AutomationEditor(props: {
       if (alive) props.onSaved(id);
     } catch (cause) {
       if (alive) {
-        if (cause instanceof AutomationUnconfirmed) unconfirmed.set(true);
-        error.set(cause instanceof Error ? cause.message : String(cause));
+        if (cause instanceof AutomationUnconfirmed) {
+          unconfirmed.set(true);
+          error.set(
+            tr('Save was not confirmed. Return to the list and check before trying again.'),
+          );
+        } else error.set(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
       if (alive) busy.set(false);
@@ -376,6 +443,7 @@ export function AutomationEditor(props: {
   effect(() => {
     connection();
     ++listSeq;
+    listError.set('');
     catalog.set(undefined);
     loading.set(false);
     expandedSessions.set(false);
@@ -384,7 +452,6 @@ export function AutomationEditor(props: {
     <Field
       label={label}
       value={String(draft()[key])}
-      divider={key !== 'intentBody' && key !== 'expiresTime'}
       prose={key === 'title' || key === 'intentBody'}
       numeric={key === 'intervalAmount' || key === 'scriptIntervalAmount' || key === 'maxFires'}
       multiline={multiline}
@@ -403,76 +470,46 @@ export function AutomationEditor(props: {
       onSelect={(id) => patch({ [key]: id })}
     />
   );
+  const nav = createNavStack<'edit' | 'timezone'>(['edit']);
+  const setTimeZone = (timezone: string) =>
+    patch(applyDraftTimeZoneChange(draft(), timezone, props.detail, mode, Date.now()));
   const units = [
     { id: 'seconds', label: tr('Seconds') },
     { id: 'minutes', label: tr('Minutes') },
     { id: 'hours', label: tr('Hours') },
     { id: 'days', label: tr('Days') },
   ];
-  return (
-    <Dialog
-      open
-      presentation="fullScreen"
-      animation={reduceMotion() ? 'none' : 'slide'}
-      accessibilityLabel={tr('Automation')}
-      closeOnSwipe={false}
-      closeOnEscape={false}
-      closeOnBackdropPress={false}
-      onOpenChange={({ open }) => {
-        if (!open) void close();
-      }}
-      style={{
-        flex: 1,
-        backgroundColor: token('grouped-bg'),
-        paddingTop: 'env(safe-area-inset-top)',
-        paddingBottom: 'env(safe-area-inset-bottom)',
-      }}
-    >
-      <View
-        style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing.pageX }}
-      >
-        <ActionButton
-          title={tr('Cancel')}
-          variant="quiet"
-          compact
-          minHeight={44}
-          onPress={() => void close()}
-        />
-        <Text
-          role="header"
-          style={{ ...type.headline, color: token('foreground'), textAlign: 'center', flex: 1 }}
-        >
-          {props.scope.room
-            ? existing
-              ? tr('Edit scheduled message')
-              : tr('New scheduled message')
-            : existing
-              ? tr('Edit automation')
-              : tr('New automation')}
-        </Text>
-        <ActionButton
-          title={tr('Save')}
-          variant="quiet"
-          compact
-          minHeight={44}
-          disabled={busy() || unconfirmed() || connection() === undefined}
-          onPress={() => void save()}
-        />
-      </View>
+  const title = () =>
+    props.scope.room
+      ? existing
+        ? tr('Edit scheduled message')
+        : tr('New scheduled message')
+      : existing
+        ? tr('Edit automation')
+        : tr('New automation');
+  const canDismiss = () => !busy() && (!dirty() || unconfirmed());
+  const saveDisabled = () => busy() || unconfirmed() || connection() === undefined;
+  const form = () => (
+    <>
       <If when={connection() === undefined}>
         <BannerNotice title={tr('Computer is offline')} />
       </If>
       <If when={!!error()}>
-        <BannerNotice tone="destructive" title={error()} onDismiss={() => error.set('')} />
+        <BannerNotice
+          tone="destructive"
+          title={error()}
+          onDismiss={unconfirmed() ? undefined : () => error.set('')}
+        />
       </If>
       <Scroll
         style={{ flex: 1, pointerEvents: busy() || unconfirmed() ? 'none' : 'auto' }}
+        keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode={platform.os === 'ios' ? 'interactive' : undefined}
-        contentStyle={{ paddingTop: 12, paddingBottom: 24 }}
+        contentStyle={{ paddingTop: 12, paddingBottom: 'calc(env(safe-area-inset-bottom) + 24px)' }}
       >
         <InsetGroup header={tr('Automation')}>
           {field(tr('Name'), 'title')}
+          <GroupDivider inset={16} />
           {field(props.scope.room ? tr('Message') : tr('Instructions'), 'intentBody', true)}
         </InsetGroup>
         <InsetGroup header={tr('Conversation')}>
@@ -484,18 +521,16 @@ export function AutomationEditor(props: {
                   title={
                     draft().sessionId ? tr('Conversation') : tr('Choose a target conversation')
                   }
+                  disabled={connection() === undefined}
                   value={draft().targetTitle ?? draft().sessionId ?? ''}
                   chevron
                   onPress={() => {
                     expandedSessions.set(!expandedSessions());
-                    if (!catalog()) void list();
+                    if (expandedSessions() && !catalog()) void list();
                   }}
                 />
                 <If when={expandedSessions()}>
-                  <Each
-                    of={catalog()?.sessions.filter(isAutomationTargetSession) ?? []}
-                    key={(s) => s.id}
-                  >
+                  <Each of={targets()} key={(s) => s.id}>
                     {(s) => (
                       <GroupRow
                         title={s().title || s().id}
@@ -516,20 +551,26 @@ export function AutomationEditor(props: {
                       />
                     )}
                   </Each>
-                  <If when={catalog()?.after}>
-                    <GroupRow
-                      title={tr('Load more')}
-                      disabled={loading()}
-                      onPress={() => void list()}
-                    />
+                  <If when={loading()}>
+                    <GroupRow title={tr('Loading…')} />
+                  </If>
+                  <If when={!loading() && !listError() && catalog()}>
+                    <If when={catalog()?.after}>
+                      <GroupRow title={tr('Load more')} onPress={() => void list()} />
+                    </If>
+                    <If when={!catalog()?.after && targets().length === 0}>
+                      <GroupRow title={tr('No matching chats')} />
+                    </If>
                   </If>
                 </If>
                 <If when={!draft().executor}>
+                  <GroupDivider inset={16} />
                   {choose(tr('Delivery'), 'deliveryMode', [
                     { id: 'same_session', label: tr('Same conversation') },
                     { id: 'new_session', label: tr('New conversation') },
                   ])}
                   <If when={draft().deliveryMode === 'same_session'}>
+                    <GroupDivider inset={16} />
                     {choose(tr('When busy'), 'busyBehavior', [
                       { id: 'steering', label: tr('Steer') },
                       { id: 'followup', label: tr('Follow up') },
@@ -565,6 +606,14 @@ export function AutomationEditor(props: {
             </Each>
           </If>
         </InsetGroup>
+        <If when={!props.scope.room && expandedSessions() && listError()}>
+          <BannerNotice
+            tone="destructive"
+            title={listError()}
+            actionLabel={tr('Retry')}
+            onAction={() => void list()}
+          />
+        </If>
         <InsetGroup header={tr('Schedule')}>
           {choose(tr('Trigger'), 'triggerKind', [
             { id: 'once', label: tr('Once') },
@@ -573,10 +622,13 @@ export function AutomationEditor(props: {
             { id: 'script', label: tr('Script') },
           ])}
           <If when={draft().triggerKind === 'once'}>
+            <GroupDivider inset={16} />
             {field(tr('Date (YYYY-MM-DD)'), 'onceDate')}
+            <GroupDivider inset={16} />
             {field(tr('Time (HH:MM)'), 'onceTime')}
           </If>
           <If when={draft().triggerKind === 'repeat'}>
+            <GroupDivider inset={16} />
             {choose(tr('Repeat'), 'repeatKind', [
               { id: 'interval', label: tr('Interval') },
               { id: 'daily', label: tr('Daily') },
@@ -587,8 +639,10 @@ export function AutomationEditor(props: {
               when={draft().repeatKind === 'interval'}
               else={
                 <>
+                  <GroupDivider inset={16} />
                   {field(tr('Time (HH:MM)'), 'repeatTime')}
                   <If when={draft().repeatKind === 'weekly'}>
+                    <GroupDivider inset={16} />
                     <Choice
                       label={tr('Weekday')}
                       value={String(draft().repeatWeekday)}
@@ -605,9 +659,9 @@ export function AutomationEditor(props: {
                     />
                   </If>
                   <If when={draft().repeatKind === 'monthly'}>
+                    <GroupDivider inset={16} />
                     <Field
                       label={tr('Day of month')}
-                      divider
                       numeric
                       value={draft().repeatDayOfMonth ? String(draft().repeatDayOfMonth) : ''}
                       onChange={(value) => {
@@ -618,8 +672,11 @@ export function AutomationEditor(props: {
                 </>
               }
             >
+              <GroupDivider inset={16} />
               {field(tr('Every'), 'intervalAmount')}
+              <GroupDivider inset={16} />
               {choose(tr('Unit'), 'intervalUnit', units)}
+              <GroupDivider inset={16} />
               {choose(tr('Cadence'), 'intervalCadence', [
                 { id: 'fixed', label: tr('Fixed') },
                 { id: 'after_completion', label: tr('After completion') },
@@ -627,12 +684,17 @@ export function AutomationEditor(props: {
             </If>
           </If>
           <If when={draft().triggerKind === 'cron'}>
+            <GroupDivider inset={16} />
             {field(tr('Cron expression'), 'cronExpression')}
           </If>
           <If when={draft().triggerKind === 'script'}>
+            <GroupDivider inset={16} />
             {field(tr('Script condition'), 'scriptSource', true)}
+            <GroupDivider inset={16} />
             {field(tr('Check every'), 'scriptIntervalAmount')}
+            <GroupDivider inset={16} />
             {choose(tr('Unit'), 'scriptIntervalUnit', units)}
+            <GroupDivider inset={16} />
             <GroupRow
               title={tr('Test script')}
               disabled={
@@ -647,15 +709,27 @@ export function AutomationEditor(props: {
               <GroupRow title={test()} multiline />
             </If>
           </If>
-          <Choice
-            options={supportedTimeZones().map((id) => ({ id, label: id }))}
-            label={tr('Time zone')}
-            value={draft().timezone}
-            onSelect={(timezone) =>
-              patch(applyDraftTimeZoneChange(draft(), timezone, props.detail, mode, Date.now()))
+          <GroupDivider inset={16} />
+          <If
+            when={platform.os === 'ios'}
+            else={
+              <Choice
+                options={supportedTimeZones().map((id) => ({ id, label: id }))}
+                label={tr('Time zone')}
+                value={draft().timezone}
+                onSelect={setTimeZone}
+              />
             }
-          />
+          >
+            <GroupRow
+              title={tr('Time zone')}
+              value={draft().timezone}
+              chevron
+              onPress={() => nav.push('timezone')}
+            />
+          </If>
           <If when={preview()}>
+            <GroupDivider inset={16} />
             <GroupRow title={tr('Next runs')} subtitle={preview()} multiline />
           </If>
         </InsetGroup>
@@ -664,22 +738,121 @@ export function AutomationEditor(props: {
             { id: 'skip', label: tr('Skip') },
             { id: 'latest', label: tr('Run latest') },
           ])}
+          <GroupDivider inset={16} />
           {field(tr('Maximum runs'), 'maxFires')}
+          <GroupDivider inset={16} />
           {field(tr('Expiry date (YYYY-MM-DD)'), 'expiresDate')}
+          <GroupDivider inset={16} />
           {field(tr('Expiry time (HH:MM)'), 'expiresTime')}
         </InsetGroup>
-
-        <If when={unconfirmed()}>
-          <InsetGroup>
-            <GroupRow
-              title={tr(
-                'Save was not confirmed. Return to the list and check before trying again.',
-              )}
-              multiline
-            />
-          </InsetGroup>
-        </If>
       </Scroll>
+    </>
+  );
+  if (platform.os !== 'ios') {
+    return (
+      <Dialog
+        open
+        presentation="fullScreen"
+        animation={reduceMotion() ? 'none' : 'slide'}
+        accessibilityLabel={title()}
+        closeOnSwipe={false}
+        closeOnEscape={false}
+        closeOnBackdropPress={false}
+        onOpenChange={({ open }) => {
+          if (!open) void close();
+        }}
+        style={{
+          flex: 1,
+          backgroundColor: token('grouped-bg'),
+          paddingTop: 'env(safe-area-inset-top)',
+        }}
+      >
+        <View
+          style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing.pageX }}
+        >
+          <ActionButton
+            title={tr('Cancel')}
+            variant="quiet"
+            compact
+            minHeight={44}
+            onPress={() => void close()}
+          />
+          <Text
+            role="header"
+            style={{ ...type.headline, color: token('foreground'), textAlign: 'center', flex: 1 }}
+          >
+            {title()}
+          </Text>
+          <ActionButton
+            title={tr('Save')}
+            variant="quiet"
+            compact
+            minHeight={44}
+            disabled={saveDisabled()}
+            onPress={() => void save()}
+          />
+        </View>
+        {form()}
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog
+      open
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={title()}
+      closeOnSwipe={canDismiss()}
+      closeOnEscape={canDismiss()}
+      closeOnBackdropPress={false}
+      onCancel={() => {
+        if (!canDismiss()) void close();
+      }}
+      onOpenChange={({ open }) => {
+        if (!open) void close();
+      }}
+      style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+    >
+      <NavStack state={nav} style={{ flex: 1 }}>
+        {(route) =>
+          route === 'timezone' ? (
+            <TimeZonePage
+              selected={draft().timezone}
+              select={(zone) => {
+                setTimeZone(zone);
+                nav.pop();
+              }}
+            />
+          ) : (
+            <NavPage
+              title={title()}
+              style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+              ios={{
+                headerLeftItems: [
+                  {
+                    key: 'cancel',
+                    systemItem: 'cancel',
+                    label: tr('Cancel'),
+                    disabled: busy(),
+                    onPress: () => void close(),
+                  },
+                ],
+                headerRightItems: [
+                  {
+                    key: 'save',
+                    systemItem: 'save',
+                    label: tr('Save'),
+                    disabled: saveDisabled(),
+                    onPress: () => void save(),
+                  },
+                ],
+              }}
+            >
+              {form()}
+            </NavPage>
+          )
+        }
+      </NavStack>
     </Dialog>
   );
 }

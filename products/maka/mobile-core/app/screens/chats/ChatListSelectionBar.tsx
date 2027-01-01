@@ -34,7 +34,7 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { AlertDialog, Sheet } from 'nsh/base';
+import { AlertDialog } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { showToast } from '../../state/hostPool';
 import { hapticImpact, hapticSelection } from '../../state/preferences';
@@ -50,7 +50,7 @@ import {
   Icon,
   InsetGroup,
 } from '../../ui';
-import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { ConversationSheet } from './ChatSheet';
 import {
   beginBatch,
   type ChatAction,
@@ -261,7 +261,6 @@ export function createChatSelection(
 export type ChatSelection = ReturnType<typeof createChatSelection>;
 
 function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
-  const layout = sheetInsets();
   const host = props.host;
   const projects = signal<Awaited<ReturnType<typeof listHostProjects>>>();
   const error = signal('');
@@ -284,20 +283,15 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
   };
   untracked(load);
   return (
-    <Sheet
-      open
-      accessibilityLabel={tr('Move to Project')}
-      detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
-      onOpenChange={({ open }) => {
-        if (!open) close();
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{ backgroundColor: token('grouped-bg'), ...layout.extraGutters() }}
+    <ConversationSheet
+      title={tr('Move to Project')}
+      dismissAction="cancel"
+      largeOnly={windowSize().height <= 430}
+      onClose={close}
     >
-      <SheetHeader title={tr('Move to Project')} action={tr('Cancel')} onPress={close} />
       <Scroll
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        contentStyle={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)' }}
       >
         <If when={!error() && !!projects()?.length && props.selection.count() > 0}>
           <GroupFooter
@@ -333,7 +327,7 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
           </InsetGroup>
         </If>
       </Scroll>
-    </Sheet>
+    </ConversationSheet>
   );
 }
 

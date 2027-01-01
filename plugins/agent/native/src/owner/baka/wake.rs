@@ -26,7 +26,7 @@ use crate::owner::notifications::{
     NotificationAdmission, NotificationBackend, ReturnRoute, WakeSource,
 };
 use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
-use maka_agent_state::queue::{MessageResolution, PreparedEnqueue, RequestId};
+use maka_agent_state::queue::{MessageResolution, PreparedEnqueue, RequestId, WorkerReportStatus};
 use maka_event_log::{
     StoreError as RootError,
     root_store::DataWriter,
@@ -582,30 +582,12 @@ impl Owner {
                 awaiting.push((worker.clone(), run));
             }
         }
-        let (mut consumed, orphaned) = if awaiting.is_empty() {
-            (BTreeSet::new(), BTreeSet::new())
-        } else {
-            let consumed = self
-                .durable
-                .queue()
-                .consumed_worker_reports(baka.clone(), awaiting.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let unconsumed: Vec<_> = awaiting
-                .into_iter()
-                .filter(|(_, run)| !consumed.contains(run))
-                .collect();
-            let orphaned = if unconsumed.is_empty() {
-                BTreeSet::new()
-            } else {
-                self.durable
-                    .queue()
-                    .orphaned_worker_reports(baka.clone(), unconsumed, older_reviews)
-                    .await
-                    .map_err(|e| e.to_string())?
-            };
-            (consumed, orphaned)
-        };
+        let mut reports = self
+            .durable
+            .queue()
+            .worker_reports(baka.clone(), awaiting, older_reviews)
+            .await
+            .map_err(|e| e.to_string())?;
         let worker_ids: Vec<String> = watches
             .iter()
             .filter(|(_, _, watch)| watch.as_ref().is_ok_and(|w| w.remote.is_none()))
@@ -630,16 +612,18 @@ impl Owner {
             // A published answer has a durable receipt but no Baka run to consume a notice.
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
-                && !consumed.contains(&run)
+                && reports.get(&run) != Some(&WorkerReportStatus::Consumed)
                 && self
                     .baka
                     .has_message(&baka, &delivery::delivery_id(&worker, run))
                     .await?
             {
-                consumed.insert(run);
+                reports.insert(run, WorkerReportStatus::Consumed);
             }
             let previous = watch.reviewing.len();
-            watch.reviewing.retain(|run, _| !consumed.contains(run));
+            watch
+                .reviewing
+                .retain(|run, _| reports.get(run) != Some(&WorkerReportStatus::Consumed));
             let reviewed = previous != watch.reviewing.len();
             if let Some(remote) = &watch.remote {
                 if remote.manager_session_id != baka {
@@ -650,7 +634,7 @@ impl Owner {
                     && watch.reviews.is_empty()
                     && watch.reviewing.is_empty()
                     && watch.notified == Some(run)
-                    && consumed.contains(&run)
+                    && reports.get(&run) == Some(&WorkerReportStatus::Consumed)
                     && watch.report == Report::Pending
                     && !snapshot.member.working
                 {
@@ -678,7 +662,7 @@ impl Owner {
                 let retry = watch
                     .reviewing
                     .iter()
-                    .find(|(run, _)| orphaned.contains(run));
+                    .find(|(run, _)| reports.get(run) == Some(&WorkerReportStatus::Recoverable));
                 if let Some((run, terminal)) = watch
                     .reviews
                     .last()
@@ -706,7 +690,7 @@ impl Owner {
                     && watch.notified == Some(run)
                     && !snapshot.member.working
                     && snapshot.terminal.is_some()
-                    && orphaned.contains(&run);
+                    && reports.get(&run) == Some(&WorkerReportStatus::Recoverable);
                 if watch.notified == Some(run) && !recoverable_orphan {
                     continue;
                 }
@@ -745,7 +729,9 @@ impl Owner {
             }
             if reviewed
                 && (!watch.reviewing.is_empty()
-                    || !watch.notified.is_some_and(|run| consumed.contains(&run)))
+                    || !watch.notified.is_some_and(|run| {
+                        reports.get(&run) == Some(&WorkerReportStatus::Consumed)
+                    }))
             {
                 self.persist_review_progress(&worker, revision, &watch)
                     .await?;
@@ -754,7 +740,7 @@ impl Owner {
             if let Some((&run, terminal)) = watch
                 .reviewing
                 .iter()
-                .find(|(run, _)| orphaned.contains(run))
+                .find(|(run, _)| reports.get(run) == Some(&WorkerReportStatus::Recoverable))
             {
                 terminal_candidates.push(TerminalWake {
                     source: WakeSource {
@@ -815,7 +801,9 @@ impl Owner {
                 continue;
             }
             if watch.notified == Some(latest.run) {
-                if consumed.contains(&latest.run) && watch.reviewing.is_empty() {
+                if reports.get(&latest.run) == Some(&WorkerReportStatus::Consumed)
+                    && watch.reviewing.is_empty()
+                {
                     if !self
                         .store
                         .workers_with_message_completions(&self.prefix, vec![worker.clone()], &baka)
@@ -834,7 +822,9 @@ impl Owner {
                         .await?;
                     continue;
                 }
-                if !orphaned.contains(&latest.run) || latest.terminal.is_none() {
+                if reports.get(&latest.run) != Some(&WorkerReportStatus::Recoverable)
+                    || latest.terminal.is_none()
+                {
                     continue;
                 }
             }
@@ -4784,24 +4774,25 @@ mod tests {
             } else {
                 self.retire_reader(&claim).await;
             }
-            let orphaned = self
+            let reports = self
                 .owner
                 .durable
                 .queue()
-                .orphaned_worker_reports(
+                .worker_reports(
                     baka.into(),
                     vec![(worker.into(), first), (worker.into(), run)],
                     BTreeSet::new(),
                 )
                 .await
                 .unwrap();
+            let expected = if user_stop {
+                WorkerReportStatus::Waiting
+            } else {
+                WorkerReportStatus::Recoverable
+            };
             assert_eq!(
-                orphaned,
-                if user_stop {
-                    BTreeSet::new()
-                } else {
-                    BTreeSet::from([first, run])
-                }
+                reports,
+                BTreeMap::from([(first, expected), (run, expected)])
             );
             run
         }
@@ -5617,7 +5608,6 @@ mod tests {
             );
         }
 
-        // Pending watch exercises OrphanedWorkerReports; unnotified watch exercises has_effective_entry.
         fx.owner
             .baka
             .mark_completion(
@@ -5628,11 +5618,11 @@ mod tests {
             )
             .await
             .expect("mark pending watch");
-        assert!(
+        assert_eq!(
             fx.owner
                 .durable
                 .queue()
-                .orphaned_worker_reports(
+                .worker_reports(
                     baka.clone(),
                     vec![
                         (pending_worker.clone(), pending_run),
@@ -5641,8 +5631,11 @@ mod tests {
                     BTreeSet::new(),
                 )
                 .await
-                .expect("orphaned_worker_reports")
-                .is_empty(),
+                .expect("worker reports"),
+            BTreeMap::from([
+                (pending_run, WorkerReportStatus::Waiting),
+                (unnotified_run, WorkerReportStatus::Waiting)
+            ]),
             "SessionStop cancellations must never qualify as steering_interrupt orphans"
         );
 
@@ -5912,12 +5905,12 @@ mod tests {
 
         let queue = fx.owner.durable.queue();
         let wake = wake_request_id(&worker, run);
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "tip failed reader must stay continuable rather than auto-requeueing"
         );
         fx.owner.wake_baka_pass().await.unwrap();
@@ -5930,21 +5923,21 @@ mod tests {
         );
 
         let later = fx.admit_run(&baka, 106).await;
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "in-flight later turn must not trigger auto-requeue before finishing"
         );
         fx.finish_run(later, Terminal::Completed, 107).await;
         assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
                 .unwrap(),
-            BTreeSet::from([run])
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
         );
         let active = fx.admit_run(&baka, 108).await;
         fx.owner.wake_baka_pass().await.unwrap();
@@ -6013,12 +6006,12 @@ mod tests {
         fx.finish_run(later, Terminal::Completed, 116).await;
 
         let queue = fx.owner.durable.queue();
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)])
         );
         let rev_after_double_fail = queue.revision(baka.clone()).await.unwrap();
         fx.owner.wake_baka_pass().await.unwrap();
@@ -6169,10 +6162,10 @@ mod tests {
             fx.owner
                 .durable
                 .queue()
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
                 .unwrap(),
-            BTreeSet::from([run])
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
         );
         let active = fx.admit_run(&baka, 112).await;
         fx.owner.wake_baka_pass().await.unwrap();
@@ -6427,12 +6420,12 @@ mod tests {
         fx.finish_run(call, Terminal::Completed, 111).await;
 
         let queue = fx.owner.durable.queue();
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)])
         );
         fx.owner.wake_baka_pass().await.unwrap();
         assert!(
@@ -6463,12 +6456,12 @@ mod tests {
 
         let queue = fx.owner.durable.queue();
         let wake = wake_request_id(&worker, run);
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "auto-requeue must not block continueRun on a failed tip turn"
         );
         fx.owner.wake_baka_pass().await.unwrap();
@@ -6517,12 +6510,12 @@ mod tests {
 
         let queue = fx.owner.durable.queue();
         let wake = wake_request_id(&worker, run);
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "tip failed continuation stays continuable before a later turn completes"
         );
 
@@ -6530,10 +6523,10 @@ mod tests {
         fx.finish_run(later, Terminal::Completed, 121).await;
         assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
                 .unwrap(),
-            BTreeSet::from([run])
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
         );
         let active = fx.admit_run(&baka, 122).await;
         fx.owner.wake_baka_pass().await.unwrap();
@@ -6552,8 +6545,7 @@ mod tests {
         fx.close().await;
     }
 
-    #[tokio::test]
-    async fn failed_steering_interrupt_handoff_recovers_after_later_completed_turn() {
+    async fn steering_handoff_reader(fx: &WakeFixture, baka: &str, worker: &str) -> (RunId, RunId) {
         use maka_agent_facts::{
             durable::FactId,
             input::{DeliveredMessage, MessageInput},
@@ -6564,25 +6556,21 @@ mod tests {
             QueueEdit,
         };
 
-        let fx = WakeFixture::open().await;
-        let gate = fx.owner.producer_gate.lock().await;
-        let baka = fx.open_baka().await;
-        let worker = fx.session_id("failed_interrupt_handoff");
-        fx.create_worker_from(&baka, &worker, "Interrupt handoff fail", Some(&baka))
+        fx.create_worker_from(baka, worker, "Interrupt handoff", Some(baka))
             .await;
-        fx.watch_worker(&worker, None).await;
+        fx.watch_worker(worker, None).await;
 
         let runs = fx.owner.runs.state().await;
-        let run = fx.admit_run(&worker, 100).await;
+        let run = fx.admit_run(worker, 100).await;
         fx.finish_run(run, Terminal::Completed, 101).await;
-        let comp_id = finished_run_identity(&worker, run);
+        let comp_id = finished_run_identity(worker, run);
         let reader = fx
-            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 102)
+            .admit_queued_message(baka, &comp_id, &format!("m_{comp_id}"), 102)
             .await;
         drop(runs);
         fx.owner
             .baka
-            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .mark_completion(worker, run, true, Some(Terminal::Completed))
             .await
             .unwrap();
 
@@ -6625,14 +6613,14 @@ mod tests {
             .owner
             .durable
             .queue()
-            .revision(baka.clone())
+            .revision(baka.to_owned())
             .await
             .unwrap();
         fx.store
             .data_writer()
             .unwrap()
             .write(PreparedEnqueue {
-                session: baka.clone(),
+                session: baka.to_owned(),
                 command: QueueCommand {
                     id: FactId::new(),
                     at: UnixMillis(105),
@@ -6661,29 +6649,33 @@ mod tests {
         fx.finish_run(reader, Terminal::Cancelled, 106).await;
 
         let queue = fx.owner.durable.queue();
-        assert!(
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(
+                    baka.to_owned(),
+                    vec![(worker.to_owned(), run)],
+                    BTreeSet::new()
+                )
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "pending steering handoff keeps report occupied"
         );
 
         let handoff_run = {
-            let _ordered = fx.owner.runs.ordered(&baka).await;
+            let _ordered = fx.owner.runs.ordered(baka).await;
             let entry = queue
-                .entry(baka.clone(), handoff_req.clone())
+                .entry(baka.to_owned(), handoff_req.clone())
                 .await
                 .unwrap()
                 .expect("pending handoff");
-            let revision = queue.revision(baka.clone()).await.unwrap();
+            let revision = queue.revision(baka.to_owned()).await.unwrap();
             fx.owner
                 .durable
                 .admit(
                     Admission::new(entry.request.spec, UnixMillis(110), vec![]).with_queue(
                         maka_agent_state::queue::Consume {
-                            session: baka.clone(),
+                            session: baka.to_owned(),
                             requests: vec![handoff_req],
                             expected_revision: revision,
                         },
@@ -6694,13 +6686,197 @@ mod tests {
                 .facts[0]
                 .run
         };
-        fx.finish_run(handoff_run, Terminal::Failed, 111).await;
-        assert!(
+        (run, handoff_run)
+    }
+
+    #[tokio::test]
+    async fn report_lifecycle_active_retry_owns_a_mixed_handoff_chain_until_completion() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("mixed_handoff");
+        let (run, steering) = steering_handoff_reader(&fx, &baka, &worker).await;
+        fx.finish_run(steering, Terminal::Failed, 111).await;
+        {
+            let _runs = fx.owner.runs.state().await;
+            let successor = fx.admit_continuation_run(&baka, steering, 115).await;
+            let reader = fx.owner.durable.claim(successor).await.unwrap();
+            fx.retire_reader(&reader).await;
+        }
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 140)
+            .await;
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .claimable_completion(
+                    baka.clone(),
+                    RequestId(finished_run_identity(&worker, run)),
+                    Some(wake),
+                )
                 .await
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            None
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(queue.read(baka.clone()).await.unwrap().entries.is_empty());
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn report_lifecycle_full_read_claims_an_exhausted_wake_after_a_retired_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("wake_first");
+        fx.create_worker_from(&baka, &worker, "Wake first", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let blocker = fx.claimed_run(&baka, 90).await;
+        let run = fx.complete_run(&worker, 100).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let first = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 105)
+            .await;
+        fx.finish_run(first.run(), Terminal::Failed, 107).await;
+        fx.complete_run(&baka, 108).await;
+        let blocker = fx.claimed_run(&baka, 110).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let completion = RequestId(finished_run_identity(&worker, run));
+        let retry = fx
+            .consume_report(&baka, blocker.run(), completion.clone(), 115)
+            .await;
+        fx.retire_reader(&retry).await;
+
+        let reader = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue
+                .claimable_completion(baka.clone(), completion, Some(wake.clone()))
+                .await
+                .unwrap(),
+            Some((revision, wake))
+        );
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+        fx.finish_run(reader.run(), Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn replaced_steering_successor_allows_session_read_to_settle_the_report() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_steering_successor");
+        let (run, successor) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let later = fx.claimed_run(&baka, 130).await;
+        fx.finish_run(later.run(), Terminal::Completed, 131).await;
+        let reader = fx.claimed_run(&baka, 140).await;
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        fx.finish_run(reader.run(), Terminal::Completed, 141).await;
+
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn replaced_continuation_successor_redelivers_the_report_once() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_continuation_successor");
+        fx.create_worker_from(&baka, &worker, "Continuation", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let (run, reader) = fx
+            .setup_failed_completion_reader_with_reader(&baka, &worker, 100)
+            .await;
+        let successor = fx.admit_continuation_run(&baka, reader, 110).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        fx.owner.wake_baka_pass().await.unwrap();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake_request_id(&worker, run), 140)
+            .await;
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_steering_interrupt_handoff_recovers_after_later_completed_turn() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_interrupt_handoff");
+        let (run, handoff_run) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let queue = fx.owner.durable.queue();
+        fx.finish_run(handoff_run, Terminal::Failed, 111).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
             "tip failed handoff stays continuable before a later turn completes"
         );
 
@@ -6708,10 +6884,10 @@ mod tests {
         fx.finish_run(later, Terminal::Completed, 121).await;
         assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
                 .unwrap(),
-            BTreeSet::from([run])
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
         );
         let active = fx.admit_run(&baka, 122).await;
         fx.owner.wake_baka_pass().await.unwrap();
@@ -7145,31 +7321,23 @@ mod tests {
         fx.finish_run(handoff, Terminal::Failed, 111).await;
 
         let queue = fx.owner.durable.queue();
-        assert!(
+        assert_eq!(
             queue
-                .consumed_worker_reports(baka.clone(), vec![(worker.clone(), run)])
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
-                .unwrap()
-                .is_empty(),
-            "completed source with failed CheckpointHandoff successor is not consumed"
-        );
-        assert!(
-            queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
-                .await
-                .unwrap()
-                .is_empty(),
-            "tip failed CheckpointHandoff stays continuable before a later turn completes"
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "completed source with a failed CheckpointHandoff tip must stay continuable"
         );
 
         let later = fx.admit_run(&baka, 120).await;
         fx.finish_run(later, Terminal::Completed, 121).await;
         assert_eq!(
             queue
-                .orphaned_worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
                 .await
                 .unwrap(),
-            BTreeSet::from([run])
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
         );
         let active = fx.admit_run(&baka, 122).await;
         fx.owner.wake_baka_pass().await.unwrap();
@@ -7508,14 +7676,14 @@ TAIL-MARKER",
         let queue = fx.owner.durable.queue();
         assert_eq!(
             queue
-                .orphaned_worker_reports(
+                .worker_reports(
                     baka.clone(),
                     vec![(worker.clone(), review_run)],
                     BTreeSet::new()
                 )
                 .await
                 .unwrap(),
-            BTreeSet::from([review_run])
+            BTreeMap::from([(review_run, WorkerReportStatus::Recoverable)])
         );
         let rev_before = queue.revision(baka.clone()).await.unwrap();
         fx.owner.wake_baka_pass().await.unwrap();

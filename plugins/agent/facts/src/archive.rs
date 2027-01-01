@@ -69,12 +69,18 @@ pub fn effective_cell_display_chars(max_tokens: usize) -> usize {
 
 /// Returns (page_budget, tail_serialized_budget) for archiving an overflowing result.
 pub(crate) fn page_and_tail_budgets(display_budget_chars: usize) -> (PageBudget, usize) {
-    let tail_budget = if display_budget_chars >= MIN_BUDGET_FOR_TAIL_PREVIEW {
-        ARCHIVE_TAIL_PREVIEW_CHARS.min(display_budget_chars / 4)
+    let (preview, tail) = archive_preview_budgets(display_budget_chars);
+    (PageBudget::DisplayBody(preview), tail)
+}
+
+fn archive_preview_budgets(display_budget_chars: usize) -> (usize, usize) {
+    let preview = display_budget_chars.min(MAX_PAGE_CHARS);
+    let tail = if preview >= MIN_BUDGET_FOR_TAIL_PREVIEW {
+        ARCHIVE_TAIL_PREVIEW_CHARS.min(preview / 4)
     } else {
         0
     };
-    (PageBudget::DisplayBody(display_budget_chars), tail_budget)
+    (preview, tail)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,12 +429,8 @@ impl BoundedTextAccumulator {
     /// Budget optional display text embedded in a JSON-serialized archive notice
     /// (accounting for JSON string escaping in both head and tailPreview).
     pub fn for_json_notice(budget_chars: usize) -> Self {
-        let tail_cap = if budget_chars >= MIN_BUDGET_FOR_TAIL_PREVIEW {
-            ARCHIVE_TAIL_PREVIEW_CHARS.min(budget_chars / 4)
-        } else {
-            0
-        };
-        let head_budget = budget_chars.saturating_sub(tail_cap);
+        let (preview, tail_cap) = archive_preview_budgets(budget_chars);
+        let head_budget = preview - tail_cap;
         let tail_content_cap = tail_cap.saturating_sub(TAIL_PREVIEW_KEY_UTF16 + 2);
         Self {
             head_remaining: head_budget,
@@ -693,4 +695,80 @@ pub fn prepare_compact_archive<'a>(
         })
         .map_err(|_| "invalid compact archive")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::prompt_source::source::{
+        Allocate, ChargedBuffer, JsonSource, SourceBudget, SourceBytes,
+    };
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct TestBudget;
+
+    impl SourceBudget for TestBudget {
+        fn allocate(&self, minimum: usize) -> Allocate<'_> {
+            Box::pin(async move { Ok(ChargedBuffer::new(vec![0; minimum.max(1)], ())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_threshold_and_preview_budget_are_independent() {
+        let body: String = (0..16_001).map(|i| format!("{i:05}")).collect();
+        let stop = CancellationToken::new();
+        let ids = || ["evt", "call", "exec"].map(str::to_owned);
+        let prepare = ArchivedPlaceholder::prepare_projection;
+        for (budget, len, split) in [
+            (40_000, 20_000, None),
+            (40_000, 43_000, Some((5_625, 1_875))),
+            (0, 1, Some((0, 0))),
+            (2_000, 2_001, Some((1_500, 500))),
+            (80_000, 60_000, None),
+            (80_000, 80_001, Some((5_625, 1_875))),
+        ] {
+            let text = &body[..len];
+            let projection = DurableToolProjection::Text { text: text.into() };
+            let [event, call, tool] = ids();
+            let archived = prepare(event, call, tool, &projection, budget).unwrap();
+            let bytes = serde_json::to_vec(&projection).unwrap();
+            let source = JsonSource::new(SourceBytes::Inline(bytes.into()));
+            let [event, call, tool] = ids();
+            let memory = Arc::new(TestBudget);
+            let streamed =
+                prepare_source_projection(event, call, tool, source, budget, memory, &stop)
+                    .await
+                    .unwrap();
+            assert_eq!(streamed, archived);
+            let Some((head, tail)) = split else {
+                assert_eq!(archived, None);
+                continue;
+            };
+            let Some(DurableToolProjection::Json { value }) = archived else {
+                panic!("expected archive for {len} chars with budget {budget}");
+            };
+            let page: ReadPage = serde_json::from_value(value["page"].clone()).unwrap();
+            assert_eq!(page.content, text[..head]);
+            assert_eq!(
+                value["tailPreview"].as_str(),
+                (tail > 0).then(|| &text[len - tail + TAIL_PREVIEW_KEY_UTF16 + 2..])
+            );
+            let next = page.next.unwrap().resolve().unwrap();
+            let rest = next.page_with_budget(text, 100_000).unwrap();
+            assert_eq!(rest.content, text[head..]);
+            assert!(rest.next.is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_archive_notice_caps_text_preview() {
+        let text = "h".repeat(41_000) + &"t".repeat(2_000);
+        let mut accumulator = BoundedTextAccumulator::for_json_notice(40_000);
+        let mut head = String::new();
+        accumulator.push_chunk(&text, &mut head);
+        assert_eq!(head, text[..5_625]);
+        let tail_chars = 1_875 - TAIL_PREVIEW_KEY_UTF16 - 2;
+        assert_eq!(accumulator.finish_tail().unwrap(), "t".repeat(tail_chars));
+    }
 }
