@@ -35,7 +35,7 @@ import { createTextCopy } from '../../copyText';
 import { diffLines, type Selection } from '../../diffSelection';
 import { formatCount, tr } from '../../locale';
 import {
-  appendCommentedQuote,
+  saveDraftComment,
   appendFileQuote,
   getDraft,
   quoteLimit,
@@ -424,7 +424,8 @@ export function DiffScreen(props: {
                 reference={existing?.reference ?? quote.reference}
                 onCancel={() => commenting.set(null)}
                 onSave={(note) => {
-                  if (!appendCommentedQuote(props.rootId, props.sessionId, quote, note)) return;
+                  if (!saveDraftComment(props.rootId, props.sessionId, existing ?? quote, note))
+                    return;
                   commenting.set(null);
                   hapticNotification('success');
                   if (!existing?.reference.note && trimHostWhitespace(note))

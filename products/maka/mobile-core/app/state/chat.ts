@@ -30,7 +30,12 @@ import {
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
-import { consumeSentQuotes, mergePendingQuotes, saveQuoteComment } from './draftQuotes';
+import {
+  consumeSentQuotes,
+  mergePendingQuotes,
+  saveQuoteComment,
+  updateQuoteNote,
+} from './draftQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -465,12 +470,19 @@ export function appendDraftQuotes(
   return true;
 }
 
-export function appendCommentedQuote(
+export function saveDraftComment(
   rootId: string,
   sessionId: string,
-  quote: Omit<DraftQuote, 'id'>,
+  quote: DraftQuote | Omit<DraftQuote, 'id'>,
   note: string,
 ): boolean {
+  if ('id' in quote) {
+    updateDraft(rootId, sessionId, (draft) => ({
+      ...draft,
+      quotes: updateQuoteNote(draft.quotes, quote.id, note),
+    }));
+    return true;
+  }
   const prepared = prepareQuote(quote.reference);
   if (!prepared) return false;
   const next = saveQuoteComment(

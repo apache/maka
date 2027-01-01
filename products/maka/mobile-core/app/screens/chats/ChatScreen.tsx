@@ -94,7 +94,7 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
-  appendCommentedQuote,
+  saveDraftComment,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -299,7 +299,7 @@ import {
   type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet, ConversationSheet } from './ChatSheet';
-import { QuoteNoteEditor } from './QuoteNoteEditor';
+import { QuoteNavigation, QuoteNoteEditor } from './QuoteNoteEditor';
 import { findDraftQuote, updateQuoteNote } from '../../state/draftQuotes';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
@@ -5186,45 +5186,54 @@ export function ChatScreen(
       previous = items;
       if (!items.length && composerSheet() === 'quotes') composerSheet.set(null);
     });
-    const quoteStrip = (sheet: boolean) => (
+    const saveComment = (quote: DraftQuote | Omit<DraftQuote, 'id'>, note: string) => {
+      if (sideDraft && 'id' in quote) {
+        sideDraft.quotes.update((items) => updateQuoteNote(items, quote.id, note));
+        return true;
+      }
+      return saveDraftComment(rootId, sessionId, quote, note);
+    };
+    const requireQuote = pending?.request.source.kind === 'tray';
+    const clearQuotes = () =>
+      sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId);
+    const removeQuote = (id: number) =>
+      sideDraft
+        ? sideDraft.quotes.update((items) => items.filter((item) => item.id !== id))
+        : removeDraftQuote(rootId, sessionId, id);
+    const askFromTray = () => {
+      composerSheet.set(null);
+      askSide(traySource);
+    };
+    const showAskSide = () => hostOnline() && canAskFromTray();
+    const locateDraft = () => (mainDraft() && !side() ? locateQuote : undefined);
+    const quoteStrip = (sheet: boolean, edit?: (quote: DraftQuote) => void) => (
       <DraftQuoteStrip
         items={references()}
         sheet={sheet}
         selected={selectedReference()}
         onSelect={(id) => selectedReference.set(id)}
         onShowAll={() => {
+          if (platform.os === 'ios') hapticSelection();
           closeSearch();
           composerSheet.set('quotes');
         }}
-        onLocate={mainDraft() && !side() ? locateQuote : undefined}
+        onLocate={locateDraft()}
         disabled={sideDraft?.busy()}
-        requireQuote={pending?.request.source.kind === 'tray'}
-        onClearQuotes={() =>
-          sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
-        }
+        requireQuote={requireQuote}
+        onClearQuotes={clearQuotes}
         onEditQuote={
           !ctrl.isRoom()
             ? (quote) => {
                 const current = quotes().find((item) => item.id === quote.id);
                 if (!current) return;
-                quoteNote.set({ kind: 'edit', quote: current });
+                if (edit) edit(current);
+                else quoteNote.set({ kind: 'edit', quote: current });
               }
             : undefined
         }
-        onRemoveQuote={(id) =>
-          sideDraft
-            ? sideDraft.quotes.update((items) => items.filter((item) => item.id !== id))
-            : removeDraftQuote(rootId, sessionId, id)
-        }
+        onRemoveQuote={removeQuote}
         onRemoveLink={(id) => removeDraftLink(rootId, sessionId, id)}
-        onAskSide={
-          hostOnline() && canAskFromTray()
-            ? () => {
-                composerSheet.set(null);
-                askSide(traySource);
-              }
-            : undefined
-        }
+        onAskSide={showAskSide() ? askFromTray : undefined}
       />
     );
 
@@ -7383,28 +7392,39 @@ export function ChatScreen(
               reference={editing().quote.reference}
               onCancel={() => quoteNote.set(null)}
               onSave={(note) => {
-                const current = editing();
-                if (sideDraft && current.kind === 'edit') {
-                  sideDraft.quotes.update((items) =>
-                    updateQuoteNote(items, current.quote.id, note),
-                  );
-                } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
-                quoteNote.set(null);
+                if (saveComment(editing().quote, note)) quoteNote.set(null);
               }}
             />
           )}
         </If>
 
         <If when={composerSheet() === 'quotes' && !quoteNote()}>
-          <ConversationSheet title={tr('Quote')} onClose={() => composerSheet.set(null)}>
-            <Scroll
-              testID="chat-quote-sheet-scroll"
-              style={{ flex: 1 }}
-              contentStyle={{ paddingHorizontal: spacing.pageX, paddingBottom: 24 }}
-            >
-              {quoteStrip(true)}
-            </Scroll>
-          </ConversationSheet>
+          {platform.os === 'ios' ? (
+            <QuoteNavigation
+              renderList={(edit) => quoteStrip(true, edit)}
+              quotes={quotes()}
+              count={references().length}
+              onAskSide={showAskSide() ? askFromTray : undefined}
+              onClear={
+                !requireQuote && quotes().length > 1 && !sideDraft?.busy() ? clearQuotes : undefined
+              }
+              onRemove={!requireQuote || quotes().length > 1 ? removeQuote : undefined}
+              onLocate={locateDraft()}
+              onSelect={selectedReference.set}
+              onSave={saveComment}
+              onClose={() => composerSheet.set(null)}
+            />
+          ) : (
+            <ConversationSheet title={tr('Quote')} onClose={() => composerSheet.set(null)}>
+              <Scroll
+                testID="chat-quote-sheet-scroll"
+                style={{ flex: 1 }}
+                contentStyle={{ paddingHorizontal: spacing.pageX, paddingBottom: 24 }}
+              >
+                {quoteStrip(true)}
+              </Scroll>
+            </ConversationSheet>
+          )}
         </If>
 
         <If when={attachments && composerSheet() === 'attachments'}>

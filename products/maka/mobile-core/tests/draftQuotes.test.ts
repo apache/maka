@@ -24,6 +24,7 @@ import {
   findDraftQuote,
   mergePendingQuotes,
   saveQuoteComment,
+  updateQuoteNote,
 } from '../app/state/draftQuotes.ts';
 import { fileQuote } from '../app/draftQuotes.ts';
 
@@ -95,4 +96,22 @@ test('blank comments follow the host Unicode whitespace rules on add and edit', 
   const edited = saveQuoteComment(blank, message, '\uFEFF', 16)!;
   assert.equal(edited[0].reference.note, '\uFEFF');
   assert.equal(saveQuoteComment(edited, message, '\u0085', 16)![0].reference.note, undefined);
+});
+
+test('editing an earlier comment targets its draft id even with identical excerpts', () => {
+  const repeated = [1, 2, 3].map((id) => ({
+    ...message,
+    id,
+    reference: { ...message.reference, note: String(id) },
+  }));
+  const edited = updateQuoteNote(repeated, 2, '第二条\n补充');
+  assert.deepEqual(edited, [
+    repeated[0],
+    { ...repeated[1], reference: { ...message.reference, note: '第二条\n补充' } },
+    repeated[2],
+  ]);
+  assert.equal(edited[0], repeated[0]);
+  assert.equal(edited[2], repeated[2]);
+  assert.deepEqual(updateQuoteNote(edited, 4, 'stale'), edited);
+  assert.deepEqual(consumeSentQuotes(edited, repeated), [edited[1]]);
 });
