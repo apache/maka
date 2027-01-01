@@ -341,3 +341,24 @@ export function needsOpeningPage(turns: readonly DisplayTurn[], pagesRead: numbe
     )
   );
 }
+
+export function createOpeningPages() {
+  let generation: number | undefined;
+  let attempts = 0;
+  let request: AbortController | undefined;
+  return {
+    next(connection: number, turns: readonly DisplayTurn[]) {
+      if (generation !== connection) {
+        generation = connection;
+        attempts = 0;
+      }
+      if (!needsOpeningPage(turns, attempts)) return;
+      attempts++;
+      request = new AbortController();
+      return request.signal;
+    },
+    preempt() {
+      request?.abort();
+    },
+  };
+}

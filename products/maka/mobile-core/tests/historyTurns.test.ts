@@ -30,6 +30,7 @@ import {
   groupHistoryTurns,
   groupBakaActivity,
   needsOpeningPage,
+  createOpeningPages,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -430,4 +431,19 @@ test('opening a quiet tail looks past activity but stops on conversation or its 
   const publications = new Map([['0', [{ key: 'reply', part: 'baka/1', text: 'Published' }]]]);
   const published = groupBakaActivity(groupHistoryTurns(wakes, publications), new Set(), new Set());
   assert.equal(needsOpeningPage(published, 1), false);
+});
+
+test('a user seek releases the opening page synchronously without refunding its budget', () => {
+  const pages = createOpeningPages();
+  const opening = pages.next(1, []);
+  assert.ok(opening);
+  let busy = true;
+  opening.addEventListener('abort', () => {
+    busy = false;
+  });
+  pages.preempt();
+  assert.equal(busy, false);
+  for (let n = 0; n < 3; n++) assert.equal(pages.next(1, [])?.aborted, false);
+  assert.equal(pages.next(1, []), undefined);
+  assert.equal(pages.next(2, [])?.aborted, false);
 });
