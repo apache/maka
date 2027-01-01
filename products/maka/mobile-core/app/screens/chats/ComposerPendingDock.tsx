@@ -21,6 +21,7 @@ import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
   createMotion,
+  keyboardFrame,
   LayoutAnimation,
   platform,
   reduceMotion,
@@ -33,7 +34,6 @@ import {
   type ViewStyle,
 } from 'nsh';
 import {
-  AlertDialog,
   ContextMenu,
   createNavStack,
   Dialog,
@@ -50,7 +50,8 @@ import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, Icon } from '../../ui';
+import { ActionButton, Button, Icon } from '../../ui';
+import { confirmDiscard, SheetHeader } from '../../ui/SheetHeader';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
 import { sendMotionKey, sendTransition } from './sendMotion';
 
@@ -717,25 +718,23 @@ export function PendingSheet(props: {
   let confirming = false;
   const cancel = async () => {
     if (busy() || confirming) return;
-    if (!dirty()) return props.onClose();
     const edit = editing();
+    if (!edit || !dirty()) return props.onClose();
     confirming = true;
-    const { action } = await AlertDialog.show({
-      title: tr('Discard changes?'),
-      actions: [
-        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: 'discard', label: tr('Discard'), role: 'destructive' },
-      ],
-    }).finally(() => {
+    try {
+      if ((await confirmDiscard()) && editing()?.base === edit.base) props.onClose();
+    } finally {
       confirming = false;
-    });
-    if (action === 'discard' && editing() === edit) props.onClose();
+    }
   };
   const reviewLatest = async () => {
     const edit = editing();
     if (!edit || busy() || composing() || props.generation === undefined || !present()) return;
     const result = await ctrl.readQueuedMessage(edit.messageId);
-    if (result && editing() === edit) editing.set({ ...edit, latest: result });
+    if (result)
+      editing.update((current) =>
+        current?.base === edit.base ? { ...current, latest: result } : current,
+      );
   };
   const acceptLatest = () => {
     const edit = editing();
@@ -754,11 +753,9 @@ export function PendingSheet(props: {
   const save = async () => {
     const edit = editing();
     if (!edit || !canSave(edit)) return;
-    if (
-      (await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text)) &&
-      editing() === edit
-    )
-      props.onClose();
+    if (!(await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text))) return;
+    const current = editing();
+    if (current?.base === edit.base && current.text === edit.text && !composing()) props.onClose();
   };
   const saveDisabled = computed(() => {
     const edit = editing();
@@ -780,7 +777,7 @@ export function PendingSheet(props: {
         if (!dismissible()) void cancel();
       }}
       onOpenChange={({ open }) => {
-        if (!open && dismissible()) props.onClose();
+        if (!open) props.onClose();
       }}
       style={{ flex: 1 }}
     >
@@ -829,30 +826,52 @@ export function PendingSheet(props: {
             }}
           >
             <If when={!ios}>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  paddingTop: 'env(safe-area-inset-top)',
-                }}
-              >
-                <DockAction
-                  label={editing() ? tr('Cancel') : tr('Done')}
-                  disabled={busy()}
-                  onPress={() => void cancel()}
-                />
-                <Text
-                  role="header"
-                  style={{ ...type.headline, flex: 1, color: token('foreground') }}
+              <View style={{ paddingTop: 'env(safe-area-inset-top)' }}>
+                <If
+                  when={messageId() !== undefined}
+                  else={
+                    <SheetHeader
+                      title={title()}
+                      action={tr('Done')}
+                      onPress={() => void cancel()}
+                    />
+                  }
                 >
-                  {title()}
-                </Text>
-                <If when={editing()}>
-                  <DockAction
-                    label={tr('Save')}
-                    disabled={saveDisabled()}
-                    onPress={() => void save()}
-                  />
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      paddingHorizontal: spacing.pageX,
+                      paddingVertical: 6,
+                      gap: 8,
+                    }}
+                  >
+                    <ActionButton
+                      variant="quiet"
+                      compact
+                      title={tr('Cancel')}
+                      disabled={busy()}
+                      onPress={() => void cancel()}
+                    />
+                    <Text
+                      role="header"
+                      style={{
+                        ...type.headline,
+                        flex: 1,
+                        minWidth: 0,
+                        textAlign: 'center',
+                        color: token('foreground'),
+                      }}
+                    >
+                      {title()}
+                    </Text>
+                    <ActionButton
+                      compact
+                      title={tr('Save')}
+                      disabled={saveDisabled()}
+                      onPress={() => void save()}
+                    />
+                  </View>
                 </If>
               </View>
             </If>
@@ -877,7 +896,7 @@ export function PendingSheet(props: {
                   style={{
                     flex: 1,
                     paddingHorizontal: spacing.pageX,
-                    paddingBottom: 'env(safe-area-inset-bottom)',
+                    paddingBottom: keyboardFrame().height > 0 ? 0 : 'env(safe-area-inset-bottom)',
                   }}
                 >
                   <Input
@@ -902,50 +921,50 @@ export function PendingSheet(props: {
                       color: token('foreground'),
                     }}
                   />
-                  <Scroll
-                    style={{ maxHeight: '45%' }}
-                    keyboardShouldPersistTaps="handled"
-                    keyboardDismissMode="interactive"
-                  >
-                    <If when={notice(edit())}>
-                      {(message) => (
+                  <If when={notice(edit())}>
+                    {(message) => (
+                      <Scroll
+                        style={{ maxHeight: '45%' }}
+                        keyboardShouldPersistTaps="handled"
+                        keyboardDismissMode="interactive"
+                      >
                         <Text style={{ ...type.footnote, color: token('destructive') }}>
                           {message()}
                         </Text>
-                      )}
-                    </If>
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        flexWrap: 'wrap',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <If when={stale(edit()) && props.generation !== undefined && present()}>
-                        <DockAction
-                          label={latest(edit()) ? tr('Keep my edit') : tr('Review latest')}
-                          disabled={busy() || composing()}
-                          onPress={latest(edit()) ? acceptLatest : () => void reviewLatest()}
-                        />
-                      </If>
-                      <DockAction
-                        label={tr('Copy edit')}
-                        onPress={() => void copy(edit().text, tr('Copied'))}
-                      />
-                    </View>
-                    <If when={latest(edit())}>
-                      {(current) => (
-                        <View>
-                          <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                            {tr('Current queued message')}
-                          </Text>
-                          <Text style={{ ...type.footnote, color: token('foreground') }}>
-                            {current().message}
-                          </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            flexWrap: 'wrap',
+                            justifyContent: 'space-between',
+                          }}
+                        >
+                          <If when={stale(edit()) && props.generation !== undefined && present()}>
+                            <DockAction
+                              label={latest(edit()) ? tr('Keep my edit') : tr('Review latest')}
+                              disabled={busy() || composing()}
+                              onPress={latest(edit()) ? acceptLatest : () => void reviewLatest()}
+                            />
+                          </If>
+                          <DockAction
+                            label={tr('Copy edit')}
+                            onPress={() => void copy(edit().text, tr('Copied'))}
+                          />
                         </View>
-                      )}
-                    </If>
-                  </Scroll>
+                        <If when={latest(edit())}>
+                          {(current) => (
+                            <View>
+                              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                                {tr('Current queued message')}
+                              </Text>
+                              <Text style={{ ...type.footnote, color: token('foreground') }}>
+                                {current().message}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+                      </Scroll>
+                    )}
+                  </If>
                 </View>
               )}
             </If>
