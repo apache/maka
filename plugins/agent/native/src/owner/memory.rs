@@ -240,17 +240,30 @@ impl Owner {
         ))))
     }
 
-    pub(super) fn check_pinned_model(&self, basis: &CapturedRun) -> Result<(), String> {
-        let Some(memory) = basis.memory.as_deref() else {
+    pub(super) fn check_pinned_model(
+        &self,
+        session: &str,
+        basis: &CapturedRun,
+    ) -> Result<(), String> {
+        let (Some(memory), Some(model)) = (&basis.memory, &basis.model) else {
             return Ok(());
         };
         if memory.entries.is_empty() {
             return Ok(());
         }
-        let Some(model) = &basis.model else {
-            return Ok(());
-        };
-        memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), 0)
+        if model.input_limit.is_none() {
+            return memory.check_admitted_window(None, basis.behavior.as_ref(), 0);
+        }
+        let catalog = self
+            .selected_tools(session, basis, model.editing_tools)?
+            .excluding(super::host_capability_excluded_tools(Default::default()));
+        let tokens = self.tool_catalog.fixed_schema_tokens(
+            model,
+            basis.tool_discovery,
+            self.is_baka_memory_session(session),
+            catalog.as_catalog(),
+        );
+        memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens)
     }
 
     pub(crate) async fn loaded_memories(
