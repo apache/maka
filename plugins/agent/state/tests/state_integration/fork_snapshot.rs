@@ -473,6 +473,8 @@ fn step_spec(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.clone(),
         source_digest: blob.digest.clone(),
         effective_source_digest: blob.digest.clone(),
@@ -583,6 +585,8 @@ fn find_request(query: &str) -> SourceFind {
         case_sensitive: false,
         whole_word: false,
         include_internal: false,
+        fields: None,
+        transcript_filter: Default::default(),
     }
 }
 
@@ -598,6 +602,7 @@ fn root_filter() -> Filter {
         side: SideQuestions::Hidden,
         exclude_incognito: false,
         grouped_only: false,
+        exclude_scheduled: false,
     }
 }
 

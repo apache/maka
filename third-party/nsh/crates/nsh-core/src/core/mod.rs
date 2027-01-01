@@ -2679,6 +2679,7 @@ pub struct Core<M: TextEngine> {
     /// What class variants read from the environment (`dark` as shown:
     /// [`Core::set_appearance`]).
     class_env: ClassEnvironment,
+    window_class_readers: std::collections::BTreeSet<Key>,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
     /// The platform reports dark appearance.

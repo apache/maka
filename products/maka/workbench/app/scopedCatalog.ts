@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, cleanup, effect, signal } from 'nsh';
+import { batch, cleanup, computed, effect, signal } from 'nsh';
 import type {
   AgentSession,
   AgentSessionFilter,
@@ -26,6 +26,14 @@ import type {
   AgentSessionPage,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { assembleChildren } from './bakaTranscriptCore';
+import {
+  applyOptimisticMarkRead,
+  type AuthoritativeSessionOptions,
+  catalogRowChanged,
+  type OptimisticMarkRead,
+  resolveAuthoritativeCatalogRow,
+  shouldApplyAuthoritativeSession,
+} from './catalogStatus';
 import type { Host } from './host';
 import { isObservationCancelled } from './text';
 
@@ -33,6 +41,7 @@ export type ScopedCatalogOptions = {
   kind?: AgentSessionKind;
   filter?: AgentSessionFilter;
   rootsOnly?: boolean;
+  excludeScheduled?: boolean;
 };
 
 /** One-shot read of every page in a catalog scope (used for on-demand actions like sibling stepping). */
@@ -43,11 +52,13 @@ export async function loadScopedCatalog(
 ): Promise<AgentSession[]> {
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
+  const excludeScheduled = options?.excludeScheduled;
   const first = await host.query('agent', 'list', {
     ...(options?.kind && { kind: options.kind }),
     filter,
     includeArchived: false,
     ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+    ...(excludeScheduled && { excludeScheduled }),
     scope,
     position: { kind: 'start' },
   });
@@ -57,6 +68,7 @@ export async function loadScopedCatalog(
       filter,
       includeArchived: false,
       ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+      ...(excludeScheduled && { excludeScheduled }),
       scope,
       position: {
         kind: 'after',
@@ -77,14 +89,30 @@ export function createScopedCatalog(
 ) {
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
+  const excludeScheduled = options?.excludeScheduled;
   const children = signal<readonly AgentSession[]>([]);
+  const optimistic = signal(
+    new Map<string, Array<{ token: symbol; target: OptimisticMarkRead }>>(),
+    { equals: false },
+  );
+  const authoritative = new Map<string, AgentSession>();
   const totalCount = signal<number | null>(null);
   const ready = signal(false);
   let shown = '';
+  const projected = computed(() => {
+    const rows = children();
+    const pending = optimistic();
+    if (pending.size === 0) return rows;
+    return rows.map((row) => {
+      const latest = pending.get(row.id)?.at(-1);
+      return latest ? applyOptimisticMarkRead(row, latest.target) : row;
+    });
+  });
   effect(() => {
     const scope = scoped();
     ready.set(false);
     totalCount.set(null);
+    authoritative.clear();
     if (!scope) {
       if (shown !== '') {
         shown = '';
@@ -106,6 +134,7 @@ export function createScopedCatalog(
             filter,
             includeArchived: false,
             ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+            ...(excludeScheduled && { excludeScheduled }),
             scope,
             position: { kind: 'start' },
           });
@@ -131,6 +160,7 @@ export function createScopedCatalog(
                       filter,
                       includeArchived: false,
                       ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+                      ...(excludeScheduled && { excludeScheduled }),
                       scope,
                       position: {
                         kind: 'after',
@@ -140,12 +170,28 @@ export function createScopedCatalog(
                 );
                 if (!stopped) {
                   lastRevision = page.revision;
+                  const nextRows =
+                    authoritative.size === 0
+                      ? rows
+                      : rows.map((session) => {
+                          const auth = authoritative.get(session.id);
+                          if (!auth) return session;
+                          const { row, superseded } = resolveAuthoritativeCatalogRow(session, auth);
+                          if (superseded) authoritative.delete(session.id);
+                          return row;
+                        });
+                  if (authoritative.size > 0) {
+                    const present = new Set(nextRows.map((session) => session.id));
+                    for (const id of [...authoritative.keys()]) {
+                      if (!present.has(id)) authoritative.delete(id);
+                    }
+                  }
                   // The catalog revision moves with any conversation: keep the list when it did not.
-                  const key = JSON.stringify(rows);
+                  const key = JSON.stringify(nextRows);
                   batch(() => {
                     if (key !== shown) {
                       shown = key;
-                      children.set(rows);
+                      children.set(nextRows);
                     }
                     totalCount.set(page.totalCount ?? null);
                     ready.set(true);
@@ -190,8 +236,46 @@ export function createScopedCatalog(
       if (open) void open.close().catch(() => {});
     });
   });
-  return Object.assign(() => children(), {
+  const applySession = (session: AgentSession, options?: AuthoritativeSessionOptions) => {
+    const current = children();
+    const index = current.findIndex((row) => row.id === session.id);
+    if (index < 0) return;
+    const existing = current[index]!;
+    if (!shouldApplyAuthoritativeSession(existing, session, options)) return;
+    const previous = authoritative.get(session.id);
+    if (!previous || shouldApplyAuthoritativeSession(previous, session, options)) {
+      authoritative.set(session.id, session);
+    }
+    if (!catalogRowChanged(existing, session)) return;
+    const next = [...current];
+    next[index] = session;
+    shown = JSON.stringify(next);
+    children.set(next);
+  };
+  const beginOptimisticMarkRead = (sessionId: string, target: OptimisticMarkRead): (() => void) => {
+    const token = Symbol('optimistic-mark-read');
+    const map = optimistic();
+    const list = map.get(sessionId);
+    if (list) list.push({ token, target });
+    else map.set(sessionId, [{ token, target }]);
+    optimistic.set(map);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = optimistic();
+      const entries = current.get(sessionId);
+      if (!entries) return;
+      const next = entries.filter((entry) => entry.token !== token);
+      if (next.length > 0) current.set(sessionId, next);
+      else current.delete(sessionId);
+      optimistic.set(current);
+    };
+  };
+  return Object.assign(() => projected(), {
     ready: () => ready(),
     totalCount: () => totalCount(),
+    applySession,
+    beginOptimisticMarkRead,
   });
 }

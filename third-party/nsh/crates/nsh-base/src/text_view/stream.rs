@@ -781,6 +781,7 @@ pub(super) fn inline_char_count(inline: &Inline) -> usize {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
+        | Inline::CodeMarked { content }
         | Inline::SearchMatch { content, .. }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }

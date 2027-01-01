@@ -335,7 +335,18 @@ interface ConnectedPayload {
   source: Record<string, unknown>;
   consumers: Record<string, unknown>;
   catalogue: {
-    endpoints: Record<string, { registration_epoch?: string | null }>;
+    endpoints: Record<
+      string,
+      {
+        registration_epoch?: string | null;
+        contract?: {
+          interface?: {
+            kind?: string;
+            methods?: Record<string, unknown>;
+          };
+        };
+      }
+    >;
   };
 }
 
@@ -741,6 +752,13 @@ export class MakaWebRpcClient {
   hasEndpoint(endpoint: string): boolean {
     const desc = this.connected.catalogue.endpoints[endpoint];
     return Boolean(desc?.registration_epoch && this.connected.consumers[endpoint]);
+  }
+
+  hasMethod(endpoint: string, method: string): boolean {
+    if (!this.hasEndpoint(endpoint)) return false;
+    const iface = this.connected.catalogue.endpoints[endpoint]?.contract?.interface;
+    if (iface?.kind !== 'service' || !iface.methods) return false;
+    return Object.prototype.hasOwnProperty.call(iface.methods, method);
   }
 
   private async openChannel(): Promise<FramedSocket> {

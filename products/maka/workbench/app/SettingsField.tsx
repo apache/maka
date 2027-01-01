@@ -28,22 +28,19 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
 } from 'nsh';
 import { Presence } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { draftFieldFocus, settingsControlFill } from './SettingsPage';
 import {
-  C,
-  compact,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
-  motion,
-  controlShadow,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+  FONT_WEIGHTS,
+  lookRadius,
+  lookShadow,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type SettingsInputProps = {
   label: string;
@@ -57,21 +54,42 @@ type SettingsInputProps = {
   placeholder?: string;
 };
 
-export const settingsFieldInputStyle = (disabled?: boolean) => ({
-  borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: inputBorderRadius(),
-  backgroundColor: settingsControlFill(),
-  color: disabled ? C.muted : C.text,
-  placeholderColor: C.muted,
-  paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
-  paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-  ...inputTextStyle,
-  ...(platform.idiom === 'terminal' || platform.idiom === 'phone' || platform.idiom === 'pad'
-    ? {}
-    : { fontSize: fontSizes.secondary, lineHeight: 18 }),
-  ...controlShadow(),
-});
+const fieldControlShadow = () => {
+  const theme = useResolvedTheme();
+  const shadow = theme.terminal ? null : lookShadow(theme.look, theme.dark, 0.5);
+  return shadow ? { boxShadow: shadow } : {};
+};
+
+const fieldInputTextStyle = () => {
+  const theme = useResolvedTheme();
+  const touch = useUiShared().isTouchIdiom();
+  return {
+    fontSize: touch ? 16 : theme.typography.fontSizes.body,
+    lineHeight: theme.terminal ? 16 : touch ? 22 : 20,
+  };
+};
+
+export const settingsFieldInputStyle = (disabled?: boolean) => {
+  const theme = useResolvedTheme();
+  const touch = useUiShared().isTouchIdiom();
+  return {
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.line,
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, 8),
+    backgroundColor: settingsControlFill(),
+    color: disabled
+      ? theme.surfaces.inline.foregrounds.muted
+      : theme.surfaces.inline.foregrounds.text,
+    placeholderColor: theme.surfaces.inline.foregrounds.muted,
+    paddingHorizontal: theme.terminal ? 0 : 10,
+    paddingVertical: theme.terminal ? 0 : 4,
+    ...fieldInputTextStyle(),
+    ...(theme.terminal || touch
+      ? {}
+      : { fontSize: theme.typography.fontSizes.secondary, lineHeight: 18 }),
+    ...fieldControlShadow(),
+  };
+};
 
 /** Single-line text input style for modal dialogs (28pt desktop, 36pt touch). */
 export const modalInputStyle = (disabled?: boolean) => ({
@@ -85,6 +103,7 @@ export const modalInputStyle = (disabled?: boolean) => ({
 });
 
 export function SettingsEditor(props: SettingsInputProps) {
+  const theme = () => useResolvedTheme();
   const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <Input
@@ -104,9 +123,9 @@ export function SettingsEditor(props: SettingsInputProps) {
       style={{
         ...settingsFieldInputStyle(props.disabled),
         flex: 1,
-        minHeight: inputTextStyle.lineHeight + 2 * (compact() ? 4 : 8) + 2,
+        minHeight: fieldInputTextStyle().lineHeight + 2 * (windowSize().height < 480 ? 4 : 8) + 2,
       }}
-      focusStyle={{ borderColor: C.accent }}
+      focusStyle={{ borderColor: theme().colors.accent }}
     />
   );
 }
@@ -120,11 +139,16 @@ export function SettingsField(
     errorTick?: number;
   },
 ) {
+  const theme = () => useResolvedTheme();
   const terminal = platform.idiom === 'terminal';
   const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   const shakeX = createAnimatedValue(0);
   const displayedError = signal(untracked(() => props.error ?? ''));
   let lastTick = untracked(() => props.errorTick ?? 0);
+  const detailTextStyle = () => ({
+    fontSize: theme().typography.fontSizes.small,
+    lineHeight: terminal ? 16 : 18,
+  });
   effect(() => {
     const nextError = props.error ?? '';
     if (nextError.length > 0) displayedError.set(nextError);
@@ -132,11 +156,12 @@ export function SettingsField(
     const submitFailed = nextError.length > 0 && nextTick > 0 && nextTick !== lastTick;
     lastTick = nextTick;
     if (!submitFailed || terminal || reduceMotion()) return;
+    const m = theme().motion;
     shakeX.stop();
     shakeX.set(0);
     void shakeX.keyframes([0, -6, 6, -4, 4, -2, 0], {
-      duration: motion.shake,
-      easing: Easing.bezier(...motion.easeCurve),
+      duration: m.shake,
+      easing: Easing.bezier(...m.easeCurve),
     });
   });
   cleanup(() => shakeX.stop());
@@ -144,9 +169,9 @@ export function SettingsField(
     <View style={{ gap: 8 }}>
       <Text
         style={{
-          color: C.secondary,
-          fontSize: fontSizes.secondary,
-          fontWeight: fontWeights.medium,
+          color: theme().surfaces.group.foregrounds.secondary,
+          fontSize: theme().typography.fontSizes.secondary,
+          fontWeight: FONT_WEIGHTS.medium,
         }}
       >
         {props.label}
@@ -168,7 +193,7 @@ export function SettingsField(
           autoCorrect={false}
           style={{
             ...settingsFieldInputStyle(props.disabled),
-            ...(props.error ? { borderColor: C.danger } : {}),
+            ...(props.error ? { borderColor: theme().colors.danger } : {}),
             height: terminal
               ? 16
               : platform.idiom === 'phone' || platform.idiom === 'pad'
@@ -176,9 +201,11 @@ export function SettingsField(
                 : 28,
             ...(terminal
               ? {}
-              : { transition: `border-color ${motion.indicatorIn}ms ${motion.easeOut}` }),
+              : {
+                  transition: `border-color ${theme().motion.indicatorIn}ms ${theme().motion.easeOut}`,
+                }),
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: theme().colors.accent }}
         />
       </View>
       <Presence
@@ -189,15 +216,24 @@ export function SettingsField(
         class={
           terminal
             ? undefined
-            : `transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+            : `transition-[opacity,transform] duration-${theme().motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
         }
         startingClass={terminal ? undefined : 'opacity-0 -translate-y-[2px]'}
-        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        endingClass={terminal ? undefined : `opacity-0 duration-${theme().motion.indicatorOut}`}
       >
-        <Text style={{ color: C.danger, ...menuDetailTextStyle }}>{displayedError()}</Text>
+        <Text
+          style={{
+            color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+            ...detailTextStyle(),
+          }}
+        >
+          {displayedError()}
+        </Text>
       </Presence>
       <If when={props.hint}>
-        <Text style={{ color: C.muted, ...menuDetailTextStyle }}>{props.hint}</Text>
+        <Text style={{ color: theme().surfaces.group.foregrounds.muted, ...detailTextStyle() }}>
+          {props.hint}
+        </Text>
       </If>
     </View>
   );

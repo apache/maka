@@ -179,6 +179,31 @@ export function WorkbenchInput(props: WorkbenchInputProps): JSX.Element {
       onTouchCancelCapture={holdEnabled() ? handleTouchCancelCapture : own.onTouchCancelCapture}
       onFocus={holdEnabled() ? handleFocus : own.onFocus}
       onBlur={holdEnabled() ? handleBlur : own.onBlur}
+      captureKeys={
+        holdEnabled() && hold.shortcut()
+          ? Array.isArray(rest.captureKeys)
+            ? [...rest.captureKeys, hold.shortcut()!]
+            : rest.captureKeys === 'all'
+              ? 'all'
+              : [hold.shortcut()!]
+          : rest.captureKeys
+      }
+      onKeyDown={
+        holdEnabled() && hold.shortcut()
+          ? (event) => {
+              hold.onKeyDown(event);
+              rest.onKeyDown?.(event);
+            }
+          : rest.onKeyDown
+      }
+      onKeyUp={
+        holdEnabled() && hold.shortcut()
+          ? (event) => {
+              hold.onKeyUp(event);
+              rest.onKeyUp?.(event);
+            }
+          : rest.onKeyUp
+      }
       onKeyPress={holdEnabled() ? handleKeyPress : own.onKeyPress}
     />
   );

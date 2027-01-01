@@ -45,13 +45,17 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) fn builtin(owner: SourceRevision) -> BTreeMap<String, Binding> {
     let http = Arc::new(HttpAdapter::default());
-    let providers: [(&str, Arc<dyn ProviderAdapter>); 4] = [
+    let providers: [(&str, Arc<dyn ProviderAdapter>); 5] = [
         ("responses", Arc::new(responses::Adapter::default())),
         ("chat-completions", http.clone()),
         ("anthropic-messages", http),
         (
             maka_providers::codex::ADAPTER,
             Arc::new(codex::Adapter::default()),
+        ),
+        (
+            maka_providers::builtin_local::ADAPTER,
+            Arc::new(crate::local::adapter::Adapter::default()),
         ),
     ];
     providers
@@ -72,5 +76,6 @@ pub fn name(kind: &ProviderKind) -> &str {
         ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => {
             "chat-completions"
         }
+        ProviderKind::BuiltinLocal => maka_providers::builtin_local::ADAPTER,
     }
 }

@@ -21,6 +21,7 @@ mod discovery;
 
 use std::{sync::Arc, time::Duration};
 
+use maka_agent_facts::model::ModelEvent;
 use maka_agent_facts::model::ModelFinishReason;
 use maka_agent_facts::model::ModelPart;
 use maka_agent_facts::model::ModelStep;
@@ -134,15 +135,15 @@ fn completion(deltas: &[Value]) -> String {
 }
 
 async fn collect(executor: &ModelExecutor, url: &str) -> Result<ModelStep, String> {
-    collect_with_usage(executor, url).await.0
+    collect_with_usage(executor, request(url)).await.0
 }
 
 async fn collect_with_usage(
     executor: &ModelExecutor,
-    url: &str,
+    request: ModelRequest,
 ) -> (Result<ModelStep, String>, Option<ModelUsage>) {
     let mut stream = executor
-        .stream(request(url), CancellationToken::new())
+        .stream(request, CancellationToken::new())
         .await
         .unwrap();
     let usage = stream.terminal_usage();
@@ -229,6 +230,88 @@ async fn ordered_raw_reasoning_preserves_empty_fields_and_reopened_parts() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_reasoning_fields_do_not_split_an_answer_or_repeat() {
+    let call = |arguments| json!([{"index":0,"id":"call","type":"function","function":{"name":"weather","arguments":arguments}}]);
+    let cases = [
+        (
+            vec![
+                json!({"role":"assistant","content":"","reasoning_content":""}),
+                json!({"content":"One ","reasoning_content":""}),
+                json!({"content":"answer","reasoning_content":""}),
+                json!({"content":"","reasoning_content":""}),
+            ],
+            vec![("reasoning_content", ""), ("text", "One answer")],
+        ),
+        (
+            vec![
+                json!({"content":"One "}),
+                json!({"content":"answer","reasoning":""}),
+                json!({"content":".","reasoning":""}),
+            ],
+            vec![("text", "One answer."), ("reasoning", "")],
+        ),
+        (
+            vec![
+                json!({"content":"One "}),
+                json!({"content":"answer","reasoning":""}),
+                json!({"reasoning":"why"}),
+            ],
+            vec![("text", "One answer"), ("reasoning", "why")],
+        ),
+        (
+            vec![
+                json!({"reasoning_content":"why"}),
+                json!({"reasoning_content":"","tool_calls":call("{")}),
+                json!({"reasoning_content":"","tool_calls":call("}")}),
+                json!({"reasoning_content":"","content":"Sunny"}),
+                json!({"reasoning_content":"","content":"."}),
+            ],
+            vec![
+                ("reasoning_content", "why"),
+                ("text", "Sunny."),
+                ("call", "weather"),
+            ],
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (deltas, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            response(&mut socket, 200, &completion(&deltas)).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        let step = step.unwrap();
+        let parts: Vec<_> = step
+            .parts
+            .iter()
+            .map(|part| match part {
+                ModelPart::Text {
+                    text,
+                    provider_options,
+                    ..
+                } => (
+                    provider_options
+                        .as_ref()
+                        .and_then(|v| v["maka"]["openAiChatReasoningField"].as_str())
+                        .unwrap_or("text"),
+                    text.chunks().collect::<String>(),
+                ),
+                ModelPart::ToolCall { call, .. } => ("call", call.name.to_string()),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(kind, text)| (kind, text.to_owned()))
+            .collect();
+        assert_eq!(parts, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -348,6 +431,10 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
             json!({"error":{"code":503,"message":"The model is overloaded."}}),
             "provider failed (ProviderUnavailable): The model is overloaded.",
         ),
+        (
+            json!({"error":{"code":"usage_limit_reached","message":"stop","resets_at":4_000_000_000_u64}}),
+            "provider failed (RateLimit): stop (retry at Unix 4000000000000 ms)",
+        ),
         // Zhipu reports these as finish reasons.
         (
             finish("network_error"),
@@ -386,10 +473,164 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
             let stream = format!("data: {text}\n\ndata: {last}\n\ndata: [DONE]\n\n");
             response(&mut socket, 200, &stream).await;
         };
-        let ((step, reported), ()) = tokio::join!(collect_with_usage(&executor, &url), serve);
+        let ((step, reported), ()) =
+            tokio::join!(collect_with_usage(&executor, request(&url)), serve);
         assert_eq!(step.unwrap_err(), expected);
         assert_eq!(reported.as_ref(), usage, "{expected}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_up_budget_is_not_taken_for_a_rate_limit() {
+    let cases = [
+        ("rate_limit_exceeded", "RateLimit"),
+        ("credit_balance_exhausted", "QuotaExhausted"),
+        ("organization_spend_limit_exceeded", "QuotaExhausted"),
+        ("project_spend_limit_exceeded", "QuotaExhausted"),
+        ("api_key_spend_limit_exceeded", "QuotaExhausted"),
+        ("organization_usage_limit_exceeded", "QuotaExhausted"),
+        // ChatGPT plans: one without Codex, and a used-up one that doesn't say when it resets.
+        ("usage_not_included", "QuotaExhausted"),
+        ("usage_limit_reached", "QuotaExhausted"),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (code, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            let error = json!({"error":{"code":code,"message":"stop"}});
+            response(&mut socket, 429, &error.to_string()).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        assert_eq!(
+            step.unwrap_err(),
+            format!("provider failed ({expected}): stop"),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_reported_inside_a_responses_stream_keeps_its_cause_and_usage() {
+    let incomplete = |reason| json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":reason}}});
+    let failed = |code| json!({"type":"response.failed","response":{"error":{"code":code,"message":"Please try again later."}}});
+    let cases = [
+        (
+            incomplete("content_filter"),
+            "provider failed (Withheld): the model provider refused to return this response (content_filter)",
+        ),
+        (
+            incomplete("reasoning_deadline_exceeded"),
+            "provider failed (StreamTruncated): the model provider cut this response short (reasoning_deadline_exceeded)",
+        ),
+        (
+            incomplete("max_messages"),
+            "provider failed (StreamTruncated): the model provider cut this response short (max_messages)",
+        ),
+        (
+            incomplete("something_new"),
+            "provider failed (Withheld): the model provider ended this response with an unrecognized finish reason (something_new)",
+        ),
+        (
+            failed("server_is_overloaded"),
+            "provider failed (ProviderUnavailable): Please try again later.",
+        ),
+        (
+            failed("slow_down"),
+            "provider failed (RateLimit): Please try again later.",
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (mut last, expected) in cases {
+        last["response"]["usage"] = json!({"input_tokens":12,"output_tokens":3});
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            let stream = [
+                json!({"type":"response.created","response":{"id":"response"}}),
+                json!({"type":"response.output_item.added","item":{"type":"message","id":"message","content":[]}}),
+                json!({"type":"response.output_text.delta","item_id":"message","delta":"partial"}),
+                last,
+            ]
+            .map(|event| format!("data: {event}\n\n"))
+            .concat();
+            response(&mut socket, 200, &stream).await;
+        };
+        let mut request = request(&url);
+        request.provider.kind = ProviderKind::OpenaiResponses;
+        let ((step, usage), ()) = tokio::join!(collect_with_usage(&executor, request), serve);
+        assert_eq!(step.unwrap_err(), expected);
+        let usage = usage.expect("reported usage");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(12), Some(3)),
+            "{expected}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_provider_search_is_kept_when_the_answer_is_withheld() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    let search = |status| json!({"type":"web_search_call","id":"search","status":status});
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        body(&mut socket).await;
+        let stream = [
+            json!({"type":"response.output_item.added","item":search("in_progress")}),
+            json!({"type":"response.incomplete","response":{
+                "incomplete_details":{"reason":"content_filter"},"output":[search("completed")]
+            }}),
+        ]
+        .map(|event| format!("data: {event}\n\n"))
+        .concat();
+        response(&mut socket, 200, &stream).await;
+    };
+    let mut request = request(&url);
+    request.provider.kind = ProviderKind::OpenaiResponses;
+    let drain = async {
+        let mut stream = executor
+            .stream(request, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut settled = None;
+        let error = loop {
+            match stream.next().await.expect("the response fails") {
+                Ok(event) => {
+                    if let ModelEvent::ProviderToolResult {
+                        id,
+                        is_error: false,
+                        provider_options,
+                        ..
+                    } = event.event
+                    {
+                        settled = Some((id, provider_options.unwrap()));
+                    }
+                }
+                Err(error) => break error,
+            }
+        };
+        stream.cancel_and_wait().await.unwrap();
+        (settled, error.to_string())
+    };
+    let ((settled, error), ()) = tokio::join!(drain, serve);
+    let (id, options) = settled.expect("the result of the search comes before the error");
+    assert_eq!(id, "search");
+    // Without the template, the next request leaves the search out.
+    assert_eq!(
+        options["openai"]["responsesReplay"]["fields"],
+        search("completed")
+    );
+    assert_eq!(
+        error,
+        "provider failed (Withheld): the model provider refused to return this response (content_filter)"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

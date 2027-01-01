@@ -18,7 +18,12 @@
  */
 
 import { Canvas, platform, reduceMotion, Text, View } from 'nsh';
-import { C, isDark, motion } from './ui';
+import {
+  resolveOnSolidColor,
+  resolveReadableToneAcross,
+  resolveSwitchRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const RADIO_DOT_IN_MS = 180;
 const SWITCH_THUMB_MS = 200;
@@ -33,12 +38,24 @@ export function ChoiceIndicator(props: {
   mixed?: boolean;
   disabled?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const width = () => (props.kind === 'switch' ? 32 : 16);
   const filled = () => Boolean(props.checked || props.mixed);
-  const color = () => (props.disabled ? C.muted : filled() ? C.accent : C.muted);
+  const color = () => {
+    const t = theme();
+    return props.disabled ? t.colors.muted : filled() ? t.colors.accent : t.colors.muted;
+  };
   let lastMixed = Boolean(props.mixed);
 
-  if (platform.idiom === 'terminal')
+  if (platform.idiom === 'terminal') {
+    const terminalColor = () => {
+      const t = theme();
+      if (props.disabled || !filled()) return t.colors.muted;
+      return resolveReadableToneAcross(t.colors.accentText, [t.surfaces.panel.background], {
+        dark: t.dark,
+        highContrast: t.highContrast,
+      });
+    };
     return (
       <Text
         accessibilityElementsHidden
@@ -47,7 +64,7 @@ export function ChoiceIndicator(props: {
             width: width(),
             height: 16,
             lineHeight: 16,
-            color: props.disabled ? C.muted : filled() ? C.accentText : C.muted,
+            color: terminalColor(),
             textAlign: 'center',
             flexShrink: 0,
           },
@@ -69,8 +86,14 @@ export function ChoiceIndicator(props: {
               : '●━'}
       </Text>
     );
+  }
 
   if (props.kind === 'switch') {
+    const sw = () =>
+      resolveSwitchRecipe(theme(), {
+        checked: Boolean(props.checked && !props.disabled),
+        disabled: props.disabled,
+      });
     return (
       <View
         accessibilityElementsHidden
@@ -93,8 +116,8 @@ export function ChoiceIndicator(props: {
             padding: 2,
             flexDirection: 'row',
             alignItems: 'center',
-            backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
-            transition: `colors ${motion.hoverIn}ms ${motion.ease}`,
+            backgroundColor: sw().trackBackgroundColor,
+            transition: `colors ${theme().motion.hoverIn}ms ${theme().motion.ease}`,
           }}
         >
           <View
@@ -102,18 +125,12 @@ export function ChoiceIndicator(props: {
               width: 10,
               height: 10,
               borderRadius: 5,
-              // A light switch's knob stays white when off, as the system's does; a dark
-              // one keeps a light knob on its dark track.
-              backgroundColor:
-                props.checked && !props.disabled
-                  ? C.onAccent
-                  : isDark()
-                    ? C.secondary
-                    : C.background,
+              backgroundColor: sw().thumbBackgroundColor,
               translate: [props.checked ? 16 : 0, 0],
-              transition: reduceMotion()
-                ? 'none'
-                : `transform ${SWITCH_THUMB_MS}ms ${motion.easePop}`,
+              transition:
+                reduceMotion() || theme().reducedMotion
+                  ? 'none'
+                  : `transform ${SWITCH_THUMB_MS}ms ${theme().motion.easePop}`,
             }}
           />
         </View>
@@ -145,7 +162,7 @@ export function ChoiceIndicator(props: {
             borderColor: color(),
             alignItems: 'center',
             justifyContent: 'center',
-            transition: `colors ${motion.press}ms ${motion.ease}`,
+            transition: `colors ${theme().motion.press}ms ${theme().motion.ease}`,
           }}
         >
           <View
@@ -155,12 +172,13 @@ export function ChoiceIndicator(props: {
               borderRadius: 3,
               backgroundColor: color(),
               opacity: props.checked ? 1 : 0,
-              scale: props.checked || reduceMotion() ? 1 : 0,
-              transition: reduceMotion()
-                ? `opacity ${motion.press}ms ${motion.easeOut}`
-                : props.checked
-                  ? `transform ${RADIO_DOT_IN_MS}ms ${motion.easePop}, opacity ${motion.press}ms ${motion.easeOut}`
-                  : `transform ${motion.press}ms ${motion.easeOut}, opacity ${motion.press}ms ${motion.easeOut}`,
+              scale: props.checked || reduceMotion() || theme().reducedMotion ? 1 : 0,
+              transition:
+                reduceMotion() || theme().reducedMotion
+                  ? `opacity ${theme().motion.press}ms ${theme().motion.easeOut}`
+                  : props.checked
+                    ? `transform ${RADIO_DOT_IN_MS}ms ${theme().motion.easePop}, opacity ${theme().motion.press}ms ${theme().motion.easeOut}`
+                    : `transform ${theme().motion.press}ms ${theme().motion.easeOut}, opacity ${theme().motion.press}ms ${theme().motion.easeOut}`,
             }}
           />
         </View>
@@ -173,6 +191,8 @@ export function ChoiceIndicator(props: {
     else if (props.checked) lastMixed = false;
     return lastMixed;
   };
+
+  const checkSolid = () => resolveOnSolidColor(color(), theme());
 
   return (
     <View
@@ -194,11 +214,11 @@ export function ChoiceIndicator(props: {
           height: 14,
           borderRadius: 3.5,
           borderWidth: 1.5,
-          borderColor: color(),
-          backgroundColor: filled() ? color() : 'transparent',
+          borderColor: filled() ? checkSolid().fill : color(),
+          backgroundColor: filled() ? checkSolid().fill : 'transparent',
           alignItems: 'center',
           justifyContent: 'center',
-          transition: `colors ${motion.overlayExit}ms ${motion.ease}`,
+          transition: `colors ${theme().motion.overlayExit}ms ${theme().motion.ease}`,
         }}
       >
         <View
@@ -206,12 +226,16 @@ export function ChoiceIndicator(props: {
             width: 12,
             height: 12,
             opacity: filled() ? 1 : 0,
-            clipPath: filled() || reduceMotion() ? 'inset(0 0% 0 0)' : 'inset(0 100% 0 0)',
-            transition: reduceMotion()
-              ? `opacity ${motion.overlayExit}ms ${motion.ease}`
-              : filled()
-                ? `clip-path ${CHECK_DRAW_MS}ms ${motion.ease}, opacity ${motion.overlayExit}ms ${motion.ease}`
-                : `clip-path ${motion.overlayExit}ms ${motion.ease}, opacity ${motion.overlayExit}ms ${motion.ease}`,
+            clipPath:
+              filled() || reduceMotion() || theme().reducedMotion
+                ? 'inset(0 0% 0 0)'
+                : 'inset(0 100% 0 0)',
+            transition:
+              reduceMotion() || theme().reducedMotion
+                ? `opacity ${theme().motion.overlayExit}ms ${theme().motion.ease}`
+                : filled()
+                  ? `clip-path ${CHECK_DRAW_MS}ms ${theme().motion.ease}, opacity ${theme().motion.overlayExit}ms ${theme().motion.ease}`
+                  : `clip-path ${theme().motion.overlayExit}ms ${theme().motion.ease}, opacity ${theme().motion.overlayExit}ms ${theme().motion.ease}`,
           }}
         >
           <Canvas
@@ -220,7 +244,7 @@ export function ChoiceIndicator(props: {
               cx.lineWidth = 1.5;
               cx.lineCap = 'round';
               cx.lineJoin = 'round';
-              cx.strokeStyle = C.onAccent;
+              cx.strokeStyle = checkSolid().foreground;
               cx.beginPath();
               cx.moveTo(2.5, 6);
               if (drawMixed()) cx.lineTo(9.5, 6);

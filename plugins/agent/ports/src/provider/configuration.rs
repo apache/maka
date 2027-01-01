@@ -117,7 +117,7 @@ pub struct Model {
 impl Model {
     pub fn validate(&self) -> Result<(), Error> {
         crate::name(&self.adapter).map_err(|e| Error::Invalid(e.to_string()))?;
-        maka_agent_facts::configuration::validation::normalize_base_url(&self.base_url)
+        maka_agent_facts::configuration::validation::normalize_endpoint_url(&self.base_url)
             .map_err(Error::Invalid)?;
         self.info.validate().map_err(Error::Invalid)?;
         if let Some(limit) = self.main_output_limit {

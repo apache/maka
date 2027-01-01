@@ -77,13 +77,26 @@ pub fn target(value: &ConnectionTarget) -> ValidationResult {
     text(&value.model_id)
 }
 pub fn normalize_base_url(raw: &str) -> ValidationResult<String> {
+    if raw.contains('?') {
+        return Err("invalid connection base URL".into());
+    }
+    normalize_endpoint_url(raw)
+}
+
+pub fn normalize_endpoint_url(raw: &str) -> ValidationResult<String> {
     let raw = raw.trim();
     let parsed = url::Url::parse(raw).map_err(|_| "invalid connection base URL")?;
     if !["http", "https"].contains(&parsed.scheme())
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
-        || raw.contains(['?', '#'])
+        || raw.contains('#')
+        || parsed.query_pairs().any(|(name, _)| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "key" | "api-key" | "api_key" | "token" | "access_token" | "authorization"
+            )
+        })
     {
         return Err("invalid connection base URL".into());
     }

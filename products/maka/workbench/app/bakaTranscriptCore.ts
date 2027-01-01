@@ -27,19 +27,37 @@ import { historyTurnKey, type Row } from './history.ts';
 import { isBakaMessageExportable } from './messageExportSelectionCore.ts';
 import { isObservationCancelled } from './text-value.ts';
 
+export type VoiceCall = NonNullable<
+  ServiceMethods['agent']['bakaOutbox']['output']['calls']
+>[number];
+export type VoiceLine = NonNullable<
+  ServiceMethods['agent']['bakaOutbox']['output']['utterances']
+>[number];
 type Query = (
   endpoint: 'agent',
   method: 'bakaOutbox',
-  input: { after?: number; before?: number; tail?: boolean; limit?: number; sessionId?: string },
+  input: {
+    callId?: string;
+    after?: number;
+    before?: number;
+    tail?: boolean;
+    limit?: number;
+    sessionId?: string;
+  },
 ) => Promise<{
   /** The current Baka, whichever Session was asked about. */
   sessionId?: string | null;
   /** Whether the asked Session is, or once was, a Baka Session. */
   isBaka: boolean;
+  calls?: VoiceCall[];
+  utterances?: VoiceLine[];
+  callRevision?: number;
   through: number;
+  readThrough: number;
   discoveryLink?: ServiceMethods['agent']['bakaOutbox']['output']['discoveryLink'];
   choiceResolution?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolution'];
   choiceResolutions?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolutions'];
+  firstUnreadWorkerSequence?: number | null;
   nextAfter?: number | null;
   nextBefore?: number | null;
   messages: BakaTranscriptMessage[];
@@ -56,6 +74,7 @@ export type BakaTranscriptChoiceResolution = NonNullable<
   >['resolution']
 >;
 export type BakaTranscriptMessage = {
+  workerResult?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['workerResult'];
   discovery?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
   messageId: string;
@@ -206,7 +225,7 @@ export function quoteBakaMessage(
 ): QuoteRef {
   return {
     text,
-    label: name,
+    label: message.workerResult?.title.trim() || name,
     sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     source: { sessionId, sessionName: name, capturedAt: at, truncated: false },
@@ -228,7 +247,7 @@ export function replyToBakaMessage(
     : fullText;
   return {
     text,
-    label: name,
+    label: message.workerResult?.title.trim() || name,
     sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     isReply: true,
@@ -274,11 +293,15 @@ export function createBakaTranscriptCore(
   let identity: BakaIdentity = fromKnown();
   /** Whether this Session is the Baka now; a replaced Baka is read once and not watched. */
   let current = identity === 'baka';
+  let calls: VoiceCall[] = [];
+  let callRevision = 0;
   let byTurn: ReadonlyMap<string, BakaTranscriptMessage[]> = new Map();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let nextBefore: number | null = null;
+  let readThrough = 0;
+  let firstUnreadWorker: number | undefined;
   let earliestAt: number | null = null;
   let tailPagingSupported = true;
   let olderTask: Promise<boolean> | null = null;
@@ -467,15 +490,48 @@ export function createBakaTranscriptCore(
     return { ring, latestChoice, latestChoiceRev: latestChoice?.revision ?? 0 };
   };
 
+  // Load just the missing answer without moving the continuous paging boundary.
+  const syncWorker = async (head: Awaited<ReturnType<Query>>) => {
+    const through = head.readThrough ?? 0;
+    if (through < readThrough) return;
+    const sequence = head.firstUnreadWorkerSequence ?? undefined;
+    const updated = through !== readThrough || firstUnreadWorker !== sequence;
+    readThrough = through;
+    firstUnreadWorker = sequence;
+    if (
+      sequence &&
+      nextBefore !== null &&
+      sequence < nextBefore &&
+      !Array.from(byTurn.values()).some((list) => list.some((m) => m.sequence === sequence))
+    ) {
+      const single = await host.query('agent', 'bakaOutbox', {
+        sessionId,
+        after: sequence - 1,
+        limit: 1,
+      });
+      if (!alive || !single.isBaka) return;
+      const worker = single.messages[0];
+      if (worker?.sequence !== sequence || !worker.workerResult)
+        throw new Error('Missing worker answer');
+      byTurn = mergeMessages(byTurn, latest, [worker]).turns;
+      changed();
+    } else if (updated) changed();
+  };
+
   // Only the watch loop reads, one page run at a time, so the cursor never races.
   const sync = async (): Promise<void> => {
     if (cursor === 0 && tailPagingSupported) {
       try {
         const page = await host.query('agent', 'bakaOutbox', { tail: true, sessionId });
         if (!alive || !page.isBaka) return;
+        calls = page.calls ?? [];
+        callRevision = page.callRevision ?? 0;
+        changed();
         const link = page.discoveryLink;
         const { latestChoiceRev } = latestChoiceRevisionFrom(page);
         nextBefore = page.nextBefore ?? null;
+        await syncWorker(page);
+        if (!alive) return;
         if (page.messages.length > 0) {
           const merged = mergeMessages(byTurn, latest, page.messages);
           byTurn = merged.turns;
@@ -505,6 +561,15 @@ export function createBakaTranscriptCore(
 
     const head = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBaka) return;
+    if ((head.callRevision ?? 0) !== callRevision) {
+      const tail = await host.query('agent', 'bakaOutbox', { sessionId, tail: true });
+      if (!alive) return;
+      calls = tail.calls ?? [];
+      callRevision = tail.callRevision ?? 0;
+      changed();
+    }
+    await syncWorker(head);
+    if (!alive) return;
     const link = head.discoveryLink;
     const { ring, latestChoice, latestChoiceRev } = latestChoiceRevisionFrom(head);
 
@@ -806,8 +871,16 @@ export function createBakaTranscriptCore(
     },
     outboxStatus: (): BakaOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
+    calls: () => calls,
+    async callPage(callId: string, after: number) {
+      const page = await host.query('agent', 'bakaOutbox', { sessionId, callId, after, limit: 32 });
+      return page.utterances ?? [];
+    },
     turns: () => byTurn,
     latest: () => latest,
+    readThrough: () => readThrough,
+    firstUnreadWorker: () => firstUnreadWorker,
+    continuousFrom: () => nextBefore ?? 1,
     hasMoreBefore: () => nextBefore !== null,
     coversBefore: (timestamp: number | null): boolean =>
       outboxStatus === 'ready' && rangeCoveredBefore(timestamp),
@@ -851,8 +924,46 @@ export function bakaChatHidesRow(row: { role: string; origin?: { kind: string } 
   );
 }
 
+// A worker can finish in an older turn after more recent turns are already on screen.
+export function nextWorkerReply(
+  turns: ReadonlyMap<string, readonly BakaTranscriptMessage[]>,
+  readThrough: number,
+) {
+  let next: BakaTranscriptMessage | undefined;
+  for (const messages of turns.values()) {
+    for (const message of messages) {
+      if (message.sequence <= readThrough || !message.workerResult || !message.turnId) continue;
+      if (!next || message.sequence < next.sequence) next = message;
+    }
+  }
+  return next;
+}
+
+// The read cursor covers a prefix in publication order, not in turn order.
+export function nextBakaReadTarget(
+  turns: ReadonlyMap<string, readonly BakaTranscriptMessage[]>,
+  readThrough: number,
+  worker: BakaTranscriptMessage | undefined,
+  latest: BakaTranscriptMessage | null,
+  firstUnreadWorker?: number,
+  continuousFrom?: number,
+) {
+  // Wait for the authoritative next sequence after a local acknowledgement too.
+  if (firstUnreadWorker != null && worker?.sequence !== firstUnreadWorker) return null;
+  if (!worker) return latest;
+  if (worker.sequence === readThrough + 1) return worker;
+  if (continuousFrom != null && continuousFrom > readThrough + 1) return null;
+  let previous: BakaTranscriptMessage | undefined;
+  for (const messages of turns.values()) {
+    const prior = messages.findLast((message) => message.sequence < worker.sequence);
+    if (prior && prior.sequence > (previous?.sequence ?? readThrough)) previous = prior;
+  }
+  return previous ?? (continuousFrom == null ? null : worker);
+}
+
 export type BakaReplyAckInput = {
-  readonly latest: Pick<BakaTranscriptMessage, 'at' | 'turnId'>;
+  readonly latest: Pick<BakaTranscriptMessage, 'at' | 'turnId' | 'workerResult'>;
+  readonly workerVisible?: boolean;
   readonly displayKeys: readonly string[];
   readonly visibleRows: ReadonlySet<string>;
   readonly reading: 'chat' | 'trajectory';
@@ -878,6 +989,17 @@ export type BakaReplyAckInput = {
 export function shouldAcknowledgeBakaReply(input: BakaReplyAckInput): boolean {
   if (input.reading !== 'chat') return false;
   const targetKey = input.latest.turnId ? `baka/${input.latest.turnId}` : null;
+  if (input.latest.workerResult) {
+    return (
+      targetKey !== null &&
+      input.workerVisible === true &&
+      input.ready &&
+      input.outboxReady &&
+      !input.navigating &&
+      !input.innerReaderOpen &&
+      input.visibleRows.has(targetKey)
+    );
+  }
   if (targetKey !== null) {
     const targetIndex = input.displayKeys.indexOf(targetKey);
     if (targetIndex >= 0) {
@@ -1003,12 +1125,18 @@ export function bakaTurnEnding(turn: {
 
 export function bakaReplyHeaders(messages: readonly BakaTranscriptMessage[], sessionId?: string) {
   const headers = new Map<number, 'first' | 'subsequent'>();
-  let previousDiscovery: boolean | undefined;
+  let previous: string | undefined;
   for (const message of messages) {
-    const discovery = Boolean(message.discovery);
-    if (discovery === previousDiscovery || !isVisibleBakaMessage(message, sessionId)) continue;
+    if (!isVisibleBakaMessage(message, sessionId)) continue;
+    const worker = message.workerResult;
+    const source = worker
+      ? JSON.stringify([worker.rootId, worker.sessionId, worker.runId])
+      : message.discovery
+        ? 'discovery'
+        : 'baka';
+    if (source === previous) continue;
     headers.set(message.sequence, headers.size === 0 ? 'first' : 'subsequent');
-    previousDiscovery = discovery;
+    previous = source;
   }
   return headers;
 }

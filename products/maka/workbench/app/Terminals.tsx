@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, inputAction, List, platform, Scroll, signal, Text, View } from 'nsh';
+import { computed, inputAction, keymap, List, platform, Scroll, signal, Text, View } from 'nsh';
 import type { QuoteRef, ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import { appUpdater } from './appUpdater';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -37,21 +37,19 @@ import {
 import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlHoverStyle,
-  controlStyle,
-  fontWeights,
-  layered,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  shortcut,
-  singleLineText,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveSelectedRowStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 
 type TerminalRow = ReturnType<TerminalsModel['entries']>[number];
 
@@ -105,6 +103,12 @@ export function PersonalTerminals(props: {
   const zoomed = () => Boolean(currentTab()?.zoomedRef);
 
   function ShellStrip() {
+    const theme = () => useResolvedTheme();
+    const captionStyle = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+    const splitDisabled = () => model.starting() || model.closingAll() || !model.known();
     return (
       <View testID="shell-strip" style={{ gap: 4, flexShrink: 0 }}>
         <If
@@ -114,7 +118,11 @@ export function PersonalTerminals(props: {
               when={!model.error() && !model.pending().length && model.opening()}
               else={
                 <View style={{ gap: 8, paddingVertical: 20, alignItems: 'center' }}>
-                  <Icon name="terminal" size={20} color={C.muted} />
+                  <Icon
+                    name="terminal"
+                    size={20}
+                    color={theme().surfaces.panel.foregrounds.muted}
+                  />
                   <If when={resolvedCwd()}>
                     <Directory path={resolvedCwd()!} />
                   </If>
@@ -122,7 +130,9 @@ export function PersonalTerminals(props: {
                 </View>
               }
             >
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Starting shell…')}</Text>
+              <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
+                {tr('Starting shell…')}
+              </Text>
             </If>
           }
         >
@@ -135,6 +145,10 @@ export function PersonalTerminals(props: {
                     const info = () => shellLabel(model, tab().activeRef);
                     const count = () => paneCount(tab().root);
                     const busy = () => model.closingAll() || model.closing().has(tab().activeRef);
+                    const tabFg = () =>
+                      selected()
+                        ? theme().surfaces.inline.foregrounds
+                        : theme().surfaces.panel.foregrounds;
                     return (
                       <View
                         testID={`shell-tab-${tab().id}`}
@@ -142,39 +156,47 @@ export function PersonalTerminals(props: {
                           height: 26,
                           flexDirection: 'row',
                           alignItems: 'center',
-                          borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : 'transparent',
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                          backgroundColor: selected()
+                            ? resolveSelectedRowStyle(theme(), 'inline').backgroundColor
+                            : 'transparent',
                           borderWidth: 1,
-                          borderColor: selected() ? C.lineSoft : 'transparent',
+                          borderColor: selected() ? theme().colors.lineSoft : 'transparent',
                         }}
                       >
                         <Button
+                          emphasis="quiet"
                           selected={selected()}
                           disabled={busy()}
                           accessibilityLabel={info().label}
-                          tooltip={textTooltip(() => info().tooltip, 'bottom')}
+                          tooltip={<Tooltip content={info().tooltip} placement="bottom" />}
                           onPress={() => model.selectTab(tab().id)}
                           style={{
                             height: 24,
+                            minHeight: 24,
                             paddingLeft: 8,
                             paddingRight: 4,
-                            borderRadius: radius(7),
+                            paddingVertical: 0,
+                            backgroundColor: 'transparent',
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 5,
                             maxWidth: 210,
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={resolveFocusRingStyle(theme())}
                         >
-                          <Icon name="terminal" size={12} color={selected() ? C.text : C.muted} />
+                          <Icon
+                            name="terminal"
+                            size={12}
+                            color={selected() ? tabFg().text : tabFg().muted}
+                          />
                           <Text
                             style={[
                               {
-                                ...captionTextStyle,
-                                color: selected() ? C.text : C.secondary,
-                                fontWeight: selected() ? fontWeights.medium : undefined,
+                                ...captionStyle(),
+                                color: selected() ? tabFg().text : tabFg().secondary,
+                                fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
                                 flexShrink: 1,
                                 minWidth: 0,
                               },
@@ -186,8 +208,8 @@ export function PersonalTerminals(props: {
                           <If when={count() > 1}>
                             <Text
                               style={{
-                                ...captionTextStyle,
-                                color: C.muted,
+                                ...captionStyle(),
+                                color: tabFg().muted,
                                 fontVariant: ['tabular-nums'],
                               }}
                             >
@@ -196,26 +218,30 @@ export function PersonalTerminals(props: {
                           </If>
                         </Button>
                         <Button
+                          emphasis="quiet"
                           accessibilityLabel={tr('Close {name}', { name: info().label })}
-                          tooltip={textTooltip(
-                            () => tr('Close {name}', { name: info().label }),
-                            'bottom',
-                          )}
+                          tooltip={
+                            <Tooltip
+                              content={tr('Close {name}', { name: info().label })}
+                              placement="bottom"
+                            />
+                          }
                           disabled={busy()}
                           onPress={() => model.requestCloseTab(tab().id)}
                           style={{
                             width: 22,
                             height: 22,
+                            minHeight: 22,
+                            paddingHorizontal: 0,
+                            paddingVertical: 0,
                             marginRight: 2,
                             alignItems: 'center',
                             justifyContent: 'center',
-                            borderRadius: radius(4),
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
                           }}
-                          hoverStyle={controlHoverStyle()}
-                          activeStyle={{ backgroundColor: C.pressed }}
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={resolveFocusRingStyle(theme())}
                         >
-                          <Icon name="close" size={11} color={C.muted} />
+                          <Icon name="close" size={11} color={tabFg().muted} />
                         </Button>
                       </View>
                     );
@@ -227,88 +253,118 @@ export function PersonalTerminals(props: {
             {/* Compact split / zoom / new-shell utility cluster */}
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
               <Button
+                emphasis="quiet"
                 testID="terminal-split-right"
                 accessibilityLabel={tr('Split Right')}
-                tooltip={textTooltip(
-                  () =>
-                    shortcut(
+                tooltip={
+                  <Tooltip
+                    content={shortcutLabel(
                       tr('Split Right'),
                       terminalShortcut('splitRight', platform.os === 'macos'),
-                    ),
-                  'bottom',
-                )}
-                disabled={model.starting() || model.closingAll() || !model.known()}
+                    )}
+                    placement="bottom"
+                  />
+                }
+                disabled={splitDisabled()}
                 onPress={() => void model.splitFocused('row')}
                 style={{
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
+                  minHeight: 26,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="split" size={14} color={C.secondary} />
+                <Icon
+                  name="split"
+                  size={14}
+                  color={
+                    resolveButtonRecipe(theme(), { emphasis: 'quiet', disabled: splitDisabled() })
+                      .iconColor
+                  }
+                />
               </Button>
               <Button
+                emphasis="quiet"
                 testID="terminal-split-down"
                 accessibilityLabel={tr('Split Down')}
-                tooltip={textTooltip(
-                  () =>
-                    shortcut(
+                tooltip={
+                  <Tooltip
+                    content={shortcutLabel(
                       tr('Split Down'),
                       terminalShortcut('splitDown', platform.os === 'macos'),
-                    ),
-                  'bottom',
-                )}
-                disabled={model.starting() || model.closingAll() || !model.known()}
+                    )}
+                    placement="bottom"
+                  />
+                }
+                disabled={splitDisabled()}
                 onPress={() => void model.splitFocused('col')}
                 style={{
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
+                  minHeight: 26,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
                 <View style={{ transform: [{ rotate: '90deg' }] }}>
-                  <Icon name="split" size={14} color={C.secondary} />
+                  <Icon
+                    name="split"
+                    size={14}
+                    color={
+                      resolveButtonRecipe(theme(), { emphasis: 'quiet', disabled: splitDisabled() })
+                        .iconColor
+                    }
+                  />
                 </View>
               </Button>
               <If when={multiPane()}>
                 <Button
+                  emphasis="quiet"
+                  selected={zoomed()}
                   testID="terminal-toggle-zoom"
                   accessibilityLabel={zoomed() ? tr('Restore Pane') : tr('Zoom Pane')}
-                  tooltip={textTooltip(
-                    () =>
-                      shortcut(
+                  tooltip={
+                    <Tooltip
+                      content={shortcutLabel(
                         zoomed() ? tr('Restore Pane') : tr('Zoom Pane'),
                         terminalShortcut('toggleZoom', platform.os === 'macos'),
-                      ),
-                    'bottom',
-                  )}
+                      )}
+                      placement="bottom"
+                    />
+                  }
                   onPress={() => model.toggleZoom()}
                   style={{
                     width: 26,
                     height: 26,
-                    borderRadius: radius(6),
+                    minHeight: 26,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: zoomed() ? layered(C.card, 'selected') : 'transparent',
+                    backgroundColor: zoomed()
+                      ? resolveSelectedRowStyle(theme(), 'inline').backgroundColor
+                      : 'transparent',
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
                   <Icon
                     name={zoomed() ? 'minimize' : 'expand'}
                     size={13}
-                    color={zoomed() ? C.text : C.secondary}
+                    color={
+                      zoomed()
+                        ? theme().surfaces.inline.foregrounds.text
+                        : resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor
+                    }
                   />
                 </Button>
               </If>
@@ -577,7 +633,9 @@ function SplitNodeView(props: {
                 style={{
                   width: isRow() ? 1 : '100%',
                   height: isRow() ? '100%' : 1,
-                  backgroundColor: dragging() ? C.accent : C.line,
+                  backgroundColor: dragging()
+                    ? useResolvedTheme().colors.accent
+                    : useResolvedTheme().colors.line,
                 }}
               />
             </View>
@@ -664,18 +722,23 @@ function PaneLeafView(props: {
               width: 5,
               height: 5,
               borderRadius: 3,
-              backgroundColor: props.focused() ? C.accent : C.line,
+              backgroundColor: props.focused()
+                ? useResolvedTheme().colors.accent
+                : useResolvedTheme().colors.line,
             }}
           />
           <Text
-            tooltip={textTooltip(() => info().tooltip, 'bottom')}
+            tooltip={<Tooltip content={info().tooltip} placement="bottom" />}
             style={[
               {
-                ...captionTextStyle,
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: useResolvedTheme().terminal ? 16 : 20,
                 flex: 1,
                 minWidth: 0,
-                color: props.focused() ? C.text : C.muted,
-                fontWeight: props.focused() ? fontWeights.medium : undefined,
+                color: props.focused()
+                  ? useResolvedTheme().surfaces.panel.foregrounds.text
+                  : useResolvedTheme().surfaces.panel.foregrounds.muted,
+                fontWeight: props.focused() ? FONT_WEIGHTS.medium : undefined,
               },
               singleLineText,
             ]}
@@ -683,24 +746,37 @@ function PaneLeafView(props: {
             {info().label}
           </Text>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Close {name}', { name: info().label })}
-            tooltip={textTooltip(
-              () => shortcut(tr('Close'), terminalShortcut('closePane', platform.os === 'macos')),
-              'bottom',
-            )}
+            tooltip={
+              <Tooltip
+                content={shortcutLabel(
+                  tr('Close'),
+                  terminalShortcut('closePane', platform.os === 'macos'),
+                )}
+                placement="bottom"
+              />
+            }
             onPress={() => actions.closePane()}
             style={{
               width: 20,
               height: 20,
-              borderRadius: radius(4),
+              minHeight: 20,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: useResolvedTheme().terminal
+                ? 0
+                : lookRadius(useResolvedTheme().look, 4),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon
+              name="close"
+              size={11}
+              color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+            />
           </Button>
         </View>
       </If>
@@ -721,10 +797,20 @@ function PaneLeafView(props: {
 }
 
 function Directory(props: { path: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <Text
-      tooltip={textTooltip(() => props.path)}
-      style={[{ ...codeTextStyle, maxWidth: '100%', color: C.muted }, singleLineText]}
+      tooltip={<Tooltip content={props.path} />}
+      style={[
+        {
+          fontFamily: 'monospace',
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          maxWidth: '100%',
+          color: theme().surfaces.panel.foregrounds.muted,
+        },
+        singleLineText,
+      ]}
     >
       {props.path}
     </Text>
@@ -770,7 +856,13 @@ export function AgentTerminals(props: {
         else={
           <>
             <If when={items().length === 0 && !props.model.error()}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                }}
+              >
                 {props.model.loading() ? tr('Reading terminals…') : tr('No commands')}
               </Text>
             </If>
@@ -805,18 +897,34 @@ export function AgentTerminals(props: {
                     }
                   >
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Finished commands')}
                       onPress={() => expanded.set(!expanded())}
                       style={{
-                        ...controlStyle(),
+                        ...resolveControlStyle(useResolvedTheme(), {
+                          touch: platform.idiom === 'phone' || platform.idiom === 'pad',
+                        }),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 6,
                       }}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(useResolvedTheme())}
                     >
-                      <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.secondary} />
-                      <Text style={{ ...captionTextStyle, color: C.text }}>
+                      <Icon
+                        name={expanded() ? 'down' : 'right'}
+                        size={14}
+                        color={
+                          resolveButtonRecipe(useResolvedTheme(), { emphasis: 'quiet' }).iconColor
+                        }
+                      />
+                      <Text
+                        style={{
+                          fontSize: FONT_SIZES.secondary,
+                          lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                          color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                        }}
+                      >
                         {tr('Finished commands')}
                       </Text>
                     </Button>
@@ -844,6 +952,8 @@ function AgentTerminalRow(props: {
   open(entry: ResourceUpdate): void;
   openShellInDir?(cwd: string): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   const result = () => props.entry.result;
   const title = () => result().cmd || tr('Terminal');
   const cwd = () => result().cwd?.trim() || '';
@@ -856,51 +966,79 @@ function AgentTerminalRow(props: {
       }}
     >
       <Button
+        emphasis="quiet"
         onPress={inputAction(props.open, props.entry)}
         accessibilityLabel={tr('Open terminal {name}', { name: title() })}
-        tooltip={textTooltip(title)}
+        tooltip={<Tooltip content={title()} />}
         style={{
-          ...controlStyle(),
+          ...resolveControlStyle(theme(), { touch: isTouch(), radius: 8 }),
           flex: 1,
           minWidth: 0,
-          borderRadius: radius(8),
           minHeight: 48,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
         }}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="terminal" size={16} color={C.secondary} />
+        <Icon
+          name="terminal"
+          size={16}
+          color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+        />
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={[{ ...codeTextStyle, color: C.text }, singleLineText]}>{title()}</Text>
           <Text
-            style={{ ...captionTextStyle, color: terminalRunning(props.entry) ? C.text : C.muted }}
+            style={[
+              {
+                fontFamily: 'monospace',
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: theme().terminal ? 16 : 20,
+                color: theme().surfaces.panel.foregrounds.text,
+              },
+              singleLineText,
+            ]}
+          >
+            {title()}
+          </Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: terminalRunning(props.entry)
+                ? theme().surfaces.panel.foregrounds.text
+                : theme().surfaces.panel.foregrounds.muted,
+            }}
           >
             {terminalStatus(result().status)}
           </Text>
         </View>
-        <Icon name="right" size={14} color={C.muted} />
+        <Icon name="right" size={14} color={theme().surfaces.panel.foregrounds.muted} />
       </Button>
       <If when={Boolean(props.openShellInDir && cwd())}>
         <Button
+          emphasis="quiet"
           testID="agent-terminal-open-shell"
           accessibilityLabel={tr('Open shell here')}
-          tooltip={textTooltip(() => `${tr('Open shell here')}\n${cwd()}`, 'bottom')}
+          tooltip={<Tooltip content={`${tr('Open shell here')}\n${cwd()}`} placement="bottom" />}
           onPress={() => props.openShellInDir?.(cwd())}
           style={{
             width: 28,
             height: 28,
-            borderRadius: radius(6),
+            minHeight: 28,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="folderOpen" size={14} color={C.muted} />
+          <Icon
+            name="folderOpen"
+            size={14}
+            color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+          />
         </Button>
       </If>
     </View>

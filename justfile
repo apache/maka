@@ -31,6 +31,11 @@ setup:
 run *args: setup
     node scripts/rust/run-cli.mjs "$@"
 
+# Launch the standalone Native UI Gallery (pass --capture-dir DIR for 2x AppKit screenshots).
+[group('Development')]
+gallery *args: setup
+    cargo run --locked -p maka-desktop-shell --example design_gallery -- "$@"
+
 # Build Maka, the desktop shell and Python worker (--release / --target / --timings).
 [group('Development')]
 build *args: setup
@@ -40,6 +45,21 @@ build *args: setup
 [group('Development')]
 setup-dev-signing:
     node scripts/rust/setup-dev-signing.mjs
+
+# Install the Forge backend and shared compiler cache under ~/.forge.
+[group('Development')]
+setup-forge:
+    node scripts/rust/setup-forge.mjs
+
+# Build Maka with Forge (run setup-forge once); shares compiled units across worktrees.
+[group('Development')]
+build-forge *args: setup
+    MAKA_USE_FORGE=1 node scripts/rust/build-cli.mjs "$@"
+
+# Run Maka with Forge (run setup-forge once).
+[group('Development')]
+run-forge *args: setup
+    MAKA_USE_FORGE=1 node scripts/rust/run-cli.mjs "$@"
 
 # Export the selected plugins using the lightweight NSH compiler.
 [group('Development')]

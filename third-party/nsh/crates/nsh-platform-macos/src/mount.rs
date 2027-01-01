@@ -57,6 +57,9 @@ pub(crate) struct Mounter {
     /// The views the batch being applied deletes
     /// ([`Mounter::begin_batch`]).
     deleting: FxHashSet<NodeId>,
+    // Insert precedes OpenWindow. Presenting its root as a modal even
+    // briefly would blur the editor in the window underneath it.
+    nonfocusable_windows: FxHashSet<NodeId>,
     /// The views the batch being applied removed and has not put back: one
     /// JS still refers to is deleted later.
     removed: FxHashSet<NodeId>,
@@ -158,6 +161,7 @@ impl Mounter {
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
+            nonfocusable_windows: FxHashSet::default(),
             removed: FxHashSet::default(),
             batching: Cell::new(false),
             drawn: RefCell::default(),
@@ -498,11 +502,23 @@ impl Mounter {
             }
         });
         self.deleting.clear();
-        self.deleting
-            .extend(items.iter().filter_map(|item| match item {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            }));
+        self.nonfocusable_windows.clear();
+        for item in items {
+            match item {
+                MountItem::Delete { id } => {
+                    self.deleting.insert(*id);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(command.as_ref(), DesktopCommand::OpenWindow(open)
+                        if open.options.attributes.focusable == Some(false)) =>
+                {
+                    self.nonfocusable_windows.insert(*id);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Shows the texts `rasters` painted again out of sparse atlases
@@ -696,6 +712,7 @@ impl Mounter {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
+                    ViewKind::Modal if self.nonfocusable_windows.contains(&child.id()) => return,
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
                         return crate::navigation::header_item(surface, parent, child);

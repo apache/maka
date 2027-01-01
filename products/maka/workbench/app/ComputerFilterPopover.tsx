@@ -38,24 +38,23 @@ import type {
 } from './scopedRoots';
 import {
   Button,
-  C,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  controlDisabledStyle,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  lineWidth,
-  menuDetailTextStyle,
-  menuLabelStyle,
-  menuSeparatorStyle,
-  captionTextStyle,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  darkBackground,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSecondaryTextStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type WorkspaceBrowserFleet = {
   roomWorkspace?():
@@ -118,22 +117,47 @@ export function standbyWsl(
   return environments.filter((env) => !known.has(env.distro));
 }
 
+function useFloatingTone() {
+  const theme = () => useResolvedTheme();
+  return (role: 'text' | 'secondary' | 'muted' | 'accentText' | 'danger' | 'warning') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const raw =
+      role === 'danger' || role === 'warning'
+        ? t.colors[role]
+        : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.floating.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.press, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+}
+
 export function WslComputerRow(props: {
   env: WslEnvironmentInfo;
   activating?: boolean;
   disabled?: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const floatingTone = useFloatingTone();
   const caption = () => (props.activating ? tr('Connecting…') : wslStateCaption(props.env));
   const isError = () => !props.activating && props.env.state === 'error';
   const dotColor = () =>
     isError()
-      ? C.danger
+      ? theme().colors.danger
       : props.activating || props.env.state === 'connecting' || props.env.state === 'reconnecting'
-        ? C.warning
-        : C.muted;
+        ? theme().colors.warning
+        : theme().colors.muted;
   return (
     <Button
+      emphasis="subtle"
       accessibilityLabel={caption() ? `${props.env.distro} · ${caption()}` : props.env.distro}
       disabled={props.disabled}
       onPress={props.onPress}
@@ -141,25 +165,29 @@ export function WslComputerRow(props: {
         minHeight: 32,
         paddingHorizontal: 8,
         paddingVertical: 6,
-        borderRadius: radius(8),
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
         flexDirection: 'row',
         alignItems: 'flex-start',
+        justifyContent: 'flex-start',
         gap: 8,
       }}
-      surface="subtle"
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
       <View
         style={{ height: 20, flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}
       >
         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor() }} />
-        <Icon name="terminal" size={13} color={C.secondary} />
+        <Icon name="terminal" size={13} color={floatingTone('secondary')} />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text
           style={[
-            { fontSize: fontSizes.body, lineHeight: 20, color: C.text },
+            {
+              fontSize: FONT_SIZES.body,
+              lineHeight: 20,
+              color: theme().surfaces.floating.foregrounds.text,
+            },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
@@ -168,7 +196,10 @@ export function WslComputerRow(props: {
         <If when={caption().length > 0}>
           <Text
             style={[
-              { ...menuDetailTextStyle, color: isError() ? C.danger : C.muted },
+              {
+                ...resolveMenuDetailTextStyle(theme()),
+                color: isError() ? floatingTone('danger') : floatingTone('muted'),
+              },
               { numberOfLines: 2, textOverflow: 'ellipsis' },
             ]}
           >
@@ -210,6 +241,27 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
 }
 
 function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: RootInfo): void }) {
+  const theme = () => useResolvedTheme();
+  const floatingTone = useFloatingTone();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const canvasTriggerTone = (active: boolean) => {
+    const t = theme();
+    const bg = t.surfaces.canvas.background;
+    const canvasDark = darkBackground(bg);
+    const raw = active
+      ? t.surfaces.canvas.foregrounds.accentText
+      : t.surfaces.canvas.foregrounds.muted;
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.canvas.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.canvas.states.press, bg),
+        resolveOpaqueLayer(t.surfaces.canvas.states.selected, bg),
+      ],
+      { dark: canvasDark, highContrast: t.highContrast },
+    );
+  };
   const open = signal(false);
 
   const items = (): ComputerRow[] => {
@@ -264,13 +316,15 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
       offset={4}
       margin={8}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: 260,
         padding: 4,
         gap: 2,
       }}
       trigger={
         <Button
+          emphasis="subtle"
+          surface="canvas"
           testID="computer-filter-trigger"
           accessibilityLabel={
             activeFilterRoot()
@@ -279,24 +333,26 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                 : activeFilterRoot()!.name
               : tr('Computers')
           }
-          tooltip={textTooltip(
-            () =>
-              activeFilterRoot()
-                ? activeFilterRoot()!.kind === 'local'
-                  ? tr('This computer')
-                  : activeFilterRoot()!.name
-                : tr('Computers'),
-            'bottom',
-          )}
+          tooltip={
+            activeFilterRoot()
+              ? activeFilterRoot()!.kind === 'local'
+                ? tr('This computer')
+                : activeFilterRoot()!.name
+              : tr('Computers')
+          }
+          tooltipPlacement="bottom"
           selected={open() || activeFilterRoot() !== null}
           style={{
             ...sidebarTitleButtonStyle(),
-            backgroundColor: activeFilterRoot() ? stateLayer('selected') : 'transparent',
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            backgroundColor:
+              open() || activeFilterRoot()
+                ? theme().surfaces.canvas.states.selected
+                : 'transparent',
           }}
-          selectedStyle={{ backgroundColor: stateLayer('selected') }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
+          focusStyle={resolveFocusRingStyle(theme())}
+          disabledStyle={resolveDisabledStyle(theme())}
         >
           <View style={{ position: 'relative', alignItems: 'center', justifyContent: 'center' }}>
             <Icon
@@ -308,7 +364,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                     : 'globe'
               }
               size={14}
-              color={activeFilterRoot() ? C.accentText : C.muted}
+              color={canvasTriggerTone(activeFilterRoot() !== null)}
             />
             <If when={activeFilterRoot() !== null || attentionTone() !== null}>
               <View
@@ -319,7 +375,8 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   width: 5,
                   height: 5,
                   borderRadius: 2.5,
-                  backgroundColor: attentionTone() === 'warning' ? C.warning : C.accent,
+                  backgroundColor:
+                    attentionTone() === 'warning' ? theme().colors.warning : theme().colors.accent,
                 }}
               />
             </If>
@@ -327,8 +384,9 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         </Button>
       }
     >
-      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
+      <Text style={resolveMenuLabelStyle(theme())}>{tr('Computers')}</Text>
       <Button
+        emphasis="subtle"
         accessibilityLabel={tr('All')}
         selected={props.fleet.computerFilter() === null}
         onPress={() => {
@@ -337,37 +395,43 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         }}
         style={{
           height: 32,
+          minHeight: 32,
           paddingHorizontal: 8,
-          borderRadius: radius(8),
+          paddingVertical: 0,
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           gap: 8,
-          ...(props.fleet.computerFilter() === null ? selectedRowStyle() : {}),
+          ...(props.fleet.computerFilter() === null
+            ? resolveSelectedRowStyle(theme(), 'floating')
+            : {}),
         }}
-        surface="subtle"
       >
         <Icon
           name="globe"
           size={14}
-          color={props.fleet.computerFilter() === null ? C.text : C.secondary}
+          color={
+            props.fleet.computerFilter() === null ? floatingTone('text') : floatingTone('secondary')
+          }
         />
         <Text
           style={{
             flex: 1,
-            ...captionTextStyle,
+            ...resolveSecondaryTextStyle(theme()),
             fontWeight:
-              props.fleet.computerFilter() === null ? fontWeights.medium : fontWeights.regular,
-            color: C.text,
+              props.fleet.computerFilter() === null ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+            color: floatingTone('text'),
           }}
         >
           {tr('All')}
         </Text>
         <If when={props.fleet.computerFilter() === null}>
-          <Icon name="check" size={14} color={C.accentText} />
+          <Icon name="check" size={14} color={floatingTone('accentText')} />
         </If>
       </Button>
 
-      <View style={menuSeparatorStyle()} />
+      <View style={resolveMenuSeparatorStyle(theme())} />
 
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
@@ -419,15 +483,16 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                 height: 32,
                 flexDirection: 'row',
                 alignItems: 'center',
-                borderRadius: radius(8),
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 ...(isSelected()
-                  ? selectedRowStyle()
+                  ? resolveSelectedRowStyle(theme(), 'floating')
                   : hovered()
-                    ? { backgroundColor: stateLayer('hover') }
+                    ? { backgroundColor: theme().surfaces.floating.states.hover }
                     : {}),
               }}
             >
               <Button
+                emphasis="bare"
                 accessibilityLabel={displayName()}
                 selected={isSelected()}
                 onPress={() => {
@@ -452,13 +517,16 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   flex: 1,
                   minWidth: 0,
                   height: 32,
+                  minHeight: 32,
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 8,
                 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
                 <View
                   style={{
@@ -467,10 +535,10 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                     borderRadius: 3,
                     flexShrink: 0,
                     backgroundColor: root().connected
-                      ? C.success
+                      ? theme().colors.success
                       : root().mirrored || reconnecting() || connecting()
-                        ? C.warning
-                        : C.muted,
+                        ? theme().colors.warning
+                        : theme().colors.muted,
                   }}
                 />
                 <Text
@@ -478,9 +546,12 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                     {
                       flex: 1,
                       minWidth: 0,
-                      fontSize: fontSizes.body,
-                      fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                      color: root().connected || root().mirrored ? C.text : C.muted,
+                      fontSize: FONT_SIZES.body,
+                      fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                      color:
+                        root().connected || root().mirrored
+                          ? floatingTone('text')
+                          : floatingTone('muted'),
                     },
                     { numberOfLines: 1 },
                   ]}
@@ -491,8 +562,12 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   <Text
                     style={[
                       {
-                        ...menuDetailTextStyle,
-                        color: !root().connected && root().mirrored ? C.warning : C.muted,
+                        ...resolveMenuDetailTextStyle(theme()),
+                        color:
+                          !root().connected && root().mirrored
+                            ? floatingTone('warning')
+                            : floatingTone('muted'),
+                        fontVariant: ['tabular-nums'],
                         flexShrink: 0,
                       },
                       { numberOfLines: 1 },
@@ -502,13 +577,13 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   </Text>
                 </If>
                 <If when={isSelected()}>
-                  <Icon name="check" size={14} color={C.accentText} />
+                  <Icon name="check" size={14} color={floatingTone('accentText')} />
                 </If>
               </Button>
               <If
                 when={
                   (canRooms() || canSettings() || canUpdate()) &&
-                  (hovered() || isTouchIdiom() || platform.idiom === 'terminal')
+                  (hovered() || isTouch() || theme().terminal)
                 }
               >
                 <View
@@ -522,7 +597,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                 >
                   <If when={canRooms()}>
                     <IconButton
-                      compact
+                      size="sm"
                       icon="rooms"
                       label={tr('{title} on {computer}', {
                         title: tr('Rooms'),
@@ -536,7 +611,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   </If>
                   <If when={canUpdate()}>
                     <IconButton
-                      compact
+                      size="sm"
                       icon="download"
                       label={tr('Update {name}', { name: displayName() })}
                       onPress={() => {
@@ -547,7 +622,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                   </If>
                   <If when={canSettings()}>
                     <IconButton
-                      compact
+                      size="sm"
                       icon="settings"
                       label={tr('{title} on {computer}', {
                         title: tr('Settings'),
@@ -568,8 +643,8 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
 
       <View
         style={{
-          height: lineWidth(),
-          backgroundColor: C.lineSoft,
+          height: theme().geometry.lineWidth,
+          backgroundColor: theme().colors.lineSoft,
           marginVertical: 4,
           marginHorizontal: 4,
         }}
@@ -577,6 +652,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
 
       <If when={hasMirrored() && Boolean(props.fleet.searchAcrossComputers)}>
         <Button
+          emphasis="subtle"
           accessibilityLabel={tr('Search across computers')}
           onPress={() => {
             open.set(false);
@@ -584,23 +660,26 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
           }}
           style={{
             height: 30,
+            minHeight: 30,
             paddingHorizontal: 8,
-            borderRadius: radius(8),
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
             flexDirection: 'row',
             alignItems: 'center',
+            justifyContent: 'flex-start',
             gap: 8,
           }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="search" size={14} color={C.secondary} />
-          <Text style={{ fontSize: fontSizes.body, color: C.secondary, flex: 1 }}>
+          <Icon name="search" size={14} color={floatingTone('secondary')} />
+          <Text style={{ fontSize: FONT_SIZES.body, color: floatingTone('secondary'), flex: 1 }}>
             {tr('Search across computers')}
           </Text>
         </Button>
       </If>
       <If when={Boolean(props.fleet.connectComputer)}>
         <Button
+          emphasis="subtle"
           accessibilityLabel={tr('Connect computer')}
           onPress={() => {
             open.set(false);
@@ -608,22 +687,25 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
           }}
           style={{
             height: 30,
+            minHeight: 30,
             paddingHorizontal: 8,
-            borderRadius: radius(8),
+            paddingVertical: 0,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
             flexDirection: 'row',
             alignItems: 'center',
+            justifyContent: 'flex-start',
             gap: 8,
           }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="plus" size={14} color={C.secondary} />
-          <Text style={{ fontSize: fontSizes.body, color: C.secondary, flex: 1 }}>
+          <Icon name="plus" size={14} color={floatingTone('secondary')} />
+          <Text style={{ fontSize: FONT_SIZES.body, color: floatingTone('secondary'), flex: 1 }}>
             {tr('Connect computer')}
           </Text>
         </Button>
       </If>
       <Button
+        emphasis="subtle"
         accessibilityLabel={tr('Maka Server')}
         onPress={() => {
           open.set(false);
@@ -631,17 +713,19 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         }}
         style={{
           height: 30,
+          minHeight: 30,
           paddingHorizontal: 8,
-          borderRadius: radius(8),
+          paddingVertical: 0,
+          borderRadius: resolveThemeNominalRadius(theme(), 8),
           flexDirection: 'row',
           alignItems: 'center',
+          justifyContent: 'flex-start',
           gap: 8,
         }}
-        surface="subtle"
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="settings" size={14} color={C.secondary} />
-        <Text style={{ fontSize: fontSizes.body, color: C.secondary, flex: 1 }}>
+        <Icon name="settings" size={14} color={floatingTone('secondary')} />
+        <Text style={{ fontSize: FONT_SIZES.body, color: floatingTone('secondary'), flex: 1 }}>
           {tr('Maka Server')}
         </Text>
       </Button>
@@ -661,6 +745,8 @@ export function ComputerSwitcher(props: {
   onActivateWsl: (distro: string) => void;
   badgeForRoot?: (rootId: string) => 'unread' | 'active' | null;
 }) {
+  const theme = () => useResolvedTheme();
+  const floatingTone = useFloatingTone();
   const open = signal(false);
 
   const items = (): ComputerRow[] => {
@@ -690,11 +776,13 @@ export function ComputerSwitcher(props: {
   };
 
   const activeDotColor = () => {
-    if (props.activatingDistro()) return C.warning;
+    if (props.activatingDistro()) return theme().colors.warning;
     const root = activeRoot();
-    if (!root) return C.muted;
-    if (root.connected) return C.success;
-    return root.state === 'reconnecting' || root.connecting ? C.warning : C.muted;
+    if (!root) return theme().colors.muted;
+    if (root.connected) return theme().colors.success;
+    return root.state === 'reconnecting' || root.connecting
+      ? theme().colors.warning
+      : theme().colors.muted;
   };
 
   const activeIcon = () => {
@@ -703,6 +791,39 @@ export function ComputerSwitcher(props: {
     if (root?.kind === 'wsl') return 'terminal' as const;
     if (root?.kind === 'local') return 'app' as const;
     return 'globe' as const;
+  };
+
+  const triggerBgs = () => {
+    const t = theme();
+    if (props.sidebar) {
+      const sheetBg = t.surfaces.sheet.background;
+      return {
+        rest: sheetBg,
+        hover: resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        press: resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+        open: resolveOpaqueLayer(t.surfaces.sheet.states.selected, sheetBg),
+      };
+    }
+    const panelBg = t.surfaces.panel.background;
+    const restBg = resolveOpaqueLayer(t.states.hover, panelBg);
+    return {
+      rest: restBg,
+      hover: resolveOpaqueLayer(t.surfaces.panel.states.hover, restBg),
+      press: resolveOpaqueLayer(t.surfaces.panel.states.press, restBg),
+      open: resolveOpaqueLayer(t.surfaces.panel.states.selected, panelBg),
+    };
+  };
+
+  const triggerTone = (role: 'text' | 'secondary' | 'muted') => {
+    const t = theme();
+    const bgs = triggerBgs();
+    const raw = props.sidebar
+      ? t.surfaces.sheet.foregrounds[role]
+      : t.surfaces.panel.foregrounds[role];
+    return resolveReadableToneAcross(raw, [bgs.rest, bgs.hover, bgs.press, bgs.open], {
+      dark: darkBackground(bgs.rest),
+      highContrast: t.highContrast,
+    });
   };
 
   return (
@@ -718,39 +839,41 @@ export function ComputerSwitcher(props: {
       offset={4}
       margin={8}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: 260,
         padding: 4,
         gap: 2,
       }}
       trigger={
         <Button
+          emphasis="bare"
           testID={props.testID ?? 'computer-switcher'}
           accessibilityLabel={tr('{title} on {computer}', {
             title: props.title,
             computer: activeLabel(),
           })}
-          tooltip={textTooltip(() =>
-            tr('{title} on {computer}', {
-              title: props.title,
-              computer: activeLabel(),
-            }),
-          )}
+          tooltip={tr('{title} on {computer}', {
+            title: props.title,
+            computer: activeLabel(),
+          })}
           selected={open()}
           style={{
             height: props.sidebar ? 32 : 26,
+            minHeight: props.sidebar ? 32 : 26,
             paddingHorizontal: 8,
+            paddingVertical: 0,
             maxWidth: props.sidebar ? '100%' : 240,
             flexDirection: 'row',
             alignItems: 'center',
+            justifyContent: 'flex-start',
             gap: 6,
-            borderRadius: radius(CONTROL_RADIUS),
-            backgroundColor: props.sidebar ? C.sheet : stateLayer('hover'),
+            borderRadius: resolveThemeNominalRadius(theme(), CONTROL_RADIUS),
+            backgroundColor: open() ? triggerBgs().open : triggerBgs().rest,
           }}
-          selectedStyle={{ backgroundColor: stateLayer('selected') }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
+          hoverStyle={{ backgroundColor: triggerBgs().hover }}
+          activeStyle={{ backgroundColor: triggerBgs().press }}
+          focusStyle={resolveFocusRingStyle(theme())}
+          disabledStyle={resolveDisabledStyle(theme())}
         >
           <View
             style={{
@@ -761,14 +884,18 @@ export function ComputerSwitcher(props: {
               backgroundColor: activeDotColor(),
             }}
           />
-          <Icon name={activeIcon()} size={props.sidebar ? 15 : 13} color={C.secondary} />
+          <Icon
+            name={activeIcon()}
+            size={props.sidebar ? 15 : 13}
+            color={triggerTone('secondary')}
+          />
           <Text
             style={[
               {
-                ...menuDetailTextStyle,
-                ...(props.sidebar ? { flexGrow: 1, fontSize: fontSizes.secondary } : {}),
-                fontWeight: fontWeights.medium,
-                color: C.text,
+                ...resolveMenuDetailTextStyle(theme()),
+                ...(props.sidebar ? { flexGrow: 1, fontSize: FONT_SIZES.secondary } : {}),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: triggerTone('text'),
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -777,11 +904,11 @@ export function ComputerSwitcher(props: {
           >
             {activeLabel()}
           </Text>
-          <Icon name="down" size={13} color={C.muted} />
+          <Icon name="down" size={13} color={triggerTone('muted')} />
         </Button>
       }
     >
-      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
+      <Text style={resolveMenuLabelStyle(theme())}>{tr('Computers')}</Text>
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
           if (item().kind === 'wsl-standby') {
@@ -826,6 +953,7 @@ export function ComputerSwitcher(props: {
 
           return (
             <Button
+              emphasis="subtle"
               accessibilityLabel={displayName()}
               selected={isSelected()}
               disabled={!root().connected && !canActivateOfflineWsl()}
@@ -840,16 +968,18 @@ export function ComputerSwitcher(props: {
               }}
               style={{
                 height: 32,
+                minHeight: 32,
                 paddingHorizontal: 8,
-                borderRadius: radius(8),
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 8,
-                ...(isSelected() ? selectedRowStyle() : {}),
+                ...(isSelected() ? resolveSelectedRowStyle(theme(), 'floating') : {}),
               }}
-              surface="subtle"
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              focusStyle={resolveFocusRingStyle(theme())}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
               <View
                 style={{
@@ -858,10 +988,10 @@ export function ComputerSwitcher(props: {
                   borderRadius: 3,
                   flexShrink: 0,
                   backgroundColor: root().connected
-                    ? C.success
+                    ? theme().colors.success
                     : reconnecting() || connecting()
-                      ? C.warning
-                      : C.muted,
+                      ? theme().colors.warning
+                      : theme().colors.muted,
                 }}
               />
               <Icon
@@ -869,16 +999,19 @@ export function ComputerSwitcher(props: {
                   root().kind === 'wsl' ? 'terminal' : root().kind === 'local' ? 'app' : 'globe'
                 }
                 size={13}
-                color={root().connected ? C.secondary : C.muted}
+                color={root().connected ? floatingTone('secondary') : floatingTone('muted')}
               />
               <Text
                 style={[
                   {
                     flex: 1,
                     minWidth: 0,
-                    fontSize: fontSizes.body,
-                    fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                    color: root().connected || canActivateOfflineWsl() ? C.text : C.muted,
+                    fontSize: FONT_SIZES.body,
+                    fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color:
+                      root().connected || canActivateOfflineWsl()
+                        ? floatingTone('text')
+                        : floatingTone('muted'),
                   },
                   { numberOfLines: 1 },
                 ]}
@@ -888,7 +1021,11 @@ export function ComputerSwitcher(props: {
               <If when={statusLabel() !== null}>
                 <Text
                   style={[
-                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 0 },
+                    {
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: floatingTone('muted'),
+                      flexShrink: 0,
+                    },
                     { numberOfLines: 1 },
                   ]}
                 >
@@ -909,12 +1046,14 @@ export function ComputerSwitcher(props: {
                     borderRadius: 3,
                     flexShrink: 0,
                     backgroundColor:
-                      props.badgeForRoot?.(root().rootId) === 'unread' ? C.accent : C.secondary,
+                      props.badgeForRoot?.(root().rootId) === 'unread'
+                        ? theme().colors.accent
+                        : theme().colors.secondary,
                   }}
                 />
               </If>
               <If when={isSelected()}>
-                <Icon name="check" size={14} color={C.accentText} />
+                <Icon name="check" size={14} color={floatingTone('accentText')} />
               </If>
             </Button>
           );

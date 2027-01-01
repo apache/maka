@@ -47,6 +47,7 @@ export type SpecMarkdownSegment =
       readonly kind: 'spec';
       readonly key: string;
       readonly slot: number;
+      readonly start: number;
       readonly source: string;
       readonly end: number;
       readonly closed: boolean;
@@ -80,6 +81,7 @@ export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegmen
         char: '`' | '~';
         len: number;
         indentLen: number;
+        start: number;
         bodyStart: number;
       };
 
@@ -119,6 +121,7 @@ export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegmen
               char: markerChar,
               len: markerLen,
               indentLen,
+              start: pos + indentLen,
               bodyStart: nextPos,
             };
           } else {
@@ -146,6 +149,7 @@ export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegmen
           kind: 'spec',
           key: `s:${slot}`,
           slot,
+          start: state.start,
           source: rawBody,
           end: nextPos,
           closed: true,
@@ -165,6 +169,7 @@ export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegmen
       kind: 'spec',
       key: `s:${slot}`,
       slot,
+      start: state.start,
       source: rawBody,
       end: markdown.length,
       closed: false,
@@ -366,6 +371,10 @@ export class SpecSession {
     for (const listener of this.stateListeners) {
       listener();
     }
+  }
+
+  get hasEdits(): boolean {
+    return this.touchedPaths.size > 0;
   }
 
   userSet(path: string, value: unknown): void {

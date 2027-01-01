@@ -34,6 +34,9 @@ pub mod memory;
 mod migrate_v101;
 mod migrate_v115;
 mod migrate_v118;
+mod migrate_v121;
+mod migrate_v124;
+mod migrate_v129;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -735,6 +738,55 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0120_remove_work_acceptance.sql"),
     )
     .with_data(migrate_worker_reports),
+    maka_event_log::migration::Migration::sql(
+        121,
+        "restore scheduled Baka workers and clear retired archive reports",
+        include_str!("../migrations/0121_restore_scheduled_baka_workers.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v121::migrate),
+    maka_event_log::migration::Migration::sql(
+        122,
+        "index agent_queue_items interrupted_run handoffs",
+        include_str!("../migrations/0122_agent_queue_items_interrupted_run.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        123,
+        "room default responder",
+        include_str!("../migrations/0123_room_default_responder.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        124,
+        "record the schedule that opened a conversation",
+        include_str!("../migrations/0124_session_schedule_origin.sql"),
+    )
+    .with_data(migrate_v124::migrate),
+    maka_event_log::migration::Migration::sql(
+        125,
+        "room notification mute",
+        include_str!("../migrations/0125_room_muted.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        126,
+        "room unread count projection",
+        include_str!("../migrations/0126_room_unread_count.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        127,
+        "realtime calls",
+        include_str!("../migrations/0127_realtime_calls.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        128,
+        "give a scheduled plan one seat in a Room",
+        include_str!("../migrations/0128_room_plan_members.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        129,
+        "retain explicitly detached Baka chats",
+        include_str!("../migrations/0129_detached_baka_chats.sql"),
+    )
+    .with_data(migrate_v129::migrate),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

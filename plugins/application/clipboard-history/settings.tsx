@@ -17,11 +17,11 @@
  * under the License.
  */
 
+import type { JSX, Signal } from 'nsh';
+import { DestructiveActionPattern } from '@maka-agent/ui';
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
-import { signal, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
-  SettingsButton,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
@@ -45,7 +45,6 @@ export type History = {
 
 export function HistorySettings(props: { history: History }): JSX.Element {
   const { history } = props;
-  const armed = signal(false);
   const pinnedCount = () => history.entries().filter(isPinned).length;
   const unpinnedCount = () => history.entries().length - pinnedCount();
   const clearDescription = () => {
@@ -73,15 +72,18 @@ export function HistorySettings(props: { history: History }): JSX.Element {
             label={tr('Clear history')}
             description={clearDescription()}
             trailing={
-              <SettingsButton
-                label={armed() ? tr('Confirm clear') : tr('Clear')}
-                tone={armed() ? 'danger' : undefined}
+              <DestructiveActionPattern
+                path="confirm"
+                surface="group"
+                triggerLabel={tr('Clear')}
+                triggerEmphasis="default"
+                triggerSize="sm"
+                confirmTitle={tr('Clear history')}
+                confirmDescription={clearDescription()}
+                confirmLabel={tr('Clear history')}
+                cancelLabel={tr('Cancel')}
                 disabled={unpinnedCount() === 0}
-                onPress={() => {
-                  if (!armed()) return armed.set(true);
-                  armed.set(false);
-                  history.clear();
-                }}
+                onExecute={() => history.clear()}
               />
             }
           />

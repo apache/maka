@@ -58,38 +58,129 @@ import {
 } from './SettingsPage';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
 import {
-  ActionButton,
-  bodyTextStyle,
+  alphaHex,
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlShadow,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  ink,
   controlWellRadius,
-  inputBorderRadius,
-  inputTextStyle,
-  interactiveTransition,
-  isDark,
-  lineWidth,
-  menuLabelStyle,
-  menuRowStyle,
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  layeredColor,
+  lookRadius,
+  lookShadow,
   PILL,
-  radius,
-  sectionHeaderTextStyle,
-  segmentedThumbStyle,
-  selectedRowStyle,
-  sheetStyle,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-  titleTextStyle,
-} from './ui';
+  resolveInteractiveTransition,
+  resolveMenuRowStyle,
+  resolveSegmentedThumbStyle,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+
+const importSingleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const importBodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 24,
+});
+const importCaptionTextStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
+const importCodeTextStyle = () => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
+const importTitleTextStyle = {
+  fontSize: FONT_SIZES.title,
+  lineHeight: 24,
+  letterSpacing: -0.2,
+  fontWeight: FONT_WEIGHTS.semibold,
+};
+const importInputTextStyle = () => {
+  const touchIdiom = useUiShared().isTouchIdiom();
+  return {
+    fontSize: touchIdiom ? 16 : FONT_SIZES.body,
+    lineHeight: platform.idiom === 'terminal' ? 16 : touchIdiom ? 22 : 20,
+  };
+};
+const importInk = (alpha: number) => `${useResolvedTheme().colors.text}${alphaHex(alpha)}`;
+const importControlShadow = () => {
+  const theme = useResolvedTheme();
+  const shadow = theme.terminal ? null : lookShadow(theme.look, theme.dark, 0.5);
+  return shadow ? { boxShadow: shadow } : {};
+};
+const importControlStyle = () => {
+  const theme = useResolvedTheme();
+  const touchIdiom = useUiShared().isTouchIdiom();
+  return {
+    minHeight: touchIdiom ? 36 : 32,
+    paddingHorizontal: 10,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: theme.terminal ? lookRadius(theme.look, 8) : lookRadius(theme.look, PILL),
+    justifyContent: 'center' as const,
+  };
+};
+const importInteractiveTransition = () => resolveInteractiveTransition(useResolvedTheme());
+const importFloatingStyle = () => floatingSurfaceStyle();
+const importSheetStyle = (corner = 12, lifted = false) => {
+  const theme = useResolvedTheme();
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.lineSoft,
+    borderRadius: lookRadius(theme.look, corner),
+    ...(lifted && !theme.terminal && theme.surfaces.sheet.boxShadow
+      ? { boxShadow: theme.surfaces.sheet.boxShadow }
+      : {}),
+  };
+};
+const importSectionHeaderStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: 20,
+    fontWeight: FONT_WEIGHTS.medium,
+    color: theme.surfaces.panel.foregrounds.muted,
+  };
+};
+const importMenuLabelStyle = () => ({
+  ...importSectionHeaderStyle(),
+  color: useResolvedTheme().surfaces.floating.foregrounds.muted,
+  paddingHorizontal: 8,
+  paddingVertical: 4,
+});
+const importMenuRowStyle = () => resolveMenuRowStyle(useResolvedTheme());
+const importSegmentedThumbStyle = () => resolveSegmentedThumbStyle(useResolvedTheme());
+const importCardButtonHover = () => {
+  const theme = useResolvedTheme();
+  return {
+    backgroundColor: theme.terminal
+      ? theme.colors.raised
+      : layeredColor(
+          theme.surfaces.group.background,
+          theme.colors.text,
+          'hover',
+          theme.dark,
+          theme.highContrast,
+        ),
+  };
+};
+const importCardButtonPress = () => {
+  const theme = useResolvedTheme();
+  return {
+    backgroundColor: theme.terminal
+      ? theme.colors.pressed
+      : layeredColor(
+          theme.surfaces.group.background,
+          theme.colors.text,
+          'press',
+          theme.dark,
+          theme.highContrast,
+        ),
+  };
+};
 import { WorkspacePicker } from './WorkspacePicker';
 
 function bucketLabel(bucket: ImportTimeBucket): string {
@@ -123,12 +214,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
       <Each of={IMPORT_TOOLS} key={(tool) => tool.kind}>
         {(tool) => (
           <Button
-            surface="subtle"
+            emphasis="subtle"
+            surface="panel"
             disabled={owner.loadingSources() || owner.busy()}
             accessibilityLabel={tr('Add {tool} folder…', { tool: tool().label })}
             onPress={() => owner.openSourceChooser(tool().kind)}
             style={{
-              ...controlStyle(),
+              ...importControlStyle(),
               minHeight: touch ? 36 : 28,
               height: touch ? 36 : 28,
               paddingVertical: 0,
@@ -136,16 +228,20 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.lineSoft,
             }}
           >
-            <Icon name="folder" size={14} color={C.secondary} />
+            <Icon
+              name="folder"
+              size={14}
+              color={useResolvedTheme().surfaces.panel.foregrounds.secondary}
+            />
             <Text
               style={{
-                fontSize: fontSizes.secondary,
-                color: C.text,
-                fontWeight: fontWeights.medium,
+                fontSize: FONT_SIZES.secondary,
+                color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                fontWeight: FONT_WEIGHTS.medium,
               }}
             >
               {tr('{tool}…', { tool: tool().label })}
@@ -162,18 +258,30 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
       return (
         <View
           style={{
-            ...sheetStyle(16, true),
+            ...importSheetStyle(16, true),
             paddingHorizontal: 14,
             paddingVertical: 10,
             gap: 4,
           }}
         >
           <Text
-            style={{ fontSize: fontSizes.small, color: C.muted, fontWeight: fontWeights.medium }}
+            style={{
+              fontSize: FONT_SIZES.small,
+              color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
           >
             {tr('You')}
           </Text>
-          <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              {
+                ...importBodyTextStyle(),
+                color: useResolvedTheme().surfaces.panel.foregrounds.text,
+              },
+              { userSelect: 'text' },
+            ]}
+          >
             {item().text}
             {item().truncated ? '…' : ''}
           </Text>
@@ -185,11 +293,23 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
       return (
         <View style={{ paddingHorizontal: 2, gap: 4 }}>
           <Text
-            style={{ fontSize: fontSizes.small, color: C.muted, fontWeight: fontWeights.medium }}
+            style={{
+              fontSize: FONT_SIZES.small,
+              color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
           >
             {tr('Assistant')}
           </Text>
-          <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              {
+                ...importBodyTextStyle(),
+                color: useResolvedTheme().surfaces.panel.foregrounds.text,
+              },
+              { userSelect: 'text' },
+            ]}
+          >
             {item().text}
             {item().truncated ? '…' : ''}
           </Text>
@@ -204,48 +324,71 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
       return (
         <View style={{ gap: 4 }}>
           <Button
-            surface="filled"
-            fill={C.card}
+            emphasis="default"
+            surface="panel"
+            hoverStyle={importCardButtonHover()}
+            activeStyle={importCardButtonPress()}
             accessibilityLabel={label}
             onPress={() => owner.togglePreviewIndex(item().index)}
             style={{
+              minHeight: 30,
               height: 30,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
-              backgroundColor: C.card,
+              paddingVertical: 0,
+              borderRadius: lookRadius(useResolvedTheme().look, 8),
+              backgroundColor: useResolvedTheme().surfaces.group.background,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
           >
-            <Icon name={expanded() ? 'down' : 'right'} size={13} color={C.muted} />
-            <Icon name="code" size={13} color={C.secondary} />
+            <Icon
+              name={expanded() ? 'down' : 'right'}
+              size={13}
+              color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+            />
+            <Icon
+              name="code"
+              size={13}
+              color={useResolvedTheme().surfaces.panel.foregrounds.secondary}
+            />
             <Text
               style={{
-                fontSize: fontSizes.small,
-                color: C.secondary,
-                fontWeight: fontWeights.medium,
+                fontSize: FONT_SIZES.small,
+                color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+                fontWeight: FONT_WEIGHTS.medium,
               }}
             >
               {label}
             </Text>
-            <Text style={{ ...singleLineText, flex: 1, fontSize: fontSizes.small, color: C.muted }}>
+            <Text
+              style={{
+                ...importSingleLineText,
+                flex: 1,
+                fontSize: FONT_SIZES.small,
+                color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+              }}
+            >
               {display().snippet}
             </Text>
           </Button>
           <If when={expanded()}>
             <View
               style={{
-                backgroundColor: C.card,
-                borderRadius: radius(8),
+                backgroundColor: useResolvedTheme().surfaces.group.background,
+                borderRadius: lookRadius(useResolvedTheme().look, 8),
                 padding: 10,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderWidth: useResolvedTheme().geometry.lineWidth,
+                borderColor: useResolvedTheme().colors.lineSoft,
               }}
             >
               <Text
                 style={[
-                  { ...codeTextStyle, fontSize: fontSizes.small, color: C.secondary },
+                  {
+                    ...importCodeTextStyle(),
+                    fontSize: FONT_SIZES.small,
+                    color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+                  },
                   { userSelect: 'text' },
                 ]}
               >
@@ -260,7 +403,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
 
     return (
       <View style={{ paddingHorizontal: 2 }}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text
+          style={{
+            ...importCaptionTextStyle(),
+            color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+          }}
+        >
           {item().text}
           {item().truncated ? '…' : ''}
         </Text>
@@ -276,13 +424,16 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius: terminal ? radius(8) : controlWellRadius(radius(PILL), 2),
-        backgroundColor: terminal ? C.card : ink(0.055),
+        borderRadius: terminal
+          ? lookRadius(useResolvedTheme().look, 8)
+          : controlWellRadius(lookRadius(useResolvedTheme().look, PILL), 2),
+        backgroundColor: terminal ? useResolvedTheme().surfaces.group.background : importInk(0.055),
         alignSelf: 'flex-start',
       }}
     >
       <Button
-        surface={owner.toolFilter() === 'all' ? 'bare' : 'subtle'}
+        emphasis={owner.toolFilter() === 'all' ? 'bare' : 'subtle'}
+        surface="panel"
         selected={owner.toolFilter() === 'all'}
         disabled={owner.actionBusy()}
         accessibilityLabel={tr('All tools')}
@@ -292,18 +443,23 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         style={{
           height: touch ? 32 : 26,
           paddingHorizontal: 11,
-          borderRadius: terminal ? radius(6) : radius(PILL),
+          borderRadius: terminal
+            ? lookRadius(useResolvedTheme().look, 6)
+            : lookRadius(useResolvedTheme().look, PILL),
           flexDirection: 'row',
           alignItems: 'center',
           backgroundColor: 'transparent',
-          ...(owner.toolFilter() === 'all' ? segmentedThumbStyle() : {}),
+          ...(owner.toolFilter() === 'all' ? importSegmentedThumbStyle() : {}),
         }}
       >
         <Text
           style={{
-            fontSize: fontSizes.small,
-            fontWeight: owner.toolFilter() === 'all' ? fontWeights.medium : fontWeights.regular,
-            color: owner.toolFilter() === 'all' ? C.text : C.secondary,
+            fontSize: FONT_SIZES.small,
+            fontWeight: owner.toolFilter() === 'all' ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+            color:
+              owner.toolFilter() === 'all'
+                ? useResolvedTheme().surfaces.panel.foregrounds.text
+                : useResolvedTheme().surfaces.panel.foregrounds.secondary,
           }}
         >
           {tr('All')}
@@ -316,7 +472,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           return (
             <Button
               testID={'import-tool-' + kind()}
-              surface={active() ? 'bare' : 'subtle'}
+              emphasis={active() ? 'bare' : 'subtle'}
+              surface="panel"
               selected={active()}
               disabled={owner.actionBusy()}
               accessibilityLabel={spec().label}
@@ -326,18 +483,22 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               style={{
                 height: touch ? 32 : 26,
                 paddingHorizontal: 11,
-                borderRadius: terminal ? radius(6) : radius(PILL),
+                borderRadius: terminal
+                  ? lookRadius(useResolvedTheme().look, 6)
+                  : lookRadius(useResolvedTheme().look, PILL),
                 flexDirection: 'row',
                 alignItems: 'center',
                 backgroundColor: 'transparent',
-                ...(active() ? segmentedThumbStyle() : {}),
+                ...(active() ? importSegmentedThumbStyle() : {}),
               }}
             >
               <Text
                 style={{
-                  fontSize: fontSizes.small,
-                  fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                  color: active() ? C.text : C.secondary,
+                  fontSize: FONT_SIZES.small,
+                  fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                  color: active()
+                    ? useResolvedTheme().surfaces.panel.foregrounds.text
+                    : useResolvedTheme().surfaces.panel.foregrounds.secondary,
                 }}
               >
                 {spec().label}
@@ -370,15 +531,27 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           alignItems: 'center',
           paddingHorizontal: 10,
           gap: 8,
-          backgroundColor: searchFocused() ? C.background : C.surface,
-          borderWidth: lineWidth(),
-          borderColor: searchFocused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
-          borderRadius: inputBorderRadius(),
-          ...controlShadow(),
-          ...interactiveTransition(),
+          backgroundColor: searchFocused()
+            ? useResolvedTheme().colors.background
+            : useResolvedTheme().colors.surface,
+          borderWidth: useResolvedTheme().geometry.lineWidth,
+          borderColor: searchFocused()
+            ? importInk(useResolvedTheme().dark ? 0.32 : 0.24)
+            : useResolvedTheme().colors.line,
+          borderRadius: platform.idiom === 'terminal' ? 0 : lookRadius(useResolvedTheme().look, 8),
+          ...importControlShadow(),
+          ...importInteractiveTransition(),
         }}
       >
-        <Icon name="search" size={14} color={searchFocused() ? C.text : C.muted} />
+        <Icon
+          name="search"
+          size={14}
+          color={
+            searchFocused()
+              ? useResolvedTheme().surfaces.panel.foregrounds.text
+              : useResolvedTheme().surfaces.panel.foregrounds.muted
+          }
+        />
         <Input
           ref={(node) => {
             searchInputRef = node;
@@ -395,31 +568,40 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             flex: 1,
             minWidth: 0,
             height: '100%',
-            color: C.text,
-            placeholderColor: C.muted,
+            color: useResolvedTheme().surfaces.panel.foregrounds.text,
+            placeholderColor: useResolvedTheme().surfaces.panel.foregrounds.muted,
             backgroundColor: 'transparent',
             borderWidth: 0,
             paddingHorizontal: 0,
             paddingVertical: 0,
-            ...inputTextStyle,
-            ...(touch || terminal ? {} : { fontSize: fontSizes.secondary, lineHeight: 18 }),
+            ...importInputTextStyle(),
+            ...(touch || terminal ? {} : { fontSize: FONT_SIZES.secondary, lineHeight: 18 }),
           }}
         />
         <If when={Boolean(owner.searchDraft())}>
           <Button
-            surface="subtle"
+            emphasis="subtle"
+            surface="panel"
+            size="sm"
             disabled={owner.actionBusy()}
             accessibilityLabel={tr('Clear search')}
             onPress={owner.clearSearch}
             style={{
               width: 22,
+              minHeight: 22,
               height: 22,
-              borderRadius: radius(6),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: lookRadius(useResolvedTheme().look, 6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="close" size={12} color={C.muted} />
+            <Icon
+              name="close"
+              size={12}
+              color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+            />
           </Button>
         </If>
       </View>
@@ -434,36 +616,51 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'end')}
+        {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
         style={{ flexShrink: 0 }}
-        popupStyle={{ ...floatingStyle(), width: 280, padding: 12, gap: 10 }}
+        popupStyle={{ ...importFloatingStyle(), width: 280, padding: 12, gap: 10 }}
         trigger={
           <Button
             testID="import-filters-button"
-            surface="subtle"
+            emphasis="subtle"
+            surface="panel"
             disabled={owner.actionBusy()}
             selected={owner.filterPopoverOpen() || owner.hasActiveFilters()}
             accessibilityLabel={tr('Filters')}
             style={{
-              ...controlStyle(),
+              ...importControlStyle(),
               minHeight: touch ? 36 : 30,
               height: touch ? 36 : 30,
               paddingVertical: 0,
               paddingHorizontal: 10,
-              borderWidth: lineWidth(),
-              borderColor: owner.hasActiveFilters() ? C.line : C.lineSoft,
-              backgroundColor: owner.hasActiveFilters() ? stateLayer('selected') : 'transparent',
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: owner.hasActiveFilters()
+                ? useResolvedTheme().colors.line
+                : useResolvedTheme().colors.lineSoft,
+              backgroundColor: owner.hasActiveFilters()
+                ? useResolvedTheme().states.selected
+                : 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
           >
-            <Icon name="filter" size={14} color={owner.hasActiveFilters() ? C.text : C.secondary} />
+            <Icon
+              name="filter"
+              size={14}
+              color={
+                owner.hasActiveFilters()
+                  ? useResolvedTheme().surfaces.panel.foregrounds.text
+                  : useResolvedTheme().surfaces.panel.foregrounds.secondary
+              }
+            />
             <Text
               style={{
-                fontSize: fontSizes.secondary,
-                color: owner.hasActiveFilters() ? C.text : C.secondary,
-                fontWeight: owner.hasActiveFilters() ? fontWeights.medium : fontWeights.regular,
+                fontSize: FONT_SIZES.secondary,
+                color: owner.hasActiveFilters()
+                  ? useResolvedTheme().surfaces.panel.foregrounds.text
+                  : useResolvedTheme().surfaces.panel.foregrounds.secondary,
+                fontWeight: owner.hasActiveFilters() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
               }}
             >
               {tr('Filters')}
@@ -474,7 +671,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: C.accent,
+                  backgroundColor: useResolvedTheme().colors.accent,
                 }}
               />
             </If>
@@ -482,25 +679,39 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         }
       >
         <View style={{ gap: 6 }}>
-          <Text style={menuLabelStyle()}>{tr('Project folder')}</Text>
+          <Text style={importMenuLabelStyle()}>{tr('Project folder')}</Text>
           <Scroll style={{ maxHeight: 200 }}>
             <View style={{ gap: 2 }}>
               <Button
-                surface="subtle"
+                emphasis="quiet"
+                surface="panel"
+                fullWidth
                 selected={owner.cwdFilter() === null}
                 accessibilityLabel={tr('All folders')}
                 onPress={owner.clearCwdFilter}
                 style={{
-                  ...menuRowStyle(),
+                  ...importMenuRowStyle(),
                   width: '100%',
                   justifyContent: 'space-between',
+                  backgroundColor: 'transparent',
                 }}
+                hoverStyle={{ backgroundColor: useResolvedTheme().surfaces.floating.states.hover }}
+                activeStyle={{ backgroundColor: useResolvedTheme().surfaces.floating.states.press }}
               >
-                <Text style={{ fontSize: fontSizes.secondary, color: C.text }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.secondary,
+                    color: useResolvedTheme().surfaces.floating.foregrounds.text,
+                  }}
+                >
                   {tr('All folders')}
                 </Text>
                 <If when={owner.cwdFilter() === null}>
-                  <Icon name="check" size={14} color={C.accent} />
+                  <Icon
+                    name="check"
+                    size={14}
+                    color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                  />
                 </If>
               </Button>
               <Each of={owner.projects()} key={(project) => project.id}>
@@ -508,28 +719,41 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   const active = () => owner.cwdFilter() === project().path;
                   return (
                     <Button
-                      surface="subtle"
+                      emphasis="quiet"
+                      surface="panel"
+                      fullWidth
                       selected={active()}
                       accessibilityLabel={project().name}
                       onPress={() => owner.selectProjectCwd(project().path)}
                       style={{
-                        ...menuRowStyle(),
+                        ...importMenuRowStyle(),
                         width: '100%',
                         justifyContent: 'space-between',
+                        backgroundColor: 'transparent',
+                      }}
+                      hoverStyle={{
+                        backgroundColor: useResolvedTheme().surfaces.floating.states.hover,
+                      }}
+                      activeStyle={{
+                        backgroundColor: useResolvedTheme().surfaces.floating.states.press,
                       }}
                     >
                       <Text
                         style={{
-                          ...singleLineText,
+                          ...importSingleLineText,
                           flex: 1,
-                          fontSize: fontSizes.secondary,
-                          color: C.text,
+                          fontSize: FONT_SIZES.secondary,
+                          color: useResolvedTheme().surfaces.floating.foregrounds.text,
                         }}
                       >
                         {project().name}
                       </Text>
                       <If when={active()}>
-                        <Icon name="check" size={14} color={C.accent} />
+                        <Icon
+                          name="check"
+                          size={14}
+                          color={useResolvedTheme().surfaces.floating.foregrounds.accentText}
+                        />
                       </If>
                     </Button>
                   );
@@ -547,19 +771,25 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             style={{
               height: 30,
               paddingHorizontal: 8,
-              color: C.text,
-              placeholderColor: C.muted,
-              backgroundColor: C.background,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              borderRadius: inputBorderRadius(),
-              ...inputTextStyle,
-              fontSize: fontSizes.small,
+              color: useResolvedTheme().surfaces.panel.foregrounds.text,
+              placeholderColor: useResolvedTheme().surfaces.panel.foregrounds.muted,
+              backgroundColor: useResolvedTheme().colors.background,
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.lineSoft,
+              borderRadius:
+                platform.idiom === 'terminal' ? 0 : lookRadius(useResolvedTheme().look, 8),
+              ...importInputTextStyle(),
+              fontSize: FONT_SIZES.small,
             }}
-            focusStyle={{ borderColor: C.line }}
+            focusStyle={{ borderColor: useResolvedTheme().colors.line }}
           />
         </View>
-        <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
+        <View
+          style={{
+            height: useResolvedTheme().geometry.lineWidth,
+            backgroundColor: useResolvedTheme().colors.lineSoft,
+          }}
+        />
         <View
           style={{
             flexDirection: 'row',
@@ -568,7 +798,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             gap: 8,
           }}
         >
-          <Text style={{ fontSize: fontSizes.secondary, color: C.text }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              color: useResolvedTheme().surfaces.panel.foregrounds.text,
+            }}
+          >
             {tr('Include archived')}
           </Text>
           <SettingsSwitchControl
@@ -594,70 +829,113 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
       >
         <If when={Boolean(owner.cwdFilter())}>
           <Button
-            surface="filled"
-            fill={C.card}
+            emphasis="default"
+            surface="panel"
+            size="sm"
+            hoverStyle={importCardButtonHover()}
+            activeStyle={importCardButtonPress()}
             disabled={owner.actionBusy()}
             accessibilityLabel={tr('Clear folder filter')}
-            tooltip={textTooltip(() => owner.cwdFilter() ?? '')}
+            tooltip={<Tooltip content={owner.cwdFilter() ?? ''} />}
             onPress={owner.clearCwdFilter}
             style={{
+              minHeight: 24,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              paddingVertical: 0,
+              borderRadius: lookRadius(useResolvedTheme().look, PILL),
+              backgroundColor: useResolvedTheme().surfaces.group.background,
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
             }}
           >
-            <Icon name="folder" size={12} color={C.secondary} />
-            <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
+            <Icon
+              name="folder"
+              size={12}
+              color={useResolvedTheme().surfaces.panel.foregrounds.secondary}
+            />
+            <Text
+              style={{
+                fontSize: FONT_SIZES.small,
+                color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+              }}
+            >
               {pathBasename(owner.cwdFilter()!)}
             </Text>
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon
+              name="close"
+              size={11}
+              color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+            />
           </Button>
         </If>
         <If when={owner.includeArchived()}>
           <Button
-            surface="filled"
-            fill={C.card}
+            emphasis="default"
+            surface="panel"
+            size="sm"
+            hoverStyle={importCardButtonHover()}
+            activeStyle={importCardButtonPress()}
             disabled={owner.actionBusy()}
             accessibilityLabel={tr('Disable include archived')}
             onPress={() => owner.includeArchived.set(false)}
             style={{
+              minHeight: 24,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              paddingVertical: 0,
+              borderRadius: lookRadius(useResolvedTheme().look, PILL),
+              backgroundColor: useResolvedTheme().surfaces.group.background,
+              borderWidth: useResolvedTheme().geometry.lineWidth,
+              borderColor: useResolvedTheme().colors.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
             }}
           >
-            <Text style={{ fontSize: fontSizes.small, color: C.secondary }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.small,
+                color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+              }}
+            >
               {tr('Include archived')}
             </Text>
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon
+              name="close"
+              size={11}
+              color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+            />
           </Button>
         </If>
         <Button
-          surface="subtle"
+          emphasis="subtle"
+          surface="panel"
+          size="sm"
           disabled={owner.actionBusy()}
           accessibilityLabel={tr('Clear filters')}
           onPress={owner.clearAllFilters}
           style={{
+            minHeight: 24,
             height: 24,
             paddingHorizontal: 8,
-            borderRadius: radius(6),
+            paddingVertical: 0,
+            borderRadius: lookRadius(useResolvedTheme().look, 6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{tr('Clear')}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.small,
+              color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+            }}
+          >
+            {tr('Clear')}
+          </Text>
         </Button>
       </View>
     </If>
@@ -671,8 +949,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         flexShrink: 0,
         minHeight: 0,
         paddingRight: owner.narrowLayout() ? 0 : 8,
-        borderRightWidth: owner.narrowLayout() ? 0 : lineWidth(),
-        borderRightColor: C.lineSoft,
+        borderRightWidth: owner.narrowLayout() ? 0 : useResolvedTheme().geometry.lineWidth,
+        borderRightColor: useResolvedTheme().colors.lineSoft,
       }}
     >
       <If
@@ -695,11 +973,17 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 gap: 10,
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...importCaptionTextStyle(),
+                  color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                  textAlign: 'center',
+                }}
+              >
                 {owner.catalogError() || tr('No matching conversations.')}
               </Text>
               <If when={Boolean(owner.searchText()) || owner.hasActiveFilters()}>
-                <ActionButton
+                <SettingsButton
                   label={tr('Clear filters')}
                   tone="quiet"
                   onPress={owner.clearAllFilters}
@@ -738,7 +1022,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   <View style={{ paddingBottom: 6 }}>
                     <Text
                       style={{
-                        ...sectionHeaderTextStyle(),
+                        ...importSectionHeaderStyle(),
                         paddingLeft: settingsInset,
                         paddingRight: 8,
                         paddingTop: 8,
@@ -767,7 +1051,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                         return (
                           <Button
                             testID={'import-entry-' + item().entry.id}
-                            surface="subtle"
+                            emphasis="subtle"
+                            surface="panel"
                             selected={active()}
                             disabled={owner.actionBusy()}
                             accessibilityLabel={item().entry.title || tr('Untitled conversation')}
@@ -780,11 +1065,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                               marginVertical: 1,
                               paddingHorizontal: 8,
                               paddingVertical: 8,
-                              borderRadius: radius(8),
+                              borderRadius: lookRadius(useResolvedTheme().look, 8),
                               flexDirection: 'column',
                               alignItems: 'stretch',
                               gap: 3,
-                              ...(active() ? selectedRowStyle() : {}),
+                              ...(active()
+                                ? { backgroundColor: useResolvedTheme().states.selected }
+                                : {}),
                             }}
                           >
                             <View
@@ -797,11 +1084,11 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                             >
                               <Text
                                 style={{
-                                  ...singleLineText,
+                                  ...importSingleLineText,
                                   flex: 1,
-                                  fontSize: fontSizes.secondary,
-                                  fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                                  color: C.text,
+                                  fontSize: FONT_SIZES.secondary,
+                                  fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                                  color: useResolvedTheme().surfaces.panel.foregrounds.text,
                                 }}
                               >
                                 {item().entry.title || tr('Untitled conversation')}
@@ -809,8 +1096,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                               <If when={Boolean(item().entry.importedSessionId)}>
                                 <View
                                   style={{
-                                    backgroundColor: C.cardRaised,
-                                    borderRadius: radius(4),
+                                    backgroundColor: useResolvedTheme().surfaces.inline.background,
+                                    borderRadius: lookRadius(useResolvedTheme().look, 4),
                                     paddingHorizontal: 6,
                                     paddingVertical: 1,
                                     flexShrink: 0,
@@ -818,9 +1105,9 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                                 >
                                   <Text
                                     style={{
-                                      fontSize: fontSizes.micro,
-                                      color: C.muted,
-                                      fontWeight: fontWeights.medium,
+                                      fontSize: FONT_SIZES.micro,
+                                      color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                                      fontWeight: FONT_WEIGHTS.medium,
                                     }}
                                   >
                                     {tr('Imported')}
@@ -838,10 +1125,10 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                             >
                               <Text
                                 style={{
-                                  ...singleLineText,
+                                  ...importSingleLineText,
                                   flex: 1,
-                                  fontSize: fontSizes.small,
-                                  color: C.muted,
+                                  fontSize: FONT_SIZES.small,
+                                  color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                                 }}
                               >
                                 {subtitle()}
@@ -849,8 +1136,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                               <If when={isValidRelativeTimestamp(item().entry.updatedAt)}>
                                 <Text
                                   style={{
-                                    fontSize: fontSizes.small,
-                                    color: C.muted,
+                                    fontSize: FONT_SIZES.small,
+                                    color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                                     fontVariant: ['tabular-nums'],
                                     flexShrink: 0,
                                   }}
@@ -884,10 +1171,16 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     alignItems: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
+                  <Text
+                    style={{
+                      ...importCaptionTextStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+                      textAlign: 'center',
+                    }}
+                  >
                     {owner.loadMoreError()}
                   </Text>
-                  <ActionButton
+                  <SettingsButton
                     label={tr('Retry')}
                     tone="quiet"
                     onPress={() => void owner.fetchCatalogPage(false)}
@@ -918,7 +1211,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           when={item()}
           else={
             <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...importCaptionTextStyle(),
+                  color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                }}
+              >
                 {tr('Select a conversation to preview.')}
               </Text>
             </View>
@@ -946,14 +1244,20 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     gap: 6,
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
+                  <Text
+                    style={{
+                      ...importCaptionTextStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+                      textAlign: 'center',
+                    }}
+                  >
                     {owner.previewError() || tr('Could not load conversation preview.')}
                   </Text>
                   <If when={Boolean(owner.previewErrorDetail())}>
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        color: C.muted,
+                        ...importCaptionTextStyle(),
+                        color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                         textAlign: 'center',
                       }}
                     >
@@ -969,8 +1273,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   paddingRight: previewRight(),
                   paddingTop: 12,
                   paddingBottom: 12,
-                  borderBottomWidth: lineWidth(),
-                  borderBottomColor: C.lineSoft,
+                  borderBottomWidth: useResolvedTheme().geometry.lineWidth,
+                  borderBottomColor: useResolvedTheme().colors.lineSoft,
                   gap: 6,
                 }}
               >
@@ -988,17 +1292,17 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     height: terminal ? 16 : 34,
                     marginHorizontal: terminal ? 0 : -8,
                     paddingHorizontal: 8,
-                    color: C.text,
-                    placeholderColor: C.muted,
+                    color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                    placeholderColor: useResolvedTheme().surfaces.panel.foregrounds.muted,
                     backgroundColor: 'transparent',
-                    borderWidth: lineWidth(),
+                    borderWidth: useResolvedTheme().geometry.lineWidth,
                     borderColor: 'transparent',
-                    borderRadius: radius(8),
-                    ...titleTextStyle,
+                    borderRadius: lookRadius(useResolvedTheme().look, 8),
+                    ...importTitleTextStyle,
                   }}
                   focusStyle={{
-                    borderColor: C.line,
-                    backgroundColor: C.background,
+                    borderColor: useResolvedTheme().colors.line,
+                    backgroundColor: useResolvedTheme().colors.background,
                   }}
                 />
                 <View
@@ -1011,8 +1315,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 >
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
-                      color: C.secondary,
+                      fontSize: FONT_SIZES.small,
+                      color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
                       fontVariant: ['tabular-nums'],
                       flexShrink: 0,
                     }}
@@ -1025,12 +1329,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   </Text>
                   <If when={Boolean(currentPreview()!.cwd)}>
                     <Text
-                      tooltip={textTooltip(() => currentPreview()!.cwd ?? '')}
+                      tooltip={<Tooltip content={currentPreview()!.cwd ?? ''} />}
                       style={{
-                        ...singleLineText,
+                        ...importSingleLineText,
                         flex: 1,
-                        fontSize: fontSizes.small,
-                        color: C.muted,
+                        fontSize: FONT_SIZES.small,
+                        color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                       }}
                     >
                       {currentPreview()!.cwd!}
@@ -1110,7 +1414,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   </If>
                   <If when={currentPreview()!.next !== null}>
                     <View style={{ alignItems: 'center', paddingTop: 4 }}>
-                      <ActionButton
+                      <SettingsButton
                         label={
                           owner.loadingMorePreview()
                             ? tr('Loading more…')
@@ -1135,27 +1439,28 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                   paddingRight: previewRight(),
                   paddingTop: 12,
                   paddingBottom: terminal ? 0 : 14,
-                  borderTopWidth: lineWidth(),
-                  borderTopColor: C.lineSoft,
+                  borderTopWidth: useResolvedTheme().geometry.lineWidth,
+                  borderTopColor: useResolvedTheme().colors.lineSoft,
                 }}
               >
                 <Button
                   testID="import-workspace-button"
-                  surface="subtle"
+                  emphasis="subtle"
+                  surface="panel"
                   disabled={owner.actionBusy()}
                   accessibilityLabel={tr('Target workspace')}
-                  tooltip={textTooltip(
-                    () => owner.targetWorkspacePath() ?? tr('Choose workspace…'),
-                  )}
+                  tooltip={
+                    <Tooltip content={owner.targetWorkspacePath() ?? tr('Choose workspace…')} />
+                  }
                   onPress={owner.openWorkspaceChooser}
                   style={{
-                    ...controlStyle(),
+                    ...importControlStyle(),
                     minHeight: touch ? 36 : 28,
                     height: touch ? 36 : 28,
                     paddingVertical: 0,
                     paddingHorizontal: 10,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    borderWidth: useResolvedTheme().geometry.lineWidth,
+                    borderColor: useResolvedTheme().colors.lineSoft,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
@@ -1164,31 +1469,46 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     maxWidth: 340,
                   }}
                 >
-                  <Icon name="folder" size={14} color={C.secondary} />
-                  <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                  <Icon
+                    name="folder"
+                    size={14}
+                    color={useResolvedTheme().surfaces.panel.foregrounds.secondary}
+                  />
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.small,
+                      color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                    }}
+                  >
                     {tr('Workspace')}
                   </Text>
                   <Text
                     style={{
-                      ...singleLineText,
+                      ...importSingleLineText,
                       flexShrink: 1,
-                      fontSize: fontSizes.secondary,
-                      color: owner.targetWorkspacePath() ? C.text : C.muted,
-                      fontWeight: fontWeights.medium,
+                      fontSize: FONT_SIZES.secondary,
+                      color: owner.targetWorkspacePath()
+                        ? useResolvedTheme().surfaces.panel.foregrounds.text
+                        : useResolvedTheme().surfaces.panel.foregrounds.muted,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {owner.targetWorkspacePath()
                       ? pathBasename(owner.targetWorkspacePath()!)
                       : tr('Choose workspace…')}
                   </Text>
-                  <Icon name="down" size={12} color={C.muted} />
+                  <Icon
+                    name="down"
+                    size={12}
+                    color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+                  />
                 </Button>
 
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <If
                     when={Boolean(item()?.entry.importedSessionId)}
                     else={
-                      <ActionButton
+                      <SettingsButton
                         label={owner.importing() ? tr('Importing…') : tr('Import & Open')}
                         tone="primary"
                         disabled={!owner.canImportCopy()}
@@ -1196,13 +1516,13 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       />
                     }
                   >
-                    <ActionButton
+                    <SettingsButton
                       label={owner.importing() ? tr('Importing…') : tr('Import new copy')}
                       tone="quiet"
                       disabled={!owner.canImportCopy()}
                       onPress={() => void owner.runImportCopy()}
                     />
-                    <ActionButton
+                    <SettingsButton
                       label={tr('Open imported')}
                       tone="primary"
                       disabled={owner.actionBusy()}
@@ -1246,10 +1566,16 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 gap: 12,
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...importCaptionTextStyle(),
+                  color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+                  textAlign: 'center',
+                }}
+              >
                 {owner.sourcesError()}
               </Text>
-              <ActionButton
+              <SettingsButton
                 label={tr('Retry')}
                 tone="quiet"
                 onPress={() => void owner.loadSourcesAndCatalog(true)}
@@ -1262,7 +1588,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               when={owner.sources().length > 0}
               else={
                 <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text
+                    style={{
+                      ...importCaptionTextStyle(),
+                      color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                    }}
+                  >
                     {tr('No folders added yet.')}
                   </Text>
                 </View>
@@ -1276,19 +1607,24 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     line={idx() > 0}
                     trailing={
                       <Button
-                        surface="subtle"
+                        emphasis="subtle"
+                        surface="panel"
                         disabled={owner.loadingSources() || owner.busy()}
                         accessibilityLabel={tr('Remove source {name}', { name: source().name })}
                         onPress={() => void owner.removeSource(source().id)}
                         style={{
                           width: 28,
                           height: 28,
-                          borderRadius: radius(8),
+                          borderRadius: lookRadius(useResolvedTheme().look, 8),
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
-                        <Icon name="trash" size={14} color={C.muted} />
+                        <Icon
+                          name="trash"
+                          size={14}
+                          color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+                        />
                       </Button>
                     }
                   />
@@ -1335,7 +1671,12 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                           paddingTop: 4,
                         }}
                       >
-                        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                        <Text
+                          style={{
+                            fontSize: FONT_SIZES.small,
+                            color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                          }}
+                        >
                           {tr('OpenCode database')}
                         </Text>
                         <Input
@@ -1347,16 +1688,19 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                             width: 180,
                             height: 28,
                             paddingHorizontal: 8,
-                            color: C.text,
-                            placeholderColor: C.muted,
-                            backgroundColor: C.background,
-                            borderWidth: lineWidth(),
-                            borderColor: C.lineSoft,
-                            borderRadius: inputBorderRadius(),
-                            ...inputTextStyle,
-                            fontSize: fontSizes.small,
+                            color: useResolvedTheme().surfaces.panel.foregrounds.text,
+                            placeholderColor: useResolvedTheme().surfaces.panel.foregrounds.muted,
+                            backgroundColor: useResolvedTheme().colors.background,
+                            borderWidth: useResolvedTheme().geometry.lineWidth,
+                            borderColor: useResolvedTheme().colors.lineSoft,
+                            borderRadius:
+                              platform.idiom === 'terminal'
+                                ? 0
+                                : lookRadius(useResolvedTheme().look, 8),
+                            ...importInputTextStyle(),
+                            fontSize: FONT_SIZES.small,
                           }}
-                          focusStyle={{ borderColor: C.line }}
+                          focusStyle={{ borderColor: useResolvedTheme().colors.line }}
                         />
                       </View>
                     }
@@ -1411,10 +1755,16 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     gap: 12,
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.danger, textAlign: 'center' }}>
+                  <Text
+                    style={{
+                      ...importCaptionTextStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'panel', 'danger'),
+                      textAlign: 'center',
+                    }}
+                  >
                     {owner.sourcesError()}
                   </Text>
-                  <ActionButton
+                  <SettingsButton
                     label={tr('Retry')}
                     tone="quiet"
                     onPress={() => void owner.loadSourcesAndCatalog(true)}
@@ -1434,20 +1784,24 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       gap: 12,
                     }}
                   >
-                    <Icon name="folderOpen" size={24} color={C.muted} />
+                    <Icon
+                      name="folderOpen"
+                      size={24}
+                      color={useResolvedTheme().surfaces.panel.foregrounds.muted}
+                    />
                     <Text
                       style={{
-                        fontSize: fontSizes.body,
-                        fontWeight: fontWeights.medium,
-                        color: C.text,
+                        fontSize: FONT_SIZES.body,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: useResolvedTheme().surfaces.panel.foregrounds.text,
                       }}
                     >
                       {tr('No conversation sources found')}
                     </Text>
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        color: C.muted,
+                        ...importCaptionTextStyle(),
+                        color: useResolvedTheme().surfaces.panel.foregrounds.muted,
                         textAlign: 'center',
                         maxWidth: 440,
                       }}
@@ -1473,8 +1827,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     paddingRight: 0,
                     paddingTop: 2,
                     paddingBottom: 12,
-                    borderBottomWidth: lineWidth(),
-                    borderBottomColor: C.lineSoft,
+                    borderBottomWidth: useResolvedTheme().geometry.lineWidth,
+                    borderBottomColor: useResolvedTheme().colors.lineSoft,
                     gap: 8,
                   }}
                 >

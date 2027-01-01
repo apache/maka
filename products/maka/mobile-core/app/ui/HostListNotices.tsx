@@ -24,6 +24,7 @@ import {
   activeHostInfo,
   connectSavedHost,
   hostConnectionErrorDetail,
+  hostConnectionProgress,
   isHostConnected,
   manualHostConnection,
 } from '../state/hostPool';
@@ -64,7 +65,8 @@ export function HostListNotices(props: {
                 tone="warning"
                 title={tr('{name} is offline', { name: host().hostName })}
                 detail={error()}
-                actionLabel={tr('Connect')}
+                actionLabel={hostConnectionProgress(rootId) ? tr('Reconnecting…') : tr('Connect')}
+                actionDisabled={!!hostConnectionProgress(rootId)}
                 onAction={reconnect}
               />
             </If>

@@ -40,25 +40,24 @@ import { sessionStatusCaption } from './sessionStatus';
 import { familySummary, sortFamilySessions, workspaceDifferenceLabel } from './sessionFamilyState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlHoverStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  menuLabelStyle,
-  menuSeparatorStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSelectedRowStyle,
+  resolveStatusDotColor,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type FamilyParent = {
   id: string;
@@ -103,6 +102,34 @@ function FamilyPopover(props: {
     props.onSessionAction(sessionActionTarget(session), action);
   };
   const statusWord = (activity: AgentSession['activity']) => sessionStatusCaption[activity];
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const floatingRowFg = (
+    role: 'text' | 'secondary' | 'muted' | 'accentText',
+    selected: boolean,
+  ) => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const sel = resolveOpaqueLayer(resolveSelectedRowStyle(t, 'floating').backgroundColor, bg);
+    const hover = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    const press = resolveOpaqueLayer(t.surfaces.floating.states.press, bg);
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      selected ? [sel, hover, press] : [bg, hover, press],
+      t,
+    );
+  };
+  const floatingMuted = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.muted,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
   const prevKey = () => keymap.label('mod+[');
   const nextKey = () => keymap.label('mod+]');
 
@@ -114,15 +141,18 @@ function FamilyPopover(props: {
       align={props.align}
       offset={6}
       margin={8}
-      {...dropdownMotionProps('bottom', props.align ?? 'start')}
+      {...dropdownMotionConfig(theme(), 'bottom', props.align ?? 'start')}
       style={props.shrink ? { minWidth: 0, flexShrink: 1 } : undefined}
-      popupStyle={{ ...floatingStyle(), width: 336 }}
+      popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 336 }}
       trigger={props.trigger}
     >
       <View style={{ gap: 2 }}>
         <If when={Boolean(props.parent?.())}>
           <View>
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="floating"
               accessibilityLabel={tr('Open parent conversation')}
               onPress={() => {
                 const parent = props.parent?.();
@@ -131,30 +161,40 @@ function FamilyPopover(props: {
               style={{
                 paddingHorizontal: 8,
                 paddingVertical: 7,
-                borderRadius: radius(8),
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
               }}
-              hoverStyle={{ backgroundColor: stateLayer('hover') }}
-              activeStyle={quietActiveStyle()}
             >
-              <Icon name="send" size={13} color={C.secondary} />
+              <Icon name="send" size={13} color={floatingRowFg('secondary', false)} />
               <Text
                 style={[
-                  { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                  {
+                    ...captionStyle(),
+                    color: floatingRowFg('secondary', false),
+                    flex: 1,
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1 },
                 ]}
               >
                 {props.parent?.()?.title || tr('Untitled conversation')}
               </Text>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Parent')}</Text>
+              <Text
+                style={{
+                  ...resolveMenuDetailTextStyle(theme()),
+                  color: floatingRowFg('muted', false),
+                }}
+              >
+                {tr('Parent')}
+              </Text>
             </Button>
-            <View style={menuSeparatorStyle()} />
+            <View style={resolveMenuSeparatorStyle(theme())} />
           </View>
         </If>
         <If when={!props.parent?.()}>
-          <Text style={menuLabelStyle()}>
+          <Text style={resolveMenuLabelStyle(theme())}>
             {tr('{count} subagents', { count: ordered().length })}
           </Text>
         </If>
@@ -193,14 +233,14 @@ function FamilyPopover(props: {
                 return (
                   <View>
                     <If when={firstIdleId() === child().id}>
-                      <View style={menuSeparatorStyle()} />
+                      <View style={resolveMenuSeparatorStyle(theme())} />
                     </If>
                     <ContextMenu
                       disabled={actionsDisabled()}
                       offset={4}
                       margin={8}
-                      {...dropdownMotionProps()}
-                      popupStyle={floatingStyle()}
+                      {...dropdownMotionConfig(theme())}
+                      popupStyle={resolveFloatingSurfaceStyle(theme())}
                       onOpenChange={({ open }) => contextMenuOpen.set(open)}
                       trigger={
                         <View
@@ -211,16 +251,21 @@ function FamilyPopover(props: {
                           style={{
                             flexDirection: 'row',
                             alignItems: 'center',
-                            borderRadius: radius(8),
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                             ...(isCurrent()
-                              ? selectedRowStyle()
+                              ? resolveSelectedRowStyle(theme(), 'floating')
                               : {
                                   backgroundColor:
-                                    hovered() || menuOpen() ? stateLayer('hover') : 'transparent',
+                                    hovered() || menuOpen()
+                                      ? theme().surfaces.floating.states.hover
+                                      : 'transparent',
                                 }),
                           }}
                         >
                           <Button
+                            emphasis="bare"
+                            size="sm"
+                            surface="floating"
                             accessibilityLabel={rowAccessibilityLabel()}
                             selected={isCurrent()}
                             onPress={() => openTarget(child().id)}
@@ -229,13 +274,15 @@ function FamilyPopover(props: {
                               minWidth: 0,
                               paddingHorizontal: 8,
                               paddingVertical: 7,
-                              borderRadius: radius(8),
+                              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                               flexDirection: 'row',
                               alignItems: 'flex-start',
                               gap: 10,
                             }}
-                            hoverStyle={undefined}
-                            activeStyle={quietActiveStyle()}
+                            hoverStyle={{}}
+                            activeStyle={{
+                              backgroundColor: theme().surfaces.floating.states.press,
+                            }}
                           >
                             <View
                               style={{
@@ -257,7 +304,7 @@ function FamilyPopover(props: {
                                           width: 6,
                                           height: 6,
                                           borderRadius: 3,
-                                          backgroundColor: C.muted,
+                                          backgroundColor: floatingRowFg('muted', isCurrent()),
                                         }}
                                       />
                                     }
@@ -267,7 +314,11 @@ function FamilyPopover(props: {
                                         width: 7,
                                         height: 7,
                                         borderRadius: 4,
-                                        backgroundColor: C.accent,
+                                        backgroundColor: resolveStatusDotColor(
+                                          theme(),
+                                          'accent',
+                                          'floating',
+                                        ),
                                       }}
                                     />
                                   </If>
@@ -276,7 +327,7 @@ function FamilyPopover(props: {
                                 <AgentLoader
                                   state={() => 'working'}
                                   size={13}
-                                  surface={() => C.card}
+                                  surface={() => theme().surfaces.floating.background}
                                   nudgeY={0}
                                 />
                               </If>
@@ -285,10 +336,10 @@ function FamilyPopover(props: {
                               <Text
                                 style={[
                                   {
-                                    fontSize: fontSizes.secondary,
+                                    fontSize: FONT_SIZES.secondary,
                                     lineHeight: 18,
-                                    color: C.text,
-                                    fontWeight: isCurrent() ? fontWeights.medium : undefined,
+                                    color: floatingRowFg('text', isCurrent()),
+                                    fontWeight: isCurrent() ? FONT_WEIGHTS.medium : undefined,
                                   },
                                   { numberOfLines: 1 },
                                 ]}
@@ -306,7 +357,11 @@ function FamilyPopover(props: {
                                 <If when={Boolean(roleName())}>
                                   <Text
                                     style={[
-                                      { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
+                                      {
+                                        ...resolveMenuDetailTextStyle(theme()),
+                                        color: floatingRowFg('muted', isCurrent()),
+                                        flexShrink: 1,
+                                      },
                                       { numberOfLines: 1 },
                                     ]}
                                   >
@@ -315,9 +370,11 @@ function FamilyPopover(props: {
                                 </If>
                                 <Text
                                   style={{
-                                    ...menuDetailTextStyle,
-                                    color: isWaiting() ? C.accentText : C.muted,
-                                    fontWeight: isWaiting() ? fontWeights.medium : undefined,
+                                    ...resolveMenuDetailTextStyle(theme()),
+                                    color: isWaiting()
+                                      ? floatingRowFg('accentText', isCurrent())
+                                      : floatingRowFg('muted', isCurrent()),
+                                    fontWeight: isWaiting() ? FONT_WEIGHTS.medium : undefined,
                                     flexShrink: 0,
                                   }}
                                 >
@@ -326,7 +383,11 @@ function FamilyPopover(props: {
                                 <If when={Boolean(diffWorkspace())}>
                                   <Text
                                     style={[
-                                      { ...menuDetailTextStyle, color: C.muted, flexShrink: 2 },
+                                      {
+                                        ...resolveMenuDetailTextStyle(theme()),
+                                        color: floatingRowFg('muted', isCurrent()),
+                                        flexShrink: 2,
+                                      },
                                       { numberOfLines: 1 },
                                     ]}
                                   >
@@ -337,7 +398,11 @@ function FamilyPopover(props: {
                             </View>
                             <If when={isCurrent() && !hasActions()}>
                               <View style={{ alignSelf: 'center', flexShrink: 0 }}>
-                                <Icon name="check" size={13} color={C.muted} />
+                                <Icon
+                                  name="check"
+                                  size={13}
+                                  color={floatingRowFg('muted', isCurrent())}
+                                />
                               </View>
                             </If>
                           </Button>
@@ -367,18 +432,25 @@ function FamilyPopover(props: {
                                     { pointerEvents: 'none' },
                                   ]}
                                 >
-                                  <Icon name="check" size={13} color={C.muted} />
+                                  <Icon
+                                    name="check"
+                                    size={13}
+                                    color={floatingRowFg('muted', isCurrent())}
+                                  />
                                 </View>
                               </If>
                               <Menu
                                 offset={4}
                                 margin={8}
                                 align="end"
-                                {...dropdownMotionProps('bottom', 'end')}
-                                popupStyle={floatingStyle()}
+                                {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+                                popupStyle={resolveFloatingSurfaceStyle(theme())}
                                 onOpenChange={({ open }) => actionsMenuOpen.set(open)}
                                 trigger={
                                   <Button
+                                    emphasis="quiet"
+                                    size="sm"
+                                    surface="floating"
                                     accessibilityLabel={tr('Actions for {title}', {
                                       title: title(),
                                     })}
@@ -386,14 +458,19 @@ function FamilyPopover(props: {
                                     style={{
                                       width: 28,
                                       height: 28,
+                                      minHeight: 28,
+                                      paddingHorizontal: 0,
+                                      paddingVertical: 0,
                                       alignItems: 'center',
                                       justifyContent: 'center',
-                                      borderRadius: radius(6),
+                                      borderRadius: theme().terminal
+                                        ? 0
+                                        : lookRadius(theme().look, 6),
                                       opacity: actionsShown() ? 1 : 0,
                                     }}
                                     focusStyle={{ opacity: 1 }}
                                   >
-                                    <Icon name="more" color={C.muted} />
+                                    <Icon name="more" color={floatingRowFg('muted', isCurrent())} />
                                   </Button>
                                 }
                               >
@@ -420,18 +497,20 @@ function FamilyPopover(props: {
               paddingBottom: 2,
               paddingHorizontal: 8,
               borderTopWidth: 1,
-              borderTopColor: C.lineSoft,
+              borderTopColor: theme().colors.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
             }}
           >
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Switch sibling')}</Text>
+            <Text style={{ ...resolveMenuDetailTextStyle(theme()), color: floatingMuted() }}>
+              {tr('Switch sibling')}
+            </Text>
             <Text
               style={{
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: C.muted,
+                color: floatingMuted(),
                 fontFamily: 'monospace',
               }}
             >
@@ -504,55 +583,100 @@ export function SessionFamilyTrigger(props: {
         canOpenBeside={props.canOpenBeside}
         disabled={props.disabled}
         visible={props.visible}
-        trigger={
-          <Button
-            accessibilityLabel={triggerAccessibilityLabel()}
-            style={{
-              height: 28,
-              minHeight: 28,
-              paddingHorizontal: 8,
-              borderRadius: radius(PILL),
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              backgroundColor: open() ? stateLayer('selected') : 'transparent',
-            }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
-          >
-            <If when={stats().waiting > 0}>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: C.accentText,
-                  fontWeight: fontWeights.medium,
-                }}
-              >
-                {tr('{count} waiting', { count: stats().waiting })}
-              </Text>
-            </If>
-            <If when={stats().waiting > 0 && stats().working > 0}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
-            </If>
-            <If when={stats().working > 0}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('{count} running', { count: stats().working })}
+        trigger={(() => {
+          const theme = () => useResolvedTheme();
+          const captionStyle = () => ({
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+          });
+          const triggerFg = (role: 'accentText' | 'secondary' | 'muted') => {
+            const t = theme();
+            const bg = t.surfaces.panel.background;
+            const btn = resolveButtonRecipe(t, {
+              emphasis: 'quiet',
+              size: 'sm',
+              surface: 'panel',
+              selected: open(),
+            });
+            return resolveReadableToneAcross(
+              t.surfaces.panel.foregrounds[role],
+              [
+                resolveOpaqueLayer(btn.backgroundColor, bg),
+                resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+                resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+              ],
+              t,
+            );
+          };
+          return (
+            <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
+              selected={open()}
+              accessibilityLabel={triggerAccessibilityLabel()}
+              style={{
+                height: 28,
+                minHeight: 28,
+                paddingHorizontal: 8,
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <If when={stats().waiting > 0}>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: triggerFg('accentText'),
+                    fontWeight: FONT_WEIGHTS.medium,
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
+                  {tr('{count} waiting', { count: stats().waiting })}
                 </Text>
-              </View>
-            </If>
-            <If when={stats().waiting === 0 && stats().working === 0}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {platform.idiom !== 'terminal' && windowSize().width < 520
-                  ? String(stats().total)
-                  : tr('{count} subagents', { count: stats().total })}
-              </Text>
-            </If>
-            <Icon name="down" size={12} color={C.muted} />
-          </Button>
-        }
+              </If>
+              <If when={stats().waiting > 0 && stats().working > 0}>
+                <Text style={{ ...captionStyle(), color: triggerFg('muted') }}>·</Text>
+              </If>
+              <If when={stats().working > 0}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <AgentLoader
+                    state={() => 'working'}
+                    size={13}
+                    surface={() => theme().surfaces.panel.background}
+                    nudgeY={0}
+                  />
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: triggerFg('secondary'),
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {tr('{count} running', { count: stats().working })}
+                  </Text>
+                </View>
+              </If>
+              <If when={stats().waiting === 0 && stats().working === 0}>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: triggerFg('muted'),
+                    fontVariant: ['tabular-nums'],
+                  }}
+                >
+                  {!theme().terminal && windowSize().width < 520
+                    ? String(stats().total)
+                    : tr('{count} subagents', { count: stats().total })}
+                </Text>
+              </If>
+              <Icon name="down" size={12} color={triggerFg('muted')} />
+            </Button>
+          );
+        })()}
       />
     </If>
   );
@@ -574,10 +698,34 @@ export function SessionFamilyBreadcrumb(props: {
   disabled?: () => boolean;
   visible?: () => boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const open = signal(false);
   const setOpen = (next: boolean) => {
     open.set(next);
     props.onOpenChange?.(next);
+  };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const crumbFg = (role: 'text' | 'muted', selected = false) => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'panel',
+      selected,
+    });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
   };
 
   return (
@@ -593,8 +741,11 @@ export function SessionFamilyBreadcrumb(props: {
       <If when={props.parent().hasGrandparent && Boolean(props.parent().rootId)}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             accessibilityLabel={tr('Open root conversation')}
-            tooltip={textTooltip(() => tr('Open root conversation'))}
+            tooltip={<Tooltip content={tr('Open root conversation')} />}
             onPress={() => {
               const rootId = props.parent().rootId;
               if (rootId) props.openSession(rootId);
@@ -603,27 +754,31 @@ export function SessionFamilyBreadcrumb(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 6,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.muted }}>…</Text>
+            <Text style={{ ...captionStyle(), color: crumbFg('muted') }}>…</Text>
           </Button>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>/</Text>
+          <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
+            /
+          </Text>
         </View>
       </If>
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="panel"
         accessibilityLabel={tr('Open parent conversation')}
-        tooltip={textTooltip(() => props.parent().title || tr('Untitled conversation'))}
+        tooltip={<Tooltip content={props.parent().title || tr('Untitled conversation')} />}
         onPress={() => props.openSession(props.parent().id)}
         style={{
           height: 28,
           minHeight: 28,
           paddingHorizontal: 6,
-          borderRadius: radius(PILL),
+          paddingVertical: 0,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 3,
@@ -631,23 +786,28 @@ export function SessionFamilyBreadcrumb(props: {
           minWidth: 0,
           flexShrink: 2,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
         <If when={!props.parent().hasGrandparent}>
-          <Icon name="back" size={13} color={C.muted} />
+          <Icon name="back" size={13} color={crumbFg('muted')} />
         </If>
         <Text
           style={[
-            { ...captionTextStyle, color: C.muted, flexShrink: 1, minWidth: 0 },
+            { ...captionStyle(), color: crumbFg('muted'), flexShrink: 1, minWidth: 0 },
             { numberOfLines: 1 },
           ]}
         >
           {props.parent().title || tr('Untitled conversation')}
         </Text>
       </Button>
-      <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 2 }}>/</Text>
+      <Text
+        style={{
+          ...captionStyle(),
+          color: theme().surfaces.panel.foregrounds.muted,
+          paddingHorizontal: 2,
+        }}
+      >
+        /
+      </Text>
       <FamilyPopover
         open={open}
         onOpenChange={setOpen}
@@ -664,32 +824,38 @@ export function SessionFamilyBreadcrumb(props: {
         visible={props.visible}
         trigger={
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
+            selected={open()}
             accessibilityLabel={props.title()}
             style={{
               height: 28,
               minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
               minWidth: 0,
               flexShrink: 1,
-              backgroundColor: open() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
           >
             <Text
               style={[
-                { color: C.text, fontWeight: fontWeights.medium, minWidth: 0, flexShrink: 1 },
+                {
+                  color: crumbFg('text', open()),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  minWidth: 0,
+                  flexShrink: 1,
+                },
                 { numberOfLines: 1 },
               ]}
             >
               {props.title()}
             </Text>
-            <Icon name="down" size={12} color={C.muted} />
+            <Icon name="down" size={12} color={crumbFg('muted', open())} />
           </Button>
         }
       />

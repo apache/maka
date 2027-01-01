@@ -90,6 +90,7 @@ import {
   computeFloatingSideCardWidth,
   createSideCardDragController,
   DEFAULT_SIDEBAR_WIDTH,
+  edgeGive,
   MOBILE_BREAKPOINT,
   PREVIEW_MIN,
   SIDE_CARD_EDGE_INSET,
@@ -102,11 +103,14 @@ import {
 import { sidebarPreferences } from './sidebarPreferences';
 import { sideCardDragContext, type SideCardDragHandle } from './SideQuestionCard';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import { createHoldRegistry, createSidebarHoverCore } from './sidebarHoverCore';
 import {
-  createHoldRegistry,
-  createSidebarHoverCore,
-  supportsSidebarHoverPeek,
-} from './sidebarHoverCore';
+  acquireSidebarHoverHold,
+  holdSidebarHover,
+  sidebarHoverHoldContext,
+  sidebarHoverSupported,
+  type SidebarHoverAcquireHold,
+} from './sidebarHoverHold';
 
 const CELL = WORKBENCH_CELL;
 const terminal = platform.idiom === 'terminal';
@@ -171,38 +175,7 @@ export function createPreviewDialog(props: { shown(): boolean; suppressed(): boo
   return () => props.shown() && !canDockPreview() && !props.suppressed();
 }
 
-type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
-type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
-const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
-type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
-  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
-};
-// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
-// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
-// across bundles without reusing a disposed instance's reactive graph.
-const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
-  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
-  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
-  let current = contexts.get(context);
-  if (!current) {
-    current = context<SidebarHoverAcquireHold | null>(null);
-    contexts.set(context, current);
-  }
-  return current;
-};
-
-const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
-
-/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
-export function holdSidebarHover(active: () => boolean) {
-  if (!sidebarHoverSupported) return;
-  const acquire = sidebarHoverHoldContext()();
-  if (!acquire) return;
-  effect(() => {
-    if (!active()) return;
-    acquire(cleanup);
-  });
-}
+export { acquireSidebarHoverHold, holdSidebarHover };
 
 /** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
 export function Popover(props: Parameters<typeof BasePopover>[0]) {
@@ -332,6 +305,7 @@ export function createSidebarHover(available: () => boolean): SidebarHover | nul
 export function WorkbenchTitleBar(props: {
   showToggle: boolean;
   expanded: boolean;
+  peeking?: boolean;
   toggle(): void;
   hover?: SidebarHover['hover'];
   buttonRef?: (node: ViewRef) => void;
@@ -378,6 +352,7 @@ export function WorkbenchTitleBar(props: {
       </If>
       <If when={props.showToggle}>
         <SidebarToggle
+          surface={!inlineSidebarTitle() || props.expanded || props.peeking ? 'canvas' : 'panel'}
           buttonRef={props.buttonRef}
           menu={isCompactViewport()}
           expanded={props.expanded}
@@ -902,6 +877,18 @@ export function Workbench(props: {
   const menuSettled = signal(previous === 'menu');
   // NSH reports onResize only on release. Its child gets the live frame throughout the drag.
   const navigationWidth = signal<number | null>(null);
+  // Past its limit the edge still follows the hand a little, and springs back when let go.
+  const give = signal(0);
+  let navigationFrame: ViewRef | undefined;
+  const pullEdge = (by: number) => {
+    if (motionless()) return;
+    if (by === 0) {
+      const settle = { type: 'spring', ...motion.toss } as const;
+      pageFrame?.animateLayout(settle);
+      navigationFrame?.animateLayout(settle);
+    }
+    give.set(edgeGive(by));
+  };
   const presentation = signal(previous);
   const floating = () => presentation() === 'peek';
   const opacity = createAnimatedValue(previous === 'closed' ? 0 : 1);
@@ -1006,6 +993,7 @@ export function Workbench(props: {
       minSize={sidebarMin()}
       maxSize={Math.max(sidebarMin(), layout().maxSidebar)}
       onResize={({ size }) => props.setSidebarWidth(size)}
+      onOverdrag={({ by }) => pullEdge(by)}
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
       {terminal ? (
@@ -1040,7 +1028,7 @@ export function Workbench(props: {
             direction: contentDirection(),
             margin: inset(),
             marginTop: panelTopInset(),
-            marginStart: browser() ? 0 : inset(),
+            marginStart: browser() ? give() : inset(),
           }}
         >
           <ResizablePanelGroup
@@ -1118,6 +1106,9 @@ export function Workbench(props: {
       </If>
       <If when={presentation() !== 'closed'}>
         <View
+          ref={(node) => {
+            navigationFrame = node;
+          }}
           web={{ element: 'nav' }}
           role="navigation"
           accessibilityLabel={props.navigationLabel ?? tr('Conversations')}
@@ -1146,7 +1137,7 @@ export function Workbench(props: {
             start: isRtlLayout() ? insets().right : insets().left,
             width: isCompactViewport()
               ? usableWidth()
-              : (navigationWidth() ?? layout().navigationWidth),
+              : (navigationWidth() ?? layout().navigationWidth) + give(),
             overflow: 'hidden',
             pointerEvents: mode() === 'closed' ? 'none' : 'auto',
           }}

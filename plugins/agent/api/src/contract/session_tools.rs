@@ -172,7 +172,8 @@ pub enum SessionTranscriptView {
     Raw,
     /// Return only Session status, Run state, pending interactions, and queue without transcript rows.
     StatusOnly,
-    /// Read one text body using sessionId and row with through. Continue by passing next unchanged.
+    /// Read a text body using sessionId and row with through, or a delivered worker messageId
+    /// in your own Baka chat. Continue by passing next unchanged.
     Source,
 }
 
@@ -257,7 +258,7 @@ pub struct SessionReadInput {
     /// Opaque pagination token from beforeCursor, afterCursor or a source page's next.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Jump to or around a specific Room messageId.
+    /// Jump to a Room post, or use view "source" to read your own delivered worker answer.
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
@@ -564,6 +565,7 @@ pub enum SessionCreateOutput {
 #[schemars(rename = "AgentSessionNotifyMode")]
 pub enum SessionNotifyMode {
     NotifyCaller,
+    DeliverToUser,
     None,
 }
 
@@ -581,7 +583,9 @@ pub struct SessionSendInput {
     /// Pass queue to wait until the current turn finishes before delivering.
     #[serde(default)]
     pub delivery: Option<SendDelivery>,
-    /// For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+    #[schemars(
+        description = "Agent to worker defaults to notify_caller. Use none to silence completion notifications. Baka may use deliver_to_user for a self-contained user request to a delegated worker. Queue the task separately. The Host delivers its successful final text to the original chat without waking Baka. Other outcomes follow normal review."
+    )]
     #[serde(default)]
     pub on_complete: Option<SessionNotifyMode>,
     #[serde(default)]
@@ -590,7 +594,7 @@ pub struct SessionSendInput {
     pub expected_run_id: Option<RunId>,
     #[serde(default)]
     pub attachments: Vec<String>,
-    /// Agent Session IDs to notify when posting in a Room.
+    /// Agent member or Session IDs to wake when posting in a Room; plain-text `@Name` in `message` does not wake members.
     #[serde(default)]
     pub mentions: Vec<String>,
     /// Existing Room messageId being replied to.

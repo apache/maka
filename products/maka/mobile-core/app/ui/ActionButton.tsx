@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, token } from 'nsh';
+import { platform, Text, View, token } from 'nsh';
 import { motion, spacing, type } from '../theme/tokens';
 import { Icon, type IconName } from './Icon';
 
@@ -62,7 +62,7 @@ export function ActionButton(props: {
   const backgroundColor = () => {
     switch (variant()) {
       case 'primary':
-        return token('primary');
+        return token(platform.os === 'android' ? 'glass-accent' : 'primary');
       case 'secondary':
         return token('primary-tint');
       case 'glassPrimary':
@@ -75,7 +75,7 @@ export function ActionButton(props: {
       case 'destructive':
         return token('destructive-tint');
       case 'destructiveFilled':
-        return token('destructive');
+        return token(platform.os === 'android' ? 'destructive-fill' : 'destructive');
       case 'quiet':
         return 'transparent';
     }
@@ -84,6 +84,7 @@ export function ActionButton(props: {
   const foregroundColor = () => {
     switch (variant()) {
       case 'primary':
+        return token(platform.os === 'android' ? 'glass-primary-fg' : 'primary-foreground');
       case 'destructiveFilled':
         return token('primary-foreground');
       case 'secondary':

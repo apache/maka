@@ -45,11 +45,11 @@ pub use composition::ControlledStatement;
 mod index;
 mod planned;
 mod query;
-pub use index::mark_archived_worker_read_in_tx;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
     refresh_snapshot_activity, run_status,
 };
+pub use index::{mark_archived_worker_read_in_tx, mark_worker_run_read_in_tx};
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
 pub(crate) use query::{member_activity_sql, read_member_activity, records_in_snapshot};
@@ -94,6 +94,8 @@ pub struct Filter {
     pub side: SideQuestions,
     pub exclude_incognito: bool,
     pub grouped_only: bool,
+    /// Leave out conversations a schedule started; the schedule keeps their history.
+    pub exclude_scheduled: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeRoom {
@@ -135,6 +137,8 @@ pub enum Position {
 #[serde(rename_all = "camelCase")]
 pub struct ReadState {
     pub has_unread: bool,
+    #[serde(default)]
+    pub unread_count: u64,
     pub last_read_message_id: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,8 +176,11 @@ pub struct Record {
     pub is_room: bool,
     pub home_room: Option<HomeRoom>,
     pub room_activity: RoomParticipantActivity,
+    pub room_agents: Option<u32>,
     pub room_revision: Option<u64>,
+    pub muted: bool,
     pub has_active_children: bool,
+    pub baka_chat: Option<bool>,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,
     pub group_id: Option<String>,
@@ -316,6 +323,7 @@ impl SessionCatalog {
             side: SideQuestions::Any,
             exclude_incognito: false,
             grouped_only: false,
+            exclude_scheduled: false,
         };
         (scope, filter)
     }

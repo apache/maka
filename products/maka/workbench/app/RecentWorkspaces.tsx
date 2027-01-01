@@ -19,31 +19,30 @@
 
 import { platform, Text, View, windowSize } from 'nsh';
 import { Select } from 'nsh/base';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  dropdownMotionConfig,
+  resolveComposerIconSlotStyle,
+  resolveComposerToolbarControlStyle,
+  resolveComposerToolbarMetrics,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { useToolbarCompact } from './composerToolbar';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import {
-  C,
-  captionTextStyle,
-  composerIconSlot,
-  composerToolbarChevronSize,
-  composerToolbarControlStyle,
-  composerToolbarIconSize,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  isTouchIdiom,
-  menuRowStyle,
-  menuSeparatorStyle,
-  quietFocusStyle,
-  radius,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
 
 export type RecentWorkspace = { path: string };
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const parts = (path: string) => path.split(/[\\/]/).filter(Boolean);
 const name = (path: string) => parts(path).at(-1) ?? path;
 
@@ -56,12 +55,34 @@ export function RecentWorkspaces(props: {
   browse(): void;
   disabled(): boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   // Folders that share a name also show their parent's.
   const parent = (path: string) =>
     props.recent().filter((item) => name(item.path) === name(path)).length > 1
       ? (parts(path).at(-2) ?? '')
       : '';
   const iconOnly = () => useToolbarCompact();
+  const metrics = () => resolveComposerToolbarMetrics(theme(), { touch: isTouch() });
+  const dropdown = () => dropdownMotionConfig(theme(), 'top', 'start');
+  const triggerTone = (role: 'muted' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    return resolveReadableToneAcross(
+      t.colors[role],
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const menuTone = (role: 'accentText' | 'muted' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [bg, resolveOpaqueLayer(t.surfaces.floating.states.hover, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <Select
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
@@ -92,20 +113,25 @@ export function RecentWorkspaces(props: {
       align="start"
       offset={8}
       margin={8}
-      {...dropdownMotionProps('top', 'start')}
+      popupStartingStyle={dropdown().popupStartingStyle}
+      popupEndingStyle={dropdown().popupEndingStyle}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
+        ...dropdown().popupTransitionStyle,
         width: 260,
         maxHeight: Math.min(380, windowSize().height - 32),
       }}
       trigger={
         <View
-          tooltip={textTooltip(() => props.path() || tr('Choose workspace'))}
+          tooltip={<Tooltip content={props.path() || tr('Choose workspace')} />}
           style={
             iconOnly()
-              ? { ...composerIconSlot, borderRadius: radius(8) }
+              ? {
+                  ...resolveComposerIconSlotStyle(theme(), { touch: isTouch() }),
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
+                }
               : {
-                  ...composerToolbarControlStyle(),
+                  ...resolveComposerToolbarControlStyle(theme(), { touch: isTouch() }),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
@@ -114,20 +140,20 @@ export function RecentWorkspaces(props: {
                   flexShrink: 1,
                 }
           }
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          focusVisibleStyle={quietFocusStyle()}
+          hoverStyle={{ backgroundColor: theme().states.hover }}
+          focusVisibleStyle={resolveFocusRingStyle(theme())}
         >
           <Icon
             name="folder"
-            size={composerToolbarIconSize}
-            color={iconOnly() ? C.muted : C.secondary}
+            size={metrics().iconSize}
+            color={iconOnly() ? triggerTone('muted') : triggerTone('secondary')}
           />
           <If when={!iconOnly()}>
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.secondary,
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: triggerTone('secondary'),
                   minWidth: 0,
                   flexShrink: 1,
                   textOverflow: 'ellipsis-middle',
@@ -139,30 +165,40 @@ export function RecentWorkspaces(props: {
             </Text>
           </If>
           <If when={!iconOnly()}>
-            <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+            <Icon name="down" size={metrics().chevronSize} color={triggerTone('muted')} />
           </If>
         </View>
       }
       itemStyle={{ padding: 0 }}
-      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
-      renderGroup={() => <View style={menuSeparatorStyle()} />}
+      itemClass={
+        theme().terminal
+          ? undefined
+          : `rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`
+      }
+      renderGroup={() => <View style={resolveMenuSeparatorStyle(theme())} />}
       renderItem={(item) => {
         const isBrowse = item.value === 'browse';
         const isSelected = () => !isBrowse && item.value === props.path();
         return (
           <View
-            tooltip={isBrowse ? undefined : textTooltip(() => item.value)}
+            tooltip={isBrowse ? undefined : <Tooltip content={item.value} />}
             style={{
-              ...menuRowStyle(),
-              minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
-              paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-              borderRadius: radius(8),
+              ...resolveMenuRowStyle(theme()),
+              minHeight: theme().terminal ? 16 : isTouch() ? 36 : 30,
+              paddingVertical: theme().terminal ? 0 : 4,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
             }}
           >
             <Icon
               name={isBrowse ? 'plus' : 'folder'}
               size={14}
-              color={isSelected() ? C.accentText : isBrowse ? C.muted : C.secondary}
+              color={
+                isSelected()
+                  ? menuTone('accentText')
+                  : isBrowse
+                    ? menuTone('muted')
+                    : menuTone('secondary')
+              }
             />
             <View
               style={{
@@ -176,14 +212,16 @@ export function RecentWorkspaces(props: {
               <Text
                 style={[
                   {
-                    fontSize: isBrowse ? fontSizes.small : fontSizes.secondary,
-                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                    fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                    color: isBrowse ? C.secondary : C.text,
+                    fontSize: isBrowse ? FONT_SIZES.small : FONT_SIZES.secondary,
+                    lineHeight: theme().terminal ? 16 : 18,
+                    fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    color: isBrowse
+                      ? menuTone('secondary')
+                      : theme().surfaces.floating.foregrounds.text,
                     flex: 1,
                     minWidth: 0,
                   },
-                  singleLineText,
+                  SINGLE_LINE_TEXT,
                 ]}
               >
                 {isBrowse ? item.title : name(item.value)}
@@ -192,13 +230,13 @@ export function RecentWorkspaces(props: {
                 <Text
                   style={[
                     {
-                      fontSize: fontSizes.caption,
+                      fontSize: FONT_SIZES.caption,
                       lineHeight: 16,
-                      color: C.muted,
+                      color: menuTone('muted'),
                       flexShrink: 1,
                       maxWidth: '42%',
                     },
-                    singleLineText,
+                    SINGLE_LINE_TEXT,
                   ]}
                 >
                   {parent(item.value)}
@@ -207,7 +245,7 @@ export function RecentWorkspaces(props: {
             </View>
             <View style={{ width: 16, alignItems: 'center', justifyContent: 'center' }}>
               <If when={isSelected()}>
-                <Icon name="check" size={14} color={C.accentText} />
+                <Icon name="check" size={14} color={menuTone('accentText')} />
               </If>
             </View>
           </View>

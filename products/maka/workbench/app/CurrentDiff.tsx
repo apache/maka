@@ -67,26 +67,20 @@ import {
 import { renderText } from './text';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  layered,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
+  SegmentedControl,
+  Tooltip,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export { createCurrentDiff, type CurrentDiffModel, type CurrentDiffTarget };
 
@@ -128,6 +122,13 @@ type DraftAnnotation = {
 };
 
 export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffReviewBridge }) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const groupText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
+  const viewedText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { backdrop: theme().colors.added });
   const model = props.model;
   const layout = signal<'split' | 'unified'>('unified');
   const softWrap = signal(false);
@@ -332,6 +333,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
     return store.notes(model.target.sessionId).filter((n) => {
       if (n.diffTarget) return currentDiffTargetKey(n.diffTarget) === curKey;
       return (
+        !model.target.worktreePath &&
         n.path.bytesBase64 === model.target.path.bytesBase64 &&
         (n.area === undefined || n.area === model.target.area)
       );
@@ -511,16 +513,16 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           flexWrap: 'wrap',
         }}
       >
-        <Icon name="code" size={14} color={C.secondary} />
+        <Icon name="code" size={14} color={theme().colors.secondary} />
         <Text
-          tooltip={textTooltip(() => model.target.title)}
+          tooltip={<Tooltip content={model.target.title} />}
           style={[
             {
-              ...captionTextStyle,
+              ...resolveSecondaryTextStyle(theme()),
               flex: 1,
               minWidth: 80,
-              color: C.text,
-              fontWeight: fontWeights.medium,
+              color: theme().colors.text,
+              fontWeight: FONT_WEIGHTS.medium,
             },
             { numberOfLines: 1 },
           ]}
@@ -531,24 +533,36 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           style={{
             paddingHorizontal: 6,
             paddingVertical: 2,
-            borderRadius: radius(4),
-            backgroundColor: C.card,
+            borderRadius: resolveThemeNominalRadius(theme(), 4),
+            backgroundColor: theme().surfaces.group.background,
           }}
         >
           <Text
             style={{
-              ...menuDetailTextStyle,
-              color: source().kind === 'pr' ? C.accentText : C.secondary,
+              ...resolveMenuDetailTextStyle(theme()),
+              color: source().kind === 'pr' ? groupText().accent : groupText().secondary,
             }}
           >
             {sourceBadge()}
           </Text>
         </View>
         <If when={renderableState() !== null}>
-          <Text style={{ ...captionTextStyle, color: C.success, fontVariant: ['tabular-nums'] }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: panelText().success,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
             +{formatCount(stats().added)}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.danger, fontVariant: ['tabular-nums'] }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: panelText().danger,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
             −{formatCount(stats().deleted)}
           </Text>
         </If>
@@ -558,93 +572,110 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               flexDirection: 'row',
               alignItems: 'center',
               gap: 2,
-              backgroundColor: C.card,
-              borderRadius: radius(6),
+              backgroundColor: theme().surfaces.group.background,
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
               padding: 2,
             }}
           >
             <Button
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               accessibilityLabel={tr('Previous file')}
-              tooltip={textTooltip(() => tr('Previous file · ['))}
+              tooltip={tr('Previous file · [')}
               disabled={!navContext()?.prev}
               onPress={() => {
                 const prev = navContext()?.prev;
                 if (prev) props.review?.openDiff?.(prev.target);
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme()),
                 width: 24,
                 minHeight: 24,
-                paddingHorizontal: 4,
-                paddingVertical: 2,
-                borderRadius: radius(4),
+                height: 24,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
               }}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              focusStyle={resolveFocusRingStyle(theme())}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Icon name="back" size={13} color={C.secondary} />
+              <Icon name="back" size={13} color={groupText().secondary} />
             </Button>
             <Text
               style={{
-                ...menuDetailTextStyle,
+                ...resolveMenuDetailTextStyle(theme()),
                 paddingHorizontal: 4,
-                color: C.muted,
+                color: groupText().muted,
+                fontVariant: ['tabular-nums'],
               }}
             >
               {navContext()!.index + 1} / {navContext()!.total}
             </Text>
             <Button
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               accessibilityLabel={tr('Next file')}
-              tooltip={textTooltip(() => tr('Next file · ]'))}
+              tooltip={tr('Next file · ]')}
               disabled={!navContext()?.next}
               onPress={() => {
                 const next = navContext()?.next;
                 if (next) props.review?.openDiff?.(next.target);
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme()),
                 width: 24,
                 minHeight: 24,
-                paddingHorizontal: 4,
-                paddingVertical: 2,
-                borderRadius: radius(4),
+                height: 24,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
               }}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+              focusStyle={resolveFocusRingStyle(theme())}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Icon name="right" size={13} color={C.secondary} />
+              <Icon name="right" size={13} color={groupText().secondary} />
             </Button>
           </View>
         </If>
         <If when={props.review !== undefined && currentDigest().length > 0}>
           <Button
+            emphasis="default"
+            surface="panel"
+            fill={isViewed() ? theme().colors.added : theme().surfaces.group.background}
             accessibilityLabel={tr('Mark file as viewed')}
-            tooltip={textTooltip(() => tr('Mark file as viewed · V'))}
+            tooltip={tr('Mark file as viewed · V')}
             selected={isViewed()}
             onPress={toggleViewed}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               minHeight: 26,
               height: 26,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
-              backgroundColor: isViewed() ? C.added : C.card,
+              backgroundColor: isViewed()
+                ? theme().colors.added
+                : theme().surfaces.group.background,
             }}
-            surface="filled"
-            fill={isViewed() ? C.added : C.card}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="check" size={12} color={isViewed() ? C.success : C.secondary} />
+            <Icon
+              name="check"
+              size={12}
+              color={isViewed() ? viewedText().success : groupText().secondary}
+            />
             <Text
               style={{
-                ...menuDetailTextStyle,
-                color: isViewed() ? C.success : C.secondary,
-                fontWeight: isViewed() ? fontWeights.medium : fontWeights.regular,
+                ...resolveMenuDetailTextStyle(theme()),
+                color: isViewed() ? viewedText().success : groupText().secondary,
+                fontWeight: isViewed() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
               }}
             >
               {tr('Viewed')}
@@ -662,98 +693,120 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             flexWrap: 'wrap',
           }}
         >
-          <ViewSegmentGroup>
-            <Each of={['split', 'unified'] as const} key={(mode) => mode}>
-              {(mode) => (
-                <ViewSegment
-                  label={mode() === 'split' ? tr('Split') : tr('Unified')}
-                  selected={layout() === mode()}
-                  onPress={() => layout.set(mode())}
-                  style={{ height: 24, paddingHorizontal: 8 }}
-                  textStyle={captionTextStyle}
-                />
-              )}
-            </Each>
-          </ViewSegmentGroup>
+          <SegmentedControl
+            size="sm"
+            options={[
+              { value: 'split', label: tr('Split') },
+              { value: 'unified', label: tr('Unified') },
+            ]}
+            value={layout()}
+            onChange={(mode) => layout.set(mode)}
+          />
 
           <Button
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             accessibilityLabel={tr('Previous change')}
-            tooltip={textTooltip(() => tr('Previous change'))}
+            tooltip={tr('Previous change')}
             disabled={stats().hunks === 0}
             onPress={() => diffRef?.previousHunk()}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 28,
               minHeight: 28,
-              paddingHorizontal: 6,
+              height: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Icon name="up" size={14} color={C.secondary} />
+            <Icon name="up" size={14} color={panelText().secondary} />
           </Button>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             accessibilityLabel={tr('Next change')}
-            tooltip={textTooltip(() => tr('Next change'))}
+            tooltip={tr('Next change')}
             disabled={stats().hunks === 0}
             onPress={() => diffRef?.nextHunk()}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 28,
               minHeight: 28,
-              paddingHorizontal: 6,
+              height: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            focusStyle={resolveFocusRingStyle(theme())}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Icon name="down" size={14} color={C.secondary} />
+            <Icon name="down" size={14} color={panelText().secondary} />
           </Button>
 
           <If when={renderableState()?.mode === 'full'}>
             <Button
+              emphasis="quiet"
+              surface="panel"
+              pressScale="icon"
               accessibilityLabel={
                 expandedAll() ? tr('Collapse unchanged lines') : tr('Expand unchanged lines')
               }
-              tooltip={textTooltip(() =>
-                expandedAll() ? tr('Collapse unchanged lines') : tr('Expand unchanged lines'),
-              )}
+              tooltip={
+                expandedAll() ? tr('Collapse unchanged lines') : tr('Expand unchanged lines')
+              }
               selected={expandedAll()}
               onPress={toggleExpandAll}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme()),
                 width: 28,
                 minHeight: 28,
-                paddingHorizontal: 6,
+                height: 28,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 alignItems: 'center',
-                backgroundColor: expandedAll() ? stateLayer('selected') : 'transparent',
+                backgroundColor: expandedAll()
+                  ? theme().surfaces.panel.states.selected
+                  : 'transparent',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="compaction" size={14} color={expandedAll() ? C.text : C.secondary} />
+              <Icon
+                name="compaction"
+                size={14}
+                color={expandedAll() ? panelText().text : panelText().secondary}
+              />
             </Button>
           </If>
 
           <Button
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             accessibilityLabel={tr('Wrap lines')}
-            tooltip={textTooltip(() => tr('Wrap lines'))}
+            tooltip={tr('Wrap lines')}
             selected={softWrap()}
             onPress={() => softWrap.set(!softWrap())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 28,
               minHeight: 28,
-              paddingHorizontal: 6,
+              height: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
-              backgroundColor: softWrap() ? stateLayer('selected') : 'transparent',
+              backgroundColor: softWrap() ? theme().surfaces.panel.states.selected : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <Icon
               name={softWrap() ? 'wrap' : 'nowrap'}
               size={14}
-              color={softWrap() ? C.text : C.secondary}
+              color={softWrap() ? panelText().text : panelText().secondary}
             />
           </Button>
 
@@ -761,8 +814,11 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
 
           <If when={props.review !== undefined}>
             <Button
+              emphasis="quiet"
+              surface="panel"
+              pressScale="icon"
               accessibilityLabel={tr('Add review note')}
-              tooltip={textTooltip(() => tr('Add review note'))}
+              tooltip={tr('Add review note')}
               onPress={() => {
                 const sel = selectedRange();
                 if (sel) {
@@ -782,61 +838,72 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 })();
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme()),
                 width: 28,
                 minHeight: 28,
-                paddingHorizontal: 6,
+                height: 28,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 alignItems: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="conversation" size={14} color={C.secondary} />
+              <Icon name="conversation" size={14} color={panelText().secondary} />
             </Button>
           </If>
 
           <If when={props.review?.openFileAt !== undefined}>
             <Button
+              emphasis="quiet"
+              surface="panel"
               accessibilityLabel={tr('Open source file')}
-              tooltip={textTooltip(() => tr('Open source file'))}
+              tooltip={tr('Open source file')}
               onPress={() => void openSourceAtSelection()}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme()),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
+                paddingVertical: 0,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="file" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Source file')}</Text>
+              <Icon name="file" size={13} color={panelText().secondary} />
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: panelText().secondary,
+                }}
+              >
+                {tr('Source file')}
+              </Text>
             </Button>
           </If>
 
           <Button
+            emphasis="quiet"
+            surface="panel"
+            pressScale="icon"
             accessibilityLabel={tr('Refresh current diff')}
             onPress={inputAction(model.refresh, null)}
-            tooltip={textTooltip(() =>
-              model.state().kind === 'error'
-                ? tr('Retry current diff')
-                : tr('Refresh current diff'),
-            )}
+            tooltip={
+              model.state().kind === 'error' ? tr('Retry current diff') : tr('Refresh current diff')
+            }
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               width: 28,
               minHeight: 28,
-              paddingHorizontal: 6,
+              height: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="refresh" size={14} color={C.secondary} />
+            <Icon name="refresh" size={14} color={panelText().secondary} />
           </Button>
         </View>
       </If>
@@ -844,28 +911,37 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
       <If when={mappedPrThreads().unmapped.length > 0 && props.review !== undefined}>
         <View
           style={{
-            borderRadius: radius(8),
-            backgroundColor: C.card,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            backgroundColor: theme().surfaces.group.background,
             padding: 8,
             gap: 6,
           }}
         >
           <Button
+            emphasis="quiet"
+            surface="group"
             onPress={() => showOutdated.set(!showOutdated())}
             style={{
+              minHeight: 24,
               flexDirection: 'row',
               alignItems: 'center',
+              justifyContent: 'flex-start',
               gap: 6,
               paddingVertical: 2,
+              paddingHorizontal: 4,
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.secondary} />
+            <Icon
+              name={showOutdated() ? 'down' : 'right'}
+              size={13}
+              color={groupText().secondary}
+            />
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.secondary,
-                fontWeight: fontWeights.medium,
+                ...resolveSecondaryTextStyle(theme()),
+                color: groupText().secondary,
+                fontWeight: FONT_WEIGHTS.medium,
               }}
             >
               {tr('{count} outdated review threads', {
@@ -930,9 +1006,9 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           style={{
             flex: 1,
             minHeight: 0,
-            borderRadius: radius(8),
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
             overflow: 'hidden',
-            backgroundColor: C.card,
+            backgroundColor: theme().surfaces.group.background,
           }}
         >
           <DiffView
@@ -958,8 +1034,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             lineNumbers
             softWrap={softWrap()}
             expandAll={expandedAll()}
-            fontSize={codeTextStyle.fontSize}
-            lineHeight={codeTextStyle.lineHeight}
+            fontSize={FONT_SIZES.secondary}
+            lineHeight={theme().terminal ? 16 : 20}
             onStatsChange={({ stats: next }) => stats.set(next)}
             onLineSelectionChange={({ range }) => {
               selectedRange.set(range);

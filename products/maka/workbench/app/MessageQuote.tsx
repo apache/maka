@@ -27,7 +27,7 @@ import type { MessageMenu } from './messageMenu';
 import type { MessageSelection } from './messageSelection';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
-import { IconButton } from './ui';
+import { IconButton } from '@maka-agent/ui';
 
 type QuoteTarget = OriginalMessage & {
   messageId?: string;
@@ -168,7 +168,7 @@ export function MessageQuote(props: {
     : { onPress: () => void quote(target(), null) };
   return (
     <IconButton
-      compact={props.compact}
+      size={props.compact ? 'sm' : 'md'}
       label={label()}
       tooltip={busy() ? tr('Reading original message…') : undefined}
       icon="snippet"

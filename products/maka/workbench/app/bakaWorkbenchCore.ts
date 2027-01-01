@@ -24,65 +24,31 @@ export type WorkItem = Output<'agent', 'bakaWorkItems'>['items'][number];
 export type WorkBucket = WorkItem['bucket'];
 type Member = WorkItem['members'][number];
 
-export const SIDEBAR_WORK_BUCKETS = [
-  'needs_you',
-  'in_progress',
-] as const satisfies readonly WorkBucket[];
-
 export const BOARD_WORK_BUCKETS = [
   'needs_you',
   'in_progress',
   'done',
 ] as const satisfies readonly WorkBucket[];
 
-export type WorkBucketSlot =
-  | { kind: 'item'; item: WorkItem }
-  | { kind: 'placeholder'; previous: WorkItem };
-
 export type WorkBucketGroups = {
-  slots: Record<WorkBucket, readonly WorkBucketSlot[]>;
+  slots: Record<WorkBucket, readonly WorkItem[]>;
   counts: Record<WorkBucket, number>;
 };
 
-export function groupWorkItems(
-  items: readonly WorkItem[],
-  held?: WorkBucketGroups,
-): WorkBucketGroups {
+export function groupWorkItems(items: readonly WorkItem[]): WorkBucketGroups {
+  const slots: Record<WorkBucket, WorkItem[]> = {
+    needs_you: [],
+    in_progress: [],
+    done: [],
+  };
   const counts: Record<WorkBucket, number> = {
     needs_you: 0,
     in_progress: 0,
     done: 0,
   };
-  if (!held) {
-    const slots: Record<WorkBucket, WorkBucketSlot[]> = {
-      needs_you: [],
-      in_progress: [],
-      done: [],
-    };
-    for (const item of items) {
-      slots[item.bucket].push({ kind: 'item', item });
-      counts[item.bucket]++;
-    }
-    return { slots, counts };
-  }
-  const liveById = new Map<string, WorkItem>();
   for (const item of items) {
+    slots[item.bucket].push(item);
     counts[item.bucket]++;
-    liveById.set(item.id, item);
-  }
-  const slots: Record<WorkBucket, WorkBucketSlot[]> = {
-    needs_you: [],
-    in_progress: [],
-    done: [],
-  };
-  for (const bucket of BOARD_WORK_BUCKETS) {
-    slots[bucket] = held.slots[bucket].map((slot) => {
-      if (slot.kind === 'placeholder') return slot;
-      const live = liveById.get(slot.item.id);
-      return live && live.bucket === bucket
-        ? { kind: 'item', item: live }
-        : { kind: 'placeholder', previous: slot.item };
-    });
   }
   return { slots, counts };
 }
@@ -99,12 +65,6 @@ export type WorkListRow =
       key: string;
       bucket: WorkBucket;
       item: WorkItem;
-    }
-  | {
-      kind: 'placeholder';
-      key: string;
-      bucket: WorkBucket;
-      previous: WorkItem;
     };
 
 export type WorkListModel = {
@@ -120,8 +80,8 @@ export function buildWorkListModel(
   const rows: WorkListRow[] = [];
   const stickyHeaderIndices: number[] = [];
   for (const bucket of buckets) {
-    const slots = groups.slots[bucket];
-    if (!slots.some((slot) => slot.kind === 'item')) continue;
+    const items = groups.slots[bucket];
+    if (items.length === 0) continue;
     stickyHeaderIndices.push(rows.length);
     rows.push({
       kind: 'header',
@@ -130,26 +90,111 @@ export function buildWorkListModel(
       count: groups.counts[bucket],
     });
     if (collapsed.has(bucket)) continue;
-    for (let index = 0; index < slots.length; index++) {
-      const slot = slots[index]!;
-      if (slot.kind === 'item') {
-        rows.push({
-          kind: 'item',
-          key: `item:${bucket}:${slot.item.id}`,
-          bucket,
-          item: slot.item,
-        });
-      } else {
-        rows.push({
-          kind: 'placeholder',
-          key: `blank:${bucket}:${index}`,
-          bucket,
-          previous: slot.previous,
-        });
-      }
+    for (const item of items) {
+      rows.push({
+        kind: 'item',
+        key: `item:${bucket}:${item.id}`,
+        bucket,
+        item,
+      });
     }
   }
   return { rows, stickyHeaderIndices };
+}
+
+/** What a task that needs the person is stopped by; `blocked` cannot go on without an answer. */
+export type WorkUrgency = 'blocked' | 'asking' | 'failed';
+
+export function workUrgency(
+  item: Pick<WorkItem, 'members' | 'statusOverride' | 'openChoices'>,
+): WorkUrgency {
+  if (item.statusOverride === 'blocked' || item.members.some((member) => member.waiting))
+    return 'blocked';
+  if (!item.openChoices.length && item.members.some((member) => member.failed)) return 'failed';
+  return 'asking';
+}
+
+const isBlocked = (item: WorkItem) =>
+  item.bucket === 'needs_you' && workUrgency(item) === 'blocked';
+
+export function blockedFirst(items: readonly WorkItem[]): WorkItem[] {
+  return [...items.filter(isBlocked), ...items.filter((item) => !isBlocked(item))];
+}
+
+const SIDEBAR_WAITING_LIMIT = 3;
+const SIDEBAR_RUNNING_LIMIT = 2;
+
+export type SidebarWorkGroups = WorkBucketGroups & {
+  /** How many waiting tasks stay outside the fold; every blocked one does. */
+  waitingShown: number;
+  runningFolded: boolean;
+};
+
+export function groupSidebarWork(items: readonly WorkItem[]): SidebarWorkGroups {
+  const groups = groupWorkItems(blockedFirst(items));
+  const blocked = items.filter(isBlocked).length;
+  return {
+    ...groups,
+    waitingShown: Math.max(SIDEBAR_WAITING_LIMIT, blocked),
+    runningFolded: groups.counts.in_progress > SIDEBAR_RUNNING_LIMIT,
+  };
+}
+
+export type SidebarWorkRow =
+  | Exclude<WorkListRow, { kind: 'header' }>
+  | {
+      kind: 'fold';
+      key: `fold:${'needs_you' | 'in_progress'}`;
+      bucket: 'needs_you' | 'in_progress';
+      count: number;
+      open: boolean;
+    };
+
+/**
+ * A fold opens downward from its own row, so pressing the same spot twice undoes it. The task on
+ * screen (`current`) stays below the closed row.
+ */
+export function buildSidebarWorkRows(
+  groups: SidebarWorkGroups,
+  open: ReadonlySet<WorkBucket>,
+  current: (item: WorkItem) => boolean = () => false,
+): SidebarWorkRow[] {
+  const rows: SidebarWorkRow[] = [];
+  const append = (bucket: WorkBucket, items: readonly WorkItem[]) => {
+    for (const item of items) {
+      rows.push({ kind: 'item', key: `item:${bucket}:${item.id}`, bucket, item });
+    }
+  };
+
+  const waiting = groups.slots.needs_you;
+  if (waiting.length > 0) {
+    const rest = waiting.slice(groups.waitingShown);
+    const below = open.has('needs_you') ? rest : rest.filter(current);
+    append('needs_you', waiting.slice(0, groups.waitingShown));
+    if (rest.length > 0)
+      rows.push({
+        kind: 'fold',
+        key: 'fold:needs_you',
+        bucket: 'needs_you',
+        count: rest.length - below.length,
+        open: open.has('needs_you'),
+      });
+    append('needs_you', below);
+  }
+  const running = groups.slots.in_progress;
+  if (running.length > 0) {
+    const runningOpen = !groups.runningFolded || open.has('in_progress');
+    if (groups.runningFolded)
+      rows.push({
+        kind: 'fold',
+        key: 'fold:in_progress',
+        bucket: 'in_progress',
+        count: groups.counts.in_progress,
+        open: runningOpen,
+      });
+    append('in_progress', runningOpen ? running : running.filter(current));
+  }
+  return rows;
 }
 
 export type SidebarSectionInput = {
@@ -370,13 +415,17 @@ export function workItemTooltip(input: {
   clipped: boolean;
   hasComputers: boolean;
   preview?: string;
+  mode?: WorkItem['mode'];
+  manualLabel?: string;
 }): string | undefined {
-  const preview = distinctWorkItemPreview(input.title, input.preview);
-  if (!preview || preview === input.rowTitle.trim()) {
-    return input.clipped ? input.rowTitle : undefined;
-  }
-  const titleText = input.clipped || input.hasComputers ? input.rowTitle : undefined;
-  return titleText ? `${titleText}\n${preview}` : preview;
+  const distinct = distinctWorkItemPreview(input.title, input.preview);
+  const preview = distinct && distinct !== input.rowTitle.trim() ? distinct : undefined;
+  const modeLabel = input.mode === 'direct' ? input.manualLabel?.trim() || undefined : undefined;
+  const detail = [modeLabel, preview].filter(Boolean).join(' · ') || undefined;
+  if (!detail) return input.clipped ? input.rowTitle : undefined;
+  const titleText =
+    input.clipped || (Boolean(preview) && input.hasComputers) ? input.rowTitle : undefined;
+  return titleText ? `${titleText}\n${detail}` : detail;
 }
 
 type Snapshot = Output<'agent', 'bakaWorkItems'>;
@@ -432,10 +481,6 @@ export function observeBakaStream<T>(
   };
 }
 
-export function defaultCollapsedSidebarWorkBuckets(): ReadonlySet<WorkBucket> {
-  return new Set<WorkBucket>();
-}
-
 export function defaultCollapsedBoardWorkBuckets(): ReadonlySet<WorkBucket> {
   return new Set<WorkBucket>(['done']);
 }
@@ -450,13 +495,17 @@ export function toggleWorkBucket(
   return next;
 }
 
+export function isNativeWorker(item: WorkItem, member: Member) {
+  return !member.archived && !member.adopted && item.mode !== 'direct';
+}
+
 export function indexWorkMembers(snapshot: Snapshot) {
   const managed = new Map<string, WorkItem>();
   const native = new Map<string, Set<string>>();
   for (const item of snapshot.items)
     for (const member of item.members) {
       managed.set(sessionKey(member), item);
-      if (member.adopted || item.mode === 'direct') continue;
+      if (!isNativeWorker(item, member)) continue;
       let ids = native.get(member.rootId);
       if (!ids) {
         ids = new Set();

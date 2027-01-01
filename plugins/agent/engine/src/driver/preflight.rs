@@ -227,7 +227,7 @@ impl Engine {
             if self.resolve_recovered_cells(claim, &view, at).await? {
                 continue;
             }
-            let diagnostic = "The external executor changed while the run was interrupted";
+            let diagnostic = maka_agent_state::queue::EXECUTOR_REPLACED;
             let mut facts = Vec::new();
             let (terminal, diagnostic) = match &view.external {
                 _ if view.cancelled_by_risk => (Terminal::Cancelled, Some(diagnostic.into())),

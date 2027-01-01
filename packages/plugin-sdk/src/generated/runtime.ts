@@ -1387,7 +1387,7 @@ export type ComputerElement =
   | {
       id?: string | null;
       role: string;
-      name: string;
+      name?: string;
       /**
        * @minItems 2
        * @maxItems 2
@@ -2562,6 +2562,7 @@ export type SettingsConnectionDetail =
 export type ApiProtocol = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
 export type ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type RelayServiceTier = 'fast';
+export type RealtimeProtocol = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
 export type UsageAuthentication = 'provider' | 'access_key' | 'team_access_key';
 export type SettingsCredentialLoginResult =
   | {
@@ -3040,6 +3041,10 @@ export type AgentScheduleRead =
       cursor?: string | null;
       expectedRevision?: number | null;
       sessionId?: string | null;
+      /**
+       * When true, list Room message schedules instead of ordinary automations.
+       */
+      room?: boolean | null;
     }
   | {
       kind: 'get';
@@ -3080,6 +3085,14 @@ export type AgentScheduledEffect =
       selectedTools?: {
         [k: string]: DiscoveryToolGroup | undefined;
       } | null;
+    }
+  | {
+      kind: 'room_message';
+      roomId: string;
+      /**
+       * Explicit local, remote, or guest member targets. Text mentions remain in the intent body.
+       */
+      mentions?: string[];
     };
 export type AutomationDelivery = 'steering' | 'followup';
 export type DiscoveryWorkerTools = 'read_only' | 'session';
@@ -4054,7 +4067,7 @@ export type AgentSessionChanged =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentOnComplete = 'notify_caller';
+export type AgentOnComplete = 'notify_caller' | 'deliver_to_user';
 export type AgentSendDelivery = 'steer' | 'queue';
 export type AgentExecutionResult =
   | {
@@ -4269,6 +4282,10 @@ export type PermissionApproval = {
   scope: PermissionScope;
 };
 export type AuthorizationObligation =
+  | {
+      kind: 'call';
+      operation_id: string;
+    }
   | {
       kind: 'external';
       task: ExternalTaskId;
@@ -4760,6 +4777,7 @@ export type RoomDelivery =
 export type AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
+  | 'mcp_trust_required'
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';
@@ -5138,6 +5156,9 @@ export type AgentRoomAuthor =
       membershipId: string;
       displayName: string;
       ownerName?: string | null;
+    }
+  | {
+      kind: 'scheduled';
     };
 export type AgentDeliveryPage =
   | {
@@ -5386,17 +5407,22 @@ export type AgentRoomDeliveryState =
       kind: 'queued';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
     }
   | {
       kind: 'working';
       sessionId: string;
       messageId: string;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'waiting';
       sessionId: string;
       messageId: string;
       pendingCount: number;
+      stoppable?: boolean;
+      stopping?: boolean;
     }
   | {
       kind: 'replied';
@@ -5432,6 +5458,15 @@ export type AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
+/**
+ * An explicitly selected canonical transcript field, never an execution grant.
+ */
+export type SourceField =
+  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
+  | 'receipt'
+  | 'provider_metadata'
+  | 'original';
+export type AgentHistorySearchChatMode = 'ordinary' | 'baka';
 export type AgentHistorySearchPage = {
   kind: 'ready';
   through: number;
@@ -5599,14 +5634,6 @@ export type AgentHistorySearchPage = {
    */
   nextAfter: HistoryRowAddress | null;
 };
-/**
- * An explicitly selected canonical transcript field, never an execution grant.
- */
-export type SourceField =
-  | ('body' | 'thinking' | 'tool_name' | 'failure_message' | 'error_class' | 'arguments' | 'result')
-  | 'receipt'
-  | 'provider_metadata'
-  | 'original';
 export type AgentHistorySourceReference =
   | {
       kind: 'row';
@@ -5962,6 +5989,11 @@ export interface QuoteRef {
   text: string;
   label?: string | null;
   sourceTurnId?: string | null;
+  /**
+   * Complete source text for outbox-backed messages whose quoted excerpt may be partial.
+   * The Host fills this from the canonical Baka outbox before persisting the user input.
+   */
+  sourceSnapshot?: string | null;
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;
@@ -7250,6 +7282,7 @@ export interface ComputerReply {
   stop?: ComputerStop | null;
   unknownStep?: number | null;
   elements: ComputerElement[];
+  windows?: ComputerWindowSummary[] | null;
   frame?: ComputerFrame | null;
   results: unknown[];
   error?: string | null;
@@ -7257,6 +7290,11 @@ export interface ComputerReply {
 export interface ComputerStop {
   reason: string;
   nextStep: number;
+}
+export interface ComputerWindowSummary {
+  id: string;
+  app: string;
+  title?: string;
 }
 export interface ComputerFrame {
   width: number;
@@ -7790,6 +7828,13 @@ export interface DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+  polish?: DictationPolishPolicy;
+}
+export interface DictationPolishPolicy {
+  enabled?: boolean;
+  connectionId?: string | null;
+  modelId?: string | null;
+  dictionaryTerms?: string[];
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -7963,6 +8008,7 @@ export interface SettingsConnectionSummary {
   enabled: boolean;
   enabledModelCount: number;
   usageLimits: boolean;
+  discovery: boolean;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can
@@ -8094,6 +8140,7 @@ export interface SettingsProviderSummary {
   identity: Identity;
   label: string;
   authentication: SettingsProviderAuthenticationSummary[];
+  realtime?: RealtimeProtocol[];
 }
 export interface SettingsProviderAuthenticationSummary {
   label: string;
@@ -8470,6 +8517,10 @@ export interface AgentList {
    * Only conversations without a parent and explicitly pinned ones; omitted queries still include all children.
    */
   rootsOnly?: boolean;
+  /**
+   * Leave out conversations a schedule started. Its run history lists them.
+   */
+  excludeScheduled?: boolean;
   position: AgentSessionPosition;
   scope?: AgentSessionListScope;
   /**
@@ -8641,6 +8692,7 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  room?: boolean;
   sessionTitle?: string | null;
   homeRoomTitle?: string | null;
   homeRoomSessionId?: string | null;
@@ -8789,6 +8841,10 @@ export interface AgentSession {
    */
   parentSessionId: string | null;
   /**
+   * Whether a Baka descendant belongs in Chats.
+   */
+  bakaChat?: boolean | null;
+  /**
    * Ordered live ancestor session ids from immediate parent to top-level root.
    */
   ancestorIds?: string[];
@@ -8816,9 +8872,21 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
+   * Number of unread Room messages for Room sessions; zero for other sessions.
+   */
+  unreadCount?: number;
+  /**
+   * Whether notifications for this Room are muted.
+   */
+  muted?: boolean;
+  /**
    * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
+  /**
+   * How many Agents are in this Room; absent for a conversation.
+   */
+  roomAgents?: number | null;
   /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
@@ -10220,10 +10288,18 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+  /**
+   * Set on a check of a scheduled plan. All checks of one plan share one place in the roster.
+   */
+  plan?: AgentRoomMemberPlan | null;
 }
 export interface AgentRoomSharedRoom {
   sessionId: string;
   title: string;
+}
+export interface AgentRoomMemberPlan {
+  id: string;
+  checkedAt: number;
 }
 export interface AgentHistorySearch {
   sessionId: string;
@@ -10249,6 +10325,14 @@ export interface AgentHistorySearch {
    */
   wholeWord: boolean;
   includeInternal: boolean;
+  /**
+   * Optional allow-list of canonical fields to match during backend pagination.
+   */
+  fields?: SourceField[] | null;
+  /**
+   * Optional chat projection filter so in-conversation find only returns rows visible in chat.
+   */
+  chatMode?: AgentHistorySearchChatMode | null;
 }
 export interface AgentHistoryMatch {
   order: HistoryOrder;

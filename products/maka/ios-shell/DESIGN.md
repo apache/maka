@@ -43,11 +43,11 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 
 | Change | Motion and Reduce Motion |
 | --- | --- |
-| Tabs and running chats | UIKit owns selection, scroll minimization, push and interactive pop, including cancellation. Keep the accessory mounted while navigating. Let system motion preferences govern these transitions. |
+| Tabs and running chats | Keep all three native tab labels visible while browsing. Omit the single running shortcut when the same chat is already in the displayed Running section. Keep the switcher for multiple chats. UIKit owns selection, push, interactive pop and cancellation, and the transcript’s scroll edge on Liquid Glass. |
 | File and diff selection | VoiceOver uses the same checkmarks, range highlight and quote bar as taps and keyboard. Update in place without extra motion, including with Reduce Motion. UIKit owns context menu transitions. |
 | Chat drags | UIKit owns lift, cancellation, drop and Reduce Motion. Drag from the reply header, not selectable text. In the file browser, long press opens the file menu without navigating. Keep selections across folders and return to chat only after quoting. Keep menu, tap and share actions available. |
 | Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
-| Baka reconnect and computer switch | Keep the badge and computer name in place. Update connection progress and actions below them; use native title menus and the existing button press feedback. |
+| Baka reconnect and computer switch | Keep the native menu and fixed title slots. Show a selected computer’s known offline/error state and an explicit retry immediately. For transient changes, after 300ms, dim the avatar (200ms), crossfade the subtitle (150ms), breathe the dot (1.4s) and cold avatar (1.6s). Hold feedback for 500ms across page replacement, never gate chat. Confirm once (250ms, settle after 800ms); fade in cold content (200ms). Reduce Motion swaps labels immediately and uses a static dim avatar and ring, no bounce. |
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Chat, Room and Goal forms | Keep both actions above the keyboard. Reflow the title and workspace help in place as text grows; update busy labels and availability without moving focus. Use the shared button press and release; Reduce Motion skips scale and transitions. UIKit owns swipe dismissal and discard alerts. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
@@ -84,3 +84,17 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 Room invitation entry uses the existing native menu, alert and Room info sheet. The
 system owns presentation, dismissal, keyboard focus and reduced-motion behavior;
 preview and confirmation update in place.
+
+## Diagnostics
+
+The phone owns a bounded, in-memory timeline. Settings and unpaired onboarding
+push the same page. A row opens its timing and result inline. Keep filters, share,
+copy and clear in the native navigation bar. Separate the latest failure from recent events.
+Follow chat scroll-edge transparency on the navigation bar only. Use opaque grouped surfaces for records.
+Use named menu and row actions for touch and keyboard, with native back.
+
+| Change | Motion and Reduce Motion |
+| --- | --- |
+| Entry, back, share sheet and menus | Native navigation and menu transitions follow system motion settings. |
+| Filter, copy and clear | Existing row press feedback, menu checkmark, copy toast and destructive confirmation. No custom motion. |
+| Event arrival, expiry, details and filtering | Keep dense timestamped rows stable by event sequence. Update text and detail rows without a per-event animation in either mode. |

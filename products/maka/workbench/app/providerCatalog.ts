@@ -106,7 +106,8 @@ function standaloneMeta(p: Summary): [SectionId, string, string] {
   if (isApi(id)) {
     const n = id.name;
     if (n === 'openai-compatible')
-      return [sec, tr('OpenAI Chat Completions'), ep('chat/completions')];
+      return [sec, tr('OpenAI Chat Completions'), ep('chat/completions') + ' · OpenAI Realtime'];
+    if (n === 'modelbest') return [sec, lbl, tr('Live interaction')];
     if (n === 'openai-responses-compatible') return [sec, tr('OpenAI Responses'), ep('responses')];
     if (n === 'anthropic-compatible') return [sec, tr('Anthropic Messages'), ep('messages')];
     if (/^(ollama|lm-studio|localai|magpie)$/.test(n)) return [sec, lbl, tr('Local runtime')];

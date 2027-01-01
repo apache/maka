@@ -95,6 +95,7 @@ struct Element {
     secure: bool,
     focused: bool,
     enabled: bool,
+    has_interactive_action: bool,
     bounds: [i32; 4],
 }
 impl Element {
@@ -386,48 +387,34 @@ impl Desktop {
         };
         self.refs.clear();
         if include != Include::Screenshot && id.id != 0 {
-            let mut elements = vec![];
-            let mut readonly_text = 0usize;
-            for el in os::elements(id)? {
+            let raw = os::elements(id)?.into_iter().filter_map(|el| {
                 let point = g.local(el.center());
                 if !el.enabled || el.bounds[2] <= 0 || el.bounds[3] <= 0 || g.screen(point).is_err()
                 {
-                    continue;
+                    return None;
                 }
-                let mut entry = serde_json::Map::new();
-                if let Some(handle) = el.handle {
-                    self.next += 1;
-                    self.refs.insert(self.next, handle);
-                    entry.insert("id".into(), json!(format!("@{}", self.next)));
-                } else {
-                    if readonly_text >= 40 {
-                        continue;
-                    }
-                    readonly_text += 1;
-                }
-                entry.insert("role".into(), json!(el.role));
-                entry.insert("name".into(), json!(el.name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = el.value.filter(|v| !v.is_empty() && v != &el.name) {
-                    entry.insert("value".into(), json!(v));
-                }
-                if let Some(c) = el.checked {
-                    entry.insert("checked".into(), json!(c));
-                }
-                if el.focused {
-                    entry.insert("focused".into(), json!(true));
-                }
-                entry.insert(
-                    "bounds".into(),
-                    json!([
+                Some(compact::RawElement {
+                    handle: el.handle,
+                    role: el.role,
+                    name: el.name,
+                    point,
+                    value: el.value,
+                    checked: el.checked,
+                    focused: el.focused,
+                    has_interactive_action: el.has_interactive_action,
+                    bounds: [
                         ((el.bounds[0] - g.origin[0]) as f64 / g.scale).round() as i32,
                         ((el.bounds[1] - g.origin[1]) as f64 / g.scale).round() as i32,
                         (el.bounds[2] as f64 / g.scale).round() as i32,
-                        (el.bounds[3] as f64 / g.scale).round() as i32
-                    ]),
-                );
-                elements.push(Value::Object(entry))
-            }
+                        (el.bounds[3] as f64 / g.scale).round() as i32,
+                    ],
+                })
+            });
+            let elements = compact::compact_elements(raw, |handle| {
+                self.next += 1;
+                self.refs.insert(self.next, handle);
+                format!("@{}", self.next)
+            });
             reply["elements"] = Value::Array(elements);
         }
         self.geometry = Some(g);
@@ -757,6 +744,17 @@ impl Desktop {
         false
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_observed_window_for_test(&mut self, window: u32, app: &str, obs: &str) {
+        self.current = Some(Identity {
+            id: u64::from(window),
+            pid: 42,
+            generation: None,
+            app: app.into(),
+        });
+        self.observation = Some(obs.into());
+    }
+
     pub(super) fn run(
         &mut self,
         mut request: DesktopRequest,
@@ -852,14 +850,19 @@ impl Desktop {
                 }
                 if target.is_none() {
                     let id = Identity::resolve(request.target.take(), self.current.as_ref())?;
-                    state = Some(ContextState::read(&id)?);
-                    target = Some(id);
-                    if request.observation.is_some()
-                        && (self.current != target || self.observation != request.observation)
-                    {
+                    let same_target = self.current.as_ref() == Some(&id);
+                    if super::is_stale_observation(
+                        request.observation.as_deref(),
+                        same_target,
+                        self.observation.as_deref(),
+                        std::iter::once(&step).chain(request.steps.iter()),
+                    ) {
+                        target = Some(id);
                         stop = Some("stale_observation");
                         break;
                     }
+                    state = Some(ContextState::read(&id)?);
+                    target = Some(id);
                 }
                 let id = target.as_ref().unwrap();
                 let context = state.as_mut().unwrap();
@@ -1031,7 +1034,7 @@ impl Desktop {
                             ));
                             #[cfg(windows)]
                             if monitor.is_none() {
-                                monitor = Some(os::listen(cancel.clone())?);
+                                monitor = Some(PhysicalStopMonitor::start(cancel.clone())?);
                             }
                         }
                         use cursor_overlay::CursorAction as Cue;
@@ -1110,11 +1113,6 @@ impl Desktop {
                     request.target.take(),
                     self.current.as_ref(),
                 )?);
-                if request.observation.is_some()
-                    && (self.current != target || self.observation != request.observation)
-                {
-                    stop = Some("stale_observation")
-                }
             }
             Ok(())
         })();
@@ -1122,16 +1120,15 @@ impl Desktop {
         drop(held);
         drop(lock);
         #[cfg(windows)]
-        let (stopped, physical_stop) = match monitor {
-            Some((monitor, state)) => (Some(monitor.close()), state.get()),
-            None => (None, None),
-        };
+        let stopped = monitor.map(PhysicalStopMonitor::close).transpose();
         if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
             tracing::warn!("Cursor cleanup failed: {e}")
         }
         releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
         #[cfg(windows)]
-        stopped.transpose().map_err(ToolError::CleanupUnconfirmed)?;
+        let physical_stop = stopped
+            .map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?
+            .flatten();
         #[cfg(windows)]
         let interrupt_stop = super::cancel_stop_reason(physical_stop, cancel.is_cancelled());
         #[cfg(not(windows))]
@@ -1176,40 +1173,58 @@ impl Desktop {
             }
         }
         if let Some(id) = target {
-            let closed = stop == Some("window_closed");
-            if closed || self.current.as_ref() != Some(&id) {
-                self.refs.clear();
-                self.geometry = None;
-                self.observation = None;
-            }
             let key = id.key();
             reply["target"] = json!(key);
-            if closed {
-                preview.remove(epoch, &key);
-                self.current = None;
-            } else if !matches!(
-                stop,
-                Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
-            ) {
-                preview.register(
-                    epoch,
-                    key,
-                    PreviewKind::App,
-                    id.app.clone(),
-                    Arc::new(id.clone()),
-                );
-                preview.mode(StageMode::Drive);
-                if include != Include::None
-                    && let Err(e) = self.observe(&id, include, rect, &mut reply)
-                {
-                    stop.get_or_insert("observation_failed");
-                    error = Some(match error {
-                        Some(cause) => format!("{cause}; observation: {e}"),
-                        None => e.to_string(),
-                    })
+            if stop == Some("stale_observation") {
+                if self.current.as_ref() == Some(&id) {
+                    reply["observation"] = json!(self.observation);
                 }
-                self.current = Some(id)
+            } else {
+                let closed = stop == Some("window_closed");
+                if closed || self.current.as_ref() != Some(&id) {
+                    self.refs.clear();
+                    self.geometry = None;
+                    self.observation = None;
+                }
+                if closed {
+                    preview.remove(epoch, &key);
+                    self.current = None;
+                } else if !matches!(
+                    stop,
+                    Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
+                ) {
+                    preview.register(
+                        epoch,
+                        key,
+                        PreviewKind::App,
+                        id.app.clone(),
+                        Arc::new(id.clone()),
+                    );
+                    preview.mode(StageMode::Drive);
+                    if include != Include::None
+                        && let Err(e) = self.observe(&id, include, rect, &mut reply)
+                    {
+                        stop.get_or_insert("observation_failed");
+                        error = Some(match error {
+                            Some(cause) => format!("{cause}; observation: {e}"),
+                            None => e.to_string(),
+                        })
+                    }
+                    self.current = Some(id)
+                }
             }
+        }
+        if stop == Some("window_unavailable") {
+            let summaries = os::windows(None)
+                .map(|ws| {
+                    compact::summarize_windows(
+                        ws.into_iter()
+                            .filter(|w| w.visible)
+                            .map(|w| (w.owner.id, w.owner.app, w.title)),
+                    )
+                })
+                .unwrap_or_default();
+            reply["windows"] = json!(summaries);
         }
         reply["stop"] = json!(stop.map(
             |reason| json!({"reason":reason,"nextStep":executed+usize::from(unknown.is_some())})
@@ -1314,5 +1329,121 @@ mod tests {
         assert_eq!(target(window(13, 43, Some(100))), None);
         assert_eq!(target(window(14, 42, Some(101))), None);
         assert_eq!(target(window(15, 42, None)), None);
+    }
+
+    struct DenySafety;
+    impl Safety for DenySafety {
+        fn assess<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<Decision, ToolError>> {
+            Box::pin(async { Ok(Decision::Deny) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_observation_preserves_state_and_allows_empty_observe() {
+        tokio::task::spawn_blocking(|| {
+            let screen = Identity {
+                id: 0,
+                pid: 0,
+                generation: None,
+                app: "screen".into(),
+            };
+            let mut desktop = Desktop {
+                current: Some(screen.clone()),
+                observation: Some("obs-current".into()),
+                ..Default::default()
+            };
+            let safety: Arc<dyn Safety> = Arc::new(DenySafety);
+            let preview = PreviewRegistry::default();
+            let epoch = NativeEpochId::new();
+            let cursor = crate::cursor::Spec::default();
+
+            // Repeated stale mutating requests must abort without rotating observation.
+            for stale in ["obs-stale-1", "obs-stale-2"] {
+                let req: DesktopRequest = serde_json::from_value(json!({
+                    "target": "screen",
+                    "observation": stale,
+                    "steps": [{"op": "click", "target": [10, 20]}]
+                }))
+                .unwrap();
+                let reply = desktop
+                    .run(
+                        req,
+                        safety.clone(),
+                        CancellationToken::new(),
+                        preview.clone(),
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(reply["executed"], 0);
+                assert_eq!(reply["stop"]["reason"], "stale_observation");
+                assert_eq!(reply["stop"]["nextStep"], 0);
+                assert_eq!(reply["observation"], "obs-current");
+                assert_eq!(desktop.observation.as_deref(), Some("obs-current"));
+                assert!(desktop.current.as_ref() == Some(&screen));
+            }
+
+            // A stale click targeting another window must not clobber the active target or observation.
+            let other = Identity {
+                id: 42,
+                pid: 100,
+                generation: Some(1),
+                app: "Editor".into(),
+            };
+            desktop.current = Some(other.clone());
+            let cross_target_req: DesktopRequest = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-current",
+                "steps": [{"op": "click", "target": [10, 20]}]
+            }))
+            .unwrap();
+            let reply = desktop
+                .run(
+                    cross_target_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(reply["executed"], 0);
+            assert_eq!(reply["stop"]["reason"], "stale_observation");
+            assert!(reply.get("observation").is_none_or(Value::is_null));
+            assert!(desktop.current.as_ref() == Some(&other));
+            assert_eq!(desktop.observation.as_deref(), Some("obs-current"));
+
+            // Empty-step observation request with a stale observation must not be blocked.
+            desktop.current = Some(screen);
+            let bare_observe: DesktopRequest = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale",
+                "observe": "none"
+            }))
+            .unwrap();
+            let reply = desktop
+                .run(
+                    bare_observe,
+                    safety,
+                    CancellationToken::new(),
+                    preview,
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(reply["stop"].is_null(), "unexpected stop: {reply}");
+            assert_eq!(reply["target"], "screen");
+        })
+        .await
+        .unwrap();
     }
 }

@@ -29,6 +29,8 @@ import {
   createTrayMenuStore,
   DEFAULT_TRAY_TOOL_SYMBOL,
   defaultTrayClickMode,
+  FLOATING_CAPSULE_HIDE_SYMBOL,
+  FLOATING_CAPSULE_SHOW_SYMBOL,
   defaultTrayMenuConfig,
   describeTraySystemRow,
   describeTrayToolRow,
@@ -893,5 +895,115 @@ test('tray menu row descriptors separate status badges, shortcuts, and subtitles
       new Set(['screenshot-ui/tool/capture']),
     ),
     0,
+  );
+});
+
+test('buildNativeTrayMenu attaches and syncs floating Baka hide/show toggle cleanly', () => {
+  let toggles = 0;
+  const defaultItems = defaultTrayMenuConfig('macos').items;
+
+  // Omitted when floating capsule is not in hideable standby state.
+  const withoutCapsule = buildNativeTrayMenu(
+    defaultItems,
+    makeContext({ floatingCapsule: null }).ctx,
+  );
+  assert.equal(
+    withoutCapsule.some((item) => !('type' in item) && item.label.includes('floating Baka')),
+    false,
+  );
+
+  // Visible standby: inserted right after top navigation items before first separator.
+  const visibleMenu = buildNativeTrayMenu(
+    defaultItems,
+    makeContext({
+      floatingCapsule: {
+        hidden: false,
+        label: 'Hide floating Baka',
+        toggle: () => {
+          toggles += 1;
+        },
+      },
+    }).ctx,
+  );
+  const hideIndex = visibleMenu.findIndex(
+    (item) => !('type' in item) && item.label === 'Hide floating Baka',
+  );
+  assert.equal(hideIndex, 3);
+  assert.equal(visibleMenu[hideIndex].symbol, FLOATING_CAPSULE_HIDE_SYMBOL);
+  assert.deepEqual(visibleMenu[hideIndex + 1], { type: 'separator' });
+  visibleMenu[hideIndex].onSelect?.();
+  assert.equal(toggles, 1);
+
+  // Hidden standby: updates label and SF Symbol to show action; Windows omits macOS symbols.
+  const hiddenMac = buildNativeTrayMenu(
+    defaultItems,
+    makeContext({
+      floatingCapsule: {
+        hidden: true,
+        label: 'Show floating Baka',
+        toggle: () => {
+          toggles += 1;
+        },
+      },
+    }).ctx,
+  );
+  const showItem = hiddenMac[3];
+  assert.equal(showItem.label, 'Show floating Baka');
+  assert.equal(showItem.symbol, FLOATING_CAPSULE_SHOW_SYMBOL);
+  showItem.onSelect?.();
+  assert.equal(toggles, 2);
+
+  const hiddenWin = buildNativeTrayMenu(
+    defaultItems,
+    makeContext({
+      os: 'windows',
+      floatingCapsule: {
+        hidden: true,
+        label: 'Show floating Baka',
+        toggle: () => {},
+      },
+    }).ctx,
+  );
+  assert.equal(hiddenWin[3].label, 'Show floating Baka');
+  assert.equal('symbol' in hiddenWin[3], false);
+
+  // Anchors immediately after maka-baka when present, and falls back to top when only quit exists.
+  const withBaka = buildNativeTrayMenu(
+    [
+      { kind: 'system', id: 'open-maka' },
+      { kind: 'system', id: 'maka-baka' },
+      { kind: 'system', id: 'quit' },
+    ],
+    makeContext({
+      floatingCapsule: { hidden: false, label: 'Hide floating Baka', toggle: () => {} },
+    }).ctx,
+  );
+  assert.deepEqual(
+    withBaka.map((item) => item.label),
+    ['label:open-maka', 'label:maka-baka', 'Hide floating Baka', 'label:quit'],
+  );
+
+  const quitOnly = buildNativeTrayMenu(
+    [{ kind: 'system', id: 'quit' }],
+    makeContext({
+      floatingCapsule: { hidden: true, label: 'Show floating Baka', toggle: () => {} },
+    }).ctx,
+  );
+  assert.deepEqual(
+    quitOnly.map((item) => item.label),
+    ['Show floating Baka', 'label:quit'],
+  );
+
+  // Hidden while app is not ready.
+  const notReady = buildNativeTrayMenu(
+    defaultItems,
+    makeContext({
+      appReady: false,
+      floatingCapsule: { hidden: false, label: 'Hide floating Baka', toggle: () => {} },
+    }).ctx,
+  );
+  assert.equal(
+    notReady.some((item) => !('type' in item) && item.label === 'Hide floating Baka'),
+    false,
   );
 });

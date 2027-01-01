@@ -18,15 +18,19 @@
  */
 
 use super::*;
-use crate::{
-    Decision, Evidence, Safety,
-    preview::{self, PreviewSubject},
-};
+use crate::preview;
+#[cfg(any(target_os = "linux", windows))]
+use crate::{Decision, Evidence, Safety, preview::PreviewSubject};
+#[cfg(any(target_os = "linux", windows))]
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "linux", windows))]
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "linux", windows))]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const ENTRY: &str = "__maka-desktop-steps";
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Serialize, Deserialize)]
 enum Request {
     Desktop(DesktopRequest),
@@ -35,6 +39,7 @@ enum Request {
     Present(String, preview::PresentationArea),
     Cancel,
 }
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Serialize, Deserialize)]
 enum Response {
     Reply(Value, Option<preview::PreviewTarget>),
@@ -45,6 +50,7 @@ enum Response {
     Error(String),
     Cleanup(String),
 }
+#[cfg(any(target_os = "linux", windows))]
 async fn send(
     out: &mut (impl tokio::io::AsyncWrite + Unpin),
     message: &impl Serialize,
@@ -53,6 +59,48 @@ async fn send(
     bytes.push(b'\n');
     out.write_all(&bytes).await.map_err(failed)?;
     out.flush().await.map_err(failed)
+}
+
+fn is_stale_observation_reply(reply: &Value) -> bool {
+    reply["stop"]["reason"].as_str() == Some("stale_observation")
+}
+
+#[cfg(any(test, windows))]
+fn reply_preview_target(
+    preview: &PreviewRegistry,
+    reply: &Value,
+) -> Option<preview::PreviewTarget> {
+    if is_stale_observation_reply(reply) {
+        return None;
+    }
+    reply["target"].as_str().and_then(|key| preview.target(key))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn sync_preview(
+    preview: &PreviewRegistry,
+    epoch: NativeEpochId,
+    reply: &Value,
+    target: Option<preview::PreviewTarget>,
+    capture: impl FnOnce(String) -> Arc<dyn preview::Capture>,
+) {
+    if is_stale_observation_reply(reply) {
+        return;
+    }
+    if let Some(key) = reply["target"].as_str() {
+        if let Some(target) = target {
+            preview.register(
+                epoch,
+                key.into(),
+                preview::PreviewKind::App,
+                target.label,
+                capture(target.id),
+            );
+            preview.mode(maka_workspace_api::computer::StageMode::Drive);
+        } else {
+            preview.remove(epoch, key)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -176,20 +224,9 @@ mod client {
             else {
                 return Err(failed("Expected Desktop reply"));
             };
-            if let Some(key) = reply["target"].as_str() {
-                if let Some(target) = target {
-                    preview.register(
-                        epoch,
-                        key.into(),
-                        preview::PreviewKind::App,
-                        target.label,
-                        Arc::new(Remote(self.clone(), target.id)),
-                    );
-                    preview.mode(maka_workspace_api::computer::StageMode::Drive);
-                } else {
-                    preview.remove(epoch, key)
-                }
-            }
+            sync_preview(preview, epoch, &reply, target, |id| {
+                Arc::new(Remote(self.clone(), id))
+            });
             Ok(reply)
         }
         pub(in crate::desktop) async fn close(&self) -> Result<(), ToolError> {
@@ -329,9 +366,7 @@ mod server {
                 let value = session
                     .desktop(maka_capabilities::computer::Desktop::Local, r, host, cancel)
                     .await?;
-                let target = value["target"]
-                    .as_str()
-                    .and_then(|key| session.preview.target(key));
+                let target = reply_preview_target(&session.preview, &value);
                 Ok(Response::Reply(value, target))
             }
             Request::Preview(id) => {
@@ -409,5 +444,320 @@ mod server {
             send(&mut tokio::io::stdout(), &response).await?;
         }
         session.close().await
+    }
+}
+
+#[cfg(all(test, feature = "native-desktop"))]
+mod tests {
+    use super::*;
+    use crate::{Decision, Evidence, Safety};
+    use futures_util::future::BoxFuture;
+    use serde_json::json;
+
+    struct DummyCapture(String);
+    impl preview::Capture for DummyCapture {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn same_source(&self, other: &dyn preview::Capture) -> bool {
+            other
+                .as_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|o| o.0 == self.0)
+        }
+        fn authorize(
+            &self,
+            _authority: Arc<dyn preview::PreviewAuthority>,
+            _stop: CancellationToken,
+        ) -> crate::AuthorizationFuture {
+            Box::pin(async { Ok(()) })
+        }
+        fn capture(
+            &self,
+            _authority: Arc<dyn preview::PreviewAuthority>,
+            _stop: CancellationToken,
+        ) -> preview::CaptureFuture {
+            Box::pin(async { Ok((Vec::new(), 1, 1)) })
+        }
+        fn present(
+            &self,
+            _authority: Arc<dyn preview::ForegroundAuthority>,
+            _area: preview::PresentationArea,
+            _stop: CancellationToken,
+        ) -> preview::PresentationFuture {
+            Box::pin(async { Err(failed("unused in test")) })
+        }
+    }
+
+    struct DenySafety;
+    impl Safety for DenySafety {
+        fn assess<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> BoxFuture<'a, Result<Decision, ToolError>> {
+            Box::pin(async { Ok(Decision::Deny) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_target_stale_observation_keeps_active_preview_and_implicit_target_aligned() {
+        tokio::task::spawn_blocking(|| {
+            let mut desktop = super::super::steps::Desktop::default();
+            let worker_preview = PreviewRegistry::default();
+            let host_preview = PreviewRegistry::default();
+            let epoch = NativeEpochId::new();
+            let cursor = crate::cursor::Spec::default();
+            let safety: Arc<dyn Safety> = Arc::new(DenySafety);
+
+            #[cfg(target_os = "macos")]
+            let (target_a_key, target_b_key, obs_a, obs_b) = {
+                // Pick a real visible window for A when available so steps.rs observes A -> B live.
+                if let Some(win) = platform_macos::windows::visible_windows()
+                    .into_iter()
+                    .find(|w| w.layer == 0)
+                {
+                    let key_a = format!("w{}", win.window_id);
+                    let req_a: DesktopRequest = serde_json::from_value(json!({
+                        "target": key_a,
+                        "observe": "ax"
+                    }))
+                    .unwrap();
+                    let reply_a = desktop
+                        .run(
+                            req_a,
+                            safety.clone(),
+                            CancellationToken::new(),
+                            worker_preview.clone(),
+                            epoch,
+                            &cursor,
+                        )
+                        .unwrap();
+                    assert!(reply_a["stop"].is_null(), "observe A failed: {reply_a}");
+                    let worker_a = reply_preview_target(&worker_preview, &reply_a)
+                        .expect("worker preview target for A");
+                    sync_preview(&host_preview, epoch, &reply_a, Some(worker_a), |id| {
+                        Arc::new(DummyCapture(id))
+                    });
+                    let obs_a = reply_a["observation"].as_str().unwrap().to_string();
+
+                    let req_b: DesktopRequest = serde_json::from_value(json!({
+                        "target": "screen",
+                        "observe": "ax"
+                    }))
+                    .unwrap();
+                    let reply_b = desktop
+                        .run(
+                            req_b,
+                            safety.clone(),
+                            CancellationToken::new(),
+                            worker_preview.clone(),
+                            epoch,
+                            &cursor,
+                        )
+                        .unwrap();
+                    assert!(reply_b["stop"].is_null(), "observe B failed: {reply_b}");
+                    let worker_b = reply_preview_target(&worker_preview, &reply_b)
+                        .expect("worker preview target for B");
+                    sync_preview(&host_preview, epoch, &reply_b, Some(worker_b), |id| {
+                        Arc::new(DummyCapture(id))
+                    });
+                    let obs_b = reply_b["observation"].as_str().unwrap().to_string();
+                    (key_a, "screen".to_string(), obs_a, obs_b)
+                } else {
+                    worker_preview.register(
+                        epoch,
+                        "screen".into(),
+                        preview::PreviewKind::App,
+                        "screen".into(),
+                        Arc::new(DummyCapture("worker-screen".into())),
+                    );
+                    let reply_a = json!({"target": "screen", "executed": 0, "stop": null});
+                    let worker_a = reply_preview_target(&worker_preview, &reply_a).unwrap();
+                    sync_preview(&host_preview, epoch, &reply_a, Some(worker_a), |id| {
+                        Arc::new(DummyCapture(id))
+                    });
+                    desktop.seed_observed_window_for_test(42, "Editor", "obs-b");
+                    worker_preview.register(
+                        epoch,
+                        "w42".into(),
+                        preview::PreviewKind::App,
+                        "Editor".into(),
+                        Arc::new(DummyCapture("worker-w42".into())),
+                    );
+                    let reply_b = json!({"target": "w42", "executed": 0, "stop": null});
+                    let worker_b = reply_preview_target(&worker_preview, &reply_b).unwrap();
+                    sync_preview(&host_preview, epoch, &reply_b, Some(worker_b), |id| {
+                        Arc::new(DummyCapture(id))
+                    });
+                    (
+                        "screen".to_string(),
+                        "w42".to_string(),
+                        "obs-a".to_string(),
+                        "obs-b".to_string(),
+                    )
+                }
+            };
+
+            #[cfg(not(target_os = "macos"))]
+            let (target_a_key, target_b_key, obs_a, obs_b) = {
+                worker_preview.register(
+                    epoch,
+                    "screen".into(),
+                    preview::PreviewKind::App,
+                    "screen".into(),
+                    Arc::new(DummyCapture("worker-screen".into())),
+                );
+                let reply_a = json!({"target": "screen", "executed": 0, "stop": null});
+                let worker_a = reply_preview_target(&worker_preview, &reply_a)
+                    .expect("worker preview target for A");
+                sync_preview(&host_preview, epoch, &reply_a, Some(worker_a), |id| {
+                    Arc::new(DummyCapture(id))
+                });
+                desktop.seed_observed_window_for_test(42, "Editor", "obs-b");
+                worker_preview.register(
+                    epoch,
+                    "w42".into(),
+                    preview::PreviewKind::App,
+                    "Editor".into(),
+                    Arc::new(DummyCapture("worker-w42".into())),
+                );
+                let reply_b = json!({"target": "w42", "executed": 0, "stop": null});
+                let worker_b = reply_preview_target(&worker_preview, &reply_b)
+                    .expect("worker preview target for B");
+                sync_preview(&host_preview, epoch, &reply_b, Some(worker_b), |id| {
+                    Arc::new(DummyCapture(id))
+                });
+                (
+                    "screen".to_string(),
+                    "w42".to_string(),
+                    "obs-a".to_string(),
+                    "obs-b".to_string(),
+                )
+            };
+
+            let worker_b_id = worker_preview
+                .target(&target_b_key)
+                .expect("worker preview B registered")
+                .id;
+            let host_b_id = host_preview
+                .target(&target_b_key)
+                .expect("host preview B registered")
+                .id;
+            assert_eq!(
+                host_preview.snapshot().active_target.as_deref(),
+                Some(host_b_id.as_str())
+            );
+            // A remains in worker preview history (the exact condition that triggered P1 #2).
+            let historical_a = worker_preview
+                .target(&target_a_key)
+                .expect("historical preview A still retained in worker");
+
+            // 3. Cross-target mutating click on A with A's stale observation must be rejected
+            // without promoting A or removing A from PreviewRegistry.
+            let stale_req: DesktopRequest = serde_json::from_value(json!({
+                "target": target_a_key,
+                "observation": obs_a,
+                "steps": [{"op": "click", "target": [10, 20]}]
+            }))
+            .unwrap();
+            let stale_reply = desktop
+                .run(
+                    stale_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    worker_preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(stale_reply["executed"], 0);
+            assert_eq!(stale_reply["target"], target_a_key);
+            assert_eq!(stale_reply["stop"]["reason"], "stale_observation");
+            assert!(
+                reply_preview_target(&worker_preview, &stale_reply).is_none(),
+                "worker must not look up historical preview on stale_observation"
+            );
+
+            // Guard both the worker-filtered None case and a legacy Some(historical_a) case.
+            sync_preview(&host_preview, epoch, &stale_reply, None, |id| {
+                Arc::new(DummyCapture(id))
+            });
+            sync_preview(
+                &host_preview,
+                epoch,
+                &stale_reply,
+                Some(historical_a),
+                |id| Arc::new(DummyCapture(id)),
+            );
+            assert_eq!(
+                host_preview.snapshot().active_target.as_deref(),
+                Some(host_b_id.as_str()),
+                "active_target must remain B after cross-target stale_observation"
+            );
+            assert!(
+                host_preview.target(&target_a_key).is_some(),
+                "rejected stale_observation must not remove target A from preview"
+            );
+            assert_eq!(
+                worker_preview.snapshot().active_target.as_deref(),
+                Some(worker_b_id.as_str())
+            );
+
+            // 4. Subsequent implicit-target input (target omitted) still lands on B.
+            if target_b_key == "screen" {
+                let implicit_req: DesktopRequest = serde_json::from_value(json!({
+                    "observation": obs_b,
+                    "observe": "ax",
+                    "steps": [{"op": "press", "keys": "a"}]
+                }))
+                .unwrap();
+                let implicit_reply = desktop
+                    .run(
+                        implicit_req,
+                        safety,
+                        CancellationToken::new(),
+                        worker_preview,
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(implicit_reply["target"], "screen");
+                assert_eq!(
+                    implicit_reply["stop"]["reason"], "denied",
+                    "implicit target reply: {implicit_reply}"
+                );
+            } else {
+                let implicit_req: DesktopRequest = serde_json::from_value(json!({
+                    "observation": "obs-wrong",
+                    "steps": [{"op": "click", "target": [10, 20]}]
+                }))
+                .unwrap();
+                let implicit_reply = desktop
+                    .run(
+                        implicit_req,
+                        safety,
+                        CancellationToken::new(),
+                        worker_preview,
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(implicit_reply["target"], target_b_key);
+                assert_eq!(implicit_reply["observation"], obs_b);
+                assert_eq!(implicit_reply["stop"]["reason"], "stale_observation");
+            }
+            assert_eq!(
+                host_preview.snapshot().active_target.as_deref(),
+                Some(host_b_id.as_str())
+            );
+        })
+        .await
+        .unwrap();
     }
 }

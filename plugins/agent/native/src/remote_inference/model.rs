@@ -317,6 +317,15 @@ pub(crate) async fn generate_remote_image(
     }
 }
 
+/// Provider-side session of a remote request: conversations of one peer must
+/// not share it.
+fn provider_session(isolation_key: &str, conversation_id: Option<uuid::Uuid>) -> String {
+    match conversation_id {
+        Some(id) => format!("remote:{isolation_key}:{id}"),
+        None => format!("remote:{isolation_key}"),
+    }
+}
+
 async fn execute_remote_model(
     router: Arc<dyn RootRouter>,
     dispatch: RemoteModelDispatch,
@@ -554,9 +563,6 @@ async fn publish_catalog(
         if let Some(lease_rx) = &mut lease_changes {
             lease_rx.borrow_and_update();
         }
-        if let Some(probes) = &mut probes {
-            probes.borrow_and_update();
-        }
         let snapshot = async {
             let scope = resolve_peer_scope(&owner.configuration, &peer).await?;
             let native = if scope.allows_any_models() {
@@ -617,15 +623,7 @@ async fn publish_catalog(
                 changed.map_err(|e| e.to_string())?;
                 CatalogRead::Refresh
             }
-            changed = async {
-                match &mut probes {
-                    Some(probes) => probes.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                changed.map_err(|e| e.to_string())?;
-                CatalogRead::Snapshot
-            }
+            changed = probes.changed() => changed.map_err(|e| e.to_string())?,
         };
     }
     drop(owner);
@@ -816,7 +814,7 @@ pub(crate) async fn handle_model_stream(
                 owner.credentials_clone(),
                 selection,
                 None,
-                format!("remote:{isolation_key}"),
+                provider_session(&isolation_key, conversation_id),
                 owner.source_revision_clone(),
             )
             .await
@@ -1587,4 +1585,23 @@ async fn materialize_prompt_messages(
         messages.push(msg);
     }
     Ok((messages, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_session;
+
+    #[test]
+    fn provider_session_separates_conversations_of_one_peer() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(a))
+        );
+        assert_ne!(
+            provider_session("root", Some(a)),
+            provider_session("root", Some(b))
+        );
+        assert_eq!(provider_session("root", None), "remote:root");
+    }
 }

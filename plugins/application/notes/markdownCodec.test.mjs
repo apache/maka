@@ -240,6 +240,14 @@ test('multi-line YAML tags list and empty frontmatter update cleanly', () => {
   assert.ok(!updatedEmpty.includes('---\n\nstatus:'), updatedEmpty);
 });
 
+test('a leading horizontal rule stays in the note body on readback', () => {
+  const rule = { type: 'horizontalRule' };
+  const paragraph = { type: 'paragraph', content: [{ type: 'text', text: 'Keep me' }] };
+  const markdown = serializeDocToMarkdown({ type: 'doc', content: [rule, paragraph, rule] });
+  assert.deepEqual(splitFrontmatter(markdown), { frontmatter: '', body: markdown });
+  assert.equal(markdown, '***\n\nKeep me\n\n---\n');
+});
+
 test('serializeDocToMarkdown deterministically serializes blocks, tables, lists, marks, and live blocks without FFI', () => {
   const doc = {
     type: 'doc',
@@ -507,6 +515,20 @@ test('updateFrontmatterPriority and updateFrontmatterTags round-trip cleanly', (
   assert.equal(parseFrontmatterMeta(updatedEmptyTags).title, 'Keep');
   assert.deepEqual(parseFrontmatterMeta(updatedEmptyTags).tags, ['alpha']);
   assert.equal(splitFrontmatter(updatedEmptyTags).body, '# Keep');
+});
+
+test('serializeDocToMarkdown keeps block images in table headers and cells', () => {
+  const chart = { type: 'image', attrs: { src: 'plot 1.png', alt: 'chart' } };
+  const label = { type: 'paragraph', content: [{ type: 'text', text: 'Sales' }] };
+  const row = (type, content) => ({ type: 'tableRow', content: [{ type, content }] });
+  const table = {
+    type: 'table',
+    content: [row('tableHeader', [chart]), row('tableCell', [label, chart])],
+  };
+  assert.equal(
+    serializeDocToMarkdown({ type: 'doc', content: [table] }),
+    '| ![chart](<plot 1.png>) |\n| --- |\n| Sales ![chart](<plot 1.png>) |\n',
+  );
 });
 
 test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {

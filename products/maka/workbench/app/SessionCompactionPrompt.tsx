@@ -27,7 +27,12 @@ import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
+import {
+  FONT_SIZES,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
 type Form = {
@@ -47,6 +52,8 @@ export function SessionCompactionPrompt(props: {
   change(action: SessionAction): Promise<void>;
 }) {
   const host = useHost();
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const target = props.session;
   const state = signal<State>({ kind: 'unloaded' });
   const composing = signal(false);
@@ -146,7 +153,16 @@ export function SessionCompactionPrompt(props: {
     <ModalDialog size="editor" height={800} onCancel={close}>
       <View style={{ gap: 8 }}>
         <DialogHeader title={tr('Conversation compaction prompt')} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+        <Text
+          style={[
+            {
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().surfaces.modal.foregrounds.muted,
+            },
+            { numberOfLines: 1 },
+          ]}
+        >
           {target.title || tr('Untitled conversation')}
         </Text>
       </View>
@@ -161,13 +177,22 @@ export function SessionCompactionPrompt(props: {
             change={edit}
             composing={composing.set}
             disabled={pending()}
-            autoFocus={!isTouchIdiom()}
+            autoFocus={!shared.isTouchIdiom()}
             selectedRange={{ start: 0 }}
           />
         )}
       </Each>
       <If when={error()}>
-        <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 24,
+              color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {error()}
         </Text>
       </If>

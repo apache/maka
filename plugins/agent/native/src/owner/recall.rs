@@ -190,11 +190,6 @@ impl Recall {
         {
             return Ok(maka_agent_state::memory::RecallFactPage::default());
         }
-        if let Some(execution) = call.identity.agent()
-            && owner.is_run_memory_excluded(execution.run_id).await?
-        {
-            return Ok(maka_agent_state::memory::RecallFactPage::default());
-        }
         if !owner.memory_read_enabled().await? {
             return Ok(maka_agent_state::memory::RecallFactPage::default());
         }

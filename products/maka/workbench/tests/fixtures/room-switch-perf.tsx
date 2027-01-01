@@ -212,6 +212,7 @@ const ROOM_SESSIONS: AgentSession[] = [
   makeRoomSession('room-swr', 'Room SwrUnread'),
   makeRoomSession('room-unread', 'Room ColdUnread'),
   makeRoomSession('room-stale-state', 'Room StaleState'),
+  { ...makeRoomSession('room-unseen', 'Room Unseen'), hasUnread: true },
   makeRoomSession('room-inflight', 'Room Inflight'),
 ];
 
@@ -230,6 +231,7 @@ function Fixture() {
 
   const selected = signal<string | null>('room-alpha');
   const splitRoomId = signal<string | null>(null);
+  const roomsHeight = signal<number | undefined>(undefined);
   const metricsTick = signal(0);
   const bump = () => metricsTick.set(metricsTick() + 1);
 
@@ -306,6 +308,8 @@ function Fixture() {
     const id = String(value);
     void rooms.open(id);
   });
+
+  shell.on('limit-rooms-height', (value: unknown) => roomsHeight.set(Number(value)));
 
   shell.on('open-split', (value: unknown) => {
     const id = String(value);
@@ -954,7 +958,7 @@ function Fixture() {
               padding: 8,
             }}
           >
-            {rooms.navigation()}
+            {rooms.navigation({ contentHeight: () => roomsHeight() })}
           </View>
           <View style={{ flex: 1, minHeight: 0 }}>
             {rooms.content()}

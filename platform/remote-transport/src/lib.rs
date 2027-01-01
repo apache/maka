@@ -39,10 +39,11 @@ pub mod network;
 #[cfg(feature = "relay-server")]
 pub mod server;
 
+pub use iroh::endpoint::ConnectionStats;
 pub use peer::{
-    HOST_ALPN, LocalAccessBlocked, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint,
-    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
-    sleep_resume_detected,
+    HOST_ALPN, LocalAccessBlocked, OPEN_BI_TIMEOUT, PathSummary, PeerAccessRevoked, PeerConnection,
+    PeerEndpoint, PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
+    sleep_resume_detected, transport_diagnostic,
 };
 pub use room::{
     MODEL_SHARE_ALPN_V1, ROOM_ALPN, ROOM_ALPN_V2, ROOM_ALPN_V3, RoomConnection, RoomLinkMetrics,

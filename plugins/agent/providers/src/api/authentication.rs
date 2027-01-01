@@ -65,29 +65,22 @@ pub(super) fn authenticate(request: Authenticate) -> Result<Credential, Error> {
     })
 }
 
-pub(super) fn authorize(
-    kind: AuthKind,
-    credential: Option<Credential>,
-) -> Result<Credentials, Error> {
+pub(super) fn authorize(credential: Option<Credential>) -> Result<Credentials, Error> {
     match credential {
         Some(value) => {
             value.validate().map_err(Error::Invalid)?;
             Ok(Credentials::ApiKey(value.secret))
         }
-        None if matches!(kind, AuthKind::None | AuthKind::OptionalApiKey) => {
-            Ok(Credentials::RequestHeaders(Default::default()))
-        }
-        None => Err(Error::AuthenticationRequired),
+        None => Ok(Credentials::RequestHeaders(Default::default())),
     }
 }
 
 pub(super) fn authorize_commandcode(
-    kind: AuthKind,
     credential: Option<Credential>,
     session_id: &str,
 ) -> Result<Credentials, Error> {
     let session_id = validate_commandcode_session_id(session_id)?;
-    let mut headers = match authorize(kind, credential)? {
+    let mut headers = match authorize(credential)? {
         Credentials::ApiKey(key) => {
             BTreeMap::from([("authorization".into(), format!("Bearer {key}"))])
         }

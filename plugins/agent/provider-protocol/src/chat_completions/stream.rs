@@ -42,6 +42,8 @@ enum Phase {
 struct Prose {
     active: Option<TextKind>,
     visible: Vec<TextSpan<String>>,
+    recorded_field: Option<ReasoningField>,
+    pending_field: Option<ReasoningField>,
 }
 impl Prose {
     fn id(&self, kind: TextKind) -> String {
@@ -64,6 +66,33 @@ impl Prose {
                 extensions: None,
             });
         }
+    }
+    fn finish(&mut self, events: &mut Vec<Event>) {
+        self.close(events);
+        if let Some(field) = self.pending_field.take() {
+            self.append(TextKind::Reasoning, String::new(), Some(field), events);
+            self.close(events);
+        }
+    }
+    fn append_reasoning(
+        &mut self,
+        text: String,
+        field: Option<ReasoningField>,
+        events: &mut Vec<Event>,
+    ) {
+        // Some gateways repeat an empty reasoning field on every content chunk.
+        if text.is_empty() {
+            if field == self.recorded_field {
+                return;
+            }
+            if self.active == Some(TextKind::Text) {
+                self.pending_field = field;
+                return;
+            }
+        }
+        self.recorded_field = field;
+        self.pending_field = None;
+        self.append(TextKind::Reasoning, text, field, events);
     }
     fn append(
         &mut self,
@@ -258,8 +287,7 @@ impl Stream {
                         .map(|text| (ReasoningField::Reasoning, text))
                 });
             if let Some((field, text)) = reasoning {
-                self.prose.append(
-                    TextKind::Reasoning,
+                self.prose.append_reasoning(
                     text,
                     self.observe_reasoning.then_some(field),
                     &mut events,
@@ -355,7 +383,7 @@ impl Stream {
         }
         self.phase = Phase::Finished;
         let mut events = vec![];
-        self.prose.close(&mut events);
+        self.prose.finish(&mut events);
         for citation in self.pending_annotations.drain(..) {
             let (source, anchor) = citation.source(&self.prose.visible, generate_id);
             events.push(Event::Source { source, anchor });

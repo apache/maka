@@ -122,3 +122,24 @@ export function parseGitDiffHeaderPaths(
     newPath: names.slice(at + 3),
   };
 }
+
+export function* gitFilePatches(patch: string) {
+  const chunks = patch.split(/(?=^diff --git )/m);
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    if (!chunk.startsWith('diff --git ')) continue;
+
+    // Git represents a type change as adjacent deletion and creation sections with the same header.
+    const afterHeader = chunk.indexOf('\n') + 1;
+    const next = chunks[i + 1];
+    if (
+      chunk.startsWith('deleted file mode ', afterHeader) &&
+      next?.startsWith(chunk.slice(0, afterHeader) + 'new file mode ')
+    ) {
+      yield chunk + next;
+      i++;
+    } else {
+      yield chunk;
+    }
+  }
+}

@@ -80,6 +80,25 @@ function Fixture() {
     { ...makeSession('s-unread', 'Unread review', baseNow - 300_000), hasUnread: true },
   ]);
 
+  const projects = signal<BrowserProject[]>([project]);
+  nshHost.on('long-projects', () => {
+    const next: BrowserProject = {
+      ...project,
+      reference: { id: 'project-2', revision: 'rev-1' },
+      name: 'Website',
+      path: '/work/website',
+    };
+    projects.set([project, next]);
+    sessions.set(
+      [project, next].flatMap(({ reference, name, path }) =>
+        Array.from({ length: 30 }, (_, index) => ({
+          ...makeSession(`${reference.id}-${index}`, `${name} ${index}`, baseNow - index * 60_000),
+          workspace: { projectId: reference.id, path: path ?? workspacePath },
+        })),
+      ),
+    );
+  });
+
   nshHost.on('catalog-tick', (value: unknown) => {
     const patch = value as {
       id: string;
@@ -108,7 +127,7 @@ function Fixture() {
     sessions,
     hasMore: () => false,
     loading: () => false,
-    projects: () => [project],
+    projects,
     error: () => '',
     groupedSessions: () => [],
     sessionGroups: () => [],

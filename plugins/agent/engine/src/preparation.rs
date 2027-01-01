@@ -245,6 +245,15 @@ impl PromptBuilder {
             .await
             .map_err(RunError::Preparation)
     }
+    pub async fn append_cell_message(
+        &mut self,
+        message: maka_model::prompt::Message,
+    ) -> Result<(), RunError> {
+        self.builder
+            .append_degradable_media(message)
+            .await
+            .map_err(RunError::Preparation)
+    }
     pub async fn append_pinned_memory(&mut self, text: String) -> Result<(), RunError> {
         self.builder
             .append(maka_model::prompt::Message::user(text), true)
@@ -449,9 +458,8 @@ pub fn prepare_request(
     let prompt = prompt.model();
     let format = match settings.provider.kind {
         maka_model::ProviderKind::OpenaiChatCompletions
-        | maka_model::ProviderKind::OpenaiCompatible { .. } => {
-            maka_model::prompt::WireFormat::ChatCompletions
-        }
+        | maka_model::ProviderKind::OpenaiCompatible { .. }
+        | maka_model::ProviderKind::BuiltinLocal => maka_model::prompt::WireFormat::ChatCompletions,
         maka_model::ProviderKind::OpenaiResponses | maka_model::ProviderKind::OpenResponses(_) => {
             maka_model::prompt::WireFormat::Responses
         }
@@ -986,17 +994,14 @@ async fn stage_media_source(
     if head.record != expected {
         return Err(RunError::InvalidInput("media changed after capture".into()));
     }
-    let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&head.bytes);
     let mime_ok = if normalized.starts_with("audio/") {
         maka_agent_facts::tool_output::audio::valid_mime(&normalized)
-            && (sniffed.is_none()
-                || sniffed.is_some_and(|s| s.starts_with("audio/") || s.starts_with("video/")))
+            && maka_agent_facts::tool_output::bytes_compatible_with_av_mime(&head.bytes)
     } else if normalized.starts_with("video/") {
         maka_agent_facts::tool_output::audio::valid_video_mime(&normalized)
-            && (sniffed.is_none()
-                || sniffed.is_some_and(|s| s.starts_with("video/") || s.starts_with("audio/")))
+            && maka_agent_facts::tool_output::bytes_compatible_with_av_mime(&head.bytes)
     } else {
-        sniffed == Some(normalized.as_str())
+        maka_agent_facts::attachment::sniff_binary_mime(&head.bytes) == Some(normalized.as_str())
     };
     if !mime_ok {
         let reason = "media MIME does not match bytes".into();

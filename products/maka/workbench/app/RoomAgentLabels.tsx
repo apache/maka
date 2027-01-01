@@ -18,10 +18,14 @@
  */
 
 import { Text, View } from 'nsh';
+import {
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { RolePermissions } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { C, captionTextStyle } from './ui';
 
 export function roomRoleAccess(permissions: RolePermissions) {
   switch (permissions) {
@@ -35,11 +39,25 @@ export function roomRoleAccess(permissions: RolePermissions) {
 }
 
 export function RoomHomeLabel(props: { title(): string | null | undefined }) {
+  const theme = () => useResolvedTheme();
+  const color = () =>
+    resolveReadableToneForeground(
+      theme().colors.secondary,
+      theme().surfaces.panel.background,
+      theme(),
+    );
   return (
     <If when={props.title()}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '45%' }}>
-        <Icon name="rooms" size={12} color={C.secondary} />
-        <Text style={{ ...captionTextStyle, color: C.secondary, flexShrink: 1, numberOfLines: 1 }}>
+        <Icon name="rooms" size={12} color={color()} />
+        <Text
+          style={{
+            ...resolveSecondaryTextStyle(theme()),
+            color: color(),
+            flexShrink: 1,
+            numberOfLines: 1,
+          }}
+        >
           {props.title()}
         </Text>
       </View>

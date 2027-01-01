@@ -213,8 +213,7 @@ impl Owner {
             ),
         };
         let mut native_access_before_external = None;
-        if parent_session_id.is_none()
-            && backend.as_ref().is_some_and(is_external_backend)
+        if backend.as_ref().is_some_and(is_external_backend)
             && permissions.access != WorkspaceAccess::DangerFullAccess
         {
             native_access_before_external = Some(permissions.access);
@@ -224,6 +223,7 @@ impl Owner {
             incognito,
             parent_session_id: parent_session_id.clone(),
             home_room: None,
+            schedule_id: None,
             backend,
             applied_role: None,
             compaction_prompt: None,
