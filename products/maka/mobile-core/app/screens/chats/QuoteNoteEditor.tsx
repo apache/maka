@@ -182,7 +182,7 @@ function fields(editor: Editor, tray?: TrayEditor) {
             </View>
           </Button>
         </If>
-        <If when={!tray && editor.initial}>
+        <If when={platform.os !== 'ios' && !tray && editor.initial}>
           <MenuButton
             accessibilityLabel={tr('More')}
             disabled={editor.composing()}
@@ -388,6 +388,17 @@ function createTrayEditor(list: Overview, quote: DraftQuote, back: () => void, c
 
 type TrayEditor = ReturnType<typeof createTrayEditor>;
 
+async function removeComment(editor: Editor) {
+  const { action } = await AlertDialog.show({
+    title: tr('Remove comment'),
+    actions: [
+      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      { id: 'remove', label: tr('Remove'), role: 'destructive' },
+    ],
+  });
+  if (action === 'remove') editor.save('');
+}
+
 function listMenu(list: Overview) {
   const menu = [
     ...(list.onAskSide
@@ -524,6 +535,17 @@ export function QuoteNavigation(props: ({ initial: Editor } | Overview) & { onCl
                         disabled: !editor.canSave(),
                         onPress: editor.submit,
                       },
+                      ...(editor.initial
+                        ? [
+                            {
+                              symbol: 'text.badge.minus',
+                              label: tr('Remove comment'),
+                              sharesBackground: false,
+                              disabled: editor.composing(),
+                              onPress: () => void removeComment(editor),
+                            },
+                          ]
+                        : []),
                     ],
               }}
               style={{ flex: 1, backgroundColor: token('grouped-bg') }}
