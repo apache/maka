@@ -25,23 +25,21 @@ import { LoadingIndicator } from './Loading';
 import { currentLocale, tr } from './locale';
 import {
   Button,
-  actionFocusStyle,
-  C,
-  captionTextStyle,
-  floatingStyle,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  resolveButtonRecipe,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
 import { openReleaseNotesUrl } from './whatsNewState';
-export function SidebarUpdateButton() {
-  appUpdater.init();
+export function SidebarUpdateButton(props: { updater?: typeof appUpdater } = {}) {
+  const updater = props.updater ?? appUpdater;
+  updater.init();
   const open = signal(false);
   let alive = true;
   const setOpen = (next: boolean) => {
@@ -52,21 +50,21 @@ export function SidebarUpdateButton() {
     alive = false;
   });
   effect(() => {
-    if (!appUpdater.sidebarVisible() || appUpdater.snapshot()?.status === 'installing') {
+    if (!updater.sidebarVisible() || updater.snapshot()?.status === 'installing') {
       if (open()) setOpen(false);
     }
   });
 
-  const version = () => appUpdater.snapshot()?.available?.version ?? '';
-  const installing = () => appUpdater.snapshot()?.status === 'installing';
+  const version = () => updater.snapshot()?.available?.version ?? '';
+  const installing = () => updater.snapshot()?.status === 'installing';
   const highlights = () =>
-    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2, currentLocale()).map(
+    extractPreUpdateHighlights(updater.snapshot()?.available, 2, currentLocale()).map(
       (text, index) => ({
         id: `${index}:${text}`,
         text,
       }),
     );
-  const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
+  const releaseUrl = () => extractPreUpdateReleaseUrl(updater.snapshot()?.available);
   const openReleaseNotes = () => {
     const url = releaseUrl();
     if (!url) return;
@@ -88,21 +86,34 @@ export function SidebarUpdateButton() {
         ? tr('Restart to update to {version}', { version: version() })
         : tr('Restart to update');
 
+  const theme = () => useResolvedTheme();
+  const triggerIconColor = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'primary',
+      size: 'sm',
+      surface: 'canvas',
+      disabled: installing(),
+    }).iconColor;
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   const restart = () => {
     setOpen(false);
-    void appUpdater.installAndRestart().then(() => {
-      const state = appUpdater.snapshot();
+    void updater.installAndRestart().then(() => {
+      const state = updater.snapshot();
       if (state?.status === 'ready' && state.error) setOpen(true);
     });
   };
 
   return (
-    <If when={platform.idiom !== 'terminal' && appUpdater.sidebarVisible()}>
+    <If when={platform.idiom !== 'terminal' && updater.sidebarVisible()}>
       <Popover
         open={open()}
         onOpenChange={({ open: next }) => {
           setOpen(next);
-          if (next) appUpdater.refreshReady();
+          if (next) updater.refreshReady();
         }}
         closeOnEscape
         closeOnPressOutside
@@ -111,33 +122,35 @@ export function SidebarUpdateButton() {
         offset={8}
         margin={8}
         popupStyle={{
-          ...floatingStyle(),
+          ...floatingSurfaceStyle(theme(), { padding: 12 }),
           width: 296,
-          padding: 12,
           gap: 10,
         }}
         trigger={
           <Button
+            emphasis="primary"
+            size="sm"
+            surface="canvas"
             accessibilityLabel={label()}
-            tooltip={textTooltip(tooltip)}
+            tooltip={tooltip() ? <Tooltip content={tooltip()!} /> : undefined}
             disabled={installing()}
             style={{
               width: 28,
               height: 28,
-              borderRadius: radius(PILL),
+              minHeight: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               flexShrink: 0,
-              alignItems: 'center',
-              justifyContent: 'center',
-              backgroundColor: C.action,
             }}
-            hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={actionFocusStyle()}
-            activeStyle={{ opacity: 0.85 }}
           >
-            <If when={installing()} else={<Icon name="download" size={15} color={C.onAction} />}>
+            <If
+              when={installing()}
+              else={<Icon name="download" size={15} color={triggerIconColor()} />}
+            >
               <LoadingIndicator
                 size={15}
-                color={C.onAction}
+                color={triggerIconColor()}
                 label={tr('Stopping Maka Host and applying update…')}
               />
             </If>
@@ -155,10 +168,10 @@ export function SidebarUpdateButton() {
           <Text
             style={[
               {
-                fontSize: fontSizes.secondary,
+                fontSize: FONT_SIZES.secondary,
                 lineHeight: 18,
-                fontWeight: fontWeights.medium,
-                color: C.text,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().surfaces.floating.foregrounds.text,
                 flexShrink: 1,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -166,15 +179,25 @@ export function SidebarUpdateButton() {
           >
             {version() ? `Maka ${version()}` : tr('Restart to update')}
           </Text>
-          <If when={appUpdater.snapshot()?.channel === 'nightly'}>
+          <If when={updater.snapshot()?.channel === 'nightly'}>
             <Text
-              style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+              style={{
+                fontSize: FONT_SIZES.caption,
+                lineHeight: 16,
+                color: theme().surfaces.floating.foregrounds.muted,
+                flexShrink: 0,
+              }}
             >
               Nightly
             </Text>
           </If>
         </View>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+        <Text
+          style={{
+            ...captionStyle(),
+            color: theme().surfaces.floating.foregrounds.secondary,
+          }}
+        >
           {tr(
             'Update {version} is ready. Maka Host will restart to apply it; active runs resume automatically.',
             { version: version() },
@@ -185,10 +208,22 @@ export function SidebarUpdateButton() {
             <Each of={highlights()} key={(item) => item.id}>
               {(item) => (
                 <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: theme().surfaces.floating.foregrounds.muted,
+                    }}
+                  >
+                    ·
+                  </Text>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.secondary,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -202,66 +237,89 @@ export function SidebarUpdateButton() {
         <If when={releaseUrl() !== null}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Button
+              emphasis="quiet"
+              size="sm"
               accessibilityLabel={tr('Full release notes')}
               onPress={openReleaseNotes}
               style={{
+                minHeight: 22,
                 height: 22,
                 paddingHorizontal: 6,
-                borderRadius: radius(PILL),
-                flexDirection: 'row',
-                alignItems: 'center',
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
                 gap: 3,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.floating.foregrounds.accentText,
+                }}
+              >
                 {tr('Full release notes')}
               </Text>
-              <Icon name="arrow" size={11} color={C.accentText} />
+              <Icon
+                name="arrow"
+                size={11}
+                color={theme().surfaces.floating.foregrounds.accentText}
+              />
             </Button>
           </View>
         </If>
-        <If when={!!appUpdater.snapshot()?.error}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>
-            {appUpdater.snapshot()?.error ?? ''}
+        <If when={!!updater.snapshot()?.error}>
+          <Text
+            style={{
+              ...captionStyle(),
+              color: resolveSurfaceStatusForeground(theme(), 'floating', 'danger'),
+            }}
+          >
+            {updater.snapshot()?.error ?? ''}
           </Text>
         </If>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}
         >
           <Button
+            emphasis="quiet"
+            size="sm"
             accessibilityLabel={tr('Later')}
             onPress={() => setOpen(false)}
             style={{
+              minHeight: 28,
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
             }}
-            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Later')}</Text>
+            <Text
+              style={{
+                ...captionStyle(),
+                color: theme().surfaces.floating.foregrounds.secondary,
+              }}
+            >
+              {tr('Later')}
+            </Text>
           </Button>
           <Button
+            emphasis="primary"
+            size="sm"
             accessibilityLabel={tr('Restart to update')}
             onPress={restart}
             style={{
+              minHeight: 28,
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
-              backgroundColor: C.action,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
             }}
-            hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={actionFocusStyle()}
-            activeStyle={{ opacity: 0.85 }}
           >
             <Text
-              style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+              style={{
+                ...captionStyle(),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: theme().colors.onAction,
+              }}
             >
               {tr('Restart to update')}
             </Text>

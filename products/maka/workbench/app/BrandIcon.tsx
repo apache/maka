@@ -20,13 +20,17 @@
 import { Image, platform } from 'nsh';
 import { brandMark, brandSource, brandTint } from './brandIcons';
 import { Icon } from './Icon';
-import { C } from './ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 import type { AgentModelChoice } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
 export function BrandIcon(props: { id: string; agent?: boolean; muted?: boolean; size?: number }) {
+  const theme = () => useResolvedTheme();
   const mark = () => brandMark(props.id, props.agent);
   const size = () => props.size ?? 18;
-  const color = () => (props.muted ? C.secondary : C.text);
+  const color = () =>
+    props.muted
+      ? theme().surfaces.panel.foregrounds.secondary
+      : theme().surfaces.panel.foregrounds.text;
   if (platform.idiom === 'terminal')
     return <Icon name={props.agent ? 'bot' : 'link'} color={color()} />;
   return (

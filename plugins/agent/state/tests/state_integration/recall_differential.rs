@@ -1194,6 +1194,16 @@ async fn older_tool_matches_remain_reachable_across_backfill_and_budgeted_pages(
 
 async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
     let mut fx = Fixture::open_through(105).await;
+    let db = fx
+        .root
+        .owned_root()
+        .unwrap()
+        .canonical_path()
+        .join(maka_event_log::root::ROOT_DATABASE);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0")
+        .unwrap();
     fx.create_session("ma_mixed", 1000).await;
     let turns = [("alpha", "dialog alpha"), ("bravo", "dialog bravo")];
     for (i, (turn, prompt)) in turns.into_iter().enumerate() {
@@ -1209,6 +1219,7 @@ async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
     {
         let mut conn = Connection::open(&db).unwrap();
         let c = conn.transaction().unwrap();
+        crate::restore_legacy_run_schema(&c).unwrap();
         c.execute_batch("INSERT INTO agent_recall_heads(owner,session,sequence,digest)
             SELECT ns.owner,ns.session,h.sequence,
                    CASE typeof(h.prefix_digest) WHEN 'blob' THEN 'sha256:'||lower(hex(h.prefix_digest)) ELSE h.prefix_digest END
@@ -2268,6 +2279,8 @@ fn source_find(term: &str, case_sensitive: bool, include_internal: bool) -> Sour
         case_sensitive,
         whole_word: false,
         include_internal,
+        fields: None,
+        transcript_filter: Default::default(),
     }
 }
 
@@ -2291,6 +2304,8 @@ async fn assert_corpus_navigation(
                     case_sensitive: true,
                     whole_word: false,
                     include_internal: internal,
+                    fields: None,
+                    transcript_filter: Default::default(),
                 },
                 stop.clone(),
             )
@@ -3020,6 +3035,8 @@ async fn stage_backfill_repacks_internal_thinking_without_zombie_blocks() {
                         case_sensitive: true,
                         whole_word: false,
                         include_internal: true,
+                        fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3038,6 +3055,8 @@ async fn stage_backfill_repacks_internal_thinking_without_zombie_blocks() {
                         case_sensitive: true,
                         whole_word: false,
                         include_internal: false,
+                        fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3445,6 +3464,8 @@ async fn v108_repack_reclaims_zombie_blocks_from_legacy_v107_databases() {
                         case_sensitive: true,
                         whole_word: false,
                         include_internal: true,
+                        fields: None,
+                        transcript_filter: Default::default(),
                     },
                     stop.clone(),
                 )
@@ -3679,6 +3700,96 @@ async fn full_replay_queued_run_admitted_packs_without_duplicate_dead_slots() {
     let hit = run_search(&recall, query_for(prompt_text)).await;
     assert_no_gaps(&hit);
     assert_eq!(hit.hits.len(), 1);
+    drop(recall);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn source_find_fields_filter_skips_tool_fields_and_preserves_thinking() {
+    use maka_agent_state::recall::Field;
+    let fx = Fixture::open().await;
+    let session = "ma_find_fields_filter";
+    fx.create_session(session, 1_000).await;
+    let (_, thinking_marker) =
+        append_heavy_tool_run(&fx, session, "turn-0", 0, 20, 64, 2_000).await;
+    let recall = fx.recall("ma_find_fields_");
+    let _ = run_search(&recall, query_for("heavy-assistant-answer-0")).await;
+    let history = SessionHistory::new(
+        fx.root.data_writer().unwrap(),
+        fx.owner.clone(),
+        session.into(),
+    );
+    let cut = history.capture().await.unwrap();
+    let tree = SourceTree::live(&history, &cut, None).await.unwrap();
+    let stop = CancellationToken::new();
+    let displayable = vec![Field::Body, Field::Thinking, Field::FailureMessage];
+
+    // Tool result text is excluded when backend fields filter restricts to displayable fields.
+    let mut after = None;
+    let mut tool_hits = Vec::new();
+    loop {
+        let page = tree
+            .find_page(
+                SourceFind {
+                    after,
+                    query: "result_".into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    include_internal: true,
+                    fields: Some(displayable.clone()),
+                    transcript_filter: Default::default(),
+                },
+                stop.clone(),
+            )
+            .await
+            .unwrap();
+        tool_hits.extend(page.matches);
+        if page.next_after.is_none() {
+            break;
+        }
+        after = page.next_after;
+    }
+    assert!(
+        tool_hits.is_empty(),
+        "tool result fields must be filtered out on backend"
+    );
+
+    // Thinking and assistant body hits are both returned when include_internal=true + displayable fields.
+    let thinking_page = tree
+        .find_page(
+            SourceFind {
+                after: None,
+                query: thinking_marker,
+                case_sensitive: false,
+                whole_word: false,
+                include_internal: true,
+                fields: Some(displayable.clone()),
+                transcript_filter: Default::default(),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(thinking_page.matches.len(), 1);
+    assert_eq!(thinking_page.matches[0].field, Field::Thinking);
+
+    let body_page = tree
+        .find_page(
+            SourceFind {
+                after: None,
+                query: "heavy-assistant-answer-0".into(),
+                case_sensitive: false,
+                whole_word: false,
+                include_internal: true,
+                fields: Some(displayable),
+                transcript_filter: Default::default(),
+            },
+            stop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_page.matches.len(), 1);
+    assert_eq!(body_page.matches[0].field, Field::Body);
     drop(recall);
     fx.finish().await;
 }

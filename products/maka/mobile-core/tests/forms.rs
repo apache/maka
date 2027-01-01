@@ -26,13 +26,106 @@ use nsh_testing::Headless;
 use serde_json::json;
 use std::path::Path;
 
+fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtime) -> Headless {
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new(path),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut config = engine_config(channel, runtime.handle().clone());
+    let mut bundle = maka_mobile_core::mobile_bundle();
+    // This desktop fixture emulates iOS, whose bundle grants this additional call.
+    bundle
+        .policy
+        .declared
+        .as_mut()
+        .unwrap()
+        .host
+        .push("ios.diagnostics".into());
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    config.app = bundle.into();
+    config.viewport = Size::new(Points(402.0), Points(874.0));
+    config.environment.os = nsh_core::platform::Os::Ios;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical_cards() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = start_form("tests/specForm.tsx", HostChannel::new(), &runtime);
+    app.wait_for("text:Pending").unwrap();
+    app.type_text("text:Local note", "Remember").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Append]").unwrap();
+    app.wait_for("text:New field").unwrap();
+    assert!(app.screen().matches("text:Accepted").unwrap());
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:End of reply").unwrap();
+    assert!(app.screen().matches("text:Accepted").unwrap());
+    // The second card shifts to the start of the footer as the first leaves it.
+    app.press("role:button[Commit first]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    assert!(!app.screen().matches("text:Accepted").unwrap());
+
+    app.press("role:button[History]").unwrap();
+    app.wait_for("text:Could not display this interface.")
+        .unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    assert_eq!(
+        app.screen().input_text("text:Remember").unwrap(),
+        Some("Remember")
+    );
+    assert!(
+        app.shows("Pending"),
+        "top-level card inherited the nested edit"
+    );
+    assert_eq!(app.screen().count("text:Pending").unwrap(), 2);
+    // Reuse the history view with byte-identical Markdown from another message.
+    app.press("role:button[Other message]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    assert!(!app.screen().matches("text:Accepted").unwrap());
+    assert!(!app.screen().matches("text:Remember").unwrap());
+    app.press("role:button[Back]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Load earlier]").unwrap();
+    app.wait_for("text:早些时候").unwrap();
+    assert!(app.shows("Accepted"));
+    assert_eq!(
+        app.screen().input_text("text:Remember").unwrap(),
+        Some("Remember")
+    );
+
+    app.press("role:button[Baka first]").unwrap();
+    app.wait_for("role:button[Baka second]").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Baka second]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    assert!(!app.shows("Accepted"));
+    app.type_text("text:Local note", "Second only").unwrap();
+    app.press("role:button[Baka back]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    assert!(!app.screen().matches("text:Second only").unwrap());
+    app.press("role:button[Baka second]").unwrap();
+    app.wait_for("text:Second only").unwrap();
+}
+
 #[test]
 fn creation_actions_follow_live_form_state() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let channel = HostChannel::new();
     channel.handle("ios.bootstrap", |call| call.reply(Ok(json!({
         "revision":1, "devicePeerId":"test-device",
-        "hosts":[{"rootId":"studio","hostName":"Studio","peerId":"peer","endpoints":[]}],
+        "hosts":[{"rootId":"studio","hostName":"Studio","peerId":"peer","paired":true,"endpoints":[]}],
         "connections":{"studio":{"status":"connected","connection":{
           "rootId":"studio","generation":1,"hostName":"Studio","session":"test","epoch":"test","transport":"quic","endpoints":["agent"]
         }}}
@@ -60,26 +153,7 @@ fn creation_actions_follow_live_form_state() {
         tx.send(call.take_data()).unwrap();
         call.reply(Ok(json!({"rejected":"Not allowed"})));
     });
-    let out = tempfile::tempdir().unwrap();
-    let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new("tests/forms.tsx"),
-        out.path(),
-        Some(Path::new("../../..")),
-        "fixture",
-        vec![
-            nsh_extra::registry().into(),
-            nsh_system_controls::registry().into(),
-        ],
-    )
-    .unwrap();
-    let mut config = engine_config(channel, runtime.handle().clone());
-    let mut bundle = maka_mobile_core::mobile_bundle();
-    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    config.app = bundle.into();
-    config.viewport = Size::new(Points(402.0), Points(874.0));
-    config.environment.os = nsh_core::platform::Os::Ios;
-    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
-    let mut app = Headless::start(config).unwrap();
+    let mut app = start_form("tests/forms.tsx", channel, &runtime);
     app.wait_for("text:Connect your computer to chat and track tasks.")
         .unwrap();
     let manual = "role:button[Paste link or connect manually]";
@@ -160,4 +234,87 @@ fn assert_text_fits(app: &Headless, label: &str, single_line: bool) {
         needed.width <= size.width + Points(1.0) && needed.height <= size.height + Points(1.0),
         "{label} needs {needed:?}, got {size:?}"
     );
+}
+
+#[test]
+fn diagnostics_before_pairing_shows_localized_failure_without_raw_details() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| {
+        call.reply(Ok(
+            json!({"revision":1,"devicePeerId":"fixture","hosts":[],"connections":{}}),
+        ));
+    });
+    channel.handle("ios.diagnostics", |mut call|{
+        let request=call.take_data();
+        let result=match request["kind"].as_str().unwrap(){
+            "list"=>json!({"epoch":0,"policy":{"enabled":false,"hours":24,"mb":5},"volumes":[{"id":"previous","first":1735689600000u64,"bytes":202,"current":false}],"fault":false}),
+            "read"=>{
+                assert_eq!(request["id"],"previous");
+                json!([{"source":"pair","stage":"endpoint","outcome":"localAccessBlocked","ms":20,"at":1735689600000u64,"error":"sensitive detail"}])
+            }
+            _=>panic!("unexpected diagnostic command")
+        };
+        call.reply(Ok(result));
+    });
+    let mut app = start_form("tests/forms.tsx", channel.clone(), &runtime);
+    app.wait_for("role:button[Scan QR code to connect computer]")
+        .unwrap();
+    let entry = "role:button[Diagnostics]";
+    app.wait_for(entry).unwrap();
+    app.press(entry).unwrap();
+    app.wait_for("text:Record connection logs").unwrap();
+    app.wait_for("text:0.2 KB").unwrap();
+    app.press("text:0.2 KB").unwrap();
+    app.wait_for("text:Blocked by computer · Local endpoint")
+        .unwrap();
+    let text = app.screen().texts().join(" ");
+    assert!(!text.contains("localAccessBlocked"));
+    assert!(!text.contains("sensitive detail"));
+}
+
+// Integration tests link the production bridge, without the desktop unit-test
+// opt-in for observing iOS events.
+#[cfg(not(target_os = "ios"))]
+#[tokio::test]
+async fn non_ios_pairing_and_enrollment_do_not_queue_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let bridge = maka_mobile_core::bridge::HostBridge::attach(
+        channel.clone(),
+        dir.path().into(),
+        tokio::runtime::Handle::current(),
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    channel.handle("test.result", move |mut call| {
+        tx.send(call.take_data()).unwrap()
+    });
+    let bundle = nsh_engine::Bundle::source(
+        r#"
+        import { host } from 'nsh';
+        host.on('ios.connectionDiagnostic', event => host.post('test.result', event));
+        async function run() {
+            const results = await Promise.allSettled([
+                host.call('ios.beginPairing', {uri: 'invalid'}),
+                host.call('ios.enrollServer', {serverUrl: 'invalid', inviteToken: 'fixture', deviceName: 'test'}),
+            ]);
+            host.post('test.result', results.map(r => r.status));
+        }
+        run();
+    "#
+        .to_owned(),
+    )
+    .with_capabilities_json(Some(r#"{"host":true}"#))
+    .unwrap();
+    let mut config = nsh_engine::EngineConfig::new(bundle);
+    config.host = channel;
+    let _app = Headless::start(config).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, json!(["rejected", "rejected"]));
+    bridge.close().await.unwrap();
 }

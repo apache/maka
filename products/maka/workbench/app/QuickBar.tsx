@@ -22,7 +22,6 @@ import {
   Image,
   LayoutAnimation,
   Path2D,
-  platform,
   reduceMotion,
   signal,
   type InputRef,
@@ -30,24 +29,27 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
+  PILL,
+  darkBackground,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveSectionHeaderStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
-import {
-  Button,
-  bodyTextStyle,
-  C,
-  lineWidth,
-  motion,
-  PILL,
-  quietFocusStyle,
-  radius,
-  secondaryTextStyle,
-  sectionHeaderTextStyle,
-  selectedRowStyle,
-  fontSizes,
-  fontWeights,
-} from './ui';
 
 /** The height controls in the bar center on, however tall its input grows. */
 export const QUICK_BAR_SLOT = 40;
@@ -64,25 +66,28 @@ export const quickBarStyle = {
   paddingHorizontal: 16,
 } as const;
 
-export const quickRowStyle = () =>
-  ({
+export const quickRowStyle = () => {
+  const theme = useResolvedTheme();
+  return {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 8,
-    borderRadius: radius(8),
-  }) as const;
+    borderRadius: resolveThemeNominalRadius(theme, 8),
+  } as const;
+};
 
 export function QuickKeycap(props: { label: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
         paddingHorizontal: 6,
         paddingVertical: 2,
-        borderRadius: radius(4),
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        borderRadius: resolveThemeNominalRadius(theme(), 4),
+        backgroundColor: theme().surfaces.group.background,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
         alignItems: 'center',
         justifyContent: 'center',
         flexShrink: 0,
@@ -90,10 +95,14 @@ export function QuickKeycap(props: { label: string }) {
     >
       <Text
         style={{
-          fontSize: fontSizes.caption,
+          fontSize: FONT_SIZES.caption,
           lineHeight: 16,
-          fontWeight: fontWeights.medium,
-          color: C.secondary,
+          fontWeight: FONT_WEIGHTS.medium,
+          color: resolveReadableToneForeground(
+            theme().colors.secondary,
+            theme().surfaces.group.background,
+            theme(),
+          ),
         }}
       >
         {props.label}
@@ -103,10 +112,11 @@ export function QuickKeycap(props: { label: string }) {
 }
 
 export function QuickSectionTitle(props: { title: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <Text
       style={{
-        ...sectionHeaderTextStyle(),
+        ...resolveSectionHeaderStyle(theme(), 'floating'),
         height: QUICK_SECTION_HEIGHT,
         lineHeight: QUICK_SECTION_HEIGHT,
         paddingHorizontal: 8,
@@ -137,14 +147,47 @@ export function QuickRow(props: {
   selected: boolean;
   onPress(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const rowTone = (role: 'muted' | 'accentText' | 'text') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.floating.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.press, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const tagBg = () => (props.selected ? theme().surfaces.group.background : theme().colors.raised);
+  const tagColor = () => {
+    const t = theme();
+    const bg = tagBg();
+    return resolveReadableToneForeground(props.selected ? t.colors.secondary : t.colors.muted, bg, {
+      dark: darkBackground(bg),
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <Button
+      emphasis="quiet"
       accessibilityLabel={props.label}
       selected={props.selected}
       onPress={props.onPress}
-      style={[quickRowStyle(), { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
-      selectedStyle={selectedRowStyle()}
-      focusStyle={quietFocusStyle()}
+      style={[
+        quickRowStyle(),
+        {
+          height: QUICK_ROW_HEIGHT,
+          minHeight: QUICK_ROW_HEIGHT,
+          paddingVertical: 0,
+          justifyContent: 'flex-start',
+          ...(props.selected ? resolveSelectedRowStyle(theme(), 'floating') : {}),
+        },
+      ]}
+      focusStyle={resolveFocusRingStyle(theme())}
     >
       <If
         when={props.image !== undefined}
@@ -154,7 +197,7 @@ export function QuickRow(props: {
             else={
               <Icon
                 name={props.icon as QuickIcon}
-                color={props.selected ? C.text : C.muted}
+                color={props.selected ? rowTone('text') : rowTone('muted')}
                 size={16}
                 filled={props.selected}
               />
@@ -171,7 +214,7 @@ export function QuickRow(props: {
               width: 20,
               height: 20,
               marginHorizontal: -2,
-              borderRadius: radius(4),
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
               flexShrink: 0,
             },
             { objectFit: 'contain' },
@@ -180,12 +223,13 @@ export function QuickRow(props: {
       </If>
       <Text
         style={{
-          ...bodyTextStyle,
+          fontSize: FONT_SIZES.body,
+          lineHeight: theme().terminal ? 16 : 20,
           flexShrink: 1,
           minWidth: 0,
           maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
-          fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
-          color: C.text,
+          fontWeight: props.selected ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+          color: rowTone('text'),
           numberOfLines: 1,
           textOverflow: 'ellipsis',
         }}
@@ -195,9 +239,9 @@ export function QuickRow(props: {
       <If when={props.pluginName !== undefined}>
         <Text
           style={{
-            fontSize: fontSizes.small,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            color: C.muted,
+            color: rowTone('muted'),
             maxWidth: '24%',
             flexShrink: 1,
             minWidth: 0,
@@ -210,10 +254,10 @@ export function QuickRow(props: {
       </If>
       <Text
         style={{
-          ...secondaryTextStyle,
+          ...resolveSecondaryTextStyle(theme()),
           flex: 1,
           minWidth: 0,
-          color: C.muted,
+          color: rowTone('muted'),
           numberOfLines: 1,
           textOverflow: 'ellipsis',
         }}
@@ -221,7 +265,7 @@ export function QuickRow(props: {
         {props.detail ?? ''}
       </Text>
       <If when={props.pinned}>
-        <Icon name="pin" size={12} color={C.accentText} />
+        <Icon name="pin" size={12} color={rowTone('accentText')} />
       </If>
       <If when={props.unread}>
         <View
@@ -230,7 +274,7 @@ export function QuickRow(props: {
             height: 6,
             borderRadius: 3,
             flexShrink: 0,
-            backgroundColor: C.accent,
+            backgroundColor: theme().colors.accent,
           }}
         />
       </If>
@@ -248,13 +292,13 @@ export function QuickRow(props: {
           <If when={props.tag !== undefined}>
             <Text
               style={{
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: props.selected ? C.secondary : C.muted,
+                color: tagColor(),
                 paddingHorizontal: 5,
                 paddingVertical: 1,
-                borderRadius: radius(4),
-                backgroundColor: props.selected ? C.card : C.raised,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+                backgroundColor: tagBg(),
                 flexShrink: 0,
               }}
             >
@@ -267,10 +311,10 @@ export function QuickRow(props: {
           <If when={props.trailing !== undefined}>
             <Text
               style={{
-                fontSize: fontSizes.small,
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
                 flexShrink: 0,
-                color: C.muted,
+                color: rowTone('muted'),
               }}
             >
               {props.trailing}
@@ -289,8 +333,23 @@ export function QuickFooter(props: {
   menuOpen?: boolean;
   onAction?: (() => void) | undefined;
 }) {
+  const theme = () => useResolvedTheme();
   // Read when drawn: the theme can change while the launcher is open.
-  const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
+  const footerTone = (role: 'muted' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const raw = t.surfaces.group.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.group.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.group.states.press, bg),
+      ],
+      { dark: darkBackground(bg), highContrast: t.highContrast },
+    );
+  };
+  const hint = () => ({ fontSize: FONT_SIZES.small, lineHeight: 16, color: footerTone('muted') });
   return (
     <View
       desktop={{ windowDrag: true }}
@@ -302,9 +361,9 @@ export function QuickFooter(props: {
         height: 36,
         paddingLeft: 16,
         paddingRight: props.menuOpen ? 0 : 16,
-        backgroundColor: C.chrome,
-        borderTopWidth: lineWidth(),
-        borderTopColor: C.lineSoft,
+        backgroundColor: theme().surfaces.group.background,
+        borderTopWidth: theme().geometry.lineWidth,
+        borderTopColor: theme().colors.lineSoft,
       }}
     >
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
@@ -321,26 +380,35 @@ export function QuickFooter(props: {
           }
         >
           <Button
+            emphasis="quiet"
             accessibilityLabel={props.action}
             onPress={() => props.onAction?.()}
             style={{
               height: 28,
+              minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ ...hint(), fontWeight: fontWeights.medium, color: C.secondary }}>
+            <Text
+              style={{
+                ...hint(),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: footerTone('secondary'),
+              }}
+            >
               {props.action}
             </Text>
             <QuickKeycap label="↵" />
           </Button>
         </If>
         <If when={Boolean(props.menu)}>
-          <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
+          <View style={{ width: 1, height: 12, backgroundColor: theme().colors.lineSoft }} />
         </If>
       </If>
       {props.menu}
@@ -348,19 +416,22 @@ export function QuickFooter(props: {
   );
 }
 
-export const quickInputStyle = () =>
-  ({
-    fontSize: fontSizes.title,
+export const quickInputStyle = () => {
+  const theme = useResolvedTheme();
+  return {
+    fontSize: FONT_SIZES.title,
     lineHeight: 24,
     padding: 0,
-    color: C.text,
-    placeholderColor: C.muted,
+    color: theme.colors.text,
+    placeholderColor: theme.colors.muted,
     backgroundColor: 'transparent',
-  }) as const;
+  } as const;
+};
 
 const mark = new Path2D('M6.1 1.3h3.8 M1.35 14.35 8 3.55l6.65 10.8 M4.95 8.5 8 13.6l3.05-5.1');
 
 export function MakaMark(props: { size?: number }) {
+  const theme = () => useResolvedTheme();
   const size = () => props.size ?? 16;
   return (
     <Canvas
@@ -368,7 +439,7 @@ export function MakaMark(props: { size?: number }) {
       style={[{ width: size(), height: size(), flexShrink: 0 }, { pointerEvents: 'none' }]}
       draw={(context) => {
         context.scale(size() / 16, size() / 16);
-        context.strokeStyle = C.brand;
+        context.strokeStyle = theme().colors.brand;
         context.lineWidth = 1.45;
         context.lineCap = 'round';
         context.lineJoin = 'round';
@@ -381,6 +452,7 @@ export function MakaMark(props: { size?: number }) {
 /** The mark a new conversation leads with: Maka's strokes in ink, fading toward the greeting
  * under it so the words lead. */
 export function HeroMark(props: { size: number; testID?: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <Canvas
       testID={props.testID}
@@ -389,8 +461,8 @@ export function HeroMark(props: { size: number; testID?: string }) {
       draw={(context) => {
         context.scale(props.size / 16, props.size / 16);
         const fade = context.createLinearGradient(0, 1, 0, 15);
-        fade.addColorStop(0, `${C.muted}e6`);
-        fade.addColorStop(1, `${C.muted}00`);
+        fade.addColorStop(0, withAlpha(theme().colors.muted, 0.9));
+        fade.addColorStop(1, withAlpha(theme().colors.muted, 0));
         context.strokeStyle = fade;
         context.lineWidth = 1.6;
         context.lineCap = 'round';
@@ -438,7 +510,8 @@ export function CompactInputBar(props: {
   extra?: JSX.Element;
   actions: JSX.Element;
 }) {
-  const height = signal<number>(quickInputStyle().lineHeight);
+  const theme = () => useResolvedTheme();
+  const height = signal<number>(24);
   return (
     <View desktop={{ windowDrag: true }} style={quickBarStyle}>
       <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
@@ -459,10 +532,10 @@ export function CompactInputBar(props: {
           onContentSizeChange={({ size }) => {
             const next = Math.min(size.height, 96);
             if (next === height()) return;
-            if (platform.idiom !== 'terminal' && !reduceMotion()) {
+            if (!theme().terminal && !reduceMotion()) {
               LayoutAnimation.configureNext({
-                duration: motion.collapse,
-                update: { type: 'bezier', bezier: [...motion.easeCurve] },
+                duration: MOTION_TOKENS.collapse,
+                update: { type: 'bezier', bezier: [...MOTION_TOKENS.easeCurve] },
               });
             }
             height.set(next);

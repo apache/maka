@@ -32,16 +32,22 @@ export type NotesListAssetsOutput = ServiceMethods['notes']['listAssets']['outpu
 export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
 type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
+export type NotesBacklinksOutput = ServiceMethods['notes']['backlinks']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
   extractFrontmatterStatus,
-  extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import {
+  dedupLinkTargets,
+  extractNoteLinks,
+  normalizeNoteUriTarget,
+  type ExtractedNoteLink,
+} from './noteLinks';
 import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNote.ts';
 import {
   createNoteTaskIndex,
@@ -52,6 +58,7 @@ import {
 import {
   createWorkspaceMarkdownCache,
   normalizeNoteStatus,
+  searchPersonalNotes,
   upsertWorkspaceMarkdownEntry,
 } from './noteFilters.ts';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
@@ -64,6 +71,7 @@ export interface PersonalNote {
   priority?: string;
   tags: string[];
   links: string[];
+  linkRefs?: ExtractedNoteLink[];
   revision: string;
   updatedAt: number;
   content?: string;
@@ -75,6 +83,7 @@ export interface CollectionDocSummary {
   title: string;
   subtitle: string;
   links: string[];
+  linkRefs?: readonly ExtractedNoteLink[];
   personalId?: string;
   workspacePath?: WorkspacePath;
   workspaceLabel?: string;
@@ -82,6 +91,21 @@ export interface CollectionDocSummary {
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
   const normalizedStatus = normalizeNoteStatus(s.status);
+  const hostLinkRefs: ExtractedNoteLink[] | undefined = Array.isArray(s.linkRefs)
+    ? s.linkRefs.flatMap((ref) =>
+        ref.syntax === 'note_uri' || ref.syntax === 'wikilink'
+          ? [{ syntax: ref.syntax, target: ref.target }]
+          : [],
+      )
+    : undefined;
+  const linkRefs =
+    hostLinkRefs !== undefined
+      ? hostLinkRefs
+      : s.links.length === 0
+        ? []
+        : cachedContent !== undefined
+          ? extractNoteLinks(cachedContent)
+          : undefined;
   return {
     id: s.id,
     title: s.title,
@@ -90,6 +114,7 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
     ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
     links: [...s.links],
+    ...(linkRefs !== undefined ? { linkRefs } : {}),
     revision: s.revision,
     updatedAt: s.updatedAt,
     ...(cachedContent !== undefined ? { content: cachedContent } : {}),
@@ -100,6 +125,7 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
   const meta = parseFrontmatterMeta(doc.content);
   const rawStatus = extractFrontmatterStatus(doc.content);
   const normalizedStatus = normalizeNoteStatus(rawStatus);
+  const linkRefs = extractNoteLinks(doc.content);
   return {
     id: doc.id,
     title: doc.title,
@@ -107,7 +133,8 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
     ...(normalizedStatus ? { status: normalizedStatus } : {}),
     ...(meta.priority ? { priority: meta.priority } : {}),
     tags: meta.tags,
-    links: extractWikiLinks(doc.content),
+    links: dedupLinkTargets(linkRefs),
+    linkRefs,
     revision: doc.revision,
     updatedAt: doc.updatedAt,
     content: doc.content,
@@ -137,13 +164,7 @@ export function formatNoteUri(id: string): string {
 }
 
 export function parseNoteUri(uri: string): string {
-  if (!uri.startsWith('note://')) return '';
-  const body = uri.slice('note://'.length).split('#')[0]?.split('?')[0] ?? '';
-  try {
-    return decodeURIComponent(body);
-  } catch {
-    return body;
-  }
+  return normalizeNoteUriTarget(uri) ?? '';
 }
 
 // Keyed by authoritative Host rootId so drafts & remembered tabs survive Root switches
@@ -411,11 +432,15 @@ export function createPersonalNotesStore(host: Host) {
     title = 'Untitled',
     content?: string,
     folder?: string,
+    explicitId?: string,
   ): Promise<PersonalNote> => {
+    const cleanExplicitId = explicitId?.trim().replace(/^\/+|\/+$/g, '');
     const cleanFolder = folder?.trim().replace(/^\/+|\/+$/g, '');
-    const id = cleanFolder
-      ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-      : undefined;
+    const id = cleanExplicitId
+      ? cleanExplicitId
+      : cleanFolder
+        ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+        : undefined;
     const attempt = await host.mutation('notes', 'create', {
       ...(id ? { id } : {}),
       title,
@@ -879,16 +904,8 @@ export function createPersonalNotesStore(host: Host) {
     }
   };
 
-  const searchPersonal = (query: string): PersonalNote[] => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [...notes()];
-    return notes().filter(
-      (note) =>
-        note.title.toLowerCase().includes(q) ||
-        note.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (note.content?.toLowerCase().includes(q) ?? false),
-    );
-  };
+  const searchPersonal = (query: string, limit?: number): PersonalNote[] =>
+    searchPersonalNotes(notes(), query, limit);
 
   const vault = (): DraftVault => activeVault;
 
@@ -928,6 +945,7 @@ export function createPersonalNotesStore(host: Host) {
     readAssetAsDataUri,
     resolveAssetDataUri,
     searchPersonal,
+    getBacklinks: (id: string) => host.query('notes', 'backlinks', { id }),
     vault,
   };
 }
@@ -941,6 +959,7 @@ export interface WorkspaceMarkdownFile {
   meta: NoteFrontmatterMeta;
   rawStatus?: string | null;
   links: string[];
+  linkRefs: ExtractedNoteLink[];
 }
 
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
@@ -963,13 +982,15 @@ export function buildWorkspaceMarkdownFile(
   label: string,
   rawContent: string,
 ): WorkspaceMarkdownFile {
+  const linkRefs = extractNoteLinks(rawContent);
   return {
     path,
     label,
     title: extractDocumentTitle(rawContent, titleFromMarkdownPath(label)),
     meta: parseFrontmatterMeta(rawContent),
     rawStatus: normalizeNoteStatus(extractFrontmatterStatus(rawContent)),
-    links: extractWikiLinks(rawContent),
+    links: dedupLinkTargets(linkRefs),
+    linkRefs,
   };
 }
 
@@ -1074,6 +1095,7 @@ async function scanWorkspaceMarkdownFiles(
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
       let rawStatus: string | null = null;
       let links: string[] = [];
+      let linkRefs: ExtractedNoteLink[] = [];
       try {
         const sub = await host.readFile({ sessionId, path });
         try {
@@ -1083,7 +1105,8 @@ async function scanWorkspaceMarkdownFiles(
             title = extractDocumentTitle(raw, title);
             meta = parseFrontmatterMeta(raw);
             rawStatus = normalizeNoteStatus(extractFrontmatterStatus(raw));
-            links = extractWikiLinks(raw);
+            linkRefs = extractNoteLinks(raw);
+            links = dedupLinkTargets(linkRefs);
           }
         } finally {
           await sub.close().catch(() => undefined);
@@ -1091,7 +1114,7 @@ async function scanWorkspaceMarkdownFiles(
       } catch {
         // Keep filename fallback if an individual file is unreadable.
       }
-      results[i] = { path, label, title, meta, rawStatus, links };
+      results[i] = { path, label, title, meta, rawStatus, links, linkRefs };
     }
   };
   await Promise.all(

@@ -25,7 +25,16 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
-import { SpecRenderer } from './spec/runtime.tsx';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import {
+  Button,
+  FONT_SIZES,
+  PILL,
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { SpecRenderer, type SpecPresentation } from './spec/runtime.tsx';
 import {
   createSpecRetryState,
   SpecSession,
@@ -33,36 +42,80 @@ import {
   type SpecRetryTarget,
 } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
-import { ActionButton, Button, C, captionTextStyle, PILL, quietFocusStyle, radius } from './ui';
+
+export const specPresentation: SpecPresentation = {
+  problem: (reason, retry) => (
+    <SpecProblem
+      reason={reason}
+      actions={<Button size="sm" emphasis="default" label={tr('Retry')} onPress={retry} />}
+    />
+  ),
+  confirm: (confirmation, accept, cancel) => (
+    <ModalDialog size="alert" onCancel={cancel}>
+      <DialogHeader title={confirmation().title} detail={confirmation().message} />
+      <DialogFooter>
+        <Button
+          size="sm"
+          emphasis="default"
+          label={confirmation().cancelLabel ?? tr('Cancel')}
+          onPress={cancel}
+        />
+        <Button
+          size="sm"
+          emphasis="primary"
+          tone={confirmation().variant === 'danger' ? 'danger' : 'neutral'}
+          label={confirmation().confirmLabel ?? tr('Confirm')}
+          onPress={accept}
+        />
+      </DialogFooter>
+    </ModalDialog>
+  ),
+};
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
 
 function SpecSource(props: { source(): string }) {
+  const theme = () => useResolvedTheme();
   return (
     <TextView
       document={{ blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }] }}
       selectable
       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
       codeBlockActions={codeBlockActions()}
-      styles={codeBlockStyles(C.text, 12)}
+      styles={codeBlockStyles(theme().colors.text, 12)}
     />
   );
 }
 
 function SpecSourceToggle(props: { source(): string }) {
+  const theme = () => useResolvedTheme();
   const shown = signal(false);
   const label = () => (shown() ? tr('Hide spec source') : tr('Show spec source'));
   return (
     <>
       <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
         <Button
+          emphasis="quiet"
           accessibilityLabel={label()}
-          style={{ padding: 4, borderRadius: radius(PILL) }}
-          focusStyle={quietFocusStyle()}
+          style={{
+            minHeight: 24,
+            paddingHorizontal: 6,
+            paddingVertical: 4,
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
+          }}
+          focusStyle={resolveFocusRingStyle(theme())}
           onPress={() => shown.set(!shown())}
         >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{label()}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().colors.muted,
+            }}
+          >
+            {label()}
+          </Text>
         </Button>
       </View>
       <If when={shown()}>
@@ -118,9 +171,10 @@ function FailedSpec(props: {
       )}
       actions={
         <If when={retry.canRetry()}>
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('Ask Agent to regenerate')}
-            tone="default"
+            emphasis="default"
             icon="refresh"
             disabled={busy()}
             onPress={() => void retry.trigger()}
@@ -139,6 +193,7 @@ export function SpecView(props: {
   retrySpec?: SpecRetryControl;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
+  const theme = () => useResolvedTheme();
   const session = new SpecSession();
   const frame = computed(() => session.ingest(props.source(), props.streaming?.() ?? false));
   const readySpec = (): Spec | null => {
@@ -154,6 +209,7 @@ export function SpecView(props: {
     <View style={{ width: '100%', minWidth: 0, gap: 8 }}>
       <If when={readySpec() !== null}>
         <SpecRenderer
+          presentation={specPresentation}
           spec={() => readySpec()!}
           session={session}
           registry={specComponentRegistry}
@@ -163,7 +219,15 @@ export function SpecView(props: {
         <SpecSourceToggle source={props.source} />
       </If>
       <If when={frame().kind === 'loading'}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().colors.muted,
+          }}
+        >
+          {tr('Rendering interface…')}
+        </Text>
       </If>
       <If when={frame().kind === 'error'}>
         <FailedSpec

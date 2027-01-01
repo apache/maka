@@ -18,26 +18,61 @@
  */
 
 import { Text } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  resolveButtonRecipe,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { useBakaNavigation } from './bakaNavigation';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, quietFocusStyle, useBakaNavigation } from './ui';
 
 export function CollapsedBakaNeedsYou() {
   const target = useBakaNavigation();
   if (!target) return null;
+  const theme = () => useResolvedTheme();
+  const warningColor = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.colors.warning,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   return (
     <If when={target.needsYou()}>
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="panel"
         accessibilityLabel={tr('Needs you')}
         onPress={target.showSidebar}
-        focusStyle={quietFocusStyle()}
         style={{
           alignSelf: 'flex-start',
           height: 26,
+          minHeight: 26,
           paddingHorizontal: 8,
+          paddingVertical: 0,
           justifyContent: 'center',
         }}
       >
-        <Text style={{ ...captionTextStyle, color: C.warning }}>{tr('Needs you')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: warningColor(),
+          }}
+        >
+          {tr('Needs you')}
+        </Text>
       </Button>
     </If>
   );

@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Maka Generative UI
 
-Use inline ```` ```spec ```` code fences to render interactive UIs, dashboards, native GPU/Braille charts, sortable tables, calculators, and forms directly in conversation messages on Desktop (GPU) and Terminal (TUI) without HTML/CSS/WebView. Use ```` ```spec ```` for data charts, dashboards, and interactive controls; use ```` ```mermaid ```` for architecture/sequence diagrams; skip ```` ```spec ```` for plain prose or tiny static tables.
+Use inline ```` ```spec ```` code fences to render interactive UIs, dashboards, native GPU/Braille charts, sortable tables, calculators, and forms directly in conversation messages on Desktop (GPU), iOS and Terminal (TUI) without HTML/CSS/WebView. Use ```` ```spec ```` for data charts, dashboards, and interactive controls; use ```` ```mermaid ```` for architecture/sequence diagrams; skip ```` ```spec ```` for plain prose or tiny static tables.
 
 **CLIENT-ONLY BOUNDARY:** Generated UIs run strictly locally in the conversation view and never send prompts or RPC calls back to the Agent or Host. Use only the built-in client actions below.
 

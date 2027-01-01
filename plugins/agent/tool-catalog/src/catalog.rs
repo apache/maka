@@ -245,7 +245,7 @@ impl ToolCatalog {
         Ok(self)
     }
 
-    pub(super) fn select(&self, keep: impl Fn(&str) -> bool) -> Self {
+    pub fn select(&self, keep: impl Fn(&str) -> bool) -> Self {
         self.filtered(|name, _| keep(name))
     }
 

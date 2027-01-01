@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { crc32 } from 'node:zlib';
 import { text } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 
@@ -163,6 +164,18 @@ await record('hello', {
   rootPid,
 });
 
+function textFrameBytes(answer, rawFrame) {
+  const content = answer.result.content;
+  const textOnly = Array.isArray(content)
+    ? content.filter((part) => part.type !== 'image' && part.type !== 'audio')
+    : null;
+  return Buffer.byteLength(
+    textOnly && textOnly.length !== content.length
+      ? JSON.stringify({ ...answer, result: { ...answer.result, content: textOnly } })
+      : rawFrame,
+    'utf8',
+  );
+}
 async function rpc(method, params, id) {
   const headers = {
     ...mcp.http_headers,
@@ -183,9 +196,11 @@ async function rpc(method, params, id) {
     return;
   }
   let answer;
-  if (response.headers.get('content-type')?.includes('application/json'))
-    answer = await response.json();
-  else {
+  let rawFrame = '';
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    rawFrame = await response.text();
+    answer = JSON.parse(rawFrame);
+  } else {
     const reader = response.body.getReader(),
       decoder = new TextDecoder();
     let pending = '';
@@ -207,6 +222,7 @@ async function rpc(method, params, id) {
           if (data) {
             const parsed = JSON.parse(data);
             if (parsed.id === id) {
+              rawFrame = data;
               answer = parsed;
               break read;
             }
@@ -219,6 +235,8 @@ async function rpc(method, params, id) {
     }
   }
   if (answer?.id !== id || answer.error || !answer.result) throw Error('Invalid MCP result');
+  if (antigravity && method === 'tools/call' && textFrameBytes(answer, rawFrame) > 8000)
+    throw Error('Antigravity MCP text frame exceeded 8000 bytes');
   if (method === 'initialize') {
     protocol = answer.result.protocolVersion;
     if (typeof protocol !== 'string') throw Error('MCP omitted its negotiated protocol');
@@ -248,35 +266,56 @@ async function codeResult(code) {
     result = await callTool('wait', { cell_id: summary.cell_id });
   }
 }
-async function readArchivedResult() {
-  const tail = 'end of archived output';
+async function readCompactPages(archived) {
+  let joined = archived.page.content;
+  let request = archived.page.next;
+  while (request) {
+    const page = await codeResult(`
+      const res = await tools.Read(${JSON.stringify(request)});
+      if (res.kind !== 'completed') throw Error(res.message);
+      text(res.value);
+    `);
+    joined += page.content;
+    request = page.next;
+  }
+  return joined;
+}
+const archivePayload = '中文🦀"\\\n'.repeat(1200) + 'end of archived output';
+const archiveCode = `text(${JSON.stringify(archivePayload)});`;
+async function startArchivedResult(code) {
   const result = await callTool('exec', {
-    code: `text('x'.repeat(12000) + ${JSON.stringify(tail)});`,
+    code,
     yield_time_ms: 10000,
-    max_output_tokens: 1000,
   });
+  const wireText = result.content[0]?.text ?? '';
   let archived;
   try {
-    archived = JSON.parse(result.content[0].text);
+    archived = JSON.parse(wireText);
   } catch {
-    throw Error(
-      `Expected archived tool result JSON, got: ${diagnosticText(result.content[0]?.text, 256)}`,
-    );
+    throw Error(`Expected archived tool result JSON, got: ${diagnosticText(wireText, 256)}`);
   }
-  if (archived.kind !== 'maka.archived_tool_result' || !archived.page.next)
-    throw Error('Expected a continuation for the large tool result');
-  const suffix = await codeResult(`
-    let request = ${JSON.stringify(archived.page.next)};
-    let content = '';
-    while (request) {
-      const page = await tools.Read(request);
-      if (page.kind !== 'completed') throw Error(page.message);
-      content += page.value.content;
-      request = page.value.next;
-    }
-    text({ suffix: content.slice(-${tail.length}) });
-  `);
-  if (suffix.suffix !== tail) throw Error('Archive continuation did not reach the original output');
+  if (
+    archived.kind !== 'maka.archived_tool_result' ||
+    archived.isError ||
+    !archived.page.next?.path.includes('&compact=1')
+  )
+    throw Error(`Expected successful archive continuation: ${diagnosticText(wireText, 256)}`);
+  const contentPos = wireText.indexOf('"content":');
+  for (const key of ['"resourceRef":', '"isError":', '"cellStatus":', '"next":']) {
+    const pos = wireText.indexOf(key);
+    if (pos < 0 || pos >= contentPos)
+      throw Error(`Expected ${key} before "content": in archived wire payload`);
+  }
+  return archived;
+}
+async function readArchivedResult(archived) {
+  const joined = await readCompactPages(archived);
+  const nl = joined.indexOf('\n');
+  const reconstructed = nl >= 0 ? joined.slice(nl + 1) : joined;
+  if (reconstructed !== archivePayload)
+    throw Error(
+      `Archive continuation mismatch: got ${reconstructed.length} chars vs expected ${archivePayload.length}`,
+    );
 }
 function bridgeClosed(error) {
   if (!['terminated', 'fetch failed'].includes(error.message)) throw error;
@@ -295,7 +334,7 @@ async function initializeTools() {
   await rpc('notifications/initialized', {});
   const tools = await rpc('tools/list', {}, 102);
   const names = tools.tools.map((tool) => tool.name);
-  const baka = antigravity && existsSync('expect-baka-tools');
+  const baka = existsSync('expect-baka-tools');
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
@@ -443,7 +482,15 @@ async function acp(id, method, params) {
         await event('session/update', { sessionId: thread, update });
       }
     }
-    if (job.label !== 'ACP-followup' && job.label !== 'ACP-baka-cancel') {
+    if (job.label === 'ACP-original' && existsSync('restart-video.mp4')) {
+      const archived = await startArchivedResult(archiveCode);
+      await writeFile('pre-restart-archive.json', JSON.stringify(archived));
+    }
+    if (
+      job.label !== 'ACP-followup' &&
+      job.label !== 'ACP-baka-cancel' &&
+      job.label !== 'ACP-baka-ack-cancel'
+    ) {
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -465,10 +512,30 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
+    if (job.label === 'ACP-baka-nudge') {
+      const sleep = (messageId, text) =>
+        rpc(
+          'tools/call',
+          {
+            name: 'sleep',
+            arguments: { reply: { messageId, messages: [{ text }] } },
+          },
+          callId++,
+        );
+      const first = await sleep('nudge-first', '好的，我马上开 worker 检查。');
+      await record('first_sleep', { result: first });
+      const second = await sleep('nudge-second', '本轮已结束，等待下次定时检查。');
+      await record('second_sleep', { result: second });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (
-      ['ACP-baka-choice', 'ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(
-        job.label,
-      )
+      [
+        'ACP-baka-choice',
+        'ACP-baka-sleep',
+        'ACP-baka-overrun',
+        'ACP-baka-cancel',
+        'ACP-baka-ack-cancel',
+      ].includes(job.label)
     ) {
       const message =
         job.label === 'ACP-baka-choice'
@@ -481,10 +548,23 @@ async function acp(id, method, params) {
               },
             }
           : { text: 'All done.' };
+      if (job.label === 'ACP-baka-ack-cancel') {
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'sleep-call-1',
+            name: 'mcp_maka_sleep',
+            title: 'Run mcp_maka_sleep',
+            status: 'in_progress',
+          },
+        });
+      }
       const result = await callTool('sleep', {
         reply: { messageId: job.label, messages: [message] },
       });
       await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-ack-cancel') return;
       if (job.label === 'ACP-baka-cancel') {
         await event('session/update', {
           sessionId: thread,
@@ -625,6 +705,16 @@ async function acp(id, method, params) {
       await record('history_read', { thread, historyUri, ...readReport });
       return reply(id, { stopReason: 'end_turn' });
     }
+    if (job.label === 'ACP-history-skip-read') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      await record('history_skip_read', {
+        thread,
+        historyUri: match[0],
+      });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (job.label === 'ACP-history-after-confirmed') {
       await record('history_after_confirmed', {
         thread,
@@ -716,20 +806,91 @@ async function acp(id, method, params) {
       return reply(id, { stopReason: 'end_turn' });
     }
     if (job.label === 'ACP-followup') {
-      await readArchivedResult();
-      const png =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3XcAAAAASUVORK5CYII=';
-      await writeFile('read-fixture.png', Buffer.from(png, 'base64'));
-      const image = await callTool('exec', {
-        code: "image(await tools.Read({ path: 'read-fixture.png' }));",
-        yield_time_ms: 10000,
-      });
-      if (
-        !image.content.some(
-          (part) => part.type === 'image' && part.mimeType === 'image/png' && part.data === png,
+      if (existsSync('restart-video.mp4')) {
+        await readArchivedResult(JSON.parse(await readFile('pre-restart-archive.json', 'utf8')));
+        const video = `data:video/mp4;base64,${await readFile('restart-video.mp4', 'base64')}`;
+        const archived = await startArchivedResult(
+          archiveCode + `video(${JSON.stringify(video)});`,
+        );
+        const parts = JSON.parse(await readCompactPages(archived));
+        if (
+          !parts.some((part) => part.text.endsWith(archivePayload)) ||
+          !parts.some((part) =>
+            /^\[Artifact ".+" \(video\/mp4\) is stored in this Session\.\]$/.test(part.text),
+          )
         )
-      )
-        throw Error('Read did not return the original PNG as MCP image content');
+          throw Error('Mixed video archive did not retain the complete text and video reference');
+        await record('restart_archives_verified');
+      } else {
+        await readArchivedResult(await startArchivedResult(archiveCode));
+      }
+      const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+      const smallPngBuf = Buffer.from(png, 'base64');
+      await writeFile('read-fixture.png', smallPngBuf);
+      const padData = Buffer.concat([Buffer.from('pad\0'), Buffer.alloc(16000, 0x41)]);
+      const padChunk = Buffer.alloc(12 + padData.length);
+      padChunk.writeUInt32BE(padData.length, 0);
+      padChunk.write('tEXt', 4, 'ascii');
+      padData.copy(padChunk, 8);
+      padChunk.writeUInt32BE(
+        crc32(padChunk.subarray(4, 8 + padData.length)) >>> 0,
+        8 + padData.length,
+      );
+      const bigPngBuf = Buffer.concat([
+        smallPngBuf.subarray(0, smallPngBuf.length - 12),
+        padChunk,
+        smallPngBuf.subarray(smallPngBuf.length - 12),
+      ]);
+      const bigPng = bigPngBuf.toString('base64');
+      await writeFile('big-fixture.png', bigPngBuf);
+      for (const [body, images] of [
+        ["'short media output'", [['big-fixture.png', bigPng]]],
+        [
+          "'m'.repeat(12000)",
+          [
+            ['read-fixture.png', png],
+            ['big-fixture.png', bigPng],
+          ],
+        ],
+      ]) {
+        const result = await callTool('exec', {
+          code:
+            `text(${body});` +
+            images
+              .map(([path]) => `image(await tools.Read({ path: ${JSON.stringify(path)} }));`)
+              .join(''),
+          yield_time_ms: 10000,
+        });
+        const actual = result.content.filter((part) => part.type === 'image');
+        if (
+          actual.length !== images.length ||
+          actual.some(
+            (part, index) => part.mimeType !== 'image/png' || part.data !== images[index][1],
+          )
+        )
+          throw Error('Read did not preserve the original PNG bytes');
+        const text = result.content[0]?.text;
+        if (images.length === 1) {
+          const inline = result.content
+            .filter((part) => part.type === 'text')
+            .map((part) => part.text)
+            .join('\n');
+          if (
+            !inline.includes('short media output') ||
+            inline.includes('maka.archived_tool_result')
+          )
+            throw Error(
+              `Expected short text with the native image inline: ${diagnosticText(inline)}`,
+            );
+        } else {
+          const archived = JSON.parse(text);
+          if (archived.kind !== 'maka.archived_tool_result' || !archived.page.next)
+            throw Error('Expected an archived continuation for oversized mixed output');
+          if ((await readCompactPages(archived)).match(/\[Artifact /g)?.length !== images.length)
+            throw Error('Expected media artifact references in the archived output');
+        }
+      }
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -745,7 +906,7 @@ async function acp(id, method, params) {
   if (method === 'session/cancel' && params.sessionId === thread) {
     if (['ACP-handoff', 'ACP-manual'].includes(job.label))
       return record('cancel_pending', { thread });
-    if (job.label === 'ACP-baka-cancel') {
+    if (job.label === 'ACP-baka-cancel' || job.label === 'ACP-baka-ack-cancel') {
       await record('cancel');
       return reply(turn, { stopReason: 'cancelled', usage: sleepUsage });
     }
@@ -858,7 +1019,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (turn || params.threadId !== thread) throw Error('Duplicate or wrong turn');
         const text = params.input.find((part) => part.type === 'text').text;
         job = submittedJob(text);
-        if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait'].includes(job.label))
+        if (
+          !['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait', 'Baka-sleep', 'Baka-sleep-empty'].includes(
+            job.label,
+          )
+        )
           throw Error('Unknown test scenario');
         turn = randomUUID();
         await reply(id, { turn: { id: turn } });
@@ -882,6 +1047,27 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           item: { type: 'agentMessage', id: 'answer-' + turn, text: checkpoint },
         });
         await record('ready', { thread, turn, checkpoint, text });
+        if (job.label === 'Baka-sleep') {
+          await initializeTools();
+          const result = await callTool('sleep', {
+            reply: { messageId: 'baka-codex-sleep', messages: [{ text: 'All done.' }] },
+          });
+          await record('slept', { text: result.content[0].text });
+          return terminal('completed');
+        }
+        if (job.label === 'Baka-sleep-empty') {
+          await initializeTools();
+          const result = await callTool('sleep', {
+            reply: { messageId: 'baka-codex-sleep-empty', messages: [{ text: 'All done.' }] },
+          });
+          await record('slept', { text: result.content[0].text });
+          await event('item/started', {
+            threadId: thread,
+            turnId: turn,
+            item: { type: 'agentMessage', id: 'msg-empty-' + turn, text: '' },
+          });
+          return;
+        }
         return;
       }
       if (method === 'turn/interrupt') {
@@ -930,6 +1116,16 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
+      if (command.action === 'ack_sleep' && job?.label === 'ACP-baka-ack-cancel') {
+        return event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'sleep-call-1',
+            status: 'completed',
+          },
+        });
+      }
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (

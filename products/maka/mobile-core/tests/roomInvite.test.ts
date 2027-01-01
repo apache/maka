@@ -31,6 +31,7 @@ const studio = {
   rootId: 'studio',
   hostName: 'Studio',
   peerId: 'peer',
+  paired: true,
   pairingId: 'pair',
   endpoints: [],
 };
@@ -40,7 +41,7 @@ test('an invitation can only preselect a single directly paired computer', () =>
   assert.equal(defaultInviteComputer([studio])?.rootId, 'studio');
   assert.equal(defaultInviteComputer([studio, mirror]), undefined);
   assert.equal(defaultInviteComputer([mirror]), undefined);
-  assert.equal(defaultInviteComputer([{ ...studio, ephemeral: true }]), undefined);
+  assert.equal(defaultInviteComputer([{ ...studio, paired: false, ephemeral: true }]), undefined);
 });
 
 test('Room recovery keeps the chosen identity across a dial, not a replacement at the same root', () => {
@@ -72,7 +73,7 @@ test('Room draft and avatar ownership stays with the chosen identity across reco
 });
 
 test('a temporary computer can preview only on the explicitly chosen live connection', () => {
-  const temp = { ...studio, ephemeral: true };
+  const temp = { ...studio, paired: false, ephemeral: true };
   assert.equal(roomComputer(temp), undefined);
   const selected = roomComputer(temp, 1)!;
   assert.ok(selected.matches(temp, 1));

@@ -17,9 +17,19 @@
  * under the License.
  */
 
-import { platform, cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
+import {
+  platform,
+  cleanup,
+  computed,
+  effect,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  View,
+  token,
+} from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
-import { pathLabel } from '../../bridge';
+import { pathLabel, type SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
@@ -33,11 +43,20 @@ import {
 } from '../../state/hostPool';
 import {
   appearancePreference,
+  dictationLanguagePreference,
   hapticsEnabled,
+  hapticSelection,
   saveAppearancePreference,
+  saveDictationLanguagePreference,
   saveHapticsEnabled,
   type AppearancePreference,
+  type DictationLanguagePreference,
 } from '../../state/preferences';
+import { SUPPORTED_LOCALES } from '../../../../../../packages/plugin-sdk/src/index.js';
+import {
+  buildDictationLanguageOptions,
+  isDictationLanguagePreference,
+} from '../../state/dictationPolicy';
 import {
   connectionCatalog,
   modelConnectionLabels,
@@ -46,6 +65,7 @@ import {
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
 import { SettingSwitchControl } from './SettingsForm';
+import { hostSourceLabels, duplicateHostIds } from './hostDisplay';
 import {
   BannerNotice,
   GroupRow,
@@ -73,6 +93,13 @@ function appearanceLabel(pref: AppearancePreference): string {
   }
 }
 
+const DICTATION_LANGUAGE_OPTIONS = buildDictationLanguageOptions(SUPPORTED_LOCALES);
+
+function dictationLanguageLabel(pref: DictationLanguagePreference): string {
+  if (pref === 'auto') return tr('Automatic');
+  return DICTATION_LANGUAGE_OPTIONS.find((option) => option.id === pref)?.label ?? tr('Automatic');
+}
+
 const DOMAIN_ORDER = [
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'general', badgeToken: 'offline' },
@@ -89,10 +116,12 @@ const DOMAIN_ORDER = [
 export function SettingsRootScreen(props: {
   bottomPadding: number;
   modelSettingsRevision: number;
+  onOpenLog(): void;
   onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
 }) {
+  const insets = safeAreaInsets();
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
     JSON.stringify(
@@ -131,6 +160,7 @@ export function SettingsRootScreen(props: {
         });
     }
   });
+  const duplicateIds = computed(() => duplicateHostIds(savedHosts()));
   const hostSubtitle = (rootId: string): string => {
     const info = activeHostInfo(rootId);
     const model = defaultModels()[rootId];
@@ -138,6 +168,14 @@ export function SettingsRootScreen(props: {
     if (info && savedHosts().length > 1)
       return tr('Connected') + ' · ' + pathLabel(hostPath(info.rootId), info.transport);
     return hostStatusText(rootId);
+  };
+
+  const hostDescription = (host: SavedHostItem) => {
+    const id = duplicateIds().get(host.rootId);
+    const sources = hostSourceLabels(host).map((label) => tr(label));
+    const status = [host.platform, hostSubtitle(host.rootId)].filter(Boolean).join(' · ');
+    if (!id && sources.length < 2) return [...sources, status].join(' · ');
+    return [id, ...sources].filter(Boolean).join(' · ') + '\n' + status;
   };
 
   const appearanceMenuItems = (): MenuButtonItem[] => {
@@ -149,13 +187,31 @@ export function SettingsRootScreen(props: {
     ];
   };
 
+  const dictationLanguageMenuItems = (): MenuButtonItem[] => {
+    const current = dictationLanguagePreference();
+    return [
+      {
+        id: 'auto',
+        label: tr('Automatic'),
+        checked: current === 'auto',
+        singleSelection: true,
+      },
+      ...DICTATION_LANGUAGE_OPTIONS.map((option) => ({
+        id: option.id,
+        label: option.label,
+        checked: current === option.id,
+        singleSelection: true,
+      })),
+    ];
+  };
+
   return (
     <NavPage
       style={{ flex: 1 }}
       title={platform.os === 'ios' ? tr('Me') : tr('Settings')}
       headerLargeTitle
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTransparent={platform.os !== 'android'}
+      headerBackgroundOnScroll={platform.os !== 'android'}
       headerShadowVisible={false}
       header={<ScreenHeader title={tr('Settings')} large />}
     >
@@ -164,6 +220,8 @@ export function SettingsRootScreen(props: {
           style={{ flex: 1 }}
           contentStyle={{
             paddingTop: 12,
+            paddingLeft: platform.os === 'android' ? insets().left : undefined,
+            paddingRight: platform.os === 'android' ? insets().right : undefined,
             paddingBottom: props.bottomPadding,
           }}
         >
@@ -171,7 +229,7 @@ export function SettingsRootScreen(props: {
             <BannerNotice tone="destructive" title={languagePreferenceError()!} />
           </If>
 
-          <InsetGroup header={tr('Paired Computers')}>
+          <InsetGroup header={tr('Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
@@ -184,9 +242,10 @@ export function SettingsRootScreen(props: {
                     />
                   }
                   title={host().hostName}
-                  subtitle={[host().platform, hostSubtitle(host().rootId)]
-                    .filter(Boolean)
-                    .join(' · ')}
+                  subtitle={hostDescription(host())}
+                  multiline={
+                    duplicateIds().has(host().rootId) || (host().mirrored && host().paired)
+                  }
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider
@@ -217,7 +276,18 @@ export function SettingsRootScreen(props: {
             />
           </InsetGroup>
 
-          <InsetGroup header={tr('This iPhone')}>
+          <InsetGroup header={platform.os === 'ios' ? tr('This iPhone') : tr('This Device')}>
+            <If when={platform.os === 'ios'}>
+              <GroupRow
+                leading={
+                  <IconBadge name="network" background={token('teal')} size={28} iconSize={16} />
+                }
+                title={tr('Diagnostics')}
+                chevron
+                divider
+                onPress={props.onOpenLog}
+              />
+            </If>
             <MenuButton
               accessibilityLabel={tr('Language')}
               title={tr('Language')}
@@ -231,6 +301,30 @@ export function SettingsRootScreen(props: {
                 }
                 title={tr('Language')}
                 value={currentLanguageDisplayName()}
+                chevron
+                divider
+              />
+            </MenuButton>
+
+            <MenuButton
+              accessibilityLabel={tr('Dictation Language')}
+              title={tr('Dictation Language')}
+              items={dictationLanguageMenuItems()}
+              onSelect={({ id }) => {
+                if (isDictationLanguagePreference(id, SUPPORTED_LOCALES)) {
+                  const previous = dictationLanguagePreference();
+                  void saveDictationLanguagePreference(id).then(() => {
+                    hapticSelection(previous, id);
+                  });
+                }
+              }}
+            >
+              <GroupRow
+                leading={
+                  <IconBadge name="mic" background={token('warning')} size={28} iconSize={16} />
+                }
+                title={tr('Dictation Language')}
+                value={dictationLanguageLabel(dictationLanguagePreference())}
                 chevron
                 divider
               />

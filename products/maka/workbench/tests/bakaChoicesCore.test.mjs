@@ -104,14 +104,14 @@ test('single choice draft supports selection switch, optional deselect with allo
   assert.deepEqual(draft.selectedIds, []);
   assert.equal(canSubmitChoice(singlePrompt, draft), false);
 
-  draft = setChoiceNote(draft, '  Wait until tomorrow morning  ');
+  draft = setChoiceNote(draft, '  Wait until tomorrow morning.\nThen start the rollout.  ');
   assert.equal(canSubmitChoice(singlePrompt, draft), true);
   assert.deepEqual(buildChoiceRespondInput('s-baka', 12, singlePrompt, draft), {
     sessionId: 's-baka',
     sequence: 12,
     choiceId: 'D12',
     selectedOptionIds: [],
-    note: 'Wait until tomorrow morning',
+    note: 'Wait until tomorrow morning.\nThen start the rollout.',
   });
 
   const afterBad = toggleChoiceOption(singlePrompt, draft, 'unknown');
@@ -166,15 +166,18 @@ test('resolved prompt blocks further selection and formats compact summary', () 
   );
 });
 
-test('plain-text export projection matches explicit D<seq> channel fallback and preserves settled resolution', () => {
+test('plain-text export projection hides internal slug, localizes cleanly, and preserves settled resolution', () => {
   const singleText = formatBakaChoicePlainText(singlePrompt, 12);
   assert.equal(
     singleText,
     [
-      '[Decision D12] How should we roll out v2? (Single choice)',
-      '1. Canary 10% — Bake for 30 minutes first',
+      '[Choice · D12 · Single choice]',
+      'How should we roll out v2?',
+      '',
+      '1. Canary 10% - Bake for 30 minutes first',
       '2. Full rollout',
-      'Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>".',
+      '',
+      'Reply "D12 1" to choose (add a note like "D12 1 note", or reply "D12 other your reply").',
     ].join('\n'),
   );
 
@@ -182,27 +185,59 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
   assert.equal(
     multiText,
     [
-      '[Decision D2 / qa_targets] Which test suites should run? (Multiple choice)',
+      '[Choice · D2 · Multiple choice]',
+      'Which test suites should run?',
+      '',
       '1. Unit tests',
       '2. End-to-end tests',
       '3. Lint & format',
-      'Reply "D2 <numbers>" (e.g. "D2 1,2").',
+      '',
+      'Reply "D2 1,2" to choose.',
     ].join('\n'),
   );
+  assert.equal(multiText.includes('qa_targets'), false);
 
   const combined = formatBakaMessagePlainText({
     sequence: 12,
     text: 'Checklist ready.',
     choices: singlePrompt,
   });
-  assert.ok(combined.startsWith('Checklist ready.\n\n[Decision D12]'));
+  assert.ok(combined.startsWith('Checklist ready.\n\n---\n\n[Choice · D12 · Single choice]'));
 
   const choiceOnly = formatBakaMessagePlainText({
     sequence: 2,
     text: '   ',
     choices: multiPrompt,
   });
-  assert.ok(choiceOnly.startsWith('[Decision D2 / qa_targets]'));
+  assert.ok(choiceOnly.startsWith('[Choice · D2 · Multiple choice]'));
+
+  // Chinese choice card hides internal slug and renders natural Chinese copy.
+  const zhPrompt = {
+    id: 'wechat_preview_1230',
+    prompt: '明天中午想吃什么？',
+    mode: 'single',
+    allowOther: true,
+    options: [
+      { id: 'sichuan', label: '川菜', description: '辣度适中，离公司近' },
+      { id: 'japanese', label: '日料' },
+    ],
+  };
+  const zhText = formatBakaChoicePlainText(zhPrompt, 3285);
+  assert.equal(
+    zhText,
+    [
+      '【请选择 · D3285 · 单选】',
+      '明天中午想吃什么？',
+      '',
+      '1. 川菜：辣度适中，离公司近',
+      '2. 日料',
+      '',
+      '直接回复「D3285 1」即可（附备注回「D3285 1 备注」；自定义回「D3285 其他 内容」）。',
+    ].join('\n'),
+  );
+  assert.equal(zhText.includes('wechat_preview_1230'), false);
+  assert.equal(zhText.includes('\u2014'), false);
+  assert.equal(singleText.includes('\u2014'), false);
 
   const resolvedText = formatBakaChoicePlainText(
     {
@@ -246,9 +281,9 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
     },
     12,
   );
-  assert.equal(mlText.split('\n').length, 4);
-  assert.ok(mlText.includes('[Decision D12] How should we roll out v2? (Single choice)'));
-  assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
+  assert.equal(mlText.split('\n').length, 7);
+  assert.ok(mlText.includes('[Choice · D12 · Single choice]\nHow should we roll out v2?'));
+  assert.ok(mlText.includes('1. Canary 10% - Bake 30 min'));
 });
 
 test('mapBakaChoiceErrorKey maps known backend and rejection reasons cleanly', () => {
@@ -2278,4 +2313,43 @@ test('coversBefore suppresses premature baka/<turn>/note across 320 paged outbox
   assert.equal(emptyCore.coversBefore(100_000), true);
   assert.ok(emptyChanges > changesBeforeEmptyPage);
   assert.ok(changes > 0);
+});
+
+test('voice-only changes publish summaries and fetch a transcript page only on demand', async (t) => {
+  const mock = createMockBakaHost([]);
+  let revision = 0;
+  const bodyReads = [];
+  const query = mock.host.query;
+  const call = { callId: 'v', startedAt: 3, count: 129 };
+  mock.host.query = async (endpoint, method, input) => {
+    if (input.callId) {
+      bodyReads.push(input);
+      return { utterances: [{ sequence: input.after + 1 }] };
+    }
+    return {
+      ...(await query(endpoint, method, input)),
+      callRevision: revision,
+      calls: revision && input.tail ? [call] : [],
+    };
+  };
+  let changed = 0;
+  const core = createBakaTranscriptCore(
+    mock.host,
+    'baka-1',
+    () => changed++,
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  const previous = changed;
+  const read = core.readThrough();
+  revision++;
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.ok(changed > previous);
+  assert.deepEqual(core.calls(), [call]);
+  assert.deepEqual(bodyReads, []);
+  assert.deepEqual(await core.callPage('v', 32), [{ sequence: 33 }]);
+  assert.deepEqual(bodyReads, [{ callId: 'v', sessionId: 'baka-1', after: 32, limit: 32 }]);
+  assert.equal(core.readThrough(), read);
 });

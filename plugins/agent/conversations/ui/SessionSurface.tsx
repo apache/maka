@@ -31,6 +31,7 @@ import {
   textViewLinkContextMenu,
 } from '../../../../products/maka/workbench/app/LinkContextMenu';
 import {
+  batch,
   cleanup,
   untracked,
   computed,
@@ -157,8 +158,12 @@ import {
   loadDraft,
   searchSessions,
   type Host,
+  type Output,
   type RecentModel,
 } from '../../../../products/maka/workbench/app/host';
+import type { FloatingSessionInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating/FloatingOutbox';
+import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   bodyTextStyle,
@@ -275,6 +280,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
@@ -282,6 +288,11 @@ import {
   type Browsing,
   type BrowserWorkspace,
 } from '../../../../products/maka/workbench/app/browsing';
+import {
+  type AuthoritativeSessionOptions,
+  findKnownSession,
+  type OptimisticMarkRead,
+} from '../../../../products/maka/workbench/app/catalogStatus';
 import {
   browserOrder,
   desktopSidebarGroups,
@@ -303,12 +314,37 @@ import {
 } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
+  type ChatDropTarget,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
-import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { BakaReply } from '../../../../products/maka/workbench/app/BakaReply';
+import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  HistoryRows,
+  mergeHistoryPage,
+  historyTurnKey,
+  roomOnlyTurns,
+  type Row,
+} from '../../../../products/maka/workbench/app/history';
+import {
+  orderProcessRows,
+  projectProcessGroups,
+} from '../../../../products/maka/workbench/app/processGroups';
+import { createBakaTranscript } from '../../../../products/maka/workbench/app/bakaTranscript';
+import {
+  activeWorkers,
+  bakaChatHidesRow,
+  isVisibleBakaMessage,
+} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
+import {
+  deriveBakaWorkerPills,
+  shouldShowBakaWorkerPillsForMode,
+  type BakaWorkerPillItem,
+} from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
+import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -372,7 +408,7 @@ type OverlayTarget = {
       initialSessions?: readonly AgentSession[];
     }
   // `within`: the search starts in the open conversation only.
-  | { kind: 'search'; within?: boolean }
+  | { kind: 'search'; within?: boolean; initialQuery?: string }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -461,6 +497,8 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
+  /** The conversations on screen that take a reference to another one. */
+  chatDropTargets(): readonly ChatDropTarget[];
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -785,7 +823,8 @@ export function createConversationUi(
       return tr('Return to Baka on {computer} to send this task.', {
         computer,
       });
-    if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
+    if (!work.canManageTasks() || !work.online(host.rootId))
+      return tr('The computer is unavailable.');
     return null;
   });
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
@@ -2528,13 +2567,18 @@ export function createConversationUi(
     if (closeCommand(context)) open({ kind: 'search', sessionId: context.sessionId });
   };
   const commandFind = (context: ActionContext) => {
+    if (!closeCommand(context)) return;
+    const owner = handle();
+    if (owner?.openFind) {
+      owner.openFind();
+      return;
+    }
     // With no conversation open, Find searches them all.
-    if (closeCommand(context))
-      open({
-        kind: 'search',
-        sessionId: context.sessionId,
-        within: handle() !== null,
-      });
+    open({
+      kind: 'search',
+      sessionId: context.sessionId,
+      within: false,
+    });
   };
   const commandNew = (context: ActionContext) => {
     if (!closeCommand(context) || tryRouteRootCreation()) return;
@@ -2694,21 +2738,14 @@ export function createConversationUi(
     });
   };
   const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
-  const draggedReferenceLabel = signal<string | null>(null);
-  effect(() => {
-    selected();
-    draggedReferenceLabel.set(null);
-  });
+  let pane: ViewRef | undefined;
+  // The whole conversation takes a reference: nobody has to aim at the message box.
+  const measureChat = async (): Promise<ComposerDropBounds | null> => {
+    const box = await pane?.measure().catch(() => null);
+    return box ? { ...box.pagePosition, ...box.bounds.size } : null;
+  };
   const referenceTarget: WorkspaceFileDropTarget = {
-    async measure() {
-      try {
-        return (await measureComposerCard()?.()) ?? null;
-      } catch (reason) {
-        report(reason);
-        return null;
-      }
-    },
-    highlight: (label) => draggedReferenceLabel.set(label),
+    measure: measureChat,
     insert(path) {
       if (holdingPrevious()) return;
       const name = decodeFilePath(path);
@@ -2730,6 +2767,20 @@ export function createConversationUi(
     measureComposerCard()
       ? referenceTarget
       : null;
+  const chatDropTarget = (): ChatDropTarget | null => {
+    const sessionId = selected();
+    if (sessionId === null || fileDropTarget() === null) return null;
+    return {
+      sessionId,
+      measure: measureChat,
+      insert(session) {
+        const { rootId, ...local } = session;
+        void composerEditor()
+          ?.insertReference?.(sessionInvocation(rootId === host.rootId ? local : session))
+          .catch(report);
+      },
+    };
+  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -2756,6 +2807,34 @@ export function createConversationUi(
     const fresh = waitingChildren().find((session) => session.id === sticky.id);
     if (fresh && fresh.revision !== sticky.revision) stickyBubble.set(fresh);
   });
+  type ReadSyncCatalog = {
+    applySession?(session: AgentSession, options?: AuthoritativeSessionOptions): void;
+    beginOptimisticMarkRead?(sessionId: string, target: OptimisticMarkRead): () => void;
+  };
+  const readSyncCatalogs: ReadSyncCatalog[] = [browsing, waitingChildren];
+  const applyReadSession = (session: AgentSession, options?: AuthoritativeSessionOptions) => {
+    if (!alive) return;
+    batch(() => {
+      for (const store of readSyncCatalogs) store.applySession?.(session, options);
+    });
+  };
+  const beginOptimisticMarkRead = (sessionId: string, target: OptimisticMarkRead): (() => void) => {
+    if (!alive) return () => {};
+    let rollbacks: Array<() => void> = [];
+    batch(() => {
+      rollbacks = readSyncCatalogs
+        .map((store) => store.beginOptimisticMarkRead?.(sessionId, target))
+        .filter((rollback): rollback is () => void => rollback !== undefined);
+    });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      batch(() => {
+        for (const rollback of rollbacks) rollback();
+      });
+    };
+  };
   let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBakaHeadRef = signal<(() => BakaHead | null) | null>(null);
@@ -2768,27 +2847,21 @@ export function createConversationUi(
     (bakaSession()
       ? { isBaka: false, sessionId: bakaSession()!, through: 0, readThrough: 0 }
       : null);
+  const nativeWorkers = () => effectiveFleet()?.bakaWorkbench?.nativeWorkers(host.rootId);
   const unreadSummary = computed<UnreadSummary>(() => {
     const appSessions = notificationSessionsSource();
     const head = resolvedBakaHead();
-    return collectUnread(appSessions ?? browsing.sessions(), head);
+    return collectUnread(appSessions ?? browsing.sessions(), head, nativeWorkers());
   });
+  const conversationUnreadSessions = computed(() =>
+    unreadSummary().sessions.filter((session) => session.kind !== 'room'),
+  );
   const unreadReady = computed(
     () =>
       !ownTitleBar ||
       Boolean(side) ||
       (notificationSessionsSource() !== null && notificationBakaHead() !== null),
   );
-  const unreadIds = computed(() => {
-    const ids = new Set<string>();
-    for (const session of unreadSummary().sessions) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    for (const session of browsing.sessions()) {
-      if (!session.archived && session.hasUnread) ids.add(session.id);
-    }
-    return ids;
-  });
   const sortByGroup = computed(
     () =>
       platform.idiom !== 'terminal' &&
@@ -2806,7 +2879,7 @@ export function createConversationUi(
     const lineage = notificationSessionsSource();
     const waitingById = new Map<string, AgentSession>();
     for (const session of waitingChildren()) waitingById.set(session.id, session);
-    for (const session of unreadSummary().sessions) {
+    for (const session of conversationUnreadSessions()) {
       if (session.activity !== 'waiting' || session.parentSessionId === null) continue;
       const existing = waitingById.get(session.id);
       if (!existing || session.revision >= existing.revision) waitingById.set(session.id, session);
@@ -2817,6 +2890,7 @@ export function createConversationUi(
       known,
       bakaSession() ?? null,
       stickyBubble(),
+      nativeWorkers(),
     );
   });
   const visibleWorkspaceSessions = computed(() => {
@@ -2825,7 +2899,7 @@ export function createConversationUi(
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
-            unreadSummary().sessions,
+            conversationUnreadSessions(),
             bubbledChildren(),
           )
         : loaded;
@@ -2834,6 +2908,7 @@ export function createConversationUi(
       bakaSession() ?? null,
       browsing.filter(),
       platform.idiom !== 'terminal',
+      nativeWorkers(),
     );
   });
   // Explicit ancestor ids of the selected conversation, resolved once per selection change
@@ -3355,7 +3430,6 @@ export function createConversationUi(
     if (ownTitleBar) {
       // Track only active or unread sessions app-wide instead of paginating every idle root.
       const activeOrUnread = createScopedCatalog(host, () => ({ kind: 'all' }), {
-        kind: 'agent',
         filter: 'active_or_unread',
         rootsOnly: false,
       });
@@ -3365,6 +3439,7 @@ export function createConversationUi(
         if (alive && head) bakaSession.set(head.sessionId ?? null);
       });
       notificationCatalogs = [activeOrUnread];
+      readSyncCatalogs.push(activeOrUnread);
       notificationBakaHeadRef.set(() => bakaHead());
       const notificationSessions = computed(() =>
         activeOrUnread.ready() ? activeOrUnread() : null,
@@ -3372,8 +3447,10 @@ export function createConversationUi(
       notificationSessionsRef.set(notificationSessions);
       watchNotifications({
         sessions: notificationSessions,
+        nativeWorkers,
         baka: bakaHead,
-        viewing: (id) => viewing(id) || window.sideViewing(id),
+        viewing: (id) =>
+          viewing(id) || window.sideViewing(id) || (shell()?.roomViewing?.(id) ?? false),
         rootId: host.rootId,
         async readSession(sessionId) {
           const detail = await host.query('agent', 'sessionRead', {
@@ -3410,6 +3487,7 @@ export function createConversationUi(
         },
         { kind: 'agent', filter: 'active_or_unread', rootsOnly: true },
       );
+      readSyncCatalogs.push(bakaSelfCatalog);
       bakaSelfCatalogRef.set(() => (bakaSelfCatalog.ready() ? bakaSelfCatalog() : null));
     }
   }
@@ -3557,6 +3635,44 @@ export function createConversationUi(
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() &&
       (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
+  const bakaWorkerPillsVisible = computed(() => {
+    if (side || !isBakaSession() || !paneVisible()) return false;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && host.rootId !== work.managerRootId()) return false;
+    return shouldShowBakaWorkerPillsForMode(composerToolbar.bakaWorkerPills(), sidebarShown());
+  });
+  const bakaWorkerPillsDotVisible = () => paneVisible() && foreground();
+  const bakaWorkerPills = computed<readonly BakaWorkerPillItem[]>(() => {
+    if (!bakaWorkerPillsVisible()) return [];
+    const work = effectiveFleet()?.bakaWorkbench;
+    return deriveBakaWorkerPills({
+      workItems: work ? work.items() : undefined,
+      isOnline: work ? work.online : undefined,
+      resolveTarget: work ? work.openTarget : undefined,
+      managerEnabled: work ? work.enabled() : true,
+      localWorkers: allActiveBakaWorkers(),
+      localRootId: host.rootId,
+    });
+  });
+  const openBakaWorkerPill = (pill: BakaWorkerPillItem, modifiers: { alt: boolean }) => {
+    if (!pill.canOpen) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    if (work && pill.workItem) {
+      if (modifiers.alt) {
+        const beside = work.besideTarget(pill.workItem);
+        if (beside) work.openBeside(beside);
+        return;
+      }
+      work.openItem(pill.workItem);
+      return;
+    }
+    if (!pill.target) return;
+    if (modifiers.alt) {
+      shell()?.openBeside?.(pill.target.sessionId);
+      return;
+    }
+    void shell()?.openSession(pill.target.sessionId).catch(report);
+  };
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -3627,7 +3743,6 @@ export function createConversationUi(
   // Kept here so the browser's collapsed workspaces outlive its unmounting
   // and stepping between conversations skips them as the browser does.
   const collapsedGroups = signal<ReadonlySet<string>>(new Set());
-  const expandedProjects = signal<ReadonlySet<string>>(new Set());
   const stepSession = (step: 1 | -1) => {
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
@@ -3645,13 +3760,7 @@ export function createConversationUi(
     const rendered = new Set(groups.flatMap((group) => group.sessions));
     const currentId = switchCoordinator.targetId() ?? selected();
     const anchor = rendered.has(currentId ?? '') ? currentId : selectedRoot();
-    const rows = browserOrder(
-      groups,
-      collapsedGroups(),
-      anchor,
-      platform.idiom === 'terminal' ? undefined : expandedProjects(),
-      unreadIds(),
-    );
+    const rows = browserOrder(groups, collapsedGroups(), anchor);
     // A side question opens beside its conversation, so stepping onto one would step back.
     const sides = new Set(visible.filter((session) => session.branch?.side).map(({ id }) => id));
     const index = rows.indexOf(anchor ?? '');
@@ -3866,11 +3975,6 @@ export function createConversationUi(
       next.delete(groupKey);
       collapsedGroups.set(next);
     }
-    if (expandedProjects().has(groupKey)) {
-      const next = new Set(expandedProjects());
-      next.delete(groupKey);
-      expandedProjects.set(next);
-    }
   };
   const removingProject = signal(false);
   const projectRegistration = createProjectRegistrationController({
@@ -3914,7 +4018,7 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(host, target);
+        const active = await listActiveGroupSessions(host, target, nativeWorkers());
         if (!alive) return;
         if (active.length > 0) {
           openLocalOverlay(() => ({
@@ -3942,16 +4046,35 @@ export function createConversationUi(
     })();
   };
   const markingRead = signal(false);
-  const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
+  const markOneSessionRead = async (
+    session: Pick<AgentSession, 'id' | 'tailMessageId'> & { revision?: number },
+  ) => {
     if (!session.tailMessageId) return;
-    const reply = await host.control('markRead', {
-      sessionId: session.id,
-    });
-    const result = returned('markRead', reply.reply) as AgentMarkReadResult;
-    if (result.kind === 'rejected') {
-      throw new UiError('Read confirmation rejected: {reason}', {
-        reason: result.reason,
+    const rollback =
+      session.revision !== undefined
+        ? beginOptimisticMarkRead(session.id, {
+            revision: session.revision,
+            tailMessageId: session.tailMessageId,
+          })
+        : undefined;
+    let committed = false;
+    try {
+      const reply = await host.control('markRead', {
+        sessionId: session.id,
       });
+      const result = returned('markRead', reply.reply) as AgentMarkReadResult;
+      if (result.kind === 'rejected') {
+        throw new UiError('Read confirmation rejected: {reason}', {
+          reason: result.reason,
+        });
+      }
+      committed = true;
+      batch(() => {
+        rollback?.();
+        applyReadSession(result.session, { expectedTailMessageId: session.tailMessageId });
+      });
+    } finally {
+      if (!committed) rollback?.();
     }
   };
   const runMarkRead = (
@@ -4016,6 +4139,7 @@ export function createConversationUi(
   const bakaOpenChoicesCount = () => bakaOpenChoices().length + localWaitingBakaWorkersCount();
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
+    chats: () => window.chatDropTargets(),
     docked: navigationDocked,
     browsing,
     selected,
@@ -4124,7 +4248,6 @@ export function createConversationUi(
     markAllRead,
     markingRead,
     collapsedGroups,
-    expandedProjects,
   };
   let wasDocked = shell()?.sidebarDocked();
   let previousWidth = windowSize().width;
@@ -4780,6 +4903,7 @@ export function createConversationUi(
     },
     viewing,
     fileDropTarget,
+    chatDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -5152,6 +5276,9 @@ export function createConversationUi(
                       />
                     )}
                   </Each>
+                  <If when={input.compact !== undefined}>
+                    <ProjectMcp owner={owner.projectMcp} />
+                  </If>
                 </View>
               );
             }}
@@ -5227,7 +5354,6 @@ export function createConversationUi(
           for (const unbind of cleanups) unbind();
         };
       });
-      let pane: ViewRef | undefined;
       let previousInset = untracked(() => capsule()?.inset);
       effect(() => {
         const inset = capsule()?.inset;
@@ -5361,6 +5487,14 @@ export function createConversationUi(
                 const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
+                    openRecall={(initialQuery) =>
+                      open({
+                        kind: 'search',
+                        sessionId: id(),
+                        within: false,
+                        initialQuery,
+                      })
+                    }
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
                     bakaPanel={id() === selected() ? panelWork()?.panel : undefined}
                     bakaCapsuleInset={capsule()?.inset}
@@ -5470,6 +5604,8 @@ export function createConversationUi(
                       usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
                     }
                     onVisualReady={markSessionVisualReady}
+                    onMarkReadStart={beginOptimisticMarkRead}
+                    onSessionRead={applyReadSession}
                     visible={() =>
                       (usePool
                         ? revealState().presented === id() && selected() === id()
@@ -5622,7 +5758,13 @@ export function createConversationUi(
                     }
                     rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
                     knownSession={(sessionId) =>
-                      browsing.sessions().find((session) => session.id === sessionId)
+                      findKnownSession(sessionId, [
+                        browsing.sessions(),
+                        browsing.groupedSessions(),
+                        waitingChildren(),
+                        notificationSessionsSource(),
+                        bakaSelfCatalogSource(),
+                      ])
                     }
                     openSessionBeside={
                       shell()?.openBeside ??
@@ -5778,14 +5920,6 @@ export function createConversationUi(
                   }}
                   fileDragging={fileDragging}
                   measureComposerCard={measureComposerCard.set}
-                  dropHighlight={() => {
-                    const label = draggedReferenceLabel();
-                    if (!label) return null;
-                    return {
-                      active: true,
-                      label: tr('Drop to reference {label}', { label }),
-                    };
-                  }}
                   aboveTray={
                     <BakaComposerActions
                       pinnedTemplates={pinnedBakaTemplates}
@@ -5793,6 +5927,11 @@ export function createConversationUi(
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      workerPillsVisible={bakaWorkerPillsVisible}
+                      workerPillsDotVisible={bakaWorkerPillsDotVisible}
+                      workerPills={bakaWorkerPills}
+                      workerPillsScopeKey={() => host.rootId}
+                      onOpenWorkerPill={openBakaWorkerPill}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,
                         visibility: () =>
@@ -6145,6 +6284,7 @@ export function createConversationUi(
                   return (
                     <RecallSearch
                       fleet={effectiveFleet()}
+                      initialQuery={current.initialQuery}
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>
@@ -6241,6 +6381,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
+                      nativeWorkers={nativeWorkers()}
                       blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
@@ -6619,6 +6760,8 @@ function projectComposerSession(
     projectMcp: {
       proposal: owner.projectMcp.proposal,
       pending: owner.projectMcp.pending,
+      pendingAction: owner.projectMcp.pendingAction,
+      resuming: owner.projectMcp.resuming,
       error: owner.projectMcp.error,
       notice: owner.projectMcp.notice,
       trust: owner.projectMcp.trust,
@@ -6660,4 +6803,159 @@ function projectComposerSession(
     sendRendered: owner.sendRendered,
     stop: owner.stop,
   };
+}
+
+export function SessionSurface(props: {
+  input: FloatingSessionInput;
+  host: Host;
+  workspace: ConversationWindow['workspace'];
+}) {
+  const { host, input, workspace } = props;
+  const { target, editNote } = input;
+  const { sessionId } = target;
+  const actions = createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const sharedActions = {
+    editNote,
+    onSubmitChoice: actions.submit,
+    onDismissChoice: actions.dismiss,
+    previewImage: (image: ImagePreview) => workspace()?.openImage(image, false),
+    openAttachment: (attachment: AttachmentFilePreview) =>
+      workspace()?.openAttachment?.(attachment, false),
+  };
+  if (target.kind !== 'session')
+    return <FloatingOutbox target={target} engage={input.engage} {...sharedActions} />;
+  type Page = Extract<Output<'agent', 'history'>, { kind: 'ready' }>;
+  const page = signal<Page | null | undefined>(undefined);
+  const transcript = createBakaTranscript(host, sessionId);
+  let generation = 0;
+  cleanup(() => {
+    generation++;
+    transcript.close();
+  });
+  const load = async () => {
+    const current = ++generation;
+    const next = await host.query('agent', 'history', {
+      sessionId,
+      position: { kind: 'tail' },
+      view: 'chat',
+    });
+    if (current === generation) page.set(next.kind === 'ready' ? next : null);
+    return next;
+  };
+  watchFloating(
+    load().then((initial) =>
+      host.subscribe('agent', 'watch', {
+        sessionId,
+        after: initial.kind === 'ready' ? (initial.through ?? 0) : 0,
+      }),
+    ),
+    async (delta) => {
+      if (
+        delta.kind === 'events' &&
+        delta.events.some(
+          ({ fact }) =>
+            fact.kind === 'opened' ||
+            fact.kind === 'ended' ||
+            fact.kind === 'part_committed' ||
+            fact.kind === 'transcript_changed',
+        )
+      )
+        await load();
+    },
+    () => {
+      generation++;
+      page.set(null);
+    },
+  );
+  const projection = computed(() => {
+    const current = page();
+    if (!current) return null;
+    const history = new HistoryRows();
+    history.put(
+      mergeHistoryPage(current.chunks, (key) => history.byKey.get(key), false, current.through),
+    );
+    return {
+      history,
+      section: projectProcessGroups({
+        rows: orderProcessRows(history.ordered),
+        toolActivity: [],
+        activeTurnId: null,
+      }),
+    };
+  });
+  type Entry = { key: string; row: Row } | { key: string; turnId: string };
+  const messages = (turn: string) =>
+    transcript.forTurn(turn).filter((message) => isVisibleBakaMessage(message, sessionId));
+  const entries = computed(() => {
+    const projected = projection();
+    const identity = transcript.identity();
+    const result: Entry[] = [];
+    if (!projected || identity === 'unknown') return result;
+    const { history, section } = projected;
+    const rooms = roomOnlyTurns(history.ordered);
+    const baka = identity === 'baka';
+    let turn: string | undefined;
+    const publish = () => {
+      if (baka && turn && messages(turn).length) result.push({ key: 'baka/' + turn, turnId: turn });
+    };
+    for (const entry of section.entries) {
+      const row = entry.kind === 'message' ? history.byId.get(entry.rowId) : undefined;
+      const next = entry.kind === 'process' ? entry.turnKey : historyTurnKey(row);
+      if (next !== turn) {
+        publish();
+        turn = next;
+      }
+      if (!row || entry.kind !== 'message' || row.sourceCitation || (turn && rooms.has(turn)))
+        continue;
+      if (baka && bakaChatHidesRow(row)) continue;
+      if (
+        entry.processTurnKey &&
+        !section.turns.get(entry.processTurnKey)?.answerOutputIds.includes(entry.rowId)
+      )
+        continue;
+      if (row.role === 'user' || row.role === 'assistant' || row.role === 'failure')
+        result.push({ key: entry.key, row });
+    }
+    publish();
+    return result;
+  });
+  const scrollTick = signal(0);
+  const shared = {
+    sessionId,
+    scrollTick,
+    userScroll: () => scrollTick.update((n) => n + 1),
+    ...sharedActions,
+    openLink: async (target: string, restore: () => boolean) => {
+      await workspace()?.openLink(sessionId, target, restore);
+    },
+  };
+  return (
+    <View style={{ gap: 10 }}>
+      <If when={!entries().length}>
+        <Text style={{ color: C.text }}>
+          {page() === null
+            ? tr('Unavailable')
+            : page() === undefined || transcript.identity() === 'unknown'
+              ? tr('Loading…')
+              : tr('Nothing here yet')}
+        </Text>
+      </If>
+      <Each of={entries()} key={(item) => item.key}>
+        {(item) => {
+          const entry = item();
+          if ('turnId' in entry)
+            return <BakaReply floating {...shared} messages={() => messages(entry.turnId)} />;
+          return (
+            <MessageRow
+              {...shared}
+              compactChat
+              item={() => (item() as { row: Row }).row}
+              through={() => page()?.through ?? 0}
+              toolMaxHeight={() => windowSize().height}
+            />
+          );
+        }}
+      </Each>
+    </View>
+  );
 }

@@ -51,6 +51,8 @@ pub struct Find {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
+    pub fields: Option<Vec<Field>>,
+    pub transcript_filter: crate::session_history::source_tree::TranscriptFilter,
 }
 pub struct Found {
     pub position: RowPosition,
@@ -158,23 +160,36 @@ pub(crate) fn find_index(
                 && (input.include_internal || !seg.is_thinking)
         })
         .collect();
+    use crate::session_history::source_tree::{
+        ROOM_ONLY_RUN_SQL, ROOM_ONLY_TURN_SQL, ROOM_USER_SQL, TRANSCRIPT_CELL_SQL, TranscriptFilter,
+    };
+    let through_seq = number(cut.through_sequence)?;
+    let filter_transcript = !matches!(input.transcript_filter, TranscriptFilter::All);
+    let has_room = filter_transcript
+        && c.prepare_cached(ROOM_USER_SQL)?
+            .exists(params![ns_id, through_seq])?;
     let headers = {
         let visible = if input.include_internal {
             ""
         } else {
             " AND d.internal=0"
         };
+        let cell_steps = if filter_transcript {
+            TRANSCRIPT_CELL_SQL
+        } else {
+            ""
+        };
         let cut_visible = query::row_visible_at("?2");
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM agent_recall_messages d {STAGES}
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes),d.turn FROM agent_recall_messages d {STAGES}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              WHERE d.namespace_id=?1 AND {cut_visible} AND (d.sequence,d.ordinal)>(?3,?4)
-               AND h.admission_sequence>?5{visible} AND d.role<>'"compaction"'
+               AND h.admission_sequence>?5{visible}{cell_steps} AND d.role<>'"compaction"'
              ORDER BY d.sequence,d.ordinal LIMIT ?6"#
         ))?;
         let bounds = params![
             ns_id,
-            number(cut.through_sequence)?,
+            through_seq,
             number(after.source_sequence)?,
             number(after.item_index)?,
             number(min_admission)?,
@@ -186,6 +201,7 @@ pub(crate) fn find_index(
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -196,6 +212,7 @@ pub(crate) fn find_index(
             sequence: i64,
             ordinal: i64,
             size: i64,
+            turn: String,
         },
         Unsealed(index::ExternalSegmentHeader),
     }
@@ -210,11 +227,12 @@ pub(crate) fn find_index(
         }
     }
     let mut entries = Vec::with_capacity(headers.len() + unsealed.len());
-    for (sequence, ordinal, size) in headers {
+    for (sequence, ordinal, size, turn) in headers {
         entries.push(FindEntry::Indexed {
             sequence,
             ordinal,
             size,
+            turn,
         });
     }
     for seg in unsealed {
@@ -235,6 +253,10 @@ pub(crate) fn find_index(
     let mut statement = c.prepare_cached(
         "SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),body_ref_sequence,body_ref_start,body_ref_end,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
+    let mut turn_room_only: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut run_room_only: std::collections::HashMap<maka_agent_facts::durable::RunId, bool> =
+        std::collections::HashMap::new();
     let mut blocks = blocks::BlockReader::default();
     for entry in entries {
         check(stop)?;
@@ -243,8 +265,34 @@ pub(crate) fn find_index(
                 sequence,
                 ordinal,
                 size,
-                ..
+                turn,
             } => {
+                if has_room
+                    && !input
+                        .transcript_filter
+                        .contains_send_user_turn(turn.as_str())
+                {
+                    let hidden = if let Some(&cached) = turn_room_only.get(&turn) {
+                        cached
+                    } else {
+                        let is_room_only: bool = c
+                            .prepare_cached(ROOM_ONLY_TURN_SQL)?
+                            .query_row(params![ns_id, &turn, through_seq], |r| r.get(0))?;
+                        turn_room_only.insert(turn, is_room_only);
+                        is_room_only
+                    };
+                    if hidden {
+                        if matches.len() == 16 || !work.admit(0) {
+                            next_after = position;
+                            break;
+                        }
+                        position = Some(RowPosition {
+                            source_sequence: unsigned(sequence)?,
+                            item_index: unsigned(ordinal)?,
+                        });
+                        continue;
+                    }
+                }
                 let size = unsigned(size)?;
                 if matches.len() == 16 || !work.admit(size) {
                     next_after = position;
@@ -288,6 +336,13 @@ pub(crate) fn find_index(
                     if !input.include_internal && !span.is_public() {
                         continue;
                     }
+                    if input
+                        .fields
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&span.field))
+                    {
+                        continue;
+                    }
                     let text = body.get(span.start..span.end).ok_or_else(|| {
                         invalid("Recall source field span corrupt; explicit rebuild required")
                     })?;
@@ -302,6 +357,34 @@ pub(crate) fn find_index(
                 }
             }
             FindEntry::Unsealed(seg) => {
+                if has_room
+                    && !input
+                        .transcript_filter
+                        .contains_send_user_turn(seg.turn_id.as_str())
+                {
+                    let hidden = if let Some(&cached) = run_room_only.get(&seg.run) {
+                        cached
+                    } else {
+                        let is_room_only: bool = c
+                            .prepare_cached(ROOM_ONLY_RUN_SQL)?
+                            .query_row(params![seg.run.to_string(), ns_id, through_seq], |r| {
+                                r.get(0)
+                            })?;
+                        run_room_only.insert(seg.run, is_room_only);
+                        is_room_only
+                    };
+                    if hidden {
+                        if matches.len() == 16 || !work.admit(0) {
+                            next_after = position;
+                            break;
+                        }
+                        position = Some(RowPosition {
+                            source_sequence: seg.sequence,
+                            item_index: 0,
+                        });
+                        continue;
+                    }
+                }
                 if matches.len() == 16 || !work.admit(seg.tail_bytes) {
                     next_after = position;
                     break;
@@ -322,6 +405,13 @@ pub(crate) fn find_index(
                 } else {
                     Field::Body
                 };
+                if input
+                    .fields
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&field))
+                {
+                    continue;
+                }
                 if let Some(preview) = preview(&body, &matcher) {
                     matches.push(Found {
                         position: locator,
@@ -687,4 +777,453 @@ pub(crate) fn landmark_ranks(total: u64, limit: u32) -> Vec<u64> {
                 / u128::from(limit - 1)) as u64
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_history::source_tree::{ROOM_ONLY_TURN_SQL, TranscriptFilter};
+
+    fn migrated_memory_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        maka_event_log::content::register_sql_functions(&db).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        db
+    }
+
+    fn insert_row(
+        db: &Connection,
+        ns_id: i64,
+        seq: i64,
+        ordinal: i64,
+        turn: &str,
+        role: &str,
+        body: &str,
+        origin_json: Option<&str>,
+        kind: &str,
+        tool_use_id: Option<&str>,
+        transcript_visible: i64,
+    ) {
+        let fields_json = format!(
+            r#"[{{"field":"body","start":0,"end":{},"internal":false}}]"#,
+            body.len()
+        );
+        let msg = format!("m_{seq}_{ordinal}");
+        db.execute(
+            "INSERT INTO agent_recall_messages(namespace_id,sequence,ordinal,run,turn,message,at,role,body,body_encoding,fields_json,fields_encoding,origin_json,internal,attachments,references_json,body_bytes,transcript_visible)
+             VALUES(?1,?2,?3,?4,?5,?6,?2,?7,?8,0,?9,0,?10,0,'[]','[]',?11,?12)",
+            params![
+                ns_id,
+                seq,
+                ordinal,
+                format!("run_{turn}"),
+                turn,
+                msg,
+                role,
+                body.as_bytes(),
+                fields_json.as_bytes(),
+                origin_json,
+                body.len() as i64,
+                transcript_visible,
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO agent_session_history(namespace_id,sequence,run,admission_sequence,kind,prefix_digest,tool_start,opening_message,fact_id,result_source,tool_use_id)
+             VALUES(?1,?2,?3,1,?4,'',0,0,?5,0,?6)",
+            params![ns_id, seq, format!("run_{turn}"), kind, msg, tool_use_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn transcript_filter_handles_skipped_ordinal_zero_hidden_cells_and_room_turns() {
+        let db = migrated_memory_db();
+        db.execute(
+            "INSERT INTO agent_namespaces(id,owner,session) VALUES(1,'owner','sess')",
+            [],
+        )
+        .unwrap();
+
+        // Turn 1: visible turn where a hidden cell row matches BEFORE a visible assistant row.
+        insert_row(
+            &db,
+            1,
+            1,
+            0,
+            "turn_visible_with_cell",
+            r#""user""#,
+            "hello world",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+        insert_row(
+            &db,
+            1,
+            2,
+            0,
+            "turn_visible_with_cell",
+            r#""assistant""#,
+            "needle in hidden cell",
+            None,
+            "cell",
+            None,
+            0,
+        );
+        insert_row(
+            &db,
+            1,
+            3,
+            0,
+            "turn_visible_with_cell",
+            r#""assistant""#,
+            "needle in visible reply",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+
+        // Turn 2: multi-message admission where ordinal 0 was skipped and only ordinal 1 exists.
+        insert_row(
+            &db,
+            1,
+            4,
+            1,
+            "turn_ordinal_one",
+            r#""user""#,
+            "needle at ordinal one",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+
+        // Turn 3: room-only turn (room user + work_facts_delta + assistant reply).
+        insert_row(
+            &db,
+            1,
+            5,
+            0,
+            "turn_room_only",
+            r#""user""#,
+            "needle in room user",
+            Some(r#"{"kind":"room"}"#),
+            "model_observed",
+            None,
+            1,
+        );
+        insert_row(
+            &db,
+            1,
+            6,
+            0,
+            "turn_room_only",
+            r#""user""#,
+            "delta",
+            Some(r#"{"kind":"work_facts_delta"}"#),
+            "model_observed",
+            None,
+            1,
+        );
+        insert_row(
+            &db,
+            1,
+            7,
+            0,
+            "turn_room_only",
+            r#""assistant""#,
+            "needle in room reply",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+
+        // Turn 4: mixed turn (room user + ordinary user) remains visible in chat.
+        insert_row(
+            &db,
+            1,
+            8,
+            0,
+            "turn_mixed",
+            r#""user""#,
+            "room ping",
+            Some(r#"{"kind":"room"}"#),
+            "model_observed",
+            None,
+            1,
+        );
+        insert_row(
+            &db,
+            1,
+            9,
+            0,
+            "turn_mixed",
+            r#""user""#,
+            "ordinary follow-up",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+        insert_row(
+            &db,
+            1,
+            10,
+            0,
+            "turn_mixed",
+            r#""assistant""#,
+            "needle in mixed reply",
+            None,
+            "model_observed",
+            None,
+            1,
+        );
+
+        let cut = HistoryCut {
+            owner: maka_agent_facts::durable::RunOwner {
+                deployment: uuid::Uuid::nil(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::nil()]),
+            },
+            session: "sess".into(),
+            through_sequence: 10,
+            digest: String::new(),
+        };
+        let stop = CancellationToken::new();
+
+        let run_find = |filter: TranscriptFilter| {
+            let mut work = FindWork::default();
+            let (page, _) = find_index(
+                &db,
+                "owner",
+                &cut,
+                Find {
+                    after: None,
+                    query: "needle".into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    include_internal: true,
+                    fields: None,
+                    transcript_filter: filter,
+                },
+                &stop,
+                0,
+                &mut work,
+            )
+            .unwrap();
+            page.matches
+                .into_iter()
+                .map(|m| (m.position.source_sequence, m.position.item_index))
+                .collect::<Vec<_>>()
+        };
+
+        // TranscriptFilter::All returns every matching row including hidden cell and room-only turn.
+        assert_eq!(
+            run_find(TranscriptFilter::All),
+            vec![(2, 0), (3, 0), (4, 1), (5, 0), (7, 0), (10, 0)]
+        );
+
+        // TranscriptFilter::Chat skips only the hidden cell row (2,0) and room-only turn (5,0)/(7,0),
+        // keeping the sibling visible row (3,0), skipped-ordinal-zero row (4,1), and mixed turn (10,0).
+        assert_eq!(
+            run_find(TranscriptFilter::Chat),
+            vec![(3, 0), (4, 1), (10, 0)]
+        );
+
+        // TranscriptFilter::BakaChat re-includes send_user_turns while still hiding cell row (2,0).
+        assert_eq!(
+            run_find(TranscriptFilter::baka_chat(vec![
+                "turn_room_only".to_owned(),
+            ])),
+            vec![(3, 0), (4, 1), (5, 0), (7, 0), (10, 0)]
+        );
+    }
+
+    #[test]
+    fn baka_chat_multi_batch_paging_filters_with_sorted_send_user_turns() {
+        let db = migrated_memory_db();
+        db.execute(
+            "INSERT INTO agent_namespaces(id,owner,session) VALUES(1,'owner','sess')",
+            [],
+        )
+        .unwrap();
+
+        // Populate 80 turns (160 rows, > 2x FIND_BATCH=64) of Room-only turns so find_index
+        // must advance across multiple 64-doc batches before reaching late hits.
+        let mut seq = 1i64;
+        for t in 0..80 {
+            let turn = format!("turn_{t:03}");
+            let body = if t == 10 || t == 75 || t == 78 {
+                "target needle"
+            } else {
+                "filler"
+            };
+            insert_row(
+                &db,
+                1,
+                seq,
+                0,
+                &turn,
+                r#""user""#,
+                "room wake",
+                Some(r#"{"kind":"room"}"#),
+                "model_observed",
+                None,
+                1,
+            );
+            seq += 1;
+            insert_row(
+                &db,
+                1,
+                seq,
+                0,
+                &turn,
+                r#""assistant""#,
+                body,
+                None,
+                "model_observed",
+                None,
+                1,
+            );
+            seq += 1;
+        }
+        let through = (seq - 1) as u64;
+        // Pass unsorted + duplicate turns to confirm SortedTurnIds enforces binary-search order.
+        let filter = TranscriptFilter::baka_chat(vec![
+            "turn_078".to_owned(),
+            "turn_010".to_owned(),
+            "turn_078".to_owned(),
+        ]);
+        let cut = HistoryCut {
+            owner: maka_agent_facts::durable::RunOwner {
+                deployment: uuid::Uuid::nil(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::nil()]),
+            },
+            session: "sess".into(),
+            through_sequence: through,
+            digest: String::new(),
+        };
+        let stop = CancellationToken::new();
+        let mut after = None;
+        let mut found = Vec::new();
+        let mut batches = 0usize;
+        loop {
+            batches += 1;
+            let mut work = FindWork::default();
+            let (page, _) = find_index(
+                &db,
+                "owner",
+                &cut,
+                Find {
+                    after,
+                    query: "needle".to_owned(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    include_internal: false,
+                    fields: Some(vec![Field::Body]),
+                    transcript_filter: filter.clone(),
+                },
+                &stop,
+                0,
+                &mut work,
+            )
+            .unwrap();
+            for m in page.matches {
+                found.push(m.position.source_sequence);
+            }
+            match page.next_after {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        assert!(batches >= 3, "expected at least 3 batches, got {batches}");
+        // turn_010 assistant is seq 22; turn_075 is hidden; turn_078 assistant is seq 158.
+        assert_eq!(found, vec![22, 158]);
+    }
+
+    #[test]
+    fn room_only_turn_sql_scales_linearly_across_turns() {
+        let measure_steps = |turn_count: i64| {
+            let db = migrated_memory_db();
+            db.execute(
+                "INSERT INTO agent_namespaces(id,owner,session) VALUES(1,'owner','sess')",
+                [],
+            )
+            .unwrap();
+            let mut seq = 1i64;
+            for t in 0..turn_count {
+                let turn = format!("t_{t}");
+                let origin = if t % 2 == 0 {
+                    Some(r#"{"kind":"room"}"#)
+                } else {
+                    None
+                };
+                insert_row(
+                    &db,
+                    1,
+                    seq,
+                    0,
+                    &turn,
+                    r#""user""#,
+                    "prompt",
+                    origin,
+                    "model_observed",
+                    None,
+                    1,
+                );
+                seq += 1;
+                insert_row(
+                    &db,
+                    1,
+                    seq,
+                    0,
+                    &turn,
+                    r#""assistant""#,
+                    "needle",
+                    None,
+                    "model_observed",
+                    None,
+                    1,
+                );
+                seq += 1;
+            }
+            let through = seq - 1;
+            let mut stmt = db.prepare(ROOM_ONLY_TURN_SQL).unwrap();
+            let mut total_steps = 0i64;
+            let mut hidden_count = 0i64;
+            for t in 0..turn_count {
+                let turn = format!("t_{t}");
+                let hidden: bool = stmt
+                    .query_row(params![1, &turn, through], |r| r.get(0))
+                    .unwrap();
+                if hidden {
+                    hidden_count += 1;
+                }
+                total_steps += i64::from(stmt.reset_status(rusqlite::StatementStatus::VmStep));
+            }
+            assert_eq!(hidden_count, turn_count / 2);
+            total_steps
+        };
+
+        let steps_128 = measure_steps(128);
+        let steps_256 = measure_steps(256);
+        let steps_512 = measure_steps(512);
+        assert!(
+            steps_256 < steps_128 * 3,
+            "expected linear scaling 128->256 turns, got {steps_128} -> {steps_256} VM steps"
+        );
+        assert!(
+            steps_512 < steps_256 * 3,
+            "expected linear scaling 256->512 turns, got {steps_256} -> {steps_512} VM steps"
+        );
+    }
 }

@@ -484,6 +484,11 @@ fn configuration_admission_checks_provider_constraints() {
         api.configure(json!({})).unwrap()["baseUrl"],
         "https://api.openai.com/v1"
     );
+    let gateway = "https://relay.test/v1?api-version=preview&model=voice";
+    assert_eq!(
+        api.configure(json!({"baseUrl":gateway})).unwrap()["baseUrl"],
+        gateway
+    );
     for base_url in [
         "ftp://relay.test/v1",
         "https://user:private-secret@relay.test/v1",
@@ -507,30 +512,50 @@ fn configuration_admission_checks_provider_constraints() {
 
 #[tokio::test]
 async fn public_provider_binding_preserves_protocol_contracts_and_explicit_policy() {
-    for name in ["ollama", "localai"] {
+    for name in [
+        "ollama",
+        "localai",
+        "modelbest",
+        "openai-compatible",
+        "openai",
+    ] {
         let binding = binding(name);
-        assert!(binding.descriptor().anonymous);
+        assert!(
+            binding.descriptor().anonymous,
+            "{name} should allow optional API key"
+        );
         let connection = request(&binding, "custom", ModelOverride::default()).connection;
-        let credentials = binding
-            .authorize(connection, None, "session".into())
+        let keyless = binding
+            .authorize(connection.clone(), None, "session".into())
             .await
             .unwrap();
         assert!(
-            matches!(credentials, maka_agent_ports::model::Credentials::RequestHeaders(headers) if headers.is_empty())
+            matches!(keyless, maka_agent_ports::model::Credentials::RequestHeaders(headers) if headers.is_empty()),
+            "{name} keyless authorize should send no auth headers"
         );
-    }
-    let required = binding("openai");
-    assert!(!required.descriptor().anonymous);
-    assert!(
-        required
+        let keyed = binding
             .authorize(
-                request(&required, "custom", ModelOverride::default()).connection,
-                None,
-                "session".into()
+                connection,
+                Some(maka_agent_facts::provider::Credential {
+                    secret: "sk-test".into(),
+                    refresh_at: None,
+                }),
+                "session".into(),
             )
             .await
-            .is_err()
-    );
+            .unwrap();
+        assert!(
+            matches!(keyed, maka_agent_ports::model::Credentials::ApiKey(ref key) if key == "sk-test"),
+            "{name} keyed authorize should preserve API key"
+        );
+    }
+    assert!(!binding("modelbest").descriptor().discovery);
+    assert!(!binding("deepgram").descriptor().discovery);
+    assert!(!binding("volcengine-speech").descriptor().discovery);
+    assert!(binding("openai").descriptor().discovery);
+    assert!(binding("openai-compatible").descriptor().discovery);
+    assert!(binding("volcengine-agent-plan").descriptor().discovery);
+    assert!(binding("volcengine-ark").descriptor().discovery);
     for (name, summary) in [
         ("deepseek", false),
         ("moonshot-global", true),
@@ -1197,6 +1222,49 @@ async fn responses_discovery_and_probe_share_the_configured_base() {
     }
 }
 
+#[tokio::test]
+async fn gateway_query_survives_both_verification_and_chat_preparation() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::{Context, Verification};
+    use std::sync::{Arc, Mutex};
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({}),
+    });
+    let provider = binding("localai");
+    let mut chat = request(&provider, "voice", ModelOverride::default());
+    chat.connection.configuration = provider
+        .configure(json!({"baseUrl":"http://relay.test/v1/?tenant=abc&api-version=preview"}))
+        .unwrap();
+    provider
+        .verify(
+            Verification {
+                connection: chat.connection.clone(),
+                credential: None,
+                request_headers: Default::default(),
+                model: ModelInfo::new("voice"),
+                overrides: None,
+                request_body_overlay: None,
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: Default::default(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.requests.lock().unwrap()[0].url,
+        "http://relay.test/v1/chat/completions?tenant=abc&api-version=preview"
+    );
+    let model = provider.prepare(chat).await.unwrap();
+    assert_eq!(
+        model.base_url,
+        "http://relay.test/v1?tenant=abc&api-version=preview"
+    );
+}
+
 #[test]
 fn custom_openai_endpoints_advertise_a_versioned_example_base() {
     for (provider, example) in [
@@ -1223,6 +1291,112 @@ fn custom_openai_endpoints_advertise_a_versioned_example_base() {
             .configure(json!({"baseUrl": "http://relay.test"}))
             .unwrap();
     }
+}
+
+#[test]
+fn opencode_go_credentials_carry_the_session_without_overriding_configuration() {
+    use maka_agent_facts::model::request::{Credentials, ProviderKind};
+    use maka_providers::api::{OPENCODE_SESSION_HEADER, with_session_credentials};
+    use std::collections::BTreeMap;
+
+    let key = || Credentials::ApiKey("sk-test".into());
+    let configured = BTreeMap::new();
+    for (kind, auth, value) in [
+        (ProviderKind::Anthropic, "x-api-key", "sk-test"),
+        (
+            ProviderKind::OpenaiResponses,
+            "authorization",
+            "Bearer sk-test",
+        ),
+    ] {
+        let Credentials::RequestHeaders(headers) =
+            with_session_credentials("opencode-go", &kind, " session-a ", &configured, key())
+        else {
+            panic!("session was not added")
+        };
+        assert_eq!(
+            headers,
+            BTreeMap::from([
+                (auth.into(), value.into()),
+                (OPENCODE_SESSION_HEADER.into(), "session-a".into()),
+            ])
+        );
+    }
+    let explicit = BTreeMap::from([("X-OpenCode-Session".into(), "operator".into())]);
+    for (provider, session, configured) in [
+        ("opencode", "session-a", &configured),
+        ("openai", "session-a", &configured),
+        ("opencode-go", "  ", &configured),
+        ("opencode-go", "session-a", &explicit),
+    ] {
+        assert!(matches!(
+            with_session_credentials(
+                provider,
+                &ProviderKind::OpenaiResponses,
+                session,
+                configured,
+                key(),
+            ),
+            Credentials::ApiKey(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn opencode_go_probe_identifies_its_session() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Verification};
+    use maka_providers::api::OPENCODE_SESSION_HEADER;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, expected) in [("opencode-go", true), ("opencode", false)] {
+        let binding = binding(provider);
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({}),
+        });
+        binding
+            .verify(
+                Verification {
+                    connection: Connection {
+                        id: "conn".into(),
+                        revision: 1,
+                        configuration: binding.configure(json!({})).unwrap(),
+                    },
+                    credential: Some(Credential {
+                        secret: "sk-test".into(),
+                        refresh_at: None,
+                    }),
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("glm-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                Context {
+                    transport: transport.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let requests = transport.requests.lock().unwrap();
+        let session = requests[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == OPENCODE_SESSION_HEADER)
+            .map(|(_, value)| value.clone());
+        assert_eq!(session.is_some(), expected, "{provider}");
+        if let Some(session) = session {
+            assert!(uuid_like(&session), "{session}");
+        }
+    }
+}
+
+fn uuid_like(value: &str) -> bool {
+    value.len() == 36 && value.chars().filter(|c| *c == '-').count() == 4
 }
 
 #[tokio::test]

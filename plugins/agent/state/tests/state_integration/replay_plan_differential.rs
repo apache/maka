@@ -156,6 +156,8 @@ fn request_spec_with_purpose(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture,
         source_digest: blob_ref.digest.clone(),
         effective_source_digest: blob_ref.digest.clone(),

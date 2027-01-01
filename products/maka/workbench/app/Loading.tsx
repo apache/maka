@@ -44,16 +44,21 @@ import {
 import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
 import { StreamText } from './StreamText';
 import {
-  durations,
-  easeOut,
-  motion,
-  C,
-  captionTextStyle,
-  DISCLOSURE_GAP,
-  DISCLOSURE_LEADING_SLOT,
-  radius,
+  FONT_SIZES,
+  MOTION_TOKENS,
+  resolveThemeNominalRadius,
   useDelayedLoading,
-} from './ui';
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const DISCLOSURE_LEADING_SLOT = 16;
+const DISCLOSURE_GAP = 8;
+const LOADING_EASE_OUT = [0.16, 1, 0.3, 1] as const;
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -73,7 +78,7 @@ export function LoadingIndicator(props: { label?: string; size?: number; color?:
       <If when={platform.idiom === 'terminal'}>
         <Text
           accessibilityElementsHidden
-          style={{ color: props.color ?? C.muted, lineHeight: size }}
+          style={{ color: props.color ?? theme().colors.muted, lineHeight: size }}
         >
           ◌
         </Text>
@@ -85,20 +90,20 @@ export function LoadingIndicator(props: { label?: string; size?: number; color?:
             width: size,
             height: size,
             animationName: 'spin',
-            animationDuration: motion.spin,
+            animationDuration: theme().motion.spin,
             animationTimingFunction: 'linear',
             animationIterationCount: 'infinite',
             animationFrameRate: 30,
           }}
         >
-          <Icon name="loader" size={size} color={props.color ?? C.muted} />
+          <Icon name="loader" size={size} color={props.color ?? theme().colors.muted} />
         </View>
       </If>
     </View>
   );
 }
 
-export const LOADING_DELAY_MS = motion.feedbackDelay;
+export const LOADING_DELAY_MS = MOTION_TOKENS.feedbackDelay;
 
 function useDelayedVisibility(
   active: () => boolean,
@@ -106,7 +111,7 @@ function useDelayedVisibility(
   minHold: number | undefined,
 ): () => boolean {
   const ms = delay ?? LOADING_DELAY_MS;
-  return useDelayedLoading(active, { delay: ms, minHold: minHold ?? motion.feedbackMin });
+  return useDelayedLoading(active, { delay: ms, minHold: minHold ?? theme().motion.feedbackMin });
 }
 
 /**
@@ -122,7 +127,7 @@ export function LoadingReveal(props: {
   children: JSX.Element;
   style?: object;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const isTerminal = () => theme().terminal;
   const showPlaceholder = useDelayedVisibility(() => props.loading, props.delay, props.minHold);
   const revealedFromPlaceholder = signal(false);
   effect(() => {
@@ -134,12 +139,12 @@ export function LoadingReveal(props: {
       <Presence
         when={showPlaceholder()}
         class={
-          terminal
+          isTerminal()
             ? undefined
-            : `transition-opacity duration-${motion.collapse} ease-in-out motion-reduce:transition-none`
+            : `transition-opacity duration-${theme().motion.collapse} ease-in-out motion-reduce:transition-none`
         }
-        startingClass={terminal ? undefined : 'opacity-0'}
-        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        startingClass={isTerminal() ? undefined : 'opacity-0'}
+        endingClass={isTerminal() ? undefined : `opacity-0 duration-${theme().motion.indicatorOut}`}
         style={{
           position: 'absolute',
           left: 0,
@@ -154,12 +159,12 @@ export function LoadingReveal(props: {
       <Presence
         when={showContent()}
         class={
-          terminal
+          isTerminal()
             ? undefined
-            : `transition-opacity duration-${motion.collapse} ease-in-out motion-reduce:transition-none`
+            : `transition-opacity duration-${theme().motion.collapse} ease-in-out motion-reduce:transition-none`
         }
-        startingClass={terminal || !revealedFromPlaceholder() ? undefined : 'opacity-0'}
-        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        startingClass={isTerminal() || !revealedFromPlaceholder() ? undefined : 'opacity-0'}
+        endingClass={isTerminal() ? undefined : `opacity-0 duration-${theme().motion.indicatorOut}`}
         style={{ flex: 1, minHeight: 0 }}
       >
         {props.children}
@@ -174,7 +179,7 @@ export function LoadingState(props: {
   active?: boolean;
   minHold?: number;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const isTerminal = () => theme().terminal;
   const shown = useDelayedVisibility(() => props.active !== false, props.delay, props.minHold);
   return (
     <View
@@ -190,17 +195,17 @@ export function LoadingState(props: {
       <Presence
         when={shown()}
         class={
-          terminal
+          isTerminal()
             ? undefined
-            : `transition-opacity duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`
+            : `transition-opacity duration-${theme().motion.indicatorIn} ease-in-out motion-reduce:transition-none`
         }
-        startingClass={terminal ? undefined : 'opacity-0'}
-        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        startingClass={isTerminal() ? undefined : 'opacity-0'}
+        endingClass={isTerminal() ? undefined : `opacity-0 duration-${theme().motion.indicatorOut}`}
         style={{ alignItems: 'center', justifyContent: 'center', gap: 8 }}
       >
         <LoadingIndicator size={24} label={props.label} />
-        <If when={terminal}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <If when={isTerminal()}>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
             {props.label ?? tr('Loading…')}
           </Text>
         </If>
@@ -222,13 +227,13 @@ export function SkeletonGroup(props: {
   style?: object;
 }) {
   const shown = useDelayedVisibility(() => props.active !== false, props.delay, props.minHold);
-  const terminal = platform.idiom === 'terminal';
+  const isTerminal = () => theme().terminal;
   return (
     <If
-      when={!terminal}
+      when={!isTerminal()}
       else={
         <If when={shown()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
             {props.label ?? tr('Loading…')}
           </Text>
         </If>
@@ -236,9 +241,9 @@ export function SkeletonGroup(props: {
     >
       <Presence
         when={shown()}
-        class={`transition-opacity duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`}
+        class={`transition-opacity duration-${theme().motion.indicatorIn} ease-in-out motion-reduce:transition-none`}
         startingClass="opacity-0"
-        endingClass={`opacity-0 duration-${motion.indicatorOut}`}
+        endingClass={`opacity-0 duration-${theme().motion.indicatorOut}`}
         style={{ flex: 1, minHeight: 0 }}
       >
         <View
@@ -247,7 +252,7 @@ export function SkeletonGroup(props: {
           style={[
             {
               animationName: reduceMotion() ? 'none' : 'pulse',
-              animationDuration: motion.pulse,
+              animationDuration: theme().motion.pulse,
               animationTimingFunction: 'ease-in-out',
               animationIterationCount: 'infinite',
               animationFrameRate: 24,
@@ -278,7 +283,7 @@ export function SkeletonBlock(props: {
           height: props.height,
           flex: props.flex,
           borderRadius: props.radius ?? 4,
-          backgroundColor: C.pressed,
+          backgroundColor: theme().colors.pressed,
         },
         props.style,
       ]}
@@ -423,8 +428,8 @@ export function SettingsSkeleton(props?: {
           </View>
           <View
             style={{
-              backgroundColor: C.surface,
-              borderRadius: radius(12),
+              backgroundColor: theme().colors.surface,
+              borderRadius: resolveThemeNominalRadius(theme(), 12),
               overflow: 'hidden',
             }}
           >
@@ -438,7 +443,7 @@ export function SettingsSkeleton(props?: {
                   alignItems: 'center',
                   gap: 12,
                   borderTopWidth: rowIndex === 0 ? 0 : 1,
-                  borderTopColor: C.line,
+                  borderTopColor: theme().colors.line,
                 }}
               >
                 <SkeletonBlock width={28} height={28} radius={8} />
@@ -493,14 +498,17 @@ export function ShimmerText(props: { text: string; style: object }) {
     });
     cleanup(() => sweep.stop());
   });
-  const veil = () => `${C.panel}66`;
+  const veil = () => `${theme().surfaces.panel.background}66`;
   return (
     <View
       style={{ flexShrink: 1, minWidth: 0, overflow: 'hidden' }}
       onLayout={({ bounds }) => width.set(Math.round(bounds.size.width))}
     >
       <Text
-        style={[{ ...props.style, color: still() ? C.secondary : C.text }, { numberOfLines: 1 }]}
+        style={[
+          { ...props.style, color: still() ? theme().colors.secondary : theme().colors.text },
+          { numberOfLines: 1 },
+        ]}
       >
         {props.text}
       </Text>
@@ -514,7 +522,7 @@ export function ShimmerText(props: { text: string; style: object }) {
               bottom: 0,
               left: 0,
               width: 3 * width(),
-              backgroundImage: `linear-gradient(90deg, ${veil()} 0%, ${veil()} 38%, ${C.panel}00 50%, ${veil()} 62%, ${veil()} 100%)`,
+              backgroundImage: `linear-gradient(90deg, ${veil()} 0%, ${veil()} 38%, ${theme().surfaces.panel.background}00 50%, ${veil()} 62%, ${veil()} 100%)`,
               transform: [{ translateX: sweep }],
             },
             { pointerEvents: 'none' },
@@ -554,10 +562,10 @@ export function FadingText(props: {
     leaving.set(current);
     // What follows the title glides to where the new one ends. Only that: an
     // animation of the whole turn would also delay the list following its end.
-    root?.animateLayout({ type: 'bezier', bezier: [...easeOut], duration: durations.base });
+    root?.animateLayout({ type: 'bezier', bezier: [...LOADING_EASE_OUT], duration: 200 });
     const mine = ++change;
     mix.set(0);
-    void mix.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) }).then(() => {
+    void mix.timing(1, { duration: 200, easing: Easing.bezier(...LOADING_EASE_OUT) }).then(() => {
       if (mine === change) leaving.set(null);
     });
   });
@@ -649,7 +657,7 @@ export function createRiseMotion(options: {
     }
     opacity.set(0);
     translateY.set(options.distance);
-    const timing = { duration, easing: Easing.bezier(...easeOut) };
+    const timing = { duration, easing: Easing.bezier(...LOADING_EASE_OUT) };
     void opacity.timing(1, timing);
     void translateY.timing(0, timing);
   };
@@ -692,7 +700,8 @@ export function AgentLoader(props: {
 
   if (platform.idiom === 'terminal') {
     const icon = () => (state() === 'error' ? 'statusError' : 'thinking');
-    const tone = () => (state() === 'error' ? C.danger : (props.color?.() ?? C.text));
+    const tone = () =>
+      state() === 'error' ? theme().colors.danger : (props.color?.() ?? theme().colors.text);
     return <Icon name={icon()} color={tone()} />;
   }
 
@@ -715,8 +724,8 @@ export function AgentLoader(props: {
           cx,
           size(),
           driver.engine,
-          props.color?.() ?? C.text,
-          props.surface?.() ?? C.panel,
+          props.color?.() ?? theme().colors.text,
+          props.surface?.() ?? theme().surfaces.panel.background,
           still(),
         );
       }}
@@ -739,7 +748,7 @@ function WaitIndicatorBody(props: {
   if (!still) {
     const timing = {
       duration: STREAM_TOKENS.wait.enterMs,
-      easing: Easing.bezier(...easeOut),
+      easing: Easing.bezier(...LOADING_EASE_OUT),
     };
     void opacity.timing(1, timing);
     void scale.timing(1, timing);
@@ -754,7 +763,7 @@ function WaitIndicatorBody(props: {
       } else {
         const timing = {
           duration: STREAM_TOKENS.wait.enterMs,
-          easing: Easing.bezier(...easeOut),
+          easing: Easing.bezier(...LOADING_EASE_OUT),
         };
         void opacity.timing(1, timing);
         void scale.timing(1, timing);
@@ -768,7 +777,7 @@ function WaitIndicatorBody(props: {
     void opacity
       .timing(0, {
         duration: STREAM_TOKENS.wait.exitMs,
-        easing: Easing.bezier(...easeOut),
+        easing: Easing.bezier(...LOADING_EASE_OUT),
       })
       .then(() => {
         if (untracked(props.exiting)) props.onExited();
@@ -821,8 +830,9 @@ function WaitIndicatorBody(props: {
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
-                      color: props.state() === 'error' ? C.danger : C.muted,
+                      ...captionStyleOf(theme()),
+                      color:
+                        props.state() === 'error' ? theme().colors.danger : theme().colors.muted,
                     },
                     { numberOfLines: 1 },
                   ]}
@@ -831,13 +841,18 @@ function WaitIndicatorBody(props: {
                 </Text>
               }
             >
-              <ShimmerText text={props.label()} style={captionTextStyle} />
+              <ShimmerText text={props.label()} style={captionStyleOf(theme())} />
             </If>
           </>
         }
       >
-        <Icon name="activity" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+        <Icon name="activity" color={theme().colors.accentText} />
+        <Text
+          style={[
+            { ...captionStyleOf(theme()), color: theme().colors.muted },
+            { numberOfLines: 1 },
+          ]}
+        >
           {props.label()}
         </Text>
       </If>
@@ -936,7 +951,7 @@ function thoughtTail(thought: string) {
 export function ThinkingPeek(props: { text(): string; inset?: number; active?: () => boolean }) {
   const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
   if (!reduceMotion())
-    void shown.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) });
+    void shown.timing(1, { duration: 200, easing: Easing.bezier(...LOADING_EASE_OUT) });
   // New lines push the text up; it slides there instead of jumping.
   const pushed = createAnimatedValue(0);
   let height = 0;
@@ -989,8 +1004,8 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
             if (!reduceMotion())
               frame?.animateLayout({
                 type: 'bezier',
-                bezier: [...easeOut],
-                duration: durations.base,
+                bezier: [...LOADING_EASE_OUT],
+                duration: 200,
               });
             reached.set(reach);
           }
@@ -1003,14 +1018,14 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
           const moved = over - before;
           if (moved <= 0 || moved > window || reduceMotion()) return;
           pushed.set(moved);
-          void pushed.timing(0, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
+          void pushed.timing(0, { duration: 300, easing: Easing.bezier(...LOADING_EASE_OUT) });
         }}
       >
         <StreamText
           text={tailText}
           active={() => props.active?.() ?? true}
-          color={() => C.muted}
-          style={{ ...captionTextStyle, lineHeight: PEEK_LINE, userSelect: 'none' }}
+          color={() => theme().colors.muted}
+          style={{ ...captionStyleOf(theme()), lineHeight: PEEK_LINE, userSelect: 'none' }}
         />
       </View>
       <View
@@ -1023,7 +1038,10 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
             right: 0,
             height: line() * 1.5,
             opacity: overflowing() ? 1 : 0,
-            backgroundImage: fade(C.panel, `${C.panel}00`),
+            backgroundImage: fade(
+              theme().surfaces.panel.background,
+              `${theme().surfaces.panel.background}00`,
+            ),
           },
           { pointerEvents: 'none' },
         ]}
@@ -1037,7 +1055,10 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
             left: 0,
             right: 0,
             height: 6,
-            backgroundImage: fade(`${C.panel}00`, C.panel),
+            backgroundImage: fade(
+              `${theme().surfaces.panel.background}00`,
+              theme().surfaces.panel.background,
+            ),
           },
           { pointerEvents: 'none' },
         ]}

@@ -38,7 +38,7 @@ import { preserveLineEndings } from './lib/contentDigest';
 import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
-import { Button, C } from '../../workbench/app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
 
 export type ComposerInputState = {
   readonly value: string;
@@ -431,16 +431,21 @@ export function AttachmentPicker(props: {
       })
       .finally(() => busy.set(false));
   };
+  const theme = () => useResolvedTheme();
   return (
     <If when={props.visible !== false}>
       <Button
+        emphasis="quiet"
+        size="sm"
         disabled={Boolean(props.disabled) || busy()}
         accessibilityLabel={props.uploadLabel ?? props.label ?? 'Attach files'}
         onPress={pick}
         style={{
           alignSelf: 'flex-start',
+          minHeight: 0,
           height: 28,
           paddingHorizontal: 10,
+          paddingVertical: 0,
           borderRadius: props.buttonRadius ?? 8,
           borderWidth: props.borderColor ? 1 : 0,
           borderColor: props.borderColor,
@@ -448,7 +453,12 @@ export function AttachmentPicker(props: {
           justifyContent: 'center',
         }}
       >
-        <Text style={[{ fontSize: 13, color: C.secondary }, props.textStyle]}>
+        <Text
+          style={[
+            { fontSize: 13, color: theme().surfaces.panel.foregrounds.secondary },
+            props.textStyle,
+          ]}
+        >
           {busy()
             ? (props.uploadingLabel ?? 'Uploading…')
             : (props.uploadLabel ?? props.label ?? '+')}
@@ -471,6 +481,7 @@ function extractMermaidBlocks(markdown: string): string[] {
 
 export function MarkdownFileEditor(props: {
   initialValue?: string;
+  initialScrollY?: number;
   value?: string;
   readOnly?: boolean;
   accessibilityLabel?: string;
@@ -485,6 +496,7 @@ export function MarkdownFileEditor(props: {
   };
   style?: StyleProp<ViewStyle>;
   onChange?(event: { value: string }): void;
+  onScroll?(event: { y: number }): void;
   onSave?(): void;
   onFind?(): void;
 }) {
@@ -504,7 +516,11 @@ export function MarkdownFileEditor(props: {
 
   return (
     <View style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Scroll style={{ flex: 1, minHeight: 0 }}>
+      <Scroll
+        contentOffset={props.initialScrollY ? { y: props.initialScrollY } : undefined}
+        onScroll={({ offset }) => props.onScroll?.({ y: offset.y })}
+        style={{ flex: 1, minHeight: 0 }}
+      >
         <View style={[{ gap: 12 }, props.styles?.content]}>
           <Input
             accessibilityLabel={props.accessibilityLabel}

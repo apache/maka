@@ -70,6 +70,7 @@ export async function productTests(root = repository) {
   const pluginTests = globSync(
     [
       'packages/plugin-sdk/tests/*.test.mjs',
+      'packages/maka-ui/tests/*.test.mjs',
       'plugins/**/*.test.mjs',
       'products/maka/workbench/tests/*.test.mjs',
     ],

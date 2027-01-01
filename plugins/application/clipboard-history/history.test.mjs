@@ -129,6 +129,20 @@ test('re-copying an already-pinned entry preserves pin state and stable id', () 
   assert.equal(history[0].copiedAt, 900);
 });
 
+test('re-copying a pin only refreshes metadata that fits the total UTF-8 budget', () => {
+  const pin = textEntry('p1', 'é', 300, { change: 99, pinnedAt: 500 });
+  const other = textEntry('p2', 'other', 200, { pinnedAt: 400 });
+  const history = [pin, other];
+  const bytes = Buffer.byteLength(serializePinnedEntries(history));
+  const copy = textEntry('new-copy', pin.data, 600, { change: 100, preview: 'larger' });
+
+  assert.deepEqual(remember(history, copy, 20, undefined, bytes), history);
+  assert.deepEqual(remember(history, copy, 20, undefined, bytes + 1), [
+    { ...pin, change: 100, copiedAt: 600 },
+    other,
+  ]);
+});
+
 test('total pinned byte budget allows >50 tiny snippets and rolls back Storage.setItem quota failures cleanly', async () => {
   const saved = new Map();
   let failNextSet = false;

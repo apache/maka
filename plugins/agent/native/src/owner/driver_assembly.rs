@@ -153,6 +153,7 @@ impl Owner {
                 }
                 (None, Some(self.run_content(view.run, descriptor).await?))
             }
+            BackendSpec::Realtime { .. } => (None, None),
             BackendSpec::Historical { .. } => {
                 return Err(RunError::InvalidInput(
                     "Static history cannot obtain a live backend".into(),
@@ -174,11 +175,14 @@ impl Owner {
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
+            let mut mcp_configuration = current.configuration.clone();
+            if is_external_backend_spec(&view.spec.backend) {
+                mcp_configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            } else {
+                Owner::apply_native_access(&mut mcp_configuration);
+            }
             let floor = self
-                .capture_sandbox(
-                    &current.configuration,
-                    &view.spec.permission_ceiling.sandbox,
-                )
+                .capture_sandbox(&mcp_configuration, &view.spec.permission_ceiling.sandbox)
                 .await
                 .map_err(|error| RestorationError {
                     stage: Some(AuthorityStage::WorkspaceScope),
@@ -243,6 +247,7 @@ impl Owner {
                 Trigger::Message { .. }
                 | Trigger::CheckpointHandoff { .. }
                 | Trigger::Continuation { .. }
+                | Trigger::Realtime
                 | Trigger::ContextCompact => BackgroundKind::Interactive,
             },
             tool_discovery: view.spec.tool_discovery,
@@ -503,9 +508,7 @@ impl Owner {
                         allow_memory_replay: self.is_baka_memory_session(&view.spec.session_id)
                             && view.spec.memory_admission
                                 == maka_agent_facts::memory::MemoryAdmission::Enabled,
-                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id)
-                            || view.spec.memory_admission
-                                == maka_agent_facts::memory::MemoryAdmission::Excluded,
+                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id),
                         state: state.clone(),
                         history: state.session_history(view.spec.owner.clone(), view.spec.session_id.clone()),
                         log: Arc::new(lease.store()),
@@ -597,10 +600,6 @@ impl Owner {
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
                         let is_baka_memory_session = self.is_baka_memory_session(&view.spec.session_id);
-                        let isolate_excluded_conversation = self
-                            .has_baka_memory_history(&view.spec.session_id)
-                            .await
-                            .map_err(RunError::Internal)?;
                         let memory_block = if is_baka_memory_session
                             && view.spec.memory_admission
                                 == maka_agent_facts::memory::MemoryAdmission::Enabled
@@ -620,7 +619,7 @@ impl Owner {
                         };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
                         let include_user_message_ids = catalog.contains(super::baka::SEND_USER);
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };

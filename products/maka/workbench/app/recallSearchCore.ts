@@ -84,7 +84,11 @@ export function taskMatches(
     return words?.some((word) => name.includes(word));
   };
   const results: TaskHit[] = [];
-  for (const item of snapshot.items) {
+  const items =
+    recent && snapshot.items.length > RECENT_LIMIT
+      ? snapshot.items.toSorted((a, b) => b.updatedAt - a.updatedAt)
+      : snapshot.items;
+  for (const item of items) {
     let target = item;
     if (words && !matches(item.title)) {
       const members = item.members.filter((member) => matches(member.title));

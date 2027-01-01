@@ -469,7 +469,7 @@ impl ArtifactStore {
             return Err(invalid("artifact retirement belongs to another Root owner"));
         }
         root.validate_data_writer_in_transaction(guard.data_writer(), c)?;
-        guard.validate(c)?;
+        guard.validate_settled(c)?;
         let session = guard.session();
         let owner = serde_json::to_string(guard.owner())?;
         let mut changed = false;

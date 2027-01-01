@@ -61,7 +61,11 @@ export function MessageCheckbox(props: {
           borderRadius: 12,
           borderWidth: 2,
           borderColor: token(props.selected ? 'primary' : 'muted-foreground'),
-          backgroundColor: props.selected ? token('primary') : 'transparent',
+          backgroundColor: props.selected
+            ? token('primary')
+            : props.overlay
+              ? token('surface')
+              : 'transparent',
           alignItems: 'center',
           justifyContent: 'center',
         }}

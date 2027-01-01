@@ -30,14 +30,7 @@ import {
   SettingsSegmented,
   SettingsSwitch,
 } from '../../../workbench/app/SettingsPage';
-import {
-  C,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  radius,
-} from '../../../workbench/app/ui';
+import { FONT_SIZES, FONT_WEIGHTS, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 import { ApiError, joinDeviceWithInvite } from '../lib/api';
 import { createDeviceEnrollmentProof } from '../lib/crypto';
 import { webHostRuntime } from '../webHost';
@@ -153,12 +146,13 @@ export function SignInView(props: {
     else void submitToken();
   };
 
+  const theme = () => useResolvedTheme();
   const canSubmit = () =>
     !busy() && (mode() === 'invite' ? Boolean(inviteInput().trim()) : Boolean(tokenInput().trim()));
 
   return (
     <Scroll
-      style={{ flex: 1, minHeight: 0, backgroundColor: C.chrome }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.canvas.background }}
       contentStyle={{
         flexGrow: 1,
         alignItems: 'center',
@@ -173,10 +167,10 @@ export function SignInView(props: {
         style={{
           width: '100%',
           maxWidth: 440,
-          backgroundColor: C.panel,
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          backgroundColor: theme().surfaces.panel.background,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
           padding: windowSize().width < 520 ? 16 : 24,
           gap: 20,
         }}
@@ -186,17 +180,21 @@ export function SignInView(props: {
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
               style={{
-                fontSize: fontSizes.title,
+                fontSize: FONT_SIZES.title,
                 lineHeight: 24,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: theme().surfaces.panel.foregrounds.text,
               }}
             >
               {tr('Maka Server')}
             </Text>
             <Text
               style={[
-                { ...captionTextStyle, color: C.muted },
+                {
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  color: theme().surfaces.panel.foregrounds.muted,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >

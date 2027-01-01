@@ -25,19 +25,16 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import { activityFailure } from '../../../../products/maka/workbench/app/toolActivityPresentation';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlFocusStyle,
-  fontWeights,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietFocusStyle,
-  radius,
-  sectionHeaderTextStyle,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  lookRadius,
+  resolveControlFocusStyle,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { formatNoteUri } from './store';
 
 export type NotesToolMethod = 'list' | 'search' | 'read' | 'write' | 'applyPatch';
@@ -131,21 +128,52 @@ function countLines(text: string): number {
   return lines.at(-1) === '' ? lines.length - 1 : lines.length;
 }
 
+function r(theme: ResolvedTheme, n: number) {
+  return theme.terminal ? 0 : lookRadius(theme.look, n);
+}
+
+function captionText(theme: ResolvedTheme) {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
+
+function bodyText(theme: ResolvedTheme) {
+  return {
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme.terminal ? 16 : 24,
+  };
+}
+
+function codeText(theme: ResolvedTheme) {
+  return {
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
+
 function Badge(props: { label: string; tone?: 'success' | 'warning' | 'muted' }) {
+  const theme = () => useResolvedTheme();
   const color = () =>
-    props.tone === 'success' ? C.success : props.tone === 'warning' ? C.warning : C.secondary;
+    props.tone === 'success'
+      ? resolveSurfaceStatusForeground(theme(), 'panel', 'success')
+      : props.tone === 'warning'
+        ? resolveSurfaceStatusForeground(theme(), 'panel', 'warning')
+        : theme().surfaces.panel.foregrounds.secondary;
   return (
     <View
       style={{
         paddingHorizontal: 7,
         paddingVertical: 1,
-        borderRadius: PILL,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        backgroundColor: C.background,
+        borderRadius: theme().terminal ? 0 : PILL,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.line,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
-      <Text style={[{ ...captionTextStyle, color: color() }, { userSelect: 'none' }]}>
+      <Text style={[{ ...captionText(theme()), color: color() }, { userSelect: 'none' }]}>
         {props.label}
       </Text>
     </View>
@@ -153,12 +181,14 @@ function Badge(props: { label: string; tone?: 'success' | 'warning' | 'muted' })
 }
 
 function FailureNotice(props: { message: string }) {
+  const theme = () => useResolvedTheme();
+  const dangerColor = () => resolveSurfaceStatusForeground(theme(), 'group', 'danger');
   return (
     <View style={{ gap: 4, minWidth: 0 }}>
-      <Text style={[{ ...captionTextStyle, color: C.danger }, { userSelect: 'none' }]}>
+      <Text style={[{ ...captionText(theme()), color: dangerColor() }, { userSelect: 'none' }]}>
         {tr('Tool failed')}
       </Text>
-      <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+      <Text style={[{ ...bodyText(theme()), color: dangerColor() }, { userSelect: 'text' }]}>
         {props.message}
       </Text>
     </View>
@@ -166,14 +196,24 @@ function FailureNotice(props: { message: string }) {
 }
 
 function WarningNotice(props: { text: string }) {
+  const theme = () => useResolvedTheme();
   return (
-    <Text style={[{ ...captionTextStyle, color: C.warning }, { userSelect: 'none' }]}>
+    <Text
+      style={[
+        {
+          ...captionText(theme()),
+          color: resolveSurfaceStatusForeground(theme(), 'group', 'warning'),
+        },
+        { userSelect: 'none' },
+      ]}
+    >
       {props.text}
     </Text>
   );
 }
 
 function LiteralFallback(props: { field: 'arguments' | 'result'; value: unknown }) {
+  const theme = () => useResolvedTheme();
   const formatted = () =>
     typeof props.value === 'string'
       ? props.value
@@ -183,16 +223,33 @@ function LiteralFallback(props: { field: 'arguments' | 'result'; value: unknown 
       style={{
         paddingHorizontal: 10,
         paddingVertical: 8,
-        backgroundColor: C.background,
-        borderRadius: radius(8),
+        backgroundColor: theme().surfaces.panel.background,
+        borderRadius: r(theme(), 8),
         gap: 4,
         minWidth: 0,
       }}
     >
-      <Text style={[sectionHeaderTextStyle(), { userSelect: 'none' }]}>
+      <Text
+        style={[
+          {
+            fontSize: FONT_SIZES.small,
+            lineHeight: 20,
+            fontWeight: FONT_WEIGHTS.medium,
+            color: theme().surfaces.panel.foregrounds.muted,
+          },
+          { userSelect: 'none' },
+        ]}
+      >
         {props.field === 'arguments' ? tr('Original arguments') : tr('Original result')}
       </Text>
-      <Text style={[codeTextStyle, { color: C.text, userSelect: 'text' }]}>{formatted()}</Text>
+      <Text
+        style={[
+          codeText(theme()),
+          { color: theme().surfaces.panel.foregrounds.text, userSelect: 'text' },
+        ]}
+      >
+        {formatted()}
+      </Text>
     </View>
   );
 }
@@ -206,28 +263,43 @@ function NoteHeaderCard(props: {
   meta?: string;
   onOpen?: () => void;
 }) {
+  const theme = () => useResolvedTheme();
   const showId = () => !!props.id && props.id !== props.title;
   const subtitle = () => [showId() ? props.id : '', props.meta ?? ''].filter(Boolean).join(' · ');
   const rowStyle = () => ({
+    minHeight: 0,
     flexDirection: 'row' as const,
     alignItems: 'center' as const,
+    justifyContent: 'flex-start' as const,
     gap: 8,
     paddingHorizontal: 10,
     paddingVertical: 7,
-    borderRadius: radius(8),
-    borderWidth: lineWidth(),
-    borderColor: C.line,
-    backgroundColor: C.background,
+    borderRadius: r(theme(), 8),
+    borderWidth: theme().geometry.lineWidth,
+    borderColor: theme().colors.line,
+    backgroundColor: theme().surfaces.panel.background,
     minWidth: 0,
   });
 
   const body = (interactive: boolean) => (
     <>
-      <Icon name="note" size={14} color={interactive ? C.accent : C.muted} />
+      <Icon
+        name="note"
+        size={14}
+        color={
+          interactive
+            ? theme().surfaces.panel.foregrounds.accentText
+            : theme().surfaces.panel.foregrounds.muted
+        }
+      />
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
+            {
+              ...bodyText(theme()),
+              color: theme().surfaces.panel.foregrounds.text,
+              fontWeight: FONT_WEIGHTS.medium,
+            },
             {
               numberOfLines: 1,
               textOverflow: 'ellipsis',
@@ -240,7 +312,7 @@ function NoteHeaderCard(props: {
         <If when={subtitle().length > 0}>
           <Text
             style={[
-              { ...captionTextStyle, color: C.muted },
+              { ...captionText(theme()), color: theme().surfaces.panel.foregrounds.muted },
               {
                 numberOfLines: 1,
                 textOverflow: 'ellipsis',
@@ -263,16 +335,21 @@ function NoteHeaderCard(props: {
             gap: 4,
             paddingHorizontal: 8,
             paddingVertical: 3,
-            borderRadius: radius(6),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            backgroundColor: stateLayer('hover'),
+            borderRadius: r(theme(), 6),
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.line,
+            backgroundColor: theme().surfaces.panel.states.hover,
           }}
         >
-          <Text style={[{ ...captionTextStyle, color: C.accent }, { userSelect: 'none' }]}>
+          <Text
+            style={[
+              { ...captionText(theme()), color: theme().surfaces.panel.foregrounds.accentText },
+              { userSelect: 'none' },
+            ]}
+          >
             {tr('Open')}
           </Text>
-          <Icon name="arrow" size={11} color={C.accent} />
+          <Icon name="arrow" size={11} color={theme().surfaces.panel.foregrounds.accentText} />
         </View>
       </If>
     </>
@@ -281,10 +358,12 @@ function NoteHeaderCard(props: {
   return (
     <If when={!!props.onOpen} else={<View style={rowStyle()}>{body(false)}</View>}>
       <Button
-        surface="subtle"
+        emphasis="subtle"
+        surface="panel"
+        size="sm"
         accessibilityLabel={`${tr('Open note')}: ${props.title}`}
         onPress={() => props.onOpen?.()}
-        focusStyle={controlFocusStyle()}
+        focusStyle={resolveControlFocusStyle(theme())}
         style={rowStyle()}
       >
         {body(true)}
@@ -294,6 +373,7 @@ function NoteHeaderCard(props: {
 }
 
 function ContentPreview(props: { content: string }) {
+  const theme = () => useResolvedTheme();
   const expanded = signal(false);
   const lines = () => {
     if (!props.content) return [];
@@ -310,7 +390,12 @@ function ContentPreview(props: { content: string }) {
     <If
       when={props.content.length > 0}
       else={
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+        <Text
+          style={[
+            { ...captionText(theme()), color: theme().surfaces.group.foregrounds.muted },
+            { userSelect: 'none' },
+          ]}
+        >
           {tr('Empty note.')}
         </Text>
       }
@@ -320,27 +405,41 @@ function ContentPreview(props: { content: string }) {
           style={{
             paddingHorizontal: 10,
             paddingVertical: 8,
-            borderRadius: radius(8),
-            backgroundColor: C.background,
+            borderRadius: r(theme(), 8),
+            backgroundColor: theme().surfaces.panel.background,
             minWidth: 0,
           }}
         >
-          <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              { ...codeText(theme()), color: theme().surfaces.panel.foregrounds.text },
+              { userSelect: 'text' },
+            ]}
+          >
             {visibleText()}
           </Text>
         </View>
         <If when={truncated()}>
           <Button
-            focusStyle={quietFocusStyle()}
+            emphasis="quiet"
+            surface="group"
+            size="sm"
+            focusStyle={resolveFocusRingStyle(theme())}
             onPress={() => expanded.set(!expanded())}
             style={{
+              minHeight: 0,
               alignSelf: 'flex-start',
               paddingHorizontal: 6,
               paddingVertical: 2,
-              borderRadius: radius(6),
+              borderRadius: r(theme(), 6),
             }}
           >
-            <Text style={[{ ...captionTextStyle, color: C.accent }, { userSelect: 'none' }]}>
+            <Text
+              style={[
+                { ...captionText(theme()), color: theme().surfaces.group.foregrounds.accentText },
+                { userSelect: 'none' },
+              ]}
+            >
               {expanded()
                 ? tr('Show fewer lines')
                 : tr('Show all {count} lines', { count: totalLines() })}
@@ -353,12 +452,18 @@ function ContentPreview(props: { content: string }) {
 }
 
 function PatchDiffBlock(props: { oldString: string; newString: string; userScroll(): void }) {
+  const theme = () => useResolvedTheme();
   const height = signal(72);
   let previousOffset = 0;
+  const lineHeight = () => (theme().terminal ? 16 : 20);
   return (
     <If
       when={props.oldString !== props.newString}
-      else={<Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No text changes')}</Text>}
+      else={
+        <Text style={{ ...captionText(theme()), color: theme().surfaces.group.foregrounds.muted }}>
+          {tr('No text changes')}
+        </Text>
+      }
     >
       <View accessibilityLabel={tr('File changes')}>
         <DiffView
@@ -368,13 +473,13 @@ function PatchDiffBlock(props: { oldString: string; newString: string; userScrol
           layout="unified"
           indicators="classic"
           lineNumbers={false}
-          fontSize={codeTextStyle.fontSize}
-          lineHeight={codeTextStyle.lineHeight}
+          fontSize={FONT_SIZES.secondary}
+          lineHeight={lineHeight()}
           softWrap
-          style={{ height: height(), borderRadius: radius(6), overflow: 'hidden' }}
+          style={{ height: height(), borderRadius: r(theme(), 6), overflow: 'hidden' }}
           onScroll={({ offset, contentSize }) => {
             if (contentSize.height > 0)
-              height.set(Math.min(240, Math.max(codeTextStyle.lineHeight, contentSize.height)));
+              height.set(Math.min(240, Math.max(lineHeight(), contentSize.height)));
             if (offset.y !== previousOffset) {
               previousOffset = offset.y;
               props.userScroll();
@@ -392,6 +497,7 @@ function NoteListResult(props: {
   sessionId: string;
   openNote(uri: string, sessionId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const showAll = signal(false);
   const visibleNotes = () =>
     showAll() || props.notes.length <= LIST_ITEM_LIMIT
@@ -407,13 +513,23 @@ function NoteListResult(props: {
 
   return (
     <View style={{ gap: 8, minWidth: 0 }}>
-      <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+      <Text
+        style={[
+          { ...captionText(theme()), color: theme().surfaces.group.foregrounds.muted },
+          { userSelect: 'none' },
+        ]}
+      >
         {summaryParts()}
       </Text>
       <If
         when={props.notes.length > 0}
         else={
-          <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'none' }]}>
+          <Text
+            style={[
+              { ...captionText(theme()), color: theme().surfaces.group.foregrounds.secondary },
+              { userSelect: 'none' },
+            ]}
+          >
             {tr('No matching notes')}
           </Text>
         }
@@ -424,28 +540,36 @@ function NoteListResult(props: {
               const showId = () => item().id !== item().title;
               return (
                 <Button
-                  surface="subtle"
+                  emphasis="subtle"
+                  surface="panel"
+                  size="sm"
                   accessibilityLabel={`${tr('Open note')}: ${item().title}`}
                   onPress={() => props.openNote(item().uri, props.sessionId)}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                   style={{
+                    minHeight: 0,
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 8,
                     paddingHorizontal: 8,
                     paddingVertical: 6,
-                    borderRadius: radius(8),
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    backgroundColor: C.background,
+                    borderRadius: r(theme(), 8),
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    backgroundColor: theme().surfaces.panel.background,
                     minWidth: 0,
                   }}
                 >
-                  <Icon name="note" size={14} color={C.accent} />
+                  <Icon
+                    name="note"
+                    size={14}
+                    color={theme().surfaces.panel.foregrounds.accentText}
+                  />
                   <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                     <Text
                       style={[
-                        { ...bodyTextStyle, color: C.text },
+                        { ...bodyText(theme()), color: theme().surfaces.panel.foregrounds.text },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
                     >
@@ -454,7 +578,10 @@ function NoteListResult(props: {
                     <If when={showId() || item().tags.length > 0}>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.muted },
+                          {
+                            ...captionText(theme()),
+                            color: theme().surfaces.panel.foregrounds.muted,
+                          },
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
                       >
@@ -472,7 +599,7 @@ function NoteListResult(props: {
                   <If when={item().status.length > 0}>
                     <Badge label={item().status} tone="muted" />
                   </If>
-                  <Icon name="arrow" size={12} color={C.muted} />
+                  <Icon name="arrow" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
               );
             }}
@@ -481,16 +608,25 @@ function NoteListResult(props: {
       </If>
       <If when={props.notes.length > LIST_ITEM_LIMIT && !showAll()}>
         <Button
-          focusStyle={quietFocusStyle()}
+          emphasis="quiet"
+          surface="group"
+          size="sm"
+          focusStyle={resolveFocusRingStyle(theme())}
           onPress={() => showAll.set(true)}
           style={{
+            minHeight: 0,
             alignSelf: 'flex-start',
             paddingHorizontal: 6,
             paddingVertical: 2,
-            borderRadius: radius(6),
+            borderRadius: r(theme(), 6),
           }}
         >
-          <Text style={[{ ...captionTextStyle, color: C.accent }, { userSelect: 'none' }]}>
+          <Text
+            style={[
+              { ...captionText(theme()), color: theme().surfaces.group.foregrounds.accentText },
+              { userSelect: 'none' },
+            ]}
+          >
             {tr('Show all ({count})', { count: props.notes.length })}
           </Text>
         </Button>
@@ -506,14 +642,22 @@ function NoteListResult(props: {
                   gap: 4,
                   paddingHorizontal: 7,
                   paddingVertical: 2,
-                  borderRadius: PILL,
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: C.background,
+                  borderRadius: theme().terminal ? 0 : PILL,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
+                  backgroundColor: theme().surfaces.panel.background,
                 }}
               >
-                <Icon name="folder" size={12} color={C.muted} />
-                <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+                <Icon name="folder" size={12} color={theme().surfaces.panel.foregrounds.muted} />
+                <Text
+                  style={[
+                    {
+                      ...captionText(theme()),
+                      color: theme().surfaces.panel.foregrounds.secondary,
+                    },
+                    { userSelect: 'text' },
+                  ]}
+                >
                   {folder()}
                 </Text>
               </View>
@@ -526,6 +670,7 @@ function NoteListResult(props: {
 }
 
 function NotesToolArguments(props: NotesToolCardProps) {
+  const theme = () => useResolvedTheme();
   // Suppress redundant arguments once a non-error result renders the canonical note card.
   const hasSuccessfulResult = () => !!props.tool.result && !props.tool.result.isError;
   const open = (id: string) =>
@@ -553,18 +698,28 @@ function NotesToolArguments(props: NotesToolCardProps) {
             gap: 6,
             paddingHorizontal: 10,
             paddingVertical: 6,
-            borderRadius: radius(8),
-            backgroundColor: C.background,
+            borderRadius: r(theme(), 8),
+            backgroundColor: theme().surfaces.panel.background,
             minWidth: 0,
           }}
         >
-          <Icon name="search" size={13} color={C.muted} />
-          <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+          <Icon name="search" size={13} color={theme().surfaces.panel.foregrounds.muted} />
+          <Text
+            style={[
+              { ...captionText(theme()), color: theme().surfaces.panel.foregrounds.muted },
+              { userSelect: 'none' },
+            ]}
+          >
             {tr('Search query')}
           </Text>
           <Text
             style={[
-              { ...codeTextStyle, color: C.text, flex: 1, minWidth: 0 },
+              {
+                ...codeText(theme()),
+                color: theme().surfaces.panel.foregrounds.text,
+                flex: 1,
+                minWidth: 0,
+              },
               { userSelect: 'text' },
             ]}
           >
@@ -607,20 +762,39 @@ function NotesToolArguments(props: NotesToolCardProps) {
                       gap: 6,
                       paddingHorizontal: 10,
                       paddingVertical: 6,
-                      borderRadius: radius(8),
-                      backgroundColor: C.background,
+                      borderRadius: r(theme(), 8),
+                      backgroundColor: theme().surfaces.panel.background,
                       minWidth: 0,
                     }}
                   >
                     <Text
-                      style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}
+                      style={[
+                        {
+                          ...codeText(theme()),
+                          color: theme().surfaces.panel.foregrounds.secondary,
+                        },
+                        { userSelect: 'text' },
+                      ]}
                     >
                       {mv().from}
                     </Text>
-                    <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                    <Text
+                      style={[
+                        {
+                          ...captionText(theme()),
+                          color: theme().surfaces.panel.foregrounds.muted,
+                        },
+                        { userSelect: 'none' },
+                      ]}
+                    >
                       →
                     </Text>
-                    <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                    <Text
+                      style={[
+                        { ...codeText(theme()), color: theme().surfaces.panel.foregrounds.text },
+                        { userSelect: 'text' },
+                      ]}
+                    >
                       {mv().to}
                     </Text>
                   </View>
@@ -726,18 +900,33 @@ function NotesToolArguments(props: NotesToolCardProps) {
                   gap: 6,
                   paddingHorizontal: 10,
                   paddingVertical: 7,
-                  borderRadius: radius(8),
-                  backgroundColor: C.background,
+                  borderRadius: r(theme(), 8),
+                  backgroundColor: theme().surfaces.panel.background,
                   minWidth: 0,
                 }}
               >
-                <Text style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+                <Text
+                  style={[
+                    { ...codeText(theme()), color: theme().surfaces.panel.foregrounds.secondary },
+                    { userSelect: 'text' },
+                  ]}
+                >
                   {parsedMove()!.id}
                 </Text>
-                <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                <Text
+                  style={[
+                    { ...captionText(theme()), color: theme().surfaces.panel.foregrounds.muted },
+                    { userSelect: 'none' },
+                  ]}
+                >
                   →
                 </Text>
-                <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                <Text
+                  style={[
+                    { ...codeText(theme()), color: theme().surfaces.panel.foregrounds.text },
+                    { userSelect: 'text' },
+                  ]}
+                >
                   {parsedMove()!.targetId}
                 </Text>
               </View>
@@ -778,6 +967,7 @@ function NotesToolArguments(props: NotesToolCardProps) {
 }
 
 function NotesToolResult(props: NotesToolCardProps) {
+  const theme = () => useResolvedTheme();
   const envelope = () => unwrapEnvelope(props.value, !!props.tool.result?.isError);
   const open = (uri: string) => props.openNote(uri, props.sessionId);
 
@@ -823,17 +1013,27 @@ function NotesToolResult(props: NotesToolCardProps) {
                       gap: 6,
                       paddingHorizontal: 8,
                       paddingVertical: 4,
-                      borderRadius: radius(6),
-                      backgroundColor: C.background,
+                      borderRadius: r(theme(), 6),
+                      backgroundColor: theme().surfaces.panel.background,
                       minWidth: 0,
                     }}
                   >
-                    <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                    <Text
+                      style={[
+                        { ...codeText(theme()), color: theme().surfaces.panel.foregrounds.muted },
+                        { userSelect: 'none' },
+                      ]}
+                    >
                       {`${hit().id}:${hit().line}`}
                     </Text>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                        {
+                          ...captionText(theme()),
+                          color: theme().surfaces.panel.foregrounds.secondary,
+                          flex: 1,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1, userSelect: 'text' },
                       ]}
                     >

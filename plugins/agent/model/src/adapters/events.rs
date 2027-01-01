@@ -76,11 +76,7 @@ impl Events {
                     let raw = finish.raw_reason.as_deref().unwrap_or("no provider reason");
                     return Err(self.evidence.interrupted(
                         crate::ProviderFailureReason::Withheld,
-                        if finish.reason == Stop::ContentFilter {
-                            format!("the model provider refused to return this response ({raw})")
-                        } else {
-                            format!("the model provider ended this response with an unrecognized finish reason ({raw})")
-                        },
+                        super::error::withheld(raw, finish.reason == Stop::ContentFilter),
                     ));
                 }
                 _ => {}

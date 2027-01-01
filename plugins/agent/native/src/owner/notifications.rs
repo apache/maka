@@ -35,6 +35,7 @@ pub(super) struct WakeSource {
     pub(super) run: RunId,
     pub(super) worker: String,
     pub(super) revision: u64,
+    pub(super) older_review: bool,
 }
 
 impl WakeSource {
@@ -55,12 +56,16 @@ pub(super) enum NotificationAdmission {
 #[derive(Clone, Copy)]
 pub(super) enum BackgroundGuard<'a> {
     Target(Option<&'a ScheduledTarget>),
-    Watch { worker: &'a str, revision: u64 },
+    Watch {
+        worker: &'a str,
+        revision: u64,
+        older_review: bool,
+    },
 }
 
 /// Captured policy for background execution.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct BackgroundApproval {
     pub(super) target: ScheduledTarget,
     pub(super) model: ModelSelection,
@@ -279,14 +284,8 @@ impl Owner {
         } else {
             QueuePlacement::Followup
         };
-        let memory_source = match &origin {
-            MessageOrigin::BakaWorker { run_id, .. } => *run_id,
-            MessageOrigin::SessionCompletion { .. } => Some(source.run_id),
-            _ => None,
-        };
         self.prepare_notification_checked(
             &source.session_id,
-            memory_source,
             route,
             identity,
             render,
@@ -311,7 +310,6 @@ impl Owner {
     ) -> Result<NotificationAdmission, String> {
         self.prepare_notification_inner(
             &source.session_id,
-            Some(wake.run),
             route,
             identity,
             render,
@@ -320,6 +318,7 @@ impl Owner {
             BackgroundGuard::Watch {
                 worker: &wake.worker,
                 revision: wake.revision,
+                older_review: wake.older_review,
             },
             effort,
             UnixMillis(now() as i64),
@@ -332,7 +331,6 @@ impl Owner {
     pub(super) async fn prepare_notification_checked(
         &self,
         session_id: &str,
-        memory_source: Option<RunId>,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
@@ -345,7 +343,6 @@ impl Owner {
         match self
             .prepare_notification_inner(
                 session_id,
-                memory_source,
                 route,
                 identity,
                 render,
@@ -369,7 +366,6 @@ impl Owner {
     pub(super) async fn prepare_notification_inner(
         &self,
         session_id: &str,
-        memory_source: Option<RunId>,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
@@ -398,15 +394,7 @@ impl Owner {
         {
             return Ok(NotificationAdmission::Deferred);
         }
-        let pins = if let Some(run) = memory_source
-            && self.is_baka_memory_session(session_id)
-            && matches!(route.backend, NotificationBackend::Executor { .. })
-            && !self.has_isolated_origin(run, Some(session_id)).await?
-        {
-            PinCapture::BakaWake
-        } else {
-            PinCapture::Excluded
-        };
+        let pins = PinCapture::Queued;
         // A current native scope owns preparation. The stored route only selects data;
         // current Session/workspace gates and the issuer determine actual authority.
         let native = self
@@ -569,6 +557,37 @@ impl Owner {
         {
             return Ok(Some(original.request));
         }
+        if let Some(MessageOrigin::BakaWorker {
+            session_id,
+            run_id: Some(run),
+        }) = &source.message.origin
+        {
+            use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+            let wake = worker_wake_identity(session_id, *run);
+            let completion = finished_run_identity(session_id, *run);
+            let other = if key == wake {
+                Some(completion)
+            } else if key == completion {
+                Some(wake)
+            } else {
+                None
+            };
+            let older_review = matches!(
+                guard,
+                BackgroundGuard::Watch {
+                    older_review: true,
+                    ..
+                }
+            );
+            if let Some(other) = other
+                && queue
+                    .has_effective_entry(session.to_owned(), RequestId(other), older_review)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
+        }
         self.validate_background(basis).await?;
         let current = self.session(session).await?;
         basis.validate_background_target(
@@ -621,8 +640,8 @@ impl Owner {
                 };
             }
         }
-        let current = queue
-            .read(session.to_owned())
+        let expected_revision = queue
+            .revision(session.to_owned())
             .await
             .map_err(|e| e.to_string())?;
         let digest = Sha256::digest(format!("background-enqueue/{session}/{key}").as_bytes());
@@ -633,14 +652,16 @@ impl Owner {
         let command = QueueCommand {
             id,
             at,
-            expected_revision: current.revision,
+            expected_revision,
             edit: QueueEdit::Enqueue {
                 request: Box::new(request.clone()),
                 placement,
             },
         };
         match guard {
-            BackgroundGuard::Watch { worker, revision } => {
+            BackgroundGuard::Watch {
+                worker, revision, ..
+            } => {
                 let enqueue = PreparedEnqueue {
                     session: session.to_owned(),
                     command,

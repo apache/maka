@@ -10,6 +10,7 @@
   "type": "module",
   "workspaces": [
     "packages/plugin-sdk",
+    "packages/maka-ui",
     "products/maka/bundle",
     "products/maka/web",
     "packages/cli"

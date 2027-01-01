@@ -179,7 +179,35 @@ fn baka_work_sheet_preserves_narrow_pill_title_touch_targets_spacing_and_cross_h
     // Connected host without an agent endpoint must not win primary selection over Mac Studio.
     app.press("id:switch-content").unwrap();
     app.wait_for("id:baka-work-row:work-remote").unwrap();
-    app.press("id:baka-work-row:work-remote").unwrap();
+    let row = app.screen().id("id:baka-work-row:work-remote").unwrap();
+    let (selector, items) = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|node| node.parent == row)
+        .find_map(|node| {
+            let selector = format!("view:{}", node.id);
+            let menu = app.screen().native_component(&selector).ok()??;
+            Some((selector, menu.props.get("items")?.as_array()?.clone()))
+        })
+        .expect("multi-member task must offer a chooser even with one reachable member");
+    let offline = items
+        .iter()
+        .find(|item| {
+            item["label"]
+                .as_str()
+                .unwrap()
+                .contains("Unreachable higher priority member")
+        })
+        .unwrap();
+    assert_eq!(offline["disabled"], true);
+    let online = items
+        .iter()
+        .find(|item| item["label"].as_str().unwrap().contains("Bundle audit"))
+        .unwrap();
+    assert_ne!(online["disabled"], true);
+    app.native_event(&selector, "select", online["id"].clone())
+        .unwrap();
     app.wait_for("text:open:host-b:s-remote").unwrap();
 
     app.press("id:baka-reference:work-remote").unwrap();
@@ -200,6 +228,7 @@ fn baka_work_sheet_explicit_retry_resubscribes_watch_and_recovers_items() {
                 "rootId": "host-a",
                 "hostName": "MacBook Pro",
                 "peerId": "peer-a",
+                "paired": true,
                 "endpoints": []
             }],
             "connections": {

@@ -18,8 +18,14 @@
  */
 
 import { trimHostWhitespace } from '../../hostText.ts';
-import type { AgentHistoryChunk } from '../../bridge';
-import type { HistoryRow, SideAnchor } from '../../state/chat';
+import type { AgentHistoryChunk, AgentHistoryPage, HistoryPosition } from '../../bridge';
+import type { DisplayTurn } from '../../state/historyTurns';
+import type { DraftQuote, HistoryRow, SideAnchor } from '../../state/chat';
+import {
+  assertHistoryAdvance,
+  compareHistoryRows,
+  isCompleteHistoryRow,
+} from '../../state/earlierPages.ts';
 
 export type SentQuote = NonNullable<AgentHistoryChunk['quotes']>[number];
 
@@ -43,6 +49,85 @@ export function sentQuoteSource(quote: SentQuote, sessionId: string) {
     !row.sourceCitation &&
     (sourceTurnId == null || row.turnId === sourceTurnId) &&
     (sourceMessageId == null ? row.role === 'assistant' : row.messageId === sourceMessageId);
+}
+
+export function passageRange(plain: string, text: string) {
+  // NSH trims and matches each line/cell independently, taking its first hit.
+  if (!text || text.trim() !== text || /[\n\r\t]/.test(text)) return;
+  const start = plain.indexOf(text);
+  if (start < 0 || plain.indexOf(text, start + 1) >= 0) return;
+  return { start, end: start + text.length };
+}
+
+export function quoteTurnIndex(
+  turns: readonly DisplayTurn[],
+  matches: (row: AgentHistoryChunk) => boolean,
+  publication?: string,
+) {
+  if (publication)
+    return turns.findIndex((turn) => turn.baka?.part === publication && matches(turn.first));
+  return turns.findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+}
+
+export function passageSources(turns: readonly DisplayTurn[], hasMoreBefore: boolean) {
+  type Source = { key: string; turnId?: string | null; row?: HistoryRow };
+  const messages = new Map<string, Source | null>();
+  const byTurn = new Map<string, Source | null>();
+  const add = (map: Map<string, Source | null>, id: string, source: Source | null) =>
+    map.set(id, map.has(id) ? null : source);
+  if (hasMoreBefore && turns[0]?.first.turnId) byTurn.set(turns[0].first.turnId, null);
+  for (const turn of turns) {
+    if (turn.baka) {
+      const { turnId } = turn.first;
+      add(messages, turn.baka.part, { key: turn.baka.part, turnId });
+      if (turnId) byTurn.set(turnId, null);
+    }
+    if (turn.folded && turn.first.turnId) byTurn.set(turn.first.turnId, null);
+    for (const row of turn.bodies) {
+      const { role, sourceCitation, messageId, turnId } = row.first;
+      if (role !== 'assistant' || sourceCitation) continue;
+      const source = { key: row.key, turnId, row };
+      if (messageId) add(messages, messageId, source);
+      if (turnId) add(byTurn, turnId, source);
+    }
+  }
+  return (quote: SentQuote, sessionId: string) => {
+    if (quote.truncated || quote.forwarded || !canLocateSentQuote(quote, sessionId)) return;
+    const { sourceMessageId, sourceTurnId } = quote;
+    const source = sourceMessageId ? messages.get(sourceMessageId) : byTurn.get(sourceTurnId!);
+    if (!source || (sourceTurnId && source.turnId !== sourceTurnId)) return;
+    if (!source.row || isCompleteHistoryRow(source.row)) return source.key;
+  };
+}
+
+export async function firstSideQuotes(
+  read: (position: HistoryPosition, through: number | null) => Promise<AgentHistoryPage>,
+  current: () => boolean,
+) {
+  let page = await read({ kind: 'after_event', sequence: 0 }, null);
+  while (current() && page.kind === 'ready') {
+    const user = page.chunks.find(
+      (row) => row.position.kind === 'live' && row.role === 'user' && row.offset === 0 && !row.work,
+    );
+    if (user) return user.quotes ?? [];
+    const cursor = page.after;
+    if (!cursor) return;
+    page = await read({ kind: 'after', cursor }, page.through);
+    if (page.kind === 'ready') assertHistoryAdvance(cursor, page.after, page.chunks.length);
+  }
+}
+
+export type SideDraftSource =
+  | { kind: 'row'; anchor: SideAnchor; preview: string }
+  | { kind: 'tray' };
+
+export function sideDraftAnchor(source: SideDraftSource, quotes: readonly DraftQuote[]) {
+  let latest = source.kind === 'row' ? source.anchor : undefined;
+  for (const { anchor } of quotes) {
+    if (!anchor) return;
+    if (!latest || compareHistoryRows(anchor, latest) > 0) latest = anchor;
+  }
+  return latest;
 }
 
 export const replySource = (row: HistoryRow) =>

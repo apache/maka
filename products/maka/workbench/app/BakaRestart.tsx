@@ -17,12 +17,20 @@
  * under the License.
  */
 
-import { cleanup, inputAction, platform, signal, Text } from 'nsh';
+import { cleanup, inputAction, signal, Text } from 'nsh';
+import {
+  Button,
+  resolveFocusRingStyle,
+  resolveHeaderControlStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { tr } from './locale';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { Button, C, headerControlStyle, quietFocusStyle, stateLayer, textTooltip } from './ui';
 import { errorText, renderText } from './text';
 
 /**
@@ -31,21 +39,32 @@ import { errorText, renderText } from './text';
  * It asks first because the new Baka starts without the old one's checklist and schedule.
  */
 export function BakaRestart(props: { restart(): Promise<void> }) {
+  const theme = () => useResolvedTheme();
   const asking = signal(false);
+  const iconColor = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Start Baka over')}
-        tooltip={textTooltip(() => tr('Start Baka over'))}
+        tooltip={tr('Start Baka over')}
         onPress={inputAction(() => asking.set(true), null)}
         style={{
-          ...headerControlStyle(),
-          ...(platform.idiom === 'terminal' ? {} : { width: 28, paddingHorizontal: 0 }),
+          ...resolveHeaderControlStyle(theme()),
+          ...(theme().terminal ? {} : { width: 28, paddingHorizontal: 0 }),
           alignItems: 'center',
         }}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="refresh" color={C.secondary} />
+        <Icon name="refresh" color={iconColor()} />
       </Button>
       <BakaRestartDialog open={asking()} close={() => asking.set(false)} restart={props.restart} />
     </>
@@ -57,6 +76,7 @@ export function BakaRestartDialog(props: {
   close(): void;
   restart(): Promise<void>;
 }) {
+  const theme = () => useResolvedTheme();
   const pending = signal(false);
   const error = signal<unknown>(null);
   let alive = true;
@@ -90,7 +110,18 @@ export function BakaRestartDialog(props: {
         )}
       />
       <If when={error() !== null}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              color: resolveReadableToneForeground(
+                theme().colors.danger,
+                theme().surfaces.sheet.background,
+                theme(),
+              ),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {renderText(errorText(error(), 'Could not restart Baka.'))}
         </Text>
       </If>

@@ -164,6 +164,53 @@ pub struct ReadPage {
     pub metadata: Option<super::ReadMetadata>,
 }
 
+impl ReadPage {
+    pub fn reached_source_end(&self, request: &ReadRequest) -> bool {
+        self.next.is_none()
+            && self.returned_lines > 0
+            && request.limit.is_none()
+            && request.started_at_head()
+            && self
+                .total_lines
+                .is_some_and(|total| self.offset.saturating_add(self.returned_lines) == total)
+            && (request.is_continuation() || (!self.content.is_empty() && !self.partial_line))
+    }
+}
+
+/// Serializes a ReadPage with continuation metadata before content without changing ReadPage's
+/// default wire order for non-compact consumers under workspace serde_json/preserve_order.
+pub(crate) struct CompactPage<'a>(pub(crate) &'a ReadPage);
+
+impl Serialize for CompactPage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let ReadPage {
+            content,
+            offset,
+            returned_lines,
+            total_lines,
+            partial_line,
+            next,
+            metadata,
+        } = self.0;
+        let mut page = serializer.serialize_map(None)?;
+        page.serialize_entry("next", next)?;
+        page.serialize_entry("offset", offset)?;
+        page.serialize_entry("returnedLines", returned_lines)?;
+        if let Some(total) = total_lines {
+            page.serialize_entry("totalLines", total)?;
+        }
+        if *partial_line {
+            page.serialize_entry("partialLine", partial_line)?;
+        }
+        if let Some(metadata) = metadata {
+            page.serialize_entry("metadata", metadata)?;
+        }
+        page.serialize_entry("content", content)?;
+        page.end()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Position {
     byte: usize,
@@ -171,6 +218,127 @@ struct Position {
     line: usize,
     line_start: usize,
     before_newline: bool,
+}
+
+struct PageWindow<'a> {
+    request: &'a ReadRequest,
+    content: &'a str,
+    digest: &'a str,
+    start: Position,
+    observed_lines: usize,
+    reached_eof: bool,
+}
+
+impl PageWindow<'_> {
+    fn offset(&self) -> usize {
+        self.request.start_line().unwrap_or(self.start.line)
+    }
+
+    fn page(&self, stop: Position, complete: bool) -> (ReadPage, Option<StreamPosition>) {
+        let offset = self.offset();
+        let next_line = offset.max(stop.line);
+        let compact = self.request.is_compact();
+        let skip_newline = !complete && !compact && stop.before_newline && stop.line == next_line;
+        let ends_mid_line = !complete
+            && !skip_newline
+            && (!compact || stop.byte == self.start.byte || stop.byte > stop.line_start);
+        let returned_lines = if offset >= self.observed_lines {
+            0
+        } else if complete {
+            self.request
+                .limit
+                .map_or(self.observed_lines - offset, |limit| {
+                    limit.get().min(self.observed_lines - offset)
+                })
+        } else {
+            next_line - offset + usize::from(skip_newline)
+        };
+        let next = (!complete).then(|| StreamPosition {
+            byte: stop.byte + usize::from(skip_newline),
+            utf16: stop.utf16 + usize::from(skip_newline),
+            line: stop.line + usize::from(skip_newline),
+            line_start: if skip_newline {
+                stop.byte + 1
+            } else {
+                stop.line_start
+            },
+        });
+        (
+            ReadPage {
+                metadata: None,
+                content: self.content[..stop.byte.saturating_sub(self.start.byte)].into(),
+                offset,
+                returned_lines,
+                total_lines: self.reached_eof.then_some(self.observed_lines),
+                partial_line: ends_mid_line
+                    || (offset < self.observed_lines && self.start.byte > self.start.line_start),
+                next: next.map(|cursor| ReadInput {
+                    path: self.request.cursor(cursor.utf16, self.digest),
+                    offset: None,
+                    limit: self.request.limit.map(|limit| {
+                        NonZeroUsize::new(limit.get() - returned_lines)
+                            .expect("incomplete line range")
+                    }),
+                }),
+            },
+            next,
+        )
+    }
+
+    fn fits(&self, page: &ReadPage, budget: PageBudget) -> bool {
+        self.request.compact_body_bytes.is_none_or(|limit| {
+            page.content
+                .bytes()
+                .map(compact_wire_byte_cost)
+                .sum::<usize>()
+                <= limit
+        }) && match budget {
+            PageBudget::SerializedPage(limit) => {
+                serde_json::to_string(page)
+                    .expect("ReadPage contains only JSON fields")
+                    .encode_utf16()
+                    .count()
+                    <= limit
+            }
+            PageBudget::DisplayBody(limit) => json_string_body_utf16_len(&page.content) <= limit,
+        }
+    }
+
+    fn select_stop(
+        &self,
+        candidates: &[Position],
+        force_one_scalar: bool,
+        fits: impl Fn(Position) -> bool,
+    ) -> (usize, Position) {
+        let (mut low, mut high) = (0, candidates.len() - 1);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if fits(candidates[middle]) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        if low == 0 {
+            return (
+                0,
+                candidates[usize::from(force_one_scalar && candidates.len() > 1)],
+            );
+        }
+        let mut stop = candidates[low];
+        let span = stop.byte - self.start.byte;
+        if !self.request.is_compact()
+            && let Some(relative) = self.content[..span]
+                .rfind('\n')
+                .filter(|relative| *relative * 2 >= span && !stop.before_newline)
+        {
+            stop = *candidates
+                .iter()
+                .find(|candidate| candidate.byte == self.start.byte + relative)
+                .expect("retained scalar boundary");
+        }
+        (low, stop)
+    }
 }
 
 /// One text scan, retaining only candidates for the requested bounded page.
@@ -190,6 +358,24 @@ pub struct TextPageScan<'a> {
 }
 
 impl ReadRequest {
+    fn cursor(&self, position: usize, digest: &str) -> String {
+        let head = if self.complete_from_start
+            && self.compact_body_bytes.is_none()
+            && matches!(
+                super::ResourceAddress::parse(&self.path),
+                Ok(Some(super::ResourceAddress::Session { .. }))
+            ) {
+            "&head=1"
+        } else {
+            ""
+        };
+        let suffix = self.compact_body_bytes.map_or("", |_| "&compact=1");
+        format!(
+            "{PREFIX}{}?at={position}&sha={digest}{head}{suffix}",
+            URL_SAFE_NO_PAD.encode(&self.path)
+        )
+    }
+
     pub fn scan_with_budget(&self, budget: usize) -> TextPageScan<'_> {
         self.scan_with_page_budget(PageBudget::SerializedPage(budget), 0)
     }
@@ -263,7 +449,9 @@ impl TextPageScan<'_> {
     }
 
     pub fn push(&mut self, text: &str) {
-        self.digest.update(text.as_bytes());
+        if !self.request.is_compact() {
+            self.digest.update(text.as_bytes());
+        }
         let raw_limit = self.budget.raw_limit();
         let require_one_scalar = matches!(self.budget, PageBudget::SerializedPage(_));
         for character in text.chars() {
@@ -332,8 +520,14 @@ impl TextPageScan<'_> {
         tail_serialized_budget: usize,
     ) -> Result<(ReadPage, Option<String>, String), ReadError> {
         self.select_start();
-        let digest = hex::encode(self.digest.finalize());
-        let digest = &digest[..32];
+        let digest = if self.request.is_compact() {
+            self.request
+                .compact_digest()
+                .ok_or(ReadError::InvalidInput)?
+        } else {
+            hex::encode(&self.digest.finalize()[..16])
+        };
+        let digest = digest.as_str();
         if let Start::Continuation {
             digest: expected, ..
         } = &self.request.start
@@ -349,48 +543,18 @@ impl TextPageScan<'_> {
         if self.candidates.is_empty() {
             self.candidates.push(start);
         }
-        let offset = match self.request.start {
-            Start::Line(offset) => offset,
-            Start::Continuation { .. } => start.line,
-        };
         let total_lines = self.position.line + 1;
-        let last_line = offset
-            .saturating_add(self.request.limit.map_or(total_lines, NonZeroUsize::get))
-            .min(total_lines);
-        let end = self.end.unwrap_or(self.position);
-        let make_page = |stop: Position| {
-            let complete = stop.byte >= end.byte;
-            let next_line = offset.max(stop.line);
-            let boundary = stop.before_newline && stop.line == next_line;
-            let partial = !complete && !boundary;
-            let returned_lines = if offset >= total_lines {
-                0
-            } else if complete {
-                last_line - offset
-            } else {
-                next_line - offset + usize::from(!partial)
-            };
-            ReadPage {
-                metadata: None,
-                content: self.content[..stop.byte.saturating_sub(start.byte)].into(),
-                offset,
-                returned_lines,
-                total_lines: Some(total_lines),
-                partial_line: partial || (offset < total_lines && start.byte > start.line_start),
-                next: (!complete).then(|| ReadInput {
-                    path: format!(
-                        "{PREFIX}{}?at={}&sha={digest}",
-                        URL_SAFE_NO_PAD.encode(&self.request.path),
-                        stop.utf16 + usize::from(!partial)
-                    ),
-                    offset: None,
-                    limit: self.request.limit.map(|limit| {
-                        NonZeroUsize::new(limit.get() - returned_lines)
-                            .expect("incomplete line range")
-                    }),
-                }),
-            }
+        let window = PageWindow {
+            request: self.request,
+            content: &self.content,
+            digest,
+            start,
+            observed_lines: total_lines,
+            reached_eof: true,
         };
+        let offset = window.offset();
+        let end = self.end.unwrap_or(self.position);
+        let make_page = |stop: Position| window.page(stop, stop.byte >= end.byte).0;
         let empty_incomplete_page = || ReadPage {
             metadata: None,
             content: String::new(),
@@ -399,11 +563,7 @@ impl TextPageScan<'_> {
             total_lines: Some(total_lines),
             partial_line: offset < total_lines && start.byte > start.line_start,
             next: Some(ReadInput {
-                path: format!(
-                    "{PREFIX}{}?at={}&sha={digest}",
-                    URL_SAFE_NO_PAD.encode(&self.request.path),
-                    start.utf16
-                ),
+                path: self.request.cursor(start.utf16, digest),
                 offset: None,
                 limit: self.request.limit,
             }),
@@ -416,15 +576,12 @@ impl TextPageScan<'_> {
             return Ok((empty_incomplete_page(), None, self.prefix));
         }
 
-        let fits = |page: &ReadPage, limit: usize| match self.budget {
-            PageBudget::SerializedPage(_) => {
-                serde_json::to_string(page)
-                    .expect("ReadPage contains only JSON fields")
-                    .encode_utf16()
-                    .count()
-                    <= limit
-            }
-            PageBudget::DisplayBody(_) => json_string_body_utf16_len(&page.content) <= limit,
+        let fits = |page: &ReadPage, limit| {
+            let budget = match self.budget {
+                PageBudget::SerializedPage(_) => PageBudget::SerializedPage(limit),
+                PageBudget::DisplayBody(_) => PageBudget::DisplayBody(limit),
+            };
+            window.fits(page, budget)
         };
 
         let total_budget = self.budget.raw_limit();
@@ -436,35 +593,10 @@ impl TextPageScan<'_> {
         }
 
         let force_one_scalar = matches!(self.budget, PageBudget::SerializedPage(_));
-        let select_stop = |limit: usize| -> (usize, Position) {
-            let (mut low, mut high) = (0, self.candidates.len() - 1);
-            while low < high {
-                let middle = low + (high - low).div_ceil(2);
-                if fits(&make_page(self.candidates[middle]), limit) {
-                    low = middle;
-                } else {
-                    high = middle - 1;
-                }
-            }
-            if low == 0 {
-                if force_one_scalar {
-                    return (0, self.candidates[usize::from(self.candidates.len() > 1)]);
-                }
-                return (0, start);
-            }
-            let mut stop = self.candidates[low];
-            let span = stop.byte - start.byte;
-            if let Some(relative) = self.content[..span]
-                .rfind('\n')
-                .filter(|relative| *relative * 2 >= span && !stop.before_newline)
-            {
-                stop = *self
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.byte == start.byte + relative)
-                    .expect("retained scalar boundary");
-            }
-            (low, stop)
+        let select_stop = |limit| {
+            window.select_stop(&self.candidates, force_one_scalar, |stop| {
+                fits(&make_page(stop), limit)
+            })
         };
 
         let tail_enabled =
@@ -499,7 +631,7 @@ impl TextPageScan<'_> {
     }
 }
 
-pub(crate) fn json_string_body_utf16_len(text: &str) -> usize {
+pub fn json_string_body_utf16_len(text: &str) -> usize {
     text.chars().map(json_char_utf16_len).sum()
 }
 
@@ -556,6 +688,7 @@ pub struct IncrementalPageScan<'a> {
     content: String,
     candidates: Vec<Position>,
     full: bool,
+    compact_bytes: usize,
     past_target: bool,
     unconsumed_input: bool,
 }
@@ -602,6 +735,7 @@ impl ReadRequest {
             content: String::new(),
             candidates: Vec::new(),
             full: false,
+            compact_bytes: 0,
             past_target: false,
             unconsumed_input: false,
         })
@@ -619,6 +753,10 @@ impl IncrementalPageScan<'_> {
 
     pub fn byte_offset(&self) -> usize {
         self.position.byte
+    }
+
+    pub(crate) fn start_byte(&self) -> Option<usize> {
+        self.start.map(|start| start.byte)
     }
 
     pub(crate) fn note_unconsumed_input(&mut self) {
@@ -673,6 +811,17 @@ impl IncrementalPageScan<'_> {
                 if self.end.is_none() && !self.full {
                     let fits_raw =
                         self.position.utf16 - start.utf16 + character.len_utf16() <= self.budget;
+                    if let Some(limit) = self.request.compact_body_bytes {
+                        let cost = compact_scalar_cost(character);
+                        if (!fits_raw || self.compact_bytes + cost > limit)
+                            && !self.content.is_empty()
+                        {
+                            self.full = true;
+                            self.unconsumed_input = true;
+                            break;
+                        }
+                        self.compact_bytes += cost;
+                    }
                     if fits_raw || self.content.is_empty() {
                         self.content.push(character);
                     } else {
@@ -705,126 +854,43 @@ impl IncrementalPageScan<'_> {
         if self.candidates.is_empty() {
             self.candidates.push(start);
         }
-        let offset = match self.request.start {
-            Start::Line(offset) => offset,
-            Start::Continuation { .. } => start.line,
+        let window = PageWindow {
+            request: self.request,
+            content: &self.content,
+            digest: &self.snapshot_digest,
+            start,
+            observed_lines: self.position.line + 1,
+            reached_eof,
         };
-        let observed_lines = self.position.line + 1;
-        let exact_total_lines = reached_eof.then_some(observed_lines);
-        let last_line = offset
-            .saturating_add(self.request.limit.map_or(observed_lines, NonZeroUsize::get))
-            .min(observed_lines);
         let end = self.end.unwrap_or(self.position);
         let reached_range_end = reached_eof || self.end.is_some();
-        let digest = self.snapshot_digest.as_str();
-        let make_page = |stop: Position| {
-            let complete = reached_range_end && stop.byte >= end.byte;
-            let next_line = offset.max(stop.line);
-            let boundary = stop.before_newline && stop.line == next_line;
-            let partial = !complete && !boundary;
-            let returned_lines = if offset >= observed_lines {
-                0
-            } else if complete {
-                last_line - offset
-            } else {
-                next_line - offset + usize::from(!partial)
-            };
-            let next_cursor = (!complete).then(|| {
-                if !partial {
-                    StreamPosition {
-                        byte: stop.byte + 1,
-                        utf16: stop.utf16 + 1,
-                        line: stop.line + 1,
-                        line_start: stop.byte + 1,
-                    }
-                } else {
-                    StreamPosition {
-                        byte: stop.byte,
-                        utf16: stop.utf16,
-                        line: stop.line,
-                        line_start: stop.line_start,
-                    }
-                }
-            });
-            let page = ReadPage {
-                metadata: None,
-                content: self.content[..stop.byte.saturating_sub(start.byte)].into(),
-                offset,
-                returned_lines,
-                total_lines: exact_total_lines,
-                partial_line: partial || (offset < observed_lines && start.byte > start.line_start),
-                next: next_cursor.map(|cursor| ReadInput {
-                    path: format!(
-                        "{PREFIX}{}?at={}&sha={digest}",
-                        URL_SAFE_NO_PAD.encode(&self.request.path),
-                        cursor.utf16
-                    ),
-                    offset: None,
-                    limit: self.request.limit.map(|limit| {
-                        NonZeroUsize::new(limit.get() - returned_lines)
-                            .expect("incomplete line range")
-                    }),
-                }),
-            };
-            (page, next_cursor, complete)
-        };
+        let make_page =
+            |stop: Position| window.page(stop, reached_range_end && stop.byte >= end.byte);
 
-        let fits = |page: &ReadPage| {
-            serde_json::to_string(page)
-                .expect("ReadPage contains only JSON fields")
-                .encode_utf16()
-                .count()
-                <= self.budget
-        };
+        let fits = |page: &ReadPage| window.fits(page, PageBudget::SerializedPage(self.budget));
 
         if reached_range_end && end.utf16.saturating_sub(start.utf16) <= self.budget {
-            let (page, next_cursor, complete) = make_page(end);
+            let (page, next_cursor) = make_page(end);
             if fits(&page) {
                 return Ok(IncrementalPageResult {
                     page,
                     start_utf16: start.utf16,
                     end_utf16: end.utf16,
                     next_cursor,
-                    reached_eof: reached_eof && complete && self.end.is_none(),
+                    reached_eof: reached_eof && next_cursor.is_none() && self.end.is_none(),
                 });
             }
         }
 
-        let (mut low, mut high) = (0, self.candidates.len() - 1);
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if fits(&make_page(self.candidates[middle]).0) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        let mut stop = if low == 0 {
-            self.candidates[usize::from(self.candidates.len() > 1)]
-        } else {
-            self.candidates[low]
-        };
-        if low > 0 {
-            let span = stop.byte - start.byte;
-            if let Some(relative) = self.content[..span]
-                .rfind('\n')
-                .filter(|relative| *relative * 2 >= span && !stop.before_newline)
-            {
-                stop = *self
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.byte == start.byte + relative)
-                    .expect("retained scalar boundary");
-            }
-        }
-        let (page, next_cursor, complete) = make_page(stop);
+        let (_, stop) = window.select_stop(&self.candidates, true, |stop| fits(&make_page(stop).0));
+        let (page, next_cursor) = make_page(stop);
         let end_utf16 = next_cursor.map_or(end.utf16, |cursor| cursor.utf16);
         Ok(IncrementalPageResult {
             page,
             start_utf16: start.utf16,
             end_utf16,
             next_cursor,
-            reached_eof: reached_eof && complete && self.end.is_none(),
+            reached_eof: reached_eof && next_cursor.is_none() && self.end.is_none(),
         })
     }
 }
@@ -834,6 +900,26 @@ pub fn json_char_utf16_len(ch: char) -> usize {
         '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
         '\u{00}'..='\u{1f}' => 6,
         _ => ch.len_utf16(),
+    }
+}
+
+// Default escaped-byte cap for compact continuation cursors that cross nested JSON envelopes.
+pub const DEFAULT_COMPACT_BODY_BYTES: usize = 6_400;
+
+fn compact_scalar_cost(character: char) -> usize {
+    character
+        .encode_utf8(&mut [0; 4])
+        .bytes()
+        .map(compact_wire_byte_cost)
+        .sum()
+}
+
+pub fn compact_wire_byte_cost(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' => 8,
+        8 | 12 | b'\n' | b'\r' | b'\t' => 5,
+        0..=31 => 9,
+        _ => 1,
     }
 }
 
@@ -924,8 +1010,7 @@ mod incremental_tests {
         // starts mid-line (partial_line = true) yet ends cleanly at a '\n' delimiter
         // whose newline is skipped by the next cursor.
         let full = format!("{}\n{}\nshort-tail", "a".repeat(310), "b".repeat(310));
-        let path =
-            "maka://runtime/external-history/11111111-1111-4111-8111-111111111111".to_owned();
+        let path = "archive:line-boundary".to_owned();
 
         // limit = 1 stops at the first newline without reaching EOF -> totalLines must be None.
         let limited_req = ReadInput {
@@ -955,6 +1040,11 @@ mod incremental_tests {
             offset: None,
             limit: None,
         };
+        let compact = input.resolve().unwrap().compact_with_body_bytes(315);
+        let first = compact.page(&full).unwrap();
+        assert_eq!((first.content.len(), first.partial_line), (311, false));
+        let next = first.next.unwrap().resolve().unwrap().page(&full).unwrap();
+        assert_eq!(first.content + &next.content, full);
         let mut cursor = StreamPosition::default();
         let mut reconstructed = String::new();
         let mut prev_end_line: Option<usize> = None;
@@ -1045,5 +1135,66 @@ mod incremental_tests {
             .unwrap();
         scan.push("short text\n");
         assert_eq!(scan.finish(true).unwrap_err(), ReadError::InvalidPosition);
+    }
+
+    #[test]
+    fn head_cursor_marker_is_scoped_to_local_session_resources() {
+        let content = "line 0 payload\nline 1 payload\nline 2 payload\n".repeat(4);
+
+        let file_req = ReadInput {
+            path: "notes.md".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let file_next = file_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("file read should paginate");
+        assert!(
+            !file_next.path.contains("&head=1"),
+            "ordinary file cursor must stay free of session-only head marker: {}",
+            file_next.path
+        );
+
+        let misplaced = ReadInput {
+            path: format!("{}&head=1", file_next.path),
+            offset: None,
+            limit: None,
+        }
+        .resolve();
+        assert_eq!(misplaced.err(), Some(ReadError::InvalidContinuation));
+
+        let session_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_next = session_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("session read should paginate");
+        assert!(session_next.path.contains("&head=1"));
+        assert!(session_next.resolve().unwrap().started_at_head());
+
+        let session_offset_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: Some(1),
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_offset_next = session_offset_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("offset session read should paginate");
+        assert!(!session_offset_next.path.contains("&head=1"));
+        assert!(!session_offset_next.resolve().unwrap().started_at_head());
     }
 }

@@ -18,26 +18,37 @@
  */
 
 import { tr } from './locale';
-import { cleanup, computed, effect, platform, signal, Text, untracked, View, List } from 'nsh';
-import { WorkbenchInput as Input } from './WorkbenchInput';
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  List,
+  platform,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import type { InputRef, ListRef, ViewStyle } from 'nsh';
-import { keymap } from 'nsh';
-import { Icon } from './Icon';
-import type { CommandEntry } from './composerCommands';
 import {
   Button,
-  C,
-  captionTextStyle,
-  compact,
-  controlDisabledStyle,
-  lineWidth,
-  radius,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   SearchClearButton,
-  secondaryTextStyle,
-  selectedRowStyle,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  resolveDisabledStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { WorkbenchInput as Input } from './WorkbenchInput';
+import { Icon } from './Icon';
+import type { CommandEntry } from './composerCommands';
 import { ModalDialog } from './ModalDialog';
 
 export function Palette(props: {
@@ -45,23 +56,27 @@ export function Palette(props: {
   commands: CommandEntry[];
   close(instance: number): boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const query = signal('');
   const selected = signal(0);
-  const terminal = platform.idiom === 'terminal';
-  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
-  const rowStyle = () =>
-    ({
-      height: 46,
-      paddingHorizontal: 10,
-      paddingVertical: 4,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 12,
-      borderRadius: terminal ? 0 : radius(10),
-    }) satisfies ViewStyle;
+  const terminal = () => theme().terminal;
+  const touch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const compact = () => windowSize().height < 480;
+  const rowStyle = (isSelected: boolean): ViewStyle => ({
+    height: 46,
+    minHeight: 46,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 12,
+    borderRadius: terminal() ? 0 : resolveThemeNominalRadius(theme(), 10),
+    ...(isSelected ? resolveSelectedRowStyle(theme(), 'sheet') : {}),
+  });
   const open = signal(true);
   const dismiss = () => {
-    if (platform.idiom === 'terminal') {
+    if (terminal()) {
       props.close(props.instance);
       return;
     }
@@ -99,6 +114,26 @@ export function Palette(props: {
     if (!entry) return;
     entry.run();
   };
+  const sheetMuted = () => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    return resolveReadableToneAcross(
+      t.colors.muted,
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(t.surfaces.sheet.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const hintSecondary = () =>
+    resolveReadableToneForeground(
+      theme().colors.secondary,
+      theme().surfaces.group.background,
+      theme(),
+    );
   return (
     <ModalDialog
       open={open()}
@@ -111,7 +146,9 @@ export function Palette(props: {
         flexShrink: 1,
         padding: 0,
         gap: 0,
-        ...(terminal ? {} : { borderRadius: radius(16), overflow: 'hidden' }),
+        ...(terminal()
+          ? {}
+          : { borderRadius: resolveThemeNominalRadius(theme(), 16), overflow: 'hidden' }),
       }}
     >
       <View
@@ -119,11 +156,15 @@ export function Palette(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 10,
-          paddingHorizontal: terminal ? 8 : 14,
-          height: terminal ? 24 : compact() ? 42 : 48,
+          paddingHorizontal: terminal() ? 8 : 14,
+          height: terminal() ? 24 : compact() ? 42 : 48,
         }}
       >
-        <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
+        <Icon
+          name="search"
+          size={15}
+          color={searchFocused() ? theme().colors.text : sheetMuted()}
+        />
         <Input
           ref={(node) => {
             input = node;
@@ -132,7 +173,7 @@ export function Palette(props: {
           onBlur={() => searchFocused.set(false)}
           testID="palette-search"
           accessibilityLabel={tr('Search commands')}
-          autoFocus={!touch}
+          autoFocus={!touch()}
           value={query()}
           onChange={({ value: text }) => {
             selected.set(0);
@@ -144,13 +185,13 @@ export function Palette(props: {
             flex: 1,
             minWidth: 0,
             height: '100%',
-            placeholderColor: C.muted,
-            color: C.text,
+            placeholderColor: theme().colors.muted,
+            color: theme().colors.text,
             backgroundColor: 'transparent',
             borderWidth: 0,
             paddingHorizontal: 0,
             paddingVertical: 0,
-            fontSize: touch ? 16 : fontSizes.body,
+            fontSize: touch() ? 16 : FONT_SIZES.body,
           }}
         />
         <SearchClearButton
@@ -164,8 +205,10 @@ export function Palette(props: {
           }}
         />
       </View>
-      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
-      <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
+      <View
+        style={{ height: theme().geometry.lineWidth, backgroundColor: theme().colors.lineSoft }}
+      />
+      <View style={{ padding: terminal() ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
         <List
           each={ids()}
           ref={(node) => {
@@ -175,7 +218,9 @@ export function Palette(props: {
           style={{ height: Math.max(1, ids().length) * 46, flexShrink: 1, minHeight: 0 }}
           empty={
             <View style={{ paddingVertical: 20, alignItems: 'center' }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No matches.')}</Text>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: sheetMuted() }}>
+                {tr('No matches.')}
+              </Text>
             </View>
           }
         >
@@ -183,65 +228,68 @@ export function Palette(props: {
             const entry = () => byId().get(id());
             return (
               <If when={entry()} else={<View />}>
-                {(current) => (
-                  <Button
-                    accessibilityLabel={current().title}
-                    selected={matches()[index()]?.id === current().id}
-                    onPress={() => current().run()}
-                    style={rowStyle()}
-                    selectedStyle={selectedRowStyle()}
-                    disabledStyle={controlDisabledStyle}
-                  >
-                    <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'none' }]}>
-                      <Text
-                        style={[
-                          {
-                            ...secondaryTextStyle,
-                            color: C.text,
-                            fontSize: fontSizes.secondary,
-                            lineHeight: 19,
-                            fontWeight: fontWeights.medium,
-                          },
-                          { numberOfLines: 1, textOverflow: 'ellipsis' },
-                        ]}
-                      >
-                        {current().title}
-                      </Text>
-                      <If when={current().detail}>
+                {(current) => {
+                  const isSelected = () => matches()[index()]?.id === current().id;
+                  return (
+                    <Button
+                      emphasis="quiet"
+                      accessibilityLabel={current().title}
+                      selected={isSelected()}
+                      onPress={() => current().run()}
+                      style={rowStyle(isSelected())}
+                      disabledStyle={resolveDisabledStyle(theme())}
+                    >
+                      <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'none' }]}>
                         <Text
                           style={[
-                            { fontSize: fontSizes.small, lineHeight: 16, color: C.muted },
+                            {
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: theme().colors.text,
+                              fontSize: FONT_SIZES.secondary,
+                              lineHeight: 19,
+                              fontWeight: FONT_WEIGHTS.medium,
+                            },
                             { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
-                          {current().detail}
+                          {current().title}
+                        </Text>
+                        <If when={current().detail}>
+                          <Text
+                            style={[
+                              { fontSize: FONT_SIZES.small, lineHeight: 16, color: sheetMuted() },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {current().detail}
+                          </Text>
+                        </If>
+                      </View>
+                      <If when={current().hint}>
+                        <Text
+                          style={[
+                            {
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: hintSecondary(),
+                              fontSize: FONT_SIZES.caption,
+                              fontWeight: FONT_WEIGHTS.medium,
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderWidth: theme().geometry.lineWidth,
+                              borderColor: theme().colors.lineSoft,
+                              borderRadius: resolveThemeNominalRadius(theme(), 4),
+                              backgroundColor: theme().surfaces.group.background,
+                              flexShrink: 0,
+                            },
+                            { pointerEvents: 'none' },
+                          ]}
+                        >
+                          {current().hint}
                         </Text>
                       </If>
-                    </View>
-                    <If when={current().hint}>
-                      <Text
-                        style={[
-                          {
-                            ...captionTextStyle,
-                            color: C.secondary,
-                            fontSize: fontSizes.caption,
-                            fontWeight: fontWeights.medium,
-                            paddingHorizontal: 6,
-                            paddingVertical: 2,
-                            borderWidth: lineWidth(),
-                            borderColor: C.lineSoft,
-                            borderRadius: radius(4),
-                            backgroundColor: C.card,
-                            flexShrink: 0,
-                          },
-                          { pointerEvents: 'none' },
-                        ]}
-                      >
-                        {current().hint}
-                      </Text>
-                    </If>
-                  </Button>
-                )}
+                    </Button>
+                  );
+                }}
               </If>
             );
           }}

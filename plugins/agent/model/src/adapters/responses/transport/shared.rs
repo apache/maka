@@ -22,4 +22,7 @@
 #[derive(Default)]
 pub struct Shared {
     pub(in super::super) files: super::super::files::FileStageCache,
+    pub(in super::super) without_forced_tool_choice: std::sync::Mutex<
+        crate::adapters::http::BoundedRouteSet<crate::adapters::http::ToolChoiceRouteKey>,
+    >,
 }

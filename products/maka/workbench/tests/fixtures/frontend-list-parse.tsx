@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, List, mount, signal, Text, View, type ListRef } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  List,
+  mount,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ListRef,
+} from 'nsh';
 import { TextView, type TextViewRef } from 'nsh/base';
 import type {
   AgentHistoryAttachment,
@@ -231,6 +242,8 @@ mount(() => {
   ]);
 
   const tocBindCounts = new Map<string, number>();
+  const scrollTick = signal(0);
+  const textViewMounts = signal(0);
   const tocJumpStatus = signal('idle');
   const turnToc = createTurnToc({
     enabled: () => true,
@@ -273,6 +286,7 @@ mount(() => {
           <Text testID="parse-count">{'parseCalls:' + parseCount()}</Text>
           <Text testID="opened-terminal">{'opened:' + openedTerminal()}</Text>
           <Text testID="toc-status">{tocSummary()}</Text>
+          <Text testID="tv-mounts">{'tvMounts:' + textViewMounts() + ':tick=' + scrollTick()}</Text>
           <Text testID="toc-jump-status">{'tocJump:' + tocJumpStatus()}</Text>
           <Text testID="room-flush-status">
             {'roomFlush:' + flushStatus() + ':reserves=' + reserveCalls()}
@@ -313,10 +327,21 @@ mount(() => {
           <Button
             testID="btn-select-text"
             onPress={() => {
-              latestSelection?.set('Selected passage', 'body');
+              latestSelection?.set('Selected passage', 'body', {
+                pageBounds: { origin: { x: 16, y: 24 }, size: { width: 120, height: 18 } },
+                dragging: false,
+              });
             }}
           >
             <Text>Select text</Text>
+          </Button>
+          <Button
+            testID="btn-scroll-tick"
+            onPress={() => {
+              scrollTick.set(scrollTick() + 1);
+            }}
+          >
+            <Text>Scroll tick</Text>
           </Button>
           <Button
             testID="btn-stream-same-key"
@@ -499,6 +524,7 @@ mount(() => {
                       inner.onRef(null);
                       return;
                     }
+                    textViewMounts.set(untracked(textViewMounts) + 1);
                     const wrappedRef: TextViewRef = new Proxy(node, {
                       get(target, prop, receiver) {
                         if (prop === 'scrollToBlock') {
@@ -533,11 +559,15 @@ mount(() => {
                   sessionId="s1"
                   through={() => 1}
                   bindToc={tocRow()?.wrapped}
+                  scrollTick={scrollTick}
                   finalActions={(_row, _ownerKey, _menu, selection) => {
                     latestSelection = selection ?? null;
                     return (
                       <Text testID="selection-status">
-                        {'selection:' + (selection?.current() ?? 'none')}
+                        {'selection:' +
+                          (selection?.current() ?? 'none') +
+                          ':floating=' +
+                          (selection?.floating() ? 'open' : 'closed')}
                       </Text>
                     );
                   }}

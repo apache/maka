@@ -25,6 +25,8 @@ import {
   canonicalCallForTool,
   projectProcessGroups,
   groupHasAgentMessages,
+  groupLatestToolPresentation,
+  resolvedWorkKinds,
   resolveActiveGroupTitle,
   shouldSuppressRedundantWorkingGroup,
 } from '../app/processGroups.ts';
@@ -813,5 +815,100 @@ test('groupHasAgentMessages detects agent message groups and avoids duplicate ge
       active: false,
     }),
     false,
+  );
+});
+
+test('groupLatestToolPresentation resolves legacy GetRuntimeSnapshot rows without presentation', () => {
+  const row = {
+    key: 'row-snap',
+    field: 'tool',
+    role: 'tool_call',
+    text: '',
+    turnId: 'turn-1',
+    sequence: 1,
+    position: { kind: 'live', sequence: 1, fact: 'f-1', itemIndex: 0 },
+    order: { path: [1], itemIndex: 0 },
+    tool: {
+      toolUseId: 'tu-snap',
+      call: {
+        name: 'GetRuntimeSnapshot',
+        origin: 'provider',
+        ancestorToolUseIds: [],
+        presentation: null,
+        title: null,
+        pending: false,
+        dispatched: true,
+        position: { kind: 'live', sequence: 1, fact: 'f-1', itemIndex: 0 },
+      },
+    },
+  };
+  const projected = projectProcessGroups({
+    rows: [row],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const group = projected.entries.find((entry) => entry.kind === 'process');
+  assert.ok(group);
+  assert.equal(
+    groupLatestToolPresentation(group, (id) => projected.rowsById.get(id)),
+    'maka.agent.Builtin@1/GetRuntimeSnapshot',
+  );
+
+  // Folded workRowId-only group with single legacy null-presentation tool resolves via lastCall.
+  const foldedWorkRow = workRow({
+    kinds: [{ kind: 'tool', presentation: null }],
+    last: { kind: 'tool', presentation: null },
+    lastToolPresentation: null,
+    tools: 1,
+    lastCall: row.tool.call,
+  });
+  const foldedProjected = projectProcessGroups({
+    rows: [foldedWorkRow],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const foldedGroup = foldedProjected.entries.find((entry) => entry.kind === 'process');
+  assert.ok(foldedGroup);
+  assert.equal(
+    groupLatestToolPresentation(foldedGroup, (id) => foldedProjected.rowsById.get(id)),
+    'maka.agent.Builtin@1/GetRuntimeSnapshot',
+  );
+  const resolvedKinds = resolvedWorkKinds(foldedWorkRow.work);
+  assert.deepEqual(resolvedKinds, [
+    { kind: 'tool', presentation: 'maka.agent.Builtin@1/GetRuntimeSnapshot' },
+  ]);
+  const verbTitle =
+    resolvedKinds[0].presentation === 'maka.agent.Builtin@1/GetRuntimeSnapshot'
+      ? 'Check runtime snapshot'
+      : 'Used tools';
+  assert.equal(verbTitle, 'Check runtime snapshot');
+
+  // Multi-tool folded group does not guess other tools from lastCall.
+  const multiToolWork = workRow({
+    kinds: [{ kind: 'tool', presentation: null }],
+    last: { kind: 'tool', presentation: null },
+    lastToolPresentation: null,
+    tools: 2,
+    lastCall: row.tool.call,
+  });
+  assert.deepEqual(resolvedWorkKinds(multiToolWork.work), [{ kind: 'tool', presentation: null }]);
+
+  // Folded summary without lastCall preserves null.
+  const foldedNoLastCall = projectProcessGroups({
+    rows: [
+      workRow({
+        last: { kind: 'tool', presentation: null },
+        lastToolPresentation: null,
+        lastCall: null,
+      }),
+    ],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const foldedNoLastCallGroup = foldedNoLastCall.entries.find((entry) => entry.kind === 'process');
+  assert.ok(foldedNoLastCallGroup);
+  assert.equal(
+    groupLatestToolPresentation(foldedNoLastCallGroup, (id) => foldedNoLastCall.rowsById.get(id)),
+    null,
   );
 });

@@ -51,19 +51,11 @@ pub(super) fn capture(
     let workspace_directory = directory.try_clone().map_err(failed)?.into_std_file();
     if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
         let ceiling = Sandbox::Disabled.intersect(floor).map_err(failed)?;
-        // A managed floor comes from a Run captured below full access. It is that
-        // Run's approval ceiling, so the command starts without network until a
-        // grant applies, as it would in a managed Session. `prepare` keeps its
-        // files within the Run's own ceiling.
-        let sandbox = match &ceiling {
-            Sandbox::Managed { filesystem, .. } => Sandbox::Managed {
-                filesystem: filesystem.clone(),
-                network: Network::Denied,
-            },
-            unmanaged => unmanaged.clone(),
-        };
-        let executor =
-            maka_process::ShellExecutor::from_directory(path, directory.into_std_file(), sandbox)?;
+        let executor = maka_process::ShellExecutor::from_directory(
+            path,
+            directory.into_std_file(),
+            ceiling.clone(),
+        )?;
         return Ok(Captured {
             executor: select_shell(platform(executor, settings, state_root), shell)?,
             workspace: workspace_directory,
@@ -524,21 +516,156 @@ mod tests {
         );
     }
 
-    /// A full-access Session can run a Run captured below full access, such as a
-    /// read-only external recovery Run. Its commands start without network.
     #[test]
-    fn full_access_commands_start_with_the_runs_base_network() {
+    fn capture_respects_managed_network_policy_across_workspace_modes() {
         let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&directory).unwrap();
-        let path = std::fs::canonicalize(&directory).unwrap();
-        let configuration: ResolvedConfiguration = serde_json::from_value(serde_json::json!({
-            "title": "Full access", "titleIsManual": false, "labels": [],
-            "workspace": {"path": path},
-            "binding": {"id": uuid::Uuid::new_v4(), "permissionEpoch": 0},
-            "permissions": {"access": "danger_full_access", "requestPermissions": false},
-            "boundary_revision": 0
-        }))
+        let workspace = directory.join("workspace");
+        let state = directory.join("state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let workspace_path = std::fs::canonicalize(&workspace).unwrap();
+        let state_path = std::fs::canonicalize(&state).unwrap();
+        let workspace_host = maka_fs_tools::workspace::project::host_path(&workspace_path)
+            .unwrap()
+            .to_owned();
+        let state_host = maka_fs_tools::workspace::project::host_path(&state_path)
+            .unwrap()
+            .to_owned();
+        let settings = Configuration {
+            isolated_workspaces: false,
+            filesystem: Policy::uniform(Access::Write),
+            network: Network::Allowed,
+            helper: Some(std::env::current_exe().unwrap()),
+            setup_directory: None,
+            session_owner: None,
+        };
+        let shell = ShellPolicy {
+            preference: ShellPreference::Auto,
+            executable: String::new(),
+            titles: false,
+        };
+        let config = |access: &str| -> ResolvedConfiguration {
+            serde_json::from_value(serde_json::json!({
+                "title": access, "titleIsManual": false, "labels": [],
+                "workspace": {"path": workspace_host},
+                "binding": {"id": uuid::Uuid::new_v4(), "permissionEpoch": 0},
+                "permissions": {"access": access, "requestPermissions": false},
+                "boundary_revision": 0
+            }))
+            .unwrap()
+        };
+
+        let ww = capture(
+            &config("workspace_write"),
+            &settings,
+            &state_path,
+            &shell,
+            &Sandbox::Disabled,
+        )
         .unwrap();
+        let Sandbox::Managed {
+            filesystem: ww_fs,
+            network: ww_net,
+        } = ww.executor.sandbox()
+        else {
+            panic!("expected managed sandbox for workspace_write");
+        };
+        assert_eq!(ww_net, &Network::Allowed);
+        let compiled = ww_fs.compile().unwrap();
+        let ws_policy = std::path::Path::new(&workspace_host);
+        let state_policy = std::path::Path::new(&state_host);
+        assert_eq!(compiled.access(&ws_policy.join("out.txt")), Access::Write);
+        assert_eq!(
+            compiled.access(&ws_policy.join(".git/config")),
+            Access::Read
+        );
+        assert_eq!(compiled.access(&state_policy.join("private")), Access::Deny);
+        #[cfg(unix)]
+        assert_eq!(
+            compiled.access(std::path::Path::new("/etc/hosts")),
+            Access::Read
+        );
+
+        let ro = capture(
+            &config("read_only"),
+            &settings,
+            &state_path,
+            &shell,
+            &Sandbox::Disabled,
+        )
+        .unwrap();
+        let Sandbox::Managed {
+            filesystem: ro_fs,
+            network: ro_net,
+        } = ro.executor.sandbox()
+        else {
+            panic!("expected managed sandbox for read_only");
+        };
+        assert_eq!(ro_net, &Network::Denied);
+        assert_eq!(
+            ro_fs.compile().unwrap().access(&ws_policy.join("out.txt")),
+            Access::Read
+        );
+
+        let capped_allowed = Sandbox::Managed {
+            filesystem: Policy::uniform(Access::Read),
+            network: Network::Allowed,
+        };
+        let capped_denied = Sandbox::Managed {
+            filesystem: Policy::uniform(Access::Read),
+            network: Network::Denied,
+        };
+        let full_with_allowed_floor = capture(
+            &config("danger_full_access"),
+            &settings,
+            &state_path,
+            &shell,
+            &capped_allowed,
+        )
+        .unwrap();
+        assert_eq!(
+            full_with_allowed_floor.executor.sandbox().network(),
+            &Network::Allowed
+        );
+        assert_eq!(full_with_allowed_floor.ceiling.network(), &Network::Allowed);
+        let full_with_denied_floor = capture(
+            &config("danger_full_access"),
+            &settings,
+            &state_path,
+            &shell,
+            &capped_denied,
+        )
+        .unwrap();
+        assert_eq!(
+            full_with_denied_floor.executor.sandbox().network(),
+            &Network::Denied
+        );
+        assert_eq!(full_with_denied_floor.ceiling.network(), &Network::Denied);
+        let full_unbounded = capture(
+            &config("danger_full_access"),
+            &settings,
+            &state_path,
+            &shell,
+            &Sandbox::Disabled,
+        )
+        .unwrap();
+        assert_eq!(full_unbounded.executor.sandbox(), &Sandbox::Disabled);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn workspace_write_seatbelt_allows_network_and_blocks_outside_writes_while_read_only_denies_network()
+     {
+        use tokio::io::AsyncWriteExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let state = directory.path().join("state");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let workspace_path = std::fs::canonicalize(&workspace).unwrap();
+        let state_path = std::fs::canonicalize(&state).unwrap();
         let settings: Configuration = serde_json::from_value(serde_json::json!({
             "filesystem": {"default": "write", "rules": [], "denyGlobs": []},
             "network": "allowed",
@@ -550,25 +677,444 @@ mod tests {
             executable: String::new(),
             titles: false,
         };
-        let capped = Sandbox::Managed {
-            filesystem: Policy {
-                default: Access::Read,
-                rules: Vec::new(),
-                deny_globs: Vec::new(),
+        let config = |access: &str| -> ResolvedConfiguration {
+            serde_json::from_value(serde_json::json!({
+                "title": access, "titleIsManual": false, "labels": [],
+                "workspace": {"path": workspace_path},
+                "binding": {"id": uuid::Uuid::new_v4(), "permissionEpoch": 0},
+                "permissions": {"access": access, "requestPermissions": false},
+                "boundary_revision": 0
+            }))
+            .unwrap()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ww = capture(
+            &config("workspace_write"),
+            &settings,
+            &state_path,
+            &shell,
+            &Sandbox::Disabled,
+        )
+        .unwrap();
+        let ww_exec = ww.executor.with_login_shell(false);
+
+        let write_in = ww_exec
+            .command_pipes("printf ok > inside.txt")
+            .unwrap()
+            .run_shell(Some(10_000), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            matches!(write_in.outcome, maka_process::ProcessOutcome::Exited(status) if status.success()),
+            "{write_in:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join("inside.txt")).unwrap(),
+            "ok"
+        );
+
+        let blocked_git = ww_exec
+            .command_pipes("printf blocked > .git/blocked.txt")
+            .unwrap()
+            .run_shell(Some(10_000), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(blocked_git.outcome, maka_process::ProcessOutcome::Exited(status) if status.success()),
+            "{blocked_git:?}"
+        );
+        assert!(!workspace_path.join(".git/blocked.txt").exists());
+
+        let blocked_state = ww_exec
+            .command_pipes(&format!(
+                "printf blocked > '{}'",
+                state_path.join("blocked.txt").display()
+            ))
+            .unwrap()
+            .run_shell(Some(10_000), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(blocked_state.outcome, maka_process::ProcessOutcome::Exited(status) if status.success()),
+            "{blocked_state:?}"
+        );
+        assert!(!state_path.join("blocked.txt").exists());
+
+        let curl_cmd = format!("/usr/bin/curl -sS --max-time 5 http://{addr}");
+        let ww_net = ww_exec
+            .command_pipes(&curl_cmd)
+            .unwrap()
+            .run_shell(Some(10_000), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            matches!(ww_net.outcome, maka_process::ProcessOutcome::Exited(status) if status.success()),
+            "{ww_net:?}"
+        );
+        assert_eq!(ww_net.stdout.trim(), "ok");
+
+        let ro = capture(
+            &config("read_only"),
+            &settings,
+            &state_path,
+            &shell,
+            &Sandbox::Disabled,
+        )
+        .unwrap();
+        let ro_net = ro
+            .executor
+            .with_login_shell(false)
+            .command_pipes(&curl_cmd)
+            .unwrap()
+            .run_shell(Some(10_000), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(ro_net.outcome, maka_process::ProcessOutcome::Exited(status) if status.success()),
+            "{ro_net:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_skips_network_approval_in_workspace_write_and_enforces_run_ceiling() {
+        use futures_util::future::BoxFuture;
+        use maka_agent_authority::computer::{NativeCallAccess, RoomResource};
+        use maka_agent_authority::permissions::{Access as PermissionAccess, PermissionGrant};
+        use maka_agent_facts::durable::{
+            AuthorizationObligation, ExecutionIdentity, ModelAttemptId, RunId, RunOwner, ToolKey,
+        };
+        use maka_agent_facts::interaction::{InteractionOutcome, InteractionRecord};
+        use maka_agent_facts::language::Language;
+        use maka_agent_facts::tool_call::ToolCallIdentity;
+        use maka_agent_facts::tools::ToolCallContext;
+        use maka_agent_ports::execution::Interactions;
+        use maka_config::ConfigurationStore;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_plugin_core::operation::RecoveryRef;
+        use tokio::sync::watch;
+
+        struct StubAccess {
+            tool: ToolCallContext,
+            run_owner: RunOwner,
+            target: AuthorizationObligation,
+            resolved: ResolvedConfiguration,
+            ceiling: Sandbox,
+            changes_tx: watch::Sender<()>,
+        }
+        impl Interactions for StubAccess {
+            fn execution(&self) -> &ExecutionIdentity {
+                &self.tool.execution
+            }
+            fn changes(&self) -> Result<watch::Receiver<()>, String> {
+                Ok(self.changes_tx.subscribe())
+            }
+            fn read<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<InteractionRecord>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn establish<'a>(
+                &'a self,
+                _: &'a InteractionRecord,
+            ) -> BoxFuture<'a, Result<InteractionRecord, String>> {
+                panic!("unexpected approval interaction established");
+            }
+            fn commit_outcome<'a>(
+                &'a self,
+                _: &'a str,
+                _: InteractionOutcome,
+            ) -> BoxFuture<'a, Result<InteractionRecord, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+        impl PermissionAccess for StubAccess {
+            fn permission_request_original(&self) -> Result<Option<&RecoveryRef>, ToolError> {
+                Ok(None)
+            }
+            fn live_configuration(
+                &self,
+            ) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
+                let resolved = self.resolved.clone();
+                Box::pin(async move { Ok(resolved) })
+            }
+            fn permission_grants<'a>(
+                &'a self,
+                _: &'a AuthorizationObligation,
+                _: &'a maka_sandbox::workspace::PermissionBasis,
+                _: PermissionSource,
+            ) -> BoxFuture<'a, Result<Vec<PermissionGrant>, ToolError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        impl NativeCallAccess for StubAccess {
+            fn read_joined_room<'a>(
+                &'a self,
+                _: &'a maka_agent_facts::read::QualifiedResourceAddress,
+                _: &'a Context,
+            ) -> BoxFuture<'a, Result<Option<RoomResource>, ToolError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn call(&self) -> &ToolCallContext {
+                &self.tool
+            }
+            fn run_owner(&self) -> &RunOwner {
+                &self.run_owner
+            }
+            fn target(&self) -> &AuthorizationObligation {
+                &self.target
+            }
+            fn language(&self) -> Language {
+                Language::EN
+            }
+            fn current(&self) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
+                let resolved = self.resolved.clone();
+                Box::pin(async move { Ok(resolved) })
+            }
+            fn permission_ceiling(&self) -> &Sandbox {
+                &self.ceiling
+            }
+            fn file_approval_base(&self) -> Option<&Sandbox> {
+                None
+            }
+            fn bind_original<'a>(
+                &'a self,
+                _: &'a Context,
+            ) -> BoxFuture<'a, Result<RecoveryRef, ToolError>> {
+                Box::pin(async { Err(failed("unused")) })
+            }
+            fn authorize_session_read<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a Context,
+            ) -> BoxFuture<'a, Result<(), ToolError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn render_session_resource<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<u64>,
+                _: Option<&'a str>,
+                _: &'a Context,
+            ) -> BoxFuture<
+                'a,
+                Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>,
+            > {
+                Box::pin(async {
+                    Ok(maka_agent_authority::computer::RenderedSessionResource::default())
+                })
+            }
+            fn read_external_history<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a maka_agent_facts::read::ReadRequest,
+                _: usize,
+                _: &'a Context,
+            ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>> {
+                Box::pin(async { Err(failed("unused")) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let workspace_path = std::fs::canonicalize(&workspace).unwrap();
+        let state_path = std::fs::canonicalize(&state).unwrap();
+        let workspace_host = maka_fs_tools::workspace::project::host_path(&workspace_path)
+            .unwrap()
+            .to_owned();
+
+        let namespaces = RootNamespaces::for_current_account().unwrap();
+        let owner = Arc::new(RootOwner::create(&state_path, &namespaces).unwrap());
+        let store = Arc::new(
+            RootStore::open(owner.clone(), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let configuration = Arc::new(ConfigurationStore::for_root(owner).await.unwrap());
+        let drain = CancellationToken::new();
+        let processes = Processes {
+            store: store.clone(),
+            configuration,
+            settings: Configuration {
+                isolated_workspaces: false,
+                filesystem: Policy::uniform(Access::Write),
+                network: Network::Allowed,
+                helper: Some(std::env::current_exe().unwrap()),
+                setup_directory: None,
+                session_owner: None,
             },
-            // The Run's network approval ceiling, raised in the floor of process tools.
+            state_root: state_path.clone(),
+            prefix: "proc_".into(),
+            session_prefix: None,
+            controllers: Arc::default(),
+            resources: ShellResources::new(store, drain.clone()),
+            drain,
+            protocol: Default::default(),
+            setup: None,
+        };
+        let shell = ShellPolicy {
+            preference: ShellPreference::Auto,
+            executable: String::new(),
+            titles: false,
+        };
+        let make_config = |access: &str| -> ResolvedConfiguration {
+            serde_json::from_value(serde_json::json!({
+                "title": access, "titleIsManual": false, "labels": [],
+                "workspace": {"path": workspace_host},
+                "binding": {"id": uuid::Uuid::new_v4(), "permissionEpoch": 0},
+                "permissions": {"access": access, "requestPermissions": false},
+                "boundary_revision": 0
+            }))
+            .unwrap()
+        };
+        let make_access = |resolved: ResolvedConfiguration, ceiling: Sandbox| -> StubAccess {
+            let execution = ExecutionIdentity {
+                session_id: "sess-test".into(),
+                turn_id: "turn-1".into(),
+                run_id: RunId::new(),
+            };
+            let (changes_tx, _) = watch::channel(());
+            StubAccess {
+                tool: ToolCallContext {
+                    execution: execution.clone(),
+                    operation_id: "op-1".into(),
+                    call: ToolCallIdentity::standalone("call-1".into()),
+                    custody: None,
+                },
+                run_owner: RunOwner {
+                    deployment: uuid::Uuid::new_v4(),
+                    namespace: maka_plugin_core::composition::InstanceId(Vec::new()),
+                },
+                target: AuthorizationObligation::Tool {
+                    tool: ToolKey {
+                        attempt: ModelAttemptId::new(),
+                        call: "call-1".into(),
+                    },
+                },
+                resolved,
+                ceiling,
+                changes_tx,
+            }
+        };
+        let net_request = || PermissionRequest {
+            reason: "Allow curl".into(),
+            command: Some(PermissionCommand {
+                command: "curl https://example.com".into(),
+                cwd: workspace_host.clone(),
+            }),
+            permissions: maka_sandbox::grant::Permissions {
+                filesystem: Vec::new(),
+                network: Network::Allowed,
+            },
+            source: PermissionSource::Processes,
+        };
+
+        let ww_cfg = make_config("workspace_write");
+        let (ww_sandbox, _) = maka_workspace_support::sandbox(
+            &ww_cfg.workspace,
+            WorkspaceAccess::WorkspaceWrite,
+            &state_path,
+        )
+        .unwrap();
+        let ww_access = make_access(ww_cfg.clone(), ww_sandbox.clone());
+        let prepared_ww = processes
+            .prepare(
+                &ww_access,
+                &ww_cfg,
+                Some(net_request()),
+                Some(shell.clone()),
+                &ww_sandbox,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared_ww.executor.sandbox().network(), &Network::Allowed);
+
+        let ro_cfg = make_config("read_only");
+        let (ro_sandbox, _) = maka_workspace_support::sandbox(
+            &ro_cfg.workspace,
+            WorkspaceAccess::ReadOnly,
+            &state_path,
+        )
+        .unwrap();
+        let ro_floor = Sandbox::Managed {
+            filesystem: Policy::uniform(Access::Read),
             network: Network::Allowed,
         };
-        let captured = capture(&configuration, &settings, &path, &shell, &capped).unwrap();
-        let networks =
-            [captured.executor.sandbox(), &captured.ceiling].map(|sandbox| match sandbox {
-                Sandbox::Managed { network, .. } => network.clone(),
-                other => panic!("expected a managed sandbox, got {other:?}"),
-            });
-        assert_eq!(networks, [Network::Denied, Network::Allowed]);
-        let captured =
-            capture(&configuration, &settings, &path, &shell, &Sandbox::Disabled).unwrap();
-        assert_eq!(captured.executor.sandbox(), &Sandbox::Disabled);
-        std::fs::remove_dir_all(&directory).unwrap();
+        let ro_access = make_access(ro_cfg.clone(), ro_sandbox.clone());
+        let err = processes
+            .prepare(
+                &ro_access,
+                &ro_cfg,
+                Some(net_request()),
+                Some(shell.clone()),
+                &ro_floor,
+                &CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("read_only must still require network approval");
+        assert!(
+            err.to_string()
+                .contains(maka_agent_authority::permissions::REQUESTS_DISABLED),
+            "unexpected error: {err}"
+        );
+
+        let full_cfg = make_config("danger_full_access");
+        let full_ro_access = make_access(full_cfg.clone(), ro_sandbox);
+        let prepared_full_ro = processes
+            .prepare(
+                &full_ro_access,
+                &full_cfg,
+                None,
+                Some(shell.clone()),
+                &ro_floor,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared_full_ro.executor.sandbox().network(),
+            &Network::Denied
+        );
+
+        let full_ww_access = make_access(full_cfg.clone(), ww_sandbox.clone());
+        let prepared_full_ww = processes
+            .prepare(
+                &full_ww_access,
+                &full_cfg,
+                None,
+                Some(shell),
+                &ww_sandbox,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared_full_ww.executor.sandbox().network(),
+            &Network::Allowed
+        );
     }
 }

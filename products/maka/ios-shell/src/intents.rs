@@ -206,6 +206,9 @@ pub fn sanitize_send_rejection(reason: &str) -> &'static str {
         "workspace_unavailable" => {
             "The workspace for this chat is unavailable on your computer. Open Maka to check the session."
         }
+        "mcp_trust_required" => {
+            "This workspace requires MCP connection approval on your computer. Open Maka to approve or skip it."
+        }
         "skills_unavailable" => {
             "Required skills are unavailable for this chat. Open Maka to check the session."
         }
@@ -1095,6 +1098,7 @@ mod tests {
         for variant in [
             "model_unavailable",
             "workspace_unavailable",
+            "mcp_trust_required",
             "skills_unavailable",
             "turn_stopped",
             "original_operation_unsettled",

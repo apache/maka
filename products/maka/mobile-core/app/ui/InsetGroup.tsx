@@ -127,6 +127,7 @@ export function GroupRow(props: {
   title: string;
   subtitle?: string;
   multiline?: boolean;
+  tabular?: boolean;
   value?: string;
   trailing?: JSX.Element;
   chevron?: boolean;
@@ -179,6 +180,7 @@ export function GroupRow(props: {
         <Text
           style={{
             ...type.body,
+            ...(props.tabular ? { fontVariant: ['tabular-nums'] as const } : {}),
             fontWeight: props.tone === 'primary' ? '500' : '400',
             color: titleColor(),
             numberOfLines: props.multiline ? undefined : 1,
@@ -191,6 +193,7 @@ export function GroupRow(props: {
           <Text
             style={{
               ...type.footnote,
+              ...(props.tabular ? { fontVariant: ['tabular-nums'] as const } : {}),
               color: accessoryColor(),
               numberOfLines: props.multiline ? undefined : 2,
               textOverflow: 'ellipsis',

@@ -141,6 +141,12 @@ impl Instance {
         }
     }
 
+    pub(crate) fn configuration_only_change(&self, next: &Self) -> bool {
+        let mut basis = self.activation_basis();
+        basis.configuration = &next.configuration;
+        self.configuration != next.configuration && basis == next.activation_basis()
+    }
+
     pub fn dependencies(&self) -> impl Iterator<Item = Dependency<'_>> {
         self.parent.iter().map(Dependency::Local).chain(
             self.entry
@@ -471,6 +477,15 @@ impl Plan {
                 "binding basis instance is missing".into(),
             ));
         }
+        let projection: Vec<_> = self
+            .binding_members(instance)
+            .into_iter()
+            .map(|id| self.instances[id].activation_basis())
+            .collect();
+        Ok(hash_basis(projection))
+    }
+
+    fn binding_members<'a>(&'a self, instance: &'a InstanceId) -> BTreeSet<&'a InstanceId> {
         let mut members = BTreeSet::new();
         let mut pending = vec![instance];
         while let Some(id) = pending.pop() {
@@ -483,18 +498,42 @@ impl Plan {
                 }
             }
         }
-        let projection: Vec<_> = members
-            .into_iter()
-            .map(|id| self.instances[id].activation_basis())
-            .collect();
-        Ok(hash_basis(projection))
+        members
+    }
+
+    pub fn ui_instances(&self) -> impl Iterator<Item = (&Instance, &UiEntry, String, String)> {
+        let mut encoded = BTreeMap::new();
+        self.instances.values().filter_map(move |instance| {
+            let entry = instance.ui_entry().filter(|_| !instance.disabled)?;
+            let members = self.binding_members(&instance.identity);
+            for id in &members {
+                encoded.entry(*id).or_insert_with(|| {
+                    let value = canonical_basis(self.instances[*id].activation_basis());
+                    serde_json::value::to_raw_value(&value).expect("activation basis is JSON")
+                });
+            }
+            let definition = digest_basis(encoded[&instance.identity].get().as_bytes());
+            let projection: Vec<_> = members.into_iter().map(|id| &encoded[id]).collect();
+            let binding =
+                digest_basis(&serde_json::to_vec(&projection).expect("activation basis is JSON"));
+            Some((instance, entry, definition, binding))
+        })
     }
 }
 
-fn hash_basis(projection: impl Serialize) -> String {
+fn canonical_basis(projection: impl Serialize) -> Value {
     let mut value = serde_json::to_value(projection).expect("activation basis is JSON");
     value.sort_all_objects();
-    let encoded = serde_json::to_vec(&value).expect("activation basis is JSON");
+    value
+}
+
+fn hash_basis(projection: impl Serialize) -> String {
+    digest_basis(
+        &serde_json::to_vec(&canonical_basis(projection)).expect("activation basis is JSON"),
+    )
+}
+
+fn digest_basis(encoded: &[u8]) -> String {
     format!("sha256-{}", hex::encode(Sha256::digest(encoded)))
 }
 

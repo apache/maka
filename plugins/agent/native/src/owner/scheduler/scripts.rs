@@ -67,6 +67,43 @@ impl Owner {
         .await
     }
 
+    pub(super) async fn check_room_scheduled_script(
+        self: &Arc<Self>,
+        approval: &Approval,
+        source: String,
+        prev_state: Option<&str>,
+    ) -> Result<ScriptOutcome, String> {
+        let Approval::RoomMessage {
+            target,
+            sandbox_ceiling,
+        } = approval
+        else {
+            return Err("scheduler_execution_unavailable".into());
+        };
+        let room_id = &target.session_id;
+        if !self.owns(room_id) || !self.rooms()?.exists(room_id).await.map_err(reason)? {
+            return Err("scheduler_room_unavailable".into());
+        }
+        let session = self.session(room_id).await?;
+        let config = session.configuration;
+        if session.archived
+            || config.binding != target.binding
+            || config.boundary_revision != target.boundary_revision
+            || config.workspace != target.workspace
+            || config.permissions != target.permissions
+        {
+            return Err("scheduler_authorization_changed".into());
+        }
+        self.run_script_check(
+            room_id,
+            config,
+            sandbox_ceiling.as_ref().unwrap_or(&Sandbox::Disabled),
+            source,
+            prev_state,
+        )
+        .await
+    }
+
     pub(super) async fn check_discovery_script(
         self: &Arc<Self>,
         approval: &super::super::notifications::BackgroundApproval,

@@ -446,6 +446,9 @@ impl RoomStore {
                     CoreRequest::Detach { session_id } => db.execute("DELETE FROM agent_room_actors WHERE membership_id=? AND session_hint=?", params![id, session_id])?,
                     CoreRequest::Read => unreachable!(),
                 };
+                if updated > 0 {
+                    invite::bump_catalog(db)?;
+                }
                 let value = snapshot(db, &owner, &member.room)?;
                 let mut result = changed(db, &owner, &member.room, value, updated > 0)?;
                 if updated > 0 && let CoreRequest::Detach { session_id } = &request {

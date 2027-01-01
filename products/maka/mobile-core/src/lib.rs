@@ -111,7 +111,16 @@ fn shell_config(
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+#[path = "../tests/fixtures/history_preview.rs"]
+mod history_preview;
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
 fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
+    preview_fixture_platform(path, host, false)
+}
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+fn preview_fixture_platform(path: &str, host: HostChannel, ios: bool) -> nsh_testing::Headless {
     use std::path::Path;
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
@@ -130,12 +139,15 @@ fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    nsh_testing::Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         host,
         ui_sets: ui_sets(None, None),
         ..EngineConfig::new(bundle)
-    })
-    .unwrap()
+    };
+    if ios {
+        config.environment.os = nsh_core::platform::Os::Ios;
+    }
+    nsh_testing::Headless::start(config).unwrap()
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
@@ -543,6 +555,54 @@ fn reply_actions_copy_more_and_toggles_keep_reply_body_mounted() {
     );
     assert!(app.shows("Maka"));
     assert!(app.shows("Reply body"));
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle bottom menu]").unwrap();
+    app.wait_for_gone("text:Maka", Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(copy_button).unwrap());
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_some());
+    assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
+
+    app.press("role:button[Toggle partial reply]").unwrap();
+    app.press(toggle_actions).unwrap();
+    app.wait_for_gone(copy_button, Duration::from_secs(2))
+        .unwrap();
+    assert!(live_component(app.screen(), CONTEXT_MENU_COMPONENT).is_none());
+    let (_, more_props) = live_component(app.screen(), MENU_BUTTON_COMPONENT).unwrap();
+    let copy = more_props["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "copy")
+        .unwrap();
+    assert_eq!(copy["disabled"], json!(true));
+    let after_more = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    app.press(toggle_sender).unwrap();
+    app.wait_until(
+        "More hidden during selection",
+        Duration::from_secs(2),
+        |screen| live_component(screen, MENU_BUTTON_COMPONENT).is_none(),
+    )
+    .unwrap();
+    let after_selection = app
+        .screen()
+        .layout("role:button[Selection]")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    assert_eq!(after_more, after_selection);
     assert_eq!(app.screen().id("text:Reply body").unwrap(), body_id);
 }
 

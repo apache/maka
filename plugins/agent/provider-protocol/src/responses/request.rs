@@ -25,6 +25,7 @@ pub enum ToolChoice {
     #[default]
     Auto,
     None,
+    Required,
 }
 
 pub struct Request<'a> {
@@ -491,6 +492,7 @@ impl Request<'_> {
                 json!(match self.tool_choice {
                     ToolChoice::Auto => "auto",
                     ToolChoice::None => "none",
+                    ToolChoice::Required => "required",
                 }),
             );
         }
@@ -681,5 +683,31 @@ mod tests {
             let null_only = json!({ namespace: { "reasoningEffort": null } });
             assert!(encode(&null_only, mode).get("reasoning").is_none());
         }
+    }
+
+    #[test]
+    fn responses_encodes_required_tool_choice() {
+        let input = [Input::User(vec![Content::Text {
+            text: "Hi".into(),
+            cache_breakpoint: None,
+        }])];
+        let tools = [Tool::Function {
+            name: "SendUser".into(),
+            description: "Send a message".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let opts = json!({});
+        let body = Request {
+            model: "gpt-6.2-sol",
+            input: &input,
+            tools: &tools,
+            tool_choice: ToolChoice::Required,
+            reasoning: ReasoningMode::Encrypted,
+            options: &opts,
+            max_output_tokens: None,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(body["tool_choice"], json!("required"));
     }
 }
