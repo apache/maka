@@ -1,0 +1,253 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { effect, signal, untracked } from 'nsh';
+import type {
+  DecisionsSettings,
+  DecisionsSnapshot,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import { tr } from '../../locale';
+import { GroupRow, InsetGroup } from '../../ui';
+import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
+import { Presence } from 'nsh/base';
+import {
+  DECISION_PROTOCOL_PRESETS,
+  selectProtocol,
+  updatedDecision,
+} from '../../state/settings/decisions';
+import {
+  SettingsForm,
+  SettingSwitch,
+  SettingField,
+  SettingChoice,
+  confirmDeleteApiKey,
+  confirmSettingAction,
+  type SettingsPageProps,
+} from './SettingsForm';
+
+export function DecisionScreen(props: SettingsPageProps) {
+  const work = settingsWork(props.rootId, props.active);
+  const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
+
+  const saved = signal<DecisionsSnapshot | null>(null);
+  const draft = signal<DecisionsSettings | null>(null);
+  const key = work.secret();
+  const timeout = signal('');
+  const value = () => draft()!;
+  const apply = (snapshot: DecisionsSnapshot) => {
+    if (/[?#]|^https?:\/\/[^/]*@/i.test(snapshot.settings.url))
+      throw new LocalizedSettingsError('Check the endpoint, model and timeout.');
+    key.set('');
+    draft.set(snapshot.settings);
+    timeout.set(String(snapshot.settings.timeoutMs));
+    saved.set(snapshot);
+  };
+  const failure = () => tr('Could not read or update settings.');
+  const reload = () =>
+    void work.run(async () => {
+      const snapshot = await rpc.query('workspaceDecisionsApi', 'snapshot', {});
+      if (work.canWrite()) apply(snapshot);
+    }, failure());
+  effect(() => {
+    if (props.active?.() !== false) untracked(reload);
+  });
+  const settingsDirty = () =>
+    !!saved() &&
+    (value().enabled
+      ? (value() !== saved()!.settings &&
+          JSON.stringify(value()) !== JSON.stringify(saved()!.settings)) ||
+        timeout() !== String(saved()!.settings.timeoutMs)
+      : saved()!.settings.enabled);
+  const edit = (patch: Partial<DecisionsSettings>) => {
+    key.set('');
+    draft.set({ ...value(), ...patch });
+  };
+  const save = () =>
+    void work.run(async () => {
+      const settings = !value().enabled
+        ? { ...saved()!.settings, enabled: false }
+        : {
+            ...value(),
+            url: value().url.trim(),
+            model: value().model.trim(),
+            timeoutMs: Number(timeout()),
+          };
+      const next = updatedDecision(
+        await rpc.mutate('workspaceDecisionsApi', 'save', {
+          revision: saved()!.revision ?? null,
+          settings,
+        }),
+      );
+      if (work.canWrite()) apply(next);
+    }, failure());
+  const replace = () =>
+    void work.run(async () => {
+      const current = saved()!;
+      const secret = key().trim();
+      key.set('');
+      if (
+        settingsDirty() ||
+        !secret ||
+        !(await confirmSettingAction(
+          tr('Save API key'),
+          tr('Save'),
+          false,
+          current.settings.url,
+        )) ||
+        !work.canWrite()
+      )
+        return;
+      const next = updatedDecision(
+        await rpc.mutate(
+          'workspaceDecisionsApi',
+          'credential',
+          {
+            url: current.settings.url,
+            revision: current.credentialRevision ?? null,
+            target: { kind: 'api_key' },
+            change: 'replace',
+          },
+          { secret },
+        ),
+      );
+      if (work.canWrite()) apply(next);
+    }, failure());
+  const remove = () =>
+    void work.run(async () => {
+      const current = saved()!;
+      if (!(await confirmDeleteApiKey()) || !work.canWrite()) return;
+      const next = updatedDecision(
+        await rpc.mutate('workspaceDecisionsApi', 'credential', {
+          url: current.settings.url,
+          revision: current.credentialRevision ?? null,
+          target: { kind: 'api_key' },
+          change: 'remove',
+        }),
+      );
+      if (work.canWrite()) apply(next);
+    }, failure());
+  return (
+    <SettingsForm
+      rootId={props.rootId}
+      active={props.active}
+      backLabel={props.backLabel}
+      onBack={props.onBack}
+      title={tr('Decision model')}
+      work={work}
+      ready={!!saved()}
+      reload={reload}
+      dirty={settingsDirty() || !!key()}
+      save={save}
+      saveDisabled={
+        !settingsDirty() ||
+        (!!draft()?.enabled &&
+          (!/^\d+$/.test(timeout()) ||
+            !Number.isSafeInteger(Number(timeout())) ||
+            Number(timeout()) <= 0 ||
+            !value().model.trim() ||
+            !value().url.trim()))
+      }
+    >
+      <InsetGroup>
+        <SettingSwitch
+          title={tr('Enable decision model')}
+          checked={value().enabled}
+          disabled={work.busy()}
+          change={(enabled) => edit({ enabled })}
+        />
+      </InsetGroup>
+      <Presence
+        when={value().enabled}
+        class="transition-opacity duration-200 ease-out motion-reduce:transition-none"
+        startingClass="opacity-0"
+        endingClass="opacity-0"
+        style={{ pointerEvents: value().enabled ? 'auto' : 'none' }}
+      >
+        <InsetGroup>
+          <SettingChoice
+            title={tr('Protocol')}
+            multiline
+            options={DECISION_PROTOCOL_PRESETS.map((p) => ({ id: p.protocol, label: p.label }))}
+            value={value().protocol}
+            disabled={work.busy()}
+            change={(p) => edit(selectProtocol(value(), p))}
+            divider
+          />
+          <SettingField
+            label={tr('Endpoint URL')}
+            keyboard="url"
+            value={value().url}
+            disabled={work.busy()}
+            edit={(url) => edit({ url })}
+            divider
+          />
+          <SettingField
+            label={tr('Model')}
+            value={value().model}
+            disabled={work.busy()}
+            edit={(model) => edit({ model })}
+            divider
+          />
+          <SettingField
+            label={tr('Timeout (ms)')}
+            keyboard="number-pad"
+            value={timeout()}
+            disabled={work.busy()}
+            edit={(v) => {
+              key.set('');
+              timeout.set(v);
+            }}
+          />
+        </InsetGroup>
+        <InsetGroup
+          footer={
+            settingsDirty()
+              ? tr('Save your provider settings before changing its API key.')
+              : undefined
+          }
+        >
+          <SettingField
+            label={saved()!.apiKeyConfigured ? tr('Replace API key') : tr('API key')}
+            placeholder={saved()!.apiKeyConfigured ? tr('Stored API key') : undefined}
+            secret
+            value={key()}
+            edit={key.set}
+            disabled={work.busy() || settingsDirty()}
+            divider
+          />
+          <GroupRow
+            title={tr('Save API key')}
+            tone="primary"
+            disabled={work.busy() || settingsDirty() || !key().trim()}
+            onPress={replace}
+            divider={saved()!.apiKeyConfigured}
+          />
+          <If when={saved()!.apiKeyConfigured}>
+            <GroupRow
+              title={tr('Delete API key')}
+              tone="destructive"
+              disabled={settingsDirty() || !!key() || work.busy()}
+              onPress={remove}
+            />
+          </If>
+        </InsetGroup>
+      </Presence>
+    </SettingsForm>
+  );
+}

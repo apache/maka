@@ -28,6 +28,7 @@ import { activeHostInfo } from '../hostPool';
 import { hostMutate, hostQuery, type MutationProgress } from '../../bridge';
 
 const service = {
+  workspaceDecisionsApi: 'decisions_api',
   settingsAuthentication: 'authentication',
   settingsSetup: 'setup',
   deploymentManager: 'management',

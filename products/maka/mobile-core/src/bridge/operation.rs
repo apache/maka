@@ -480,6 +480,19 @@ impl Bridge {
     }
 }
 
+fn decision_url(value: &Value) -> bool {
+    value.as_str().is_some_and(|raw| {
+        url::Url::parse(raw).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+    })
+}
+
 fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachments, String> {
     if contains_secret(&rpc.input) {
         return Err("secret belongs in the request attachment, not JSON input".into());
@@ -496,6 +509,32 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
         return Err("credential mutation input must be a JSON object".into());
     }
     let required = match operation {
+        ("decisions_api", "save") if !decision_url(&rpc.input["settings"]["url"]) => {
+            return Err("invalid decision endpoint".into());
+        }
+        ("decisions_api", "credential") => {
+            let input = rpc.input.as_object().ok_or("invalid decision credential")?;
+            if input
+                .keys()
+                .any(|key| !matches!(key.as_str(), "url" | "revision" | "target" | "change"))
+                || rpc.input["target"] != json!({"kind":"api_key"})
+                || !rpc.input["revision"].is_null() && !rpc.input["revision"].is_u64()
+                || !decision_url(&rpc.input["url"])
+            {
+                return Err("invalid decision credential".into());
+            }
+            match rpc.input["change"].as_str() {
+                Some("replace")
+                    if secret
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\r', '\n'])) =>
+                {
+                    true
+                }
+                Some("remove") => false,
+                _ => return Err("invalid decision credential change".into()),
+            }
+        }
         ("settings", "saveCredential" | "saveUsageCredential") | ("web", "saveKey") => true,
         ("settings", "updateNetwork" | "channelSave") => {
             let label = if rpc.method == "channelSave" {
@@ -519,5 +558,47 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
         (false, None) => Ok(Attachments::new()),
         (true, None) => Err("this mutation requires a secret attachment".into()),
         (false, Some(_)) => Err("this mutation does not accept a secret attachment".into()),
+    }
+}
+
+#[cfg(test)]
+mod credential_boundary {
+    use super::*;
+
+    #[test]
+    fn decision_keys_only_travel_as_a_single_replace_attachment() {
+        let mut rpc: Rpc = decode(json!({
+            "rootId":"synthetic","endpoint":"decisions_api","method":"credential",
+            "input":{"url":"https://example.invalid/decisions","revision":1,
+                     "target":{"kind":"api_key"},"change":"replace"}
+        }))
+        .unwrap();
+        let key = || Some("synthetic-only".to_owned());
+        let resources = credential_attachments(&rpc, key()).unwrap();
+        assert_eq!(resources.len(), 1);
+        assert!(!rpc.input.to_string().contains("synthetic-only"));
+        for invalid in [None, Some(" ".into()), Some("a\nb".into())] {
+            assert!(credential_attachments(&rpc, invalid).is_err());
+        }
+        for url in [
+            "https://example.invalid/?key=private",
+            "https://user:private@example.invalid",
+            "https://example.invalid/#key",
+        ] {
+            rpc.input["url"] = json!(url);
+            assert!(credential_attachments(&rpc, key()).is_err());
+        }
+        rpc.input["url"] = json!("https://example.invalid/decisions");
+        rpc.input["change"] = json!("remove");
+        assert!(credential_attachments(&rpc, None).unwrap().is_empty());
+        assert!(credential_attachments(&rpc, key()).is_err());
+        rpc.input["change"] = json!("replace");
+        rpc.input["target"] = json!({"kind":"header","name":"x-test"});
+        assert!(credential_attachments(&rpc, key()).is_err());
+        rpc.input["target"] = json!({"kind":"api_key"});
+        rpc.input["value"] = json!("synthetic-only");
+        assert!(credential_attachments(&rpc, key()).is_err());
+        rpc.method = "save".into();
+        assert!(credential_attachments(&rpc, key()).is_err());
     }
 }
