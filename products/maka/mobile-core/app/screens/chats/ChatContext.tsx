@@ -21,6 +21,7 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  platform,
   reduceMotion,
   Scroll,
   type ScrollRef,
@@ -215,7 +216,7 @@ export function ChatContext(props: {
                           </Text>
                         )}
                       </If>
-                      <If when={!props.inline}>
+                      <If when={!props.inline && platform.os !== 'ios'}>
                         <StatusDot kind={hostStatusKind(props.rootId)} size={6} />
                       </If>
                       <If when={props.inline && props.folded}>

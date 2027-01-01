@@ -66,6 +66,12 @@ test('match navigation becomes available only with a second matching row', () =>
   assert.equal(canMoveSearch(search.update([...rows, turn('two', 'needle')])!.total), true);
 });
 
+test('a chat without an overlay starts at the safe edge, including a pinned Room header', () => {
+  const options = { safeTop: 101, contextHeight: 0 };
+  assert.equal(transcriptInsets({ ...options, roomHeader: false }).listTop, 101);
+  assert.equal(transcriptInsets({ ...options, roomHeader: true }).headerTop, 101);
+});
+
 test('search reserves the safe area and measured bar once, even in a Room history window', () => {
   const room = { safeTop: 59, contextHeight: 26, roomHeader: true };
   assert.deepEqual(transcriptInsets(room), { overlayTop: 65, headerTop: 97, listTop: 8 });

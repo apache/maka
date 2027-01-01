@@ -52,15 +52,22 @@ import {
 } from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
-import { activeHostInfo, hostById, openChatLink, showToast } from '../../state/hostPool';
+import {
+  activeHostInfo,
+  savedHosts,
+  hostById,
+  openChatLink,
+  showToast,
+} from '../../state/hostPool';
 import { refreshRoomWindow, roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomComputer } from '../../state/roomInvite';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, Icon, ScreenHeader, useLiquidGlass } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { OfflineComputer } from '../settings/ComputerContext';
+import { ChatTitle } from './ChatTitle';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
 import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 import {
@@ -256,67 +263,56 @@ export function JoinedRoomScreen(props: {
       list?.scrollToEnd({ animated: false });
     });
   const openInfo = () => info.set(true);
-  const linkLabel = () => {
+  const fitsTitleStatus = () =>
+    windowSize().height >= windowSize().width &&
+    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+  const titleDetail = () => {
+    if (!fitsTitleStatus()) return null;
+    if (platform.os === 'ios') return savedHosts().length > 1 ? hostName : null;
     const current = link();
     if (!current) return null;
     const path = current.kind === 'direct' ? tr('Direct') : tr('Relay');
     return `${path} · ${formatRoomLatency(current.rttMs)}`;
   };
-  const fitsTitleStatus = () =>
-    windowSize().height >= windowSize().width &&
-    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
-  const nativeHeader = computed(() => ({
-    headerRightItems: [
-      {
-        key: 'spaces',
-        symbol: 'square.grid.2x2',
-        label: tr('Room spaces'),
-        disabled: !sameComputer(),
-        onPress: roomSpace.openSpaces,
-      },
-      {
-        key: 'info',
-        symbol: 'info.circle',
-        label: tr('Room info'),
-        disabled: !available(),
-        onPress: openInfo,
-      },
-    ],
-  }));
+  const spacesAction = () => ({
+    key: 'spaces',
+    symbol: 'square.grid.2x2',
+    label: tr('Room spaces'),
+    disabled: !sameComputer(),
+    onPress: roomSpace.openSpaces,
+  });
+  const infoAction = () => ({
+    key: 'info',
+    symbol: 'info.circle',
+    label: tr('Room info'),
+    disabled: !available(),
+    onPress: openInfo,
+  });
+  const actions = () => [spacesAction(), infoAction()];
+  const nativeHeader = computed(() => {
+    const { label, symbol, disabled, onPress } = spacesAction();
+    return {
+      headerRightItems: [
+        {
+          key: 'more',
+          symbol: 'ellipsis.circle',
+          label: tr('More'),
+          menu: [{ label, symbol, disabled, onSelect: onPress }],
+        },
+        infoAction(),
+      ],
+    };
+  });
   return (
     <NavPage
       title={sameComputer() ? title : tr('Unavailable')}
+      headerBackTitle={tr('Back')}
+      headerTransparent={useLiquidGlass()}
+      headerBackgroundOnScroll={useLiquidGlass()}
+      headerShadowVisible={platform.os === 'ios' ? false : undefined}
       headerTitle={
-        sameComputer() && fitsTitleStatus() && linkLabel() ? (
-          <View
-            accessible
-            role="header"
-            accessibilityLabel={`${title} · ${linkLabel()}`}
-            style={{ flexShrink: 1, minWidth: 0 }}
-          >
-            <Text
-              style={{
-                ...type.headline,
-                color: token('glass-foreground'),
-                textAlign: 'center',
-                numberOfLines: 1,
-                textOverflow: 'ellipsis',
-              }}
-            >
-              {title}
-            </Text>
-            <Text
-              style={{
-                ...type.caption,
-                color: token('glass-muted'),
-                textAlign: 'center',
-                numberOfLines: 1,
-                textOverflow: 'ellipsis',
-              }}
-            >
-              {linkLabel()}
-            </Text>
-          </View>
+        sameComputer() && (titleDetail() || (platform.os === 'ios' && !connection())) ? (
+          <ChatTitle title={title} detail={titleDetail()} rootId={rootId} rightItems={2} />
         ) : undefined
       }
       headerVisible={!showSpace()}
@@ -328,14 +324,10 @@ export function JoinedRoomScreen(props: {
         platform.os === 'android' ? (
           <MenuButton
             accessibilityLabel={tr('More')}
-            items={nativeHeader().headerRightItems.map(({ key, label, disabled }) => ({
-              id: key,
-              label,
-              disabled,
-            }))}
+            items={actions().map(({ key, label, disabled }) => ({ id: key, label, disabled }))}
             onSelect={({ id }) =>
-              nativeHeader()
-                .headerRightItems.find((item) => item.key === id)
+              actions()
+                .find((item) => item.key === id)
                 ?.onPress()
             }
             style={{
@@ -378,6 +370,7 @@ export function JoinedRoomScreen(props: {
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
+          paddingTop: useLiquidGlass() && !showSpace() ? insets().top : 0,
         }}
       >
         <If
@@ -404,7 +397,11 @@ export function JoinedRoomScreen(props: {
                       />
                     }
                   >
-                    <OfflineComputer rootId={rootId} source={host()?.hostName} />
+                    <OfflineComputer
+                      compact={platform.os === 'ios'}
+                      rootId={rootId}
+                      source={host()?.hostName}
+                    />
                   </If>
                 </If>
                 <If when={generation() !== undefined && issue()}>

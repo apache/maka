@@ -35,6 +35,7 @@ import {
 import { hasLiquidGlass } from 'nsh/mobile';
 import { NavPage, MenuButton } from 'nsh/base';
 import { connecting, disconnected, connectionFeedback, type Feedback } from './bakaFeedback';
+import { chatTitleWidth } from './ChatTitle';
 import { BakaAvatar } from './BakaAvatar';
 import type { BakaAvatarState } from '../../../../workbench/app/bakaAvatarState';
 import { hasAgentEndpoint } from '../../bridge';
@@ -59,7 +60,7 @@ import {
 } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { motion, spacing, type } from '../../theme/tokens';
-import { ActionButton, Icon, StatusDot, glassSurfaceStyle, useLiquidGlass } from '../../ui';
+import { ActionButton, Icon, StatusDot, useLiquidGlass } from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
@@ -153,15 +154,11 @@ export function BakaTitle(props: {
   choose: (id: string) => void;
 }) {
   const name = () => hostById(props.rootId)?.hostName ?? 'Baka';
-  // UIKit moves the title flush left if either side runs out of room.
-  const titleWidth = () => {
-    // The two-action glass group grows from 109 to 122pt with Dynamic Type.
-    const button = Math.min(62, 55 + Math.max(0, fontScale() - 1) * 32);
-    const side = spacing.pageX + button * props.rightItems + 12;
-    return Math.max(44, Math.min(164, windowSize().width - 2 * side));
-  };
+  const titleWidth = () => Math.min(164, chatTitleWidth(windowSize().width, props.rightItems));
+  const multi = () => savedHosts().length > 1;
   const peek = () =>
     hasLiquidGlass &&
+    (multi() || props.feedback !== 'online' || !!props.status) &&
     windowSize().height >= windowSize().width &&
     titleWidth() >= 104 &&
     (type.subheadlineMedium.lineHeight + 14) * fontScale() <= 44;
@@ -292,7 +289,15 @@ export function BakaTitle(props: {
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
-              <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length === 1}>
+              <If when={disconnected(props.feedback) || busyConnection()}>
+                <StatusDot
+                  kind={
+                    props.feedback === 'error' ? 'error' : busyConnection() ? 'working' : 'offline'
+                  }
+                  size={7}
+                />
+              </If>
+              <If when={!hasLiquidGlass || titleWidth() >= 90 || !multi()}>
                 <View
                   class={`transition-opacity duration-${motion.connectionFade} motion-reduce:transition-none`}
                   style={{ opacity: avatarOpacity() }}
@@ -300,43 +305,40 @@ export function BakaTitle(props: {
                   <BakaAvatar portrait={props.portrait} state={props.avatarState} size={21} />
                 </View>
               </If>
-              <If when={!hasLiquidGlass || titleWidth() >= 90 || savedHosts().length > 1}>
-                <Text
-                  maxFontSizeMultiplier={hasLiquidGlass ? 1.3 : undefined}
-                  adjustsFontSizeToFit={hasLiquidGlass}
-                  minimumFontScale={0.8}
-                  style={{
-                    ...type.headline,
-                    color: token('glass-foreground'),
-                    numberOfLines: 1,
-                    textOverflow: 'ellipsis',
-                    flexShrink: 1,
-                  }}
-                >
-                  {savedHosts().length === 1 ? 'Baka' : name()}
-                </Text>
-              </If>
+              <Text
+                maxFontSizeMultiplier={hasLiquidGlass ? 1.3 : undefined}
+                adjustsFontSizeToFit={hasLiquidGlass}
+                minimumFontScale={0.8}
+                style={{
+                  ...type.headline,
+                  color: token('glass-foreground'),
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                  flexShrink: 1,
+                }}
+              >
+                {savedHosts().length === 1 ? 'Baka' : name()}
+              </Text>
               <If when={unreadElsewhere().size}>
                 <StatusDot kind="unread" size={7} />
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <View style={{ minHeight: 14, maxWidth: '100%' }}>
+            <If when={props.status && !label()}>
               <Text
                 maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
                 adjustsFontSizeToFit
                 minimumFontScale={0.75}
                 style={subtitle()}
               >
-                {label() ?? props.status ?? ''}
+                {props.status}
               </Text>
-            </View>
+            </If>
           </View>
         }
       >
         <View
           style={{
-            ...glassSurfaceStyle(22, { interactive: true }),
             alignItems: 'center',
             justifyContent: 'center',
             paddingHorizontal: 6,
@@ -411,7 +413,13 @@ export function BakaTitle(props: {
                     minimumFontScale={0.78}
                     style={{ ...subtitle(), flexShrink: 1 }}
                   >
-                    {(phase === props.feedback ? label() : connectionLabel(phase)) ?? name()}
+                    {connecting(phase)
+                      ? phase === props.feedback
+                        ? label()
+                        : connectionLabel(phase)
+                      : phase === 'online' && props.status
+                        ? props.status
+                        : name()}
                   </Text>
                 </View>
               ),
@@ -495,7 +503,8 @@ export function BakaHome(props: {
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
-    return connectionStatus(id, props.feedback) ?? (opening() ? tr('Loading…') : undefined);
+    if (props.feedback === 'error') return connectionStatus(id, props.feedback);
+    return opening() ? tr('Loading…') : undefined;
   };
   return (
     <NavPage
@@ -508,7 +517,7 @@ export function BakaHome(props: {
         root() ? (
           <BakaTitle
             feedback={props.feedback}
-            rightItems={2}
+            rightItems={1}
             avatarState="idle"
             portrait={hostBakaAvatar(root()!)}
             rootId={root()!}

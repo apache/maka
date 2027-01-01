@@ -28,7 +28,7 @@ import {
   hostStatusText,
 } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
-import { BannerNotice } from '../../ui';
+import { ActionButton, BannerNotice } from '../../ui';
 
 export function ComputerTitle(props: { rootId: string; title: string }) {
   const name = () => hostById(props.rootId)?.hostName;
@@ -71,7 +71,7 @@ export function ComputerTitle(props: { rootId: string; title: string }) {
   );
 }
 
-export function OfflineComputer(props: { rootId: string; source?: string }) {
+export function OfflineComputer(props: { compact?: boolean; rootId: string; source?: string }) {
   const host = () => hostById(props.rootId);
   const progress = () => {
     if (hostConnectionProgress(props.rootId)) return hostStatusText(props.rootId);
@@ -91,6 +91,22 @@ export function OfflineComputer(props: { rootId: string; source?: string }) {
     if (!computer) return;
     await connectSavedHost(computer.rootId);
   };
+  if (props.compact)
+    return (
+      <View style={{ alignItems: 'center' }}>
+        <If when={progress() ? undefined : detail()}>
+          {(message) => <BannerNotice tone="destructive" title={message()} />}
+        </If>
+        <If when={retryable()}>
+          <ActionButton
+            title={tr('Reconnect')}
+            variant="quiet"
+            compact
+            onPress={() => void reconnect()}
+          />
+        </If>
+      </View>
+    );
   return (
     <BannerNotice
       source={props.source}
