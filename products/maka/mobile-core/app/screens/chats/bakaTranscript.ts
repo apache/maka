@@ -31,6 +31,13 @@ export type BakaPublication = {
   replyToMessageId?: string;
 };
 
+export function retainedBakaPage<T extends { outbox: BakaWindow }>(
+  page: T | undefined,
+  sessionId: string,
+) {
+  return page?.outbox.sessionId === sessionId ? page : undefined;
+}
+
 export function bakaRows(
   generation: number,
   messages: readonly Pick<
