@@ -29,6 +29,7 @@ import {
   activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
+  needsOpeningPage,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -403,4 +404,30 @@ test('Baka chat isolates host automation control wakes while keeping reminders, 
     ),
     true,
   );
+});
+
+test('opening a quiet tail looks past activity but stops on conversation or its page budget', () => {
+  const wakes = Array.from({ length: 6 }, (_, i) => wake(String(i), 1));
+  const activity = groupHistoryTurns(wakes);
+  const summary = groupBakaActivity(activity, new Set(), new Set());
+  assert.equal(summary.length, 1);
+  assert.equal(summary[0].quiet?.updates, 6);
+  assert.equal(needsOpeningPage(summary, 0), true);
+  assert.equal(needsOpeningPage(activity, 1), true);
+  const control = row('wake', 'w', 'user');
+  Object.assign(control.first, { origin: { kind: 'baka_worker', sessionId: 'worker' } });
+  const hidden = groupHistoryTurns([control], undefined, { bakaChat: true });
+  assert.equal(hidden.length, 0);
+  assert.equal(needsOpeningPage(hidden, 2), true);
+  assert.equal(needsOpeningPage(summary, 4), false);
+  for (const message of [
+    row('prompt', 'p', 'user'),
+    row('reply', 'r'),
+    row('error', 'e', 'failure'),
+  ]) {
+    assert.equal(needsOpeningPage(groupHistoryTurns([message, ...wakes]), 1), false);
+  }
+  const publications = new Map([['0', [{ key: 'reply', part: 'baka/1', text: 'Published' }]]]);
+  const published = groupBakaActivity(groupHistoryTurns(wakes, publications), new Set(), new Set());
+  assert.equal(needsOpeningPage(published, 1), false);
 });

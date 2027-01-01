@@ -332,3 +332,12 @@ export function groupBakaActivity(
   }
   return rows;
 }
+
+export function needsOpeningPage(turns: readonly DisplayTurn[], pagesRead: number) {
+  return (
+    pagesRead < 4 &&
+    !turns.some(
+      (turn) => turn.role === 'user' || turn.baka || turn.bodies.length || turn.failures?.length,
+    )
+  );
+}

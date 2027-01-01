@@ -239,6 +239,7 @@ import {
   activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
+  needsOpeningPage,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -4667,6 +4668,39 @@ export function ChatScreen(
       tuckedPin() && showContext() && transcriptLayout().headerTop === null
         ? transcriptLayout().listTop - contextHeight()
         : transcriptLayout().listTop;
+    let openingGeneration: number | undefined;
+    let openingPages = 0;
+    const atOpeningTail = () =>
+      inlineAvailable() &&
+      !props.covered &&
+      !ctrl.isRoom() &&
+      hostOnline() &&
+      followLatest() &&
+      awaySince() === null &&
+      !quoteJump() &&
+      !sectionOrigin();
+    effect(() => {
+      if (platform.os !== 'ios' || !atOpeningTail()) return;
+      const connection = liveFence()?.generation;
+      if (connection == null || ctrl.loading() || ctrl.error() || !hasMoreBefore()) return;
+      if (openingGeneration !== connection) {
+        openingGeneration = connection;
+        openingPages = 0;
+      }
+      if (
+        loadingEarlier() ||
+        ctrl.earlierFailed() ||
+        bakaEarlierFailed() ||
+        (isBaka() && baka()?.generation !== connection) ||
+        !needsOpeningPage(turns(), openingPages)
+      )
+        return;
+      openingPages++;
+      void untracked(() =>
+        ctrl.loadEarlier(false, { seek: { reached: () => true, current: atOpeningTail } }),
+      );
+    });
+
     const firstUnread = signal<string>();
     const roomForeground = () =>
       props.active() && lifecycle() === 'active' && !isPairingModalOpen();
