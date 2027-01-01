@@ -26,6 +26,7 @@ import {
   outlineTurnIndex,
 } from '../app/screens/chats/readingDrag.ts';
 import {
+  activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
   workerReceipt,
@@ -296,4 +297,110 @@ test('work updates anchor Baka replies without showing a user message or filteri
     ],
   );
   assert.equal(turns[0].baka, publication);
+});
+
+test('a normal scheduled activity with no tools or thoughts keeps its only prompt on expansion', () => {
+  const [turn] = groupHistoryTurns([wake('scheduled', 0)]);
+  assert.deepEqual(turn.groups[0].work, { tools: 0, messages: 1, thoughts: 0 });
+  const prompt = row('Prepare the daily report', 'scheduled', 'user');
+  Object.assign(prompt.first, {
+    field: 'body',
+    origin: { kind: 'automation', automationId: 'daily', title: 'Daily report' },
+  });
+  assert.equal(activityIncludesBodyRow(prompt, false), true);
+  assert.equal(activityIncludesBodyRow(prompt, true), false);
+});
+
+test('Baka chat isolates host automation control wakes while keeping reminders, literal user quotes, and session/cross_root messages', () => {
+  const triggerText =
+    '[Trigger context]\nSummary: [[9263,"review",["PRR_1:2027-01-01T01:12:13Z"]]]\nData: {"pr":9263}';
+  const automation = row('auto-wake', 't-auto', 'user');
+  automation.text = triggerText;
+  const autoFirst = {
+    ...automation.first,
+    origin: { kind: 'automation', automationId: 'a-9263', title: 'PR watch' } as const,
+  };
+  const quietWake = row('auto-quiet', 't-quiet', 'user');
+  quietWake.text = triggerText;
+  const quietFirst = {
+    ...quietWake.first,
+    origin: { kind: 'automation', automationId: 'a-9263', title: 'PR watch' } as const,
+    foldedWork: { tools: 1, messages: 1, thoughts: 0 },
+  };
+  const snapshotAuto = row('snap-auto', 't-snap', 'user');
+  snapshotAuto.text = triggerText;
+  const snapAutoFirst = {
+    ...snapshotAuto.first,
+    position: {
+      kind: 'snapshot' as const,
+      path: [],
+      snapshot: 'snap-1',
+      sequence: 1,
+      fact: 'f',
+      itemIndex: 0,
+    },
+    origin: { kind: 'automation', automationId: 'a-9263', title: 'PR watch' } as const,
+  };
+  const literalUser = row('human-same-text', 't-human', 'user');
+  literalUser.text = triggerText;
+  const literalFirst = {
+    ...literalUser.first,
+    quotes: [{ text: 'Quoted reply excerpt', label: 'Baka', sourceMessageId: 'baka/1' }],
+  };
+  const sessionSender = row('session-msg', 't-session', 'user');
+  sessionSender.text = 'Peer agent update';
+  const sessionFirst = {
+    ...sessionSender.first,
+    origin: {
+      kind: 'session',
+      execution: { sessionId: 'peer-1', turnId: 'pt-1', runId: 'pr-1' },
+    } as const,
+  };
+  const crossRootFirst = {
+    ...row('cr-msg', 't-cr', 'user').first,
+    origin: { kind: 'cross_root', rootId: 'r-1', sessionId: 's-1', hopCount: 1 } as const,
+  };
+  const reminder = { key: 'baka/1/1', part: 'baka/1', text: 'PR #9263 received a new review.' };
+
+  const turns = groupHistoryTurns(
+    [
+      { ...automation, first: autoFirst, last: autoFirst },
+      { ...quietWake, first: quietFirst, last: quietFirst },
+      { ...snapshotAuto, first: snapAutoFirst, last: snapAutoFirst },
+      { ...literalUser, first: literalFirst, last: literalFirst },
+      { ...sessionSender, first: sessionFirst, last: sessionFirst },
+    ],
+    new Map([['t-auto', [reminder]]]),
+    { bakaChat: true },
+  );
+
+  assert.deepEqual(
+    turns.map((turn) => [turn.role, turn.key, turn.baka?.text ?? turn.bodies[0]?.text ?? null]),
+    [
+      ['assistant', 'baka/1/1', 'PR #9263 received a new review.'],
+      ['assistant', 'auto-quiet/folded', null],
+      ['user', 'human-same-text', triggerText],
+      ['user', 'session-msg', 'Peer agent update'],
+    ],
+  );
+  assert.equal(turns[1].folded?.foldedWork?.tools, 1);
+  assert.equal(turns[2].quotes?.[0]?.text, 'Quoted reply excerpt');
+
+  assert.equal(activityIncludesBodyRow({ first: autoFirst }, true), false);
+  assert.equal(activityIncludesBodyRow({ first: snapAutoFirst }, true), false);
+  assert.equal(activityIncludesBodyRow({ first: { ...row('a', '1').first } }, true), true);
+  assert.equal(activityIncludesBodyRow({ first: sessionFirst }, true), true);
+  assert.equal(activityIncludesBodyRow({ first: crossRootFirst }, true), true);
+  assert.equal(
+    activityIncludesBodyRow(
+      {
+        first: {
+          ...row('r', '1', 'user').first,
+          origin: { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' },
+        },
+      },
+      true,
+    ),
+    true,
+  );
 });

@@ -236,6 +236,7 @@ import {
 import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
+  activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
   workerReceipt,
@@ -515,6 +516,7 @@ function orderedActivity(
   detail: readonly HistoryRow[] | undefined,
   middle: readonly HistoryRow[],
   tail: readonly HistoryRow[],
+  bakaChat: boolean,
 ): ActivityEntry[] {
   // A folded reply anchors the read, not the work. Merge the source byte ranges
   // in history order before reducing tool updates to their original seat.
@@ -540,7 +542,7 @@ function orderedActivity(
     } else if (field === 'thinking') {
       const key = 'thinking:' + row.key;
       if (row.text.trim()) entries.set(key, { kind: 'thinking', key, text: row.text });
-    } else if (row.text) {
+    } else if (row.text && activityIncludesBodyRow(row, bakaChat)) {
       const source = historyField(row);
       if (tailFields.has(source)) continue;
       const key = 'body:' + row.key;
@@ -1465,7 +1467,9 @@ export function ChatScreen(
     return page && bakaRows(page.generation, page.outbox.messages);
   });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
-  const historyTurns = computed(() => groupHistoryTurns(historyRows(), replies()));
+  const historyTurns = computed(() =>
+    groupHistoryTurns(historyRows(), replies(), { bakaChat: isBaka() }),
+  );
   let previousQuietKeys = new Set<string>();
   const turns = computed(() => {
     if (!isBaka()) return historyTurns();
@@ -3483,7 +3487,7 @@ export function ChatScreen(
         : { middle: [], tail: props.turn.bodies },
     );
     const activity = computed(() =>
-      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail),
+      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail, isBaka()),
     );
     const citations = computed(() =>
       platform.os === 'ios'
