@@ -104,7 +104,9 @@ function thumbnail(host: Pick<ActivityHost, 'rootId' | 'generation'> | undefined
     },
     () => {
       // Decoder errors can include the source data URI.
-      if (rendering === request) console.warn('Could not render Live Activity avatar');
+      if (rendering !== request) return;
+      rendering = undefined;
+      console.warn('Could not render Live Activity avatar; using the public Baka preset');
     },
   );
   return undefined;

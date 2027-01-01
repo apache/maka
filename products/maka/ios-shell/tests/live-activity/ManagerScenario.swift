@@ -67,7 +67,10 @@ struct ManagerScenario: App {
               ActivityMessage.running(2).localizationKey == "%lld sessions are running",
               ActivityMessage.waiting(1).localizationKey == "%lld session is waiting",
               ActivityMessage.waiting(2).localizationKey == "%lld sessions are waiting" else { throw Failure.message }
-        guard MiniValue(state: mixed, fresh: true) == .waiting(2),
+        guard runningOnly.publicPresetResource == "Baka-1-working",
+              mixed.publicPresetResource == "Baka-1-waiting",
+              ended.publicPresetResource == nil,
+              MiniValue(state: mixed, fresh: true) == .waiting(2),
               MiniValue(state: runningOnly, fresh: true) == .running(3),
               MiniValue(state: mixed, fresh: false) == .stale,
               MiniValue(state: ended, fresh: false) == .finished else { throw Failure.miniValue }
@@ -97,17 +100,18 @@ struct ManagerScenario: App {
             waiting.contentState.avatarPNG == nil && waiting.contentState.observedAt == mixed.observedAt
         }
         let freshWork = Date()
-        await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true).value
+        await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true, avatarPreset: 29).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
             return state.running == 1 && !state.hasWaiting && state.observedAt == freshWork &&
+                state.avatarPreset == nil && state.avatarPNG == nil && state.publicPresetResource == "Baka-1-working" &&
                 state.expiresAt == freshWork.addingTimeInterval(MakaActivity.freshness) &&
                 activityMessages(state: state, historicalWaiting: false) == [.running(1)]
         }
         await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
-            return state.historicalOnly && state.expiresAt == mixed.expiresAt &&
+            return state.historicalOnly && state.publicPresetResource == nil && state.expiresAt == mixed.expiresAt &&
                 activityMessages(state: state, historicalWaiting: false) == [.staleWaiting]
         }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }

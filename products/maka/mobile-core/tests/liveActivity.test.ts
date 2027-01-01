@@ -565,3 +565,44 @@ test('a lost inbox, generation, connection or authorization removes portraits wi
     );
   }
 });
+
+test('an offline peer leaves only live public counts, never a device or computer portrait', () => {
+  const model = liveActivityModel();
+  const [{ host: first }] = model.reconcile(environment([a, b], [a]))!.start;
+  const hidden = [
+    row('secret', 'waiting', { incognito: true }),
+    row('old', 'working', { archived: true }),
+  ];
+  const device = {
+    kind: 'device' as const,
+    thumbnail: () => assert.fail('device photo requested'),
+  };
+  model.complete(
+    model.receive(first)!,
+    catalogHead(page('1', [row('task', 'working'), ...hidden])),
+    100,
+  );
+  assert.deepEqual(model.publish([a], 'ready', 101, device), {
+    kind: 'update',
+    running: 1,
+    waiting: 0,
+    observedAt: 100,
+    partial: true,
+    offlineWaiting: false,
+  });
+  assert.equal(model.owner(), undefined);
+  const computer = { ...a, kind: 'preset' as const, thumbnail: () => 29 };
+  assert.equal(model.publish([a], 'ready', 102, computer), undefined);
+  const [{ host: peer }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  model.complete(model.receive(peer)!, catalogHead(page('2', [])), 103);
+  const complete = model.publish([a, b], 'ready', 103, computer);
+  assert.equal(complete?.kind, 'update');
+  assert.equal(complete.avatarPreset, 29);
+  assert.equal(complete.observedAt, 100);
+  model.complete(model.receive(first)!, catalogHead(page('3', hidden)), 104);
+  const idle = model.publish([a, b], 'ready', 104, device);
+  assert.equal(idle?.kind, 'update');
+  assert.equal(idle.running + idle.waiting, 0);
+  assert.equal(idle.avatarPreset, undefined);
+  assert.equal(idle.avatarPng, undefined);
+});
