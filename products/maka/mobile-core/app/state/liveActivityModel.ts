@@ -173,13 +173,9 @@ export function liveActivityModel() {
         if (now - observed >= 300) waitingObservedAt.delete(rootId);
         else historical = Math.max(historical, observed);
       }
-      const offlineWaiting = Number.isFinite(historical);
-      const observedAt =
-        !waiting && offlineWaiting
-          ? Math.min(oldestActive, historical)
-          : running || waiting
-            ? oldestActive
-            : latest;
+      const active = running > 0 || waiting > 0;
+      const offlineWaiting = !active && Number.isFinite(historical);
+      const observedAt = active ? oldestActive : offlineWaiting ? historical : latest;
       const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}`;
       if (lastPublished === key) return;
       lastPublished = key;

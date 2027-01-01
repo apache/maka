@@ -63,21 +63,22 @@ final class ActivityManager {
             let deadline = self.inheritedWaitingUntil ?? current.map(Self.state)
                 .filter { $0.hasWaiting }.map { $0.expiresAt }.max() ?? .distantPast
             self.inheritedWaitingUntil = partial ? deadline : .distantPast
-            let historical = (partial && deadline > now) || offlineWaiting
+            let idle = running == 0 && waiting == 0
             let activity = current.first
             var observation = observedAt
-            if partial && deadline > now && waiting == 0 {
-                observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
-            }
-            if running == 0 && waiting == 0 {
-                guard historical, let activity else {
+            if idle {
+                let inherited = partial && deadline > now
+                guard inherited || offlineWaiting, let activity else {
                     await Self.end(activities)
                     return
                 }
                 observation = min(observation, Self.state(activity).observedAt)
+                if inherited {
+                    observation = min(observation, deadline.addingTimeInterval(-MakaActivity.freshness))
+                }
             }
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
-                                                 finished: false, offlineWaiting: historical)
+                                                 finished: false, offlineWaiting: idle)
             await Self.end(activities.filter { $0.id != activity?.id })
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: state.expiresAt)

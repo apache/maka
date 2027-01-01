@@ -107,7 +107,7 @@ test('complete multi-page snapshots count distinct hosts and exclude private or 
     waiting: 1,
     observedAt: 100,
     partial: true,
-    offlineWaiting: true,
+    offlineWaiting: false,
   });
   const empty = model.receive(ah)!;
   assert.equal(model.complete(empty, catalogHead(page('2', [])), 104), true);
@@ -239,7 +239,7 @@ test('same-generation watch recovery isolates waiting ownership and fences faile
     waiting: 1,
     observedAt: 100,
     partial: true,
-    offlineWaiting: true,
+    offlineWaiting: false,
   });
   model.complete(model.receive(other)!, empty, 101);
   assert.deepEqual(model.publish([a, b], undefined, 101), {
@@ -308,8 +308,8 @@ test('historical attention cannot borrow time from another worker or a newer unt
     );
     const active = model.publish([b], 'ready', reconnect);
     assert.ok(active?.kind === 'update' && active.running === 1);
-    assert.equal(active.offlineWaiting, reconnect < 400);
-    assert.equal(active.observedAt, reconnect < 400 ? 100 : reconnect);
+    assert.equal(active.observedAt, reconnect);
+    assert.equal(active.offlineWaiting, false);
     model.complete(model.receive(second)!, catalogHead(page('e', [])), reconnect + 10);
     const idle = model.publish([b], 'ready', reconnect + 10);
     assert.ok(idle?.kind === 'update' && idle.running === 0 && idle.waiting === 0);
@@ -320,6 +320,29 @@ test('historical attention cannot borrow time from another worker or a newer unt
       assert.ok(expired?.kind === 'update' && !expired.offlineWaiting);
     }
   }
+});
+
+test('a new worker keeps its full lifetime when offline attention expires ten seconds later', () => {
+  const model = liveActivityModel();
+  const saved = [a, b];
+  const [{ host: first }] = model.reconcile(environment(saved, [a]))!.start;
+  model.complete(model.receive(first)!, catalogHead(page('q', [row('question', 'waiting')])), 100);
+  const initial = model.publish([a], 'ready', 100);
+  assert.ok(initial?.kind === 'update' && initial.waiting === 1);
+  assert.ok(model.reconcile(environment(saved, []))!.clear);
+  const [{ host: second }] = model.reconcile(environment(saved, [b]))!.start;
+  model.complete(model.receive(second)!, catalogHead(page('w', [row('job', 'working')])), 390);
+  assert.deepEqual(model.publish([b], 'ready', 390), {
+    kind: 'update',
+    running: 1,
+    waiting: 0,
+    observedAt: 390,
+    partial: true,
+    offlineWaiting: false,
+  });
+  assert.equal(model.publish([b], 'ready', 400), undefined);
+  assert.equal(model.publish([b], 'ready', 689), undefined);
+  assert.deepEqual(model.publish([b], 'ready', 690), { kind: 'clear' });
 });
 
 test('an expired idle peer cannot keep a disconnected worker on screen', () => {
