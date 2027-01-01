@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { cleanup, effect, List, signal, token, untracked, View, windowSize } from 'nsh';
+import {
+  cleanup,
+  effect,
+  List,
+  safeAreaInsets,
+  signal,
+  token,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import {
   hostMutate,
   hostQuery,
@@ -49,6 +59,7 @@ export function MoveToGroupSheet(props: {
   onClose: () => void;
 }) {
   const { rootId, sessionId, generation } = props;
+  const insets = safeAreaInsets();
   const choices = signal<Destination[]>([]);
   const selected = signal<string | null>(null);
   const phase = signal<'loading' | 'ready' | 'saving' | 'failed'>('loading');
@@ -177,7 +188,7 @@ export function MoveToGroupSheet(props: {
         keyExtractor={(group) => (group.id === null ? 'ungrouped' : 'group:' + group.id)}
         estimatedItemSize={spacing.rowMinHeight}
         style={{ flex: 1 }}
-        contentStyle={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)' }}
+        contentStyle={{ paddingBottom: insets().bottom + 16 }}
         header={
           <View>
             <GroupHeader title={tr('Computer: {name}', { name: props.hostName })} />
