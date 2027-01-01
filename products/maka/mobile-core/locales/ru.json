@@ -950,6 +950,7 @@
   "{count} queued": "В очереди: {count}",
   "{count} running": "Выполняется: {count}",
   "{count} s": "{count} с",
+  "tokens": "токенов",
   "{count} tokens": "Токены: {count}",
   "This chat: {count} awaiting your reply": "Ждут вашего ответа в этом чате: {count}",
   "{count} waiting": "ожидают: {count}",

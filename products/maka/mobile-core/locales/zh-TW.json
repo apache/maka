@@ -950,6 +950,7 @@
   "{count} queued": "{count} 則排隊中",
   "{count} running": "{count} 執行中",
   "{count} s": "{count} 秒",
+  "tokens": "Token",
   "{count} tokens": "{count} 個 Token",
   "This chat: {count} awaiting your reply": "此對話有 {count} 項待回覆",
   "{count} waiting": "{count} 個等待中",

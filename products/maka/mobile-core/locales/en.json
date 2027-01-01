@@ -950,6 +950,7 @@
   "{count} queued": "{count} queued",
   "{count} running": "{count} running",
   "{count} s": "{count} s",
+  "tokens": "tokens",
   "{count} tokens": "{count} tokens",
   "This chat: {count} awaiting your reply": "This chat: {count} awaiting your reply",
   "{count} waiting": "{count} waiting",

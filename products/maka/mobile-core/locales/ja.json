@@ -950,6 +950,7 @@
   "{count} queued": "{count} 件待機中",
   "{count} running": "{count} 件実行中",
   "{count} s": "{count} 秒",
+  "tokens": "トークン",
   "{count} tokens": "{count} トークン",
   "This chat: {count} awaiting your reply": "このチャットで返信待ち：{count} 件",
   "{count} waiting": "{count} 件待機中",

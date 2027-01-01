@@ -950,6 +950,7 @@
   "{count} queued": "In coda: {count}",
   "{count} running": "{count} in esecuzione",
   "{count} s": "{count} s",
+  "tokens": "token",
   "{count} tokens": "{count} token",
   "This chat: {count} awaiting your reply": "In questa chat: {count} in attesa di risposta",
   "{count} waiting": "{count} in attesa",

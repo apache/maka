@@ -177,7 +177,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
   const headerSubmit = () => (ios ? !!form() : creating());
   const showingProgress = () => ios && finishingEdit();
   const headerTitle = () => {
-    if (creating()) return tr(ios ? 'Create' : 'Start');
+    if (creating()) return tr('Start');
     return tr(form()?.kind === 'resume' ? 'Resume' : 'Save');
   };
   const sameRecord = () => {
@@ -418,7 +418,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         <If when={!conflict() && goal.notice()}>
           <GoalHint alert>{goal.notice()}</GoalHint>
         </If>
-        <If when={goal.busy() || finishingEdit()}>
+        <If when={!showingProgress() && (goal.busy() || finishingEdit())}>
           <GoalHint>{tr('Updating goal…')}</GoalHint>
         </If>
         <If when={form()}>
@@ -468,6 +468,10 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 nativeID={goalAccessory}
                 style={{
                   backgroundColor: token('grouped-bg'),
+                  borderTopWidth: spacing.hairline,
+                  borderTopColor: token('separator'),
+                  paddingVertical: 4,
+                  gap: 8,
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'flex-end',
@@ -480,6 +484,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                     style={{
                       ...type.footnote,
                       flex: 1,
+                      minWidth: 0,
                       color: token('muted-foreground'),
                       fontVariant: ['tabular-nums'],
                     }}
@@ -733,16 +738,10 @@ function GoalField(props: {
           }}
         >
           {input()}
-          <Text
-            style={{
-              ...type.footnote,
-              color: token('muted-foreground'),
-              paddingRight: props.value ? 0 : 16,
-            }}
-          >
-            tokens
-          </Text>
           <If when={props.value}>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('tokens')}
+            </Text>
             <Button
               testID="goal-clear-budget"
               disabled={props.readonly}
@@ -783,14 +782,14 @@ function BudgetPresets(props: {
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 6, rowGap: 12 }}>
       <Each of={budgetPresets} key={(item) => item.label}>
         {(item) => {
-          const active = () => props.selected === item().value;
           const blocked = () =>
             props.disabled ||
             (!!props.resuming && !canResumeWithBudget(props.resuming, item().value));
+          const active = () => !blocked() && props.selected === item().value;
           return (
             <Button
               bare
-              class="active:opacity-75 disabled:opacity-40"
+              class="active:opacity-75 disabled:opacity-70"
               disabled={blocked()}
               hitSlop={{ top: 6, bottom: 6 }}
               accessibilityState={{ selected: active() }}

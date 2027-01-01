@@ -950,6 +950,7 @@
   "{count} queued": "En file : {count}",
   "{count} running": "{count} en cours",
   "{count} s": "{count} s",
+  "tokens": "jetons",
   "{count} tokens": "{count} jetons",
   "This chat: {count} awaiting your reply": "Dans ce chat : {count} en attente de réponse",
   "{count} waiting": "{count} en attente",

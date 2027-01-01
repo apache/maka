@@ -950,6 +950,7 @@
   "{count} queued": "{count} in der Warteschlange",
   "{count} running": "{count} aktiv",
   "{count} s": "{count} s",
+  "tokens": "Token",
   "{count} tokens": "{count} Token",
   "This chat: {count} awaiting your reply": "Dieser Chat: {count} warten auf deine Antwort",
   "{count} waiting": "{count} wartend",
