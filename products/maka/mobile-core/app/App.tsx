@@ -527,9 +527,9 @@ function MainTabShell() {
             },
           ]),
       {
-        title: nativeTabs ? tr('Me') : tr('Settings'),
-        icon: nativeTabs ? 'person.crop.circle' : 'gearshape',
-        selectedIcon: nativeTabs ? 'person.crop.circle.fill' : 'gearshape.fill',
+        title: tr('Settings'),
+        icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };
@@ -1414,11 +1414,12 @@ function MainTabShell() {
     if (route.name === 'computer') {
       return (
         <ComputerSettingsScreen
-          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           rootId={route.rootId}
           onOpenNotes={openNotes}
-          onOpenAutomations={(rootId) =>
-            settingsNav.push({ name: 'automations', scope: { rootId } })
+          onOpenAutomations={
+            nativeTabs
+              ? undefined
+              : (rootId) => settingsNav.push({ name: 'automations', scope: { rootId } })
           }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
