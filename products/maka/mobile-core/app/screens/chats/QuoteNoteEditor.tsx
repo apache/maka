@@ -123,7 +123,7 @@ function fields(editor: Editor, tray?: TrayEditor) {
           gap: 8,
           minHeight: spacing.rowMinHeight,
           height: excerptHeight(),
-          maxHeight: platform.os === 'ios' ? '35%' : undefined,
+          maxHeight: compact() ? '25%' : platform.os === 'ios' ? '35%' : undefined,
         }}
       >
         <View
