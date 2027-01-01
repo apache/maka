@@ -243,6 +243,7 @@ import {
 import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
+  activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
   workerReceipt,
@@ -337,7 +338,12 @@ import {
 } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
-import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import {
+  ComposerPendingDock,
+  pendingDockLimits,
+  PendingSheet,
+  type QueueEdit,
+} from './ComposerPendingDock';
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 
@@ -522,6 +528,7 @@ function orderedActivity(
   detail: readonly HistoryRow[] | undefined,
   middle: readonly HistoryRow[],
   tail: readonly HistoryRow[],
+  bakaChat: boolean,
 ): ActivityEntry[] {
   // A folded reply anchors the read, not the work. Merge the source byte ranges
   // in history order before reducing tool updates to their original seat.
@@ -547,7 +554,7 @@ function orderedActivity(
     } else if (field === 'thinking') {
       const key = 'thinking:' + row.key;
       if (row.text.trim()) entries.set(key, { kind: 'thinking', key, text: row.text });
-    } else if (row.text) {
+    } else if (row.text && activityIncludesBodyRow(row, bakaChat)) {
       const source = historyField(row);
       if (tailFields.has(source)) continue;
       const key = 'body:' + row.key;
@@ -616,6 +623,10 @@ function CitationGroups<T extends { key: string }>(props: {
       )}
     </Each>
   );
+}
+
+function standaloneActivity(turn: DisplayTurn) {
+  return turn.role === 'assistant' && !turn.baka && !turn.bodies.length && !turn.failures?.length;
 }
 
 function CollapsibleActivity(props: {
@@ -752,8 +763,17 @@ function CollapsibleActivity(props: {
   };
   const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
 
+  const collapsedBaka = () => platform.os === 'ios' && props.history?.bakaTurn && !expanded();
+  const displaySummary = () => {
+    const quiet = props.history?.bakaTurn?.quiet;
+    if (!quiet || !collapsedBaka()) return summaryText();
+    const { updates, totalMs } = quiet;
+    const text = tr('Background work') + ' · ' + tr('turn.updates_count', { count: updates });
+    return totalMs !== null && totalMs >= 1000 ? text + ' · ' + formatDuration(totalMs) : text;
+  };
   const activityInset = () => {
     const turn = props.history?.bakaTurn;
+    if (collapsedBaka()) return 0;
     if (turn?.quiet && expanded()) return 0;
     if (turn?.wake && !turn.wake.last && !expanded()) return 0;
     return 8;
@@ -769,6 +789,7 @@ function CollapsibleActivity(props: {
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
+            maxWidth: props.history?.bakaTurn ? '100%' : undefined,
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
             marginBottom:
               lightweight() && !expanded() && (props.live?.action || props.live?.detail)
@@ -793,10 +814,13 @@ function CollapsibleActivity(props: {
                 style={{
                   ...type.footnote,
                   color: token('muted-foreground'),
-                  flexShrink: props.history?.bakaTurn ? 1 : undefined,
+                  ...(props.history?.bakaTurn ? { flexShrink: 1, minWidth: 0 } : {}),
+                  ...(collapsedBaka()
+                    ? { numberOfLines: 2, textOverflow: 'ellipsis' as const }
+                    : {}),
                 }}
               >
-                {summaryText()}
+                {displaySummary()}
               </Text>
             }
           >
@@ -1455,7 +1479,9 @@ export function ChatScreen(
     return page && bakaRows(page.generation, page.outbox.messages);
   });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
-  const historyTurns = computed(() => groupHistoryTurns(historyRows(), replies()));
+  const historyTurns = computed(() =>
+    groupHistoryTurns(historyRows(), replies(), { bakaChat: isBaka() }),
+  );
   let previousQuietKeys = new Set<string>();
   const turns = computed(() => {
     if (!isBaka()) return historyTurns();
@@ -1779,11 +1805,11 @@ export function ChatScreen(
     if (base && visit === pendingVisit && props.active() && composerSheet() === 'pending')
       queueEditor.set({ messageId, base, text: base.message });
   };
-  const closeQueueEditor = () => {
+  const closePending = () => {
     batch(() => {
+      if (queueEditor()) ctrl.clearQueueError();
       queueEditor.set(null);
       composerSheet.set(null);
-      ctrl.clearQueueError();
     });
   };
 
@@ -3271,12 +3297,33 @@ export function ChatScreen(
     }
     return result;
   });
+  const publicationAnchor = (turn: DisplayTurn) => {
+    const { position, order, turnId } = turn.first;
+    if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
+  };
+  const publicationText = (publication: BakaPublication) =>
+    publication.files?.body ?? publication.text;
+  const publicationQuote = (
+    turn: DisplayTurn,
+    publication: BakaPublication,
+    text = publicationText(publication),
+  ) => ({
+    sourceKey: publication.part,
+    anchor: publicationAnchor(turn),
+    reference: {
+      text: trimHostWhitespace(text),
+      label: assistantName(),
+      sourceMessageId: publication.part,
+      sourceTurnId: turn.first.turnId,
+      source: quoteOrigin(),
+    },
+  });
   const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
     const content = () => (
       <ReplyMarkdown
         sessions={specSessions}
         part={props.publication.part}
-        body={props.publication.files?.body ?? props.publication.text}
+        body={publicationText(props.publication)}
         selectable={platform.os === 'ios' ? undefined : true}
         passages={passages().get(props.publication.part)}
         options={{ preserveLineBreaks: true }}
@@ -3289,21 +3336,7 @@ export function ChatScreen(
       />
     );
     if (platform.os !== 'ios') return content();
-    const anchor = () => {
-      const { position, order, turnId } = props.turn.first;
-      if (ctrl.observation()?.run?.turnId !== turnId) return { position, order };
-    };
-    const quote = (text: string) => ({
-      sourceKey: props.publication.part,
-      anchor: anchor(),
-      reference: {
-        text: trimHostWhitespace(text),
-        label: assistantName(),
-        sourceMessageId: props.publication.part,
-        sourceTurnId: props.turn.first.turnId,
-        source: quoteOrigin(),
-      },
-    });
+    const quote = (text: string) => publicationQuote(props.turn, props.publication, text);
     return (
       <QuoteSelectionArea
         row={props.publication}
@@ -3313,7 +3346,7 @@ export function ChatScreen(
         onQuote={(text) => addQuote(quote(text))}
         onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
         onAskSide={
-          canBranch() && anchor()
+          canBranch() && publicationAnchor(props.turn)
             ? (text) => {
                 const selected = quote(text);
                 if (!selected.anchor) return false;
@@ -3446,7 +3479,8 @@ export function ChatScreen(
     onSelectMessages?: () => void;
   }) => {
     let row: ViewRef;
-    const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
+    const compactReply = () =>
+      platform.os === 'ios' && !ctrl.isRoom() && (!isBaka() || standaloneActivity(props.turn));
     const publishOutline = (value: ReplyOutline) => {
       const target = { ...value, key: props.turn.key, row };
       outline.set(target);
@@ -3465,7 +3499,7 @@ export function ChatScreen(
         : { middle: [], tail: props.turn.bodies },
     );
     const activity = computed(() =>
-      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail),
+      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail, isBaka()),
     );
     const citations = computed(() =>
       platform.os === 'ios'
@@ -5035,9 +5069,28 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const focusedQuestion = signal<symbol>();
+    let blurFrame: number | undefined;
+    const changeQuestionFocus = (field: symbol, focused: boolean) => {
+      if (!focused && untracked(focusedQuestion) !== field) return;
+      if (blurFrame !== undefined) cancelAnimationFrame(blurFrame);
+      blurFrame = undefined;
+      if (focused) focusedQuestion.set(field);
+      else {
+        // UIKit may blur the old input before focusing its replacement.
+        blurFrame = requestAnimationFrame(() => {
+          blurFrame = undefined;
+          focusedQuestion.set(undefined);
+        });
+      }
+    };
+    cleanup(() => {
+      if (blurFrame !== undefined) cancelAnimationFrame(blurFrame);
+    });
     const hideComposer = () =>
-      searching() &&
-      pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
+      (focusedQuestion() && keyboardHeight() > 0) ||
+      (searching() &&
+        pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight);
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     let transcriptOffset = 0;
     const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
@@ -5429,7 +5482,6 @@ export function ChatScreen(
         showQueue={hasQueueDock() && (inSheet || !compact())}
         onOpenPending={openPending}
         onEdit={editQueuedMessage}
-        onCloseEditor={closeQueueEditor}
         compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
@@ -5677,7 +5729,9 @@ export function ChatScreen(
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
-            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+            !selection.active() && !focusedQuestion() && followLatest()
+              ? { autoscrollToBottomThreshold: 64 }
+              : {}
           }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
@@ -5963,6 +6017,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onQuestionFocusChange={platform.os === 'ios' ? changeQuestionFocus : undefined}
                 onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
@@ -6004,8 +6059,17 @@ export function ChatScreen(
               const current = row();
               return current.kind === 'room' ? null : current;
             };
-            const rowGap = () =>
-              isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap();
+            const rowGap = () => {
+              if (!isBaka()) return 0;
+              const next = turns()[index() + 1];
+              if (next?.wake) return 2;
+              const current = turnRow();
+              if (platform.os === 'ios' && current && next) {
+                if (standaloneActivity(current)) return next.baka ? 0 : 6;
+                if (standaloneActivity(next)) return 4;
+              }
+              return transcriptGap;
+            };
             return (
               <View
                 testID={'chat-row:' + index() + ':' + row().key}
@@ -6047,7 +6111,18 @@ export function ChatScreen(
                               else={<AgentTranscriptItem turn={turn()} onLocate={locateQuote} />}
                             >
                               {(publication) => (
-                                <>
+                                <SwipeReply
+                                  disabled={selection.active() || !!strokeMode()}
+                                  at={publication().at}
+                                  canReply={
+                                    platform.os === 'ios' &&
+                                    canQuote() &&
+                                    !!trimHostWhitespace(publicationText(publication()))
+                                  }
+                                  onReply={() =>
+                                    addQuote(publicationQuote(turn(), publication()), false)
+                                  }
+                                >
                                   <If when={publication().workerTitle}>
                                     {(title) => (
                                       <If
@@ -6119,12 +6194,17 @@ export function ChatScreen(
                                       />
                                     )}
                                   </If>
-                                </>
+                                </SwipeReply>
                               )}
                             </If>
                           }
                         >
-                          <GoalContinuation objective={turn().goalObjective!} />
+                          <SwipeReply
+                            disabled={selection.active() || !!strokeMode()}
+                            at={turn().first.timestamp}
+                          >
+                            <GoalContinuation objective={turn().goalObjective!} />
+                          </SwipeReply>
                         </If>
                       )}
                     </If>
@@ -7387,14 +7467,14 @@ export function ChatScreen(
         </If>
 
         <If when={props.active() && pendingSheet()}>
-          <ChatSheet
-            title={queueEditor() ? tr('Edit queued message') : tr('Pending')}
-            scrollId="chat-pending-sheet-scroll"
-            editing={!!queueEditor()}
-            onClose={() => composerSheet.set(null)}
+          <PendingSheet
+            ctrl={ctrl}
+            generation={generation()}
+            editor={queueEditor}
+            onClose={closePending}
           >
             {pendingDock(true)}
-          </ChatSheet>
+          </PendingSheet>
         </If>
         <If when={replyImage()}>
           {(rows) => (

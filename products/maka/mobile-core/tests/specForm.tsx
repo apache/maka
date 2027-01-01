@@ -44,6 +44,7 @@ mount(() => {
       generation,
       [1, 2].map((sequence) => ({
         sequence,
+        at: sequence,
         turnId: 'same',
         text: '~~~spec\n' + stream.join('\n') + '\n~~~',
       })),

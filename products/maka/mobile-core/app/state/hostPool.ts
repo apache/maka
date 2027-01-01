@@ -153,14 +153,16 @@ export const savedHosts = computed<SavedHostItem[]>(() => snapshot()?.hosts ?? [
 export const devicePeerId = computed<string>(() => snapshot()?.devicePeerId ?? '');
 export const joinedServer = () => snapshot()?.server;
 export const serverConfigured = () => joinedServer() != null;
-export function directoryStatus() {
-  const status = joinedServer()?.sync;
-  if (!status) return undefined;
-  if (status === 'accessDenied') return tr('Maka Server denied access');
-  if (status === 'unavailable' || !network().online) return tr('Can’t reach Maka Server');
-  if (status === 'loading') return tr('Syncing computers…');
-  return undefined;
+export function directoryFeedback() {
+  const sync = joinedServer()?.sync;
+  if (sync === 'accessDenied')
+    return { status: tr('Maka Server denied access'), canAddComputer: true };
+  if (sync === 'unavailable' || (sync && !network().online))
+    return { status: tr('Can’t reach Maka Server'), canAddComputer: true };
+  if (sync === 'loading') return { status: tr('Syncing computers…'), canAddComputer: false };
+  return { status: undefined, canAddComputer: true };
 }
+export const directoryStatus = () => directoryFeedback().status;
 export const hasPairedHosts = computed<boolean>(
   () => savedHosts().length > 0 || serverConfigured(),
 );

@@ -51,7 +51,19 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import {
+  AlertDialog,
+  ContextMenu,
+  createNavStack,
+  Dialog,
+  Input,
+  MenuButton,
+  NavPage,
+  NavStack,
+  Sheet,
+  Tab,
+  Tabs,
+} from 'nsh/base';
 import { hasAgentEndpoint, type AgentHistoryPage } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
@@ -2046,9 +2058,10 @@ export function ChatListScreen(props: {
     renamingItem.set(null);
   };
 
+  const renameDisabled = () => renamingBusy() || !renameValue().trim();
   const submitRename = async () => {
     const item = renamingItem();
-    if (!item || renamingBusy()) return;
+    if (!item || renameDisabled()) return;
     renamingBusy.set(true);
     try {
       const ok = await renameSession(item, renameValue());
@@ -2057,6 +2070,139 @@ export function ChatListScreen(props: {
       renamingBusy.set(false);
     }
   };
+
+  function RenameSheet() {
+    const ios = platform.os === 'ios';
+    const form = () => (
+      <Scroll
+        testID="rename-form"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{
+          paddingTop: ios ? 16 : 0,
+          paddingBottom: ios ? 'env(safe-area-inset-bottom)' : renameLayout.bottomPadding(),
+        }}
+        keyboardDismissMode="interactive"
+        keyboardShouldPersistTaps="handled"
+      >
+        <InsetGroup elevated>
+          <View style={{ paddingHorizontal: 16, paddingVertical: ios ? 0 : 10 }}>
+            <Input
+              accessibilityLabel={tr('Conversation title')}
+              value={renameValue()}
+              autoFocus={ios}
+              returnKeyType={ios ? 'done' : undefined}
+              onSubmit={ios ? () => void submitRename() : undefined}
+              disabled={renamingBusy()}
+              placeholder={tr('Conversation title')}
+              onChange={({ value }) => renameValue.set(value)}
+              style={{
+                minHeight: 44,
+                ...type.body,
+                color: token('foreground'),
+                placeholderColor: token('muted-foreground'),
+                backgroundColor: 'transparent',
+              }}
+            />
+          </View>
+        </InsetGroup>
+
+        <If when={!ios}>
+          <View style={{ paddingHorizontal: spacing.pageX }}>
+            <ActionButton
+              title={tr('Save')}
+              variant="glassPrimary"
+              disabled={renameDisabled()}
+              onPress={() => void submitRename()}
+            />
+          </View>
+        </If>
+      </Scroll>
+    );
+    if (ios) {
+      const nav = createNavStack(['rename']);
+      return (
+        <Dialog
+          open={renamingItem() !== null}
+          presentation="pageSheet"
+          detents={['medium', 'large']}
+          animation={reduceMotion() ? 'none' : 'slide'}
+          accessibilityLabel={tr('Rename conversation')}
+          closeOnSwipe={canDismissRename()}
+          closeOnEscape={canDismissRename()}
+          closeOnBackdropPress={canDismissRename()}
+          onCancel={() => {
+            if (!canDismissRename()) void closeRename();
+          }}
+          onOpenChange={({ open }) => {
+            if (!open && canDismissRename()) renamingItem.set(null);
+          }}
+          style={{ flex: 1 }}
+        >
+          <NavStack state={nav} style={{ flex: 1 }}>
+            {() => (
+              <NavPage
+                title={tr('Rename conversation')}
+                style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+                ios={{
+                  headerLeftItems: [
+                    {
+                      key: 'cancel',
+                      systemItem: 'cancel',
+                      label: tr('Cancel'),
+                      disabled: renamingBusy(),
+                      onPress: () => void closeRename(),
+                    },
+                  ],
+                  headerRightItems: [
+                    {
+                      key: 'save',
+                      systemItem: 'save',
+                      label: tr('Save'),
+                      disabled: renameDisabled(),
+                      onPress: () => void submitRename(),
+                    },
+                  ],
+                }}
+              >
+                {form()}
+              </NavPage>
+            )}
+          </NavStack>
+        </Dialog>
+      );
+    }
+    return (
+      <Sheet
+        open={renamingItem() !== null}
+        accessibilityLabel={tr('Rename conversation')}
+        detents={[windowSize().height <= 430 ? 'large' : 'medium']}
+        closeOnSwipe={canDismissRename()}
+        closeOnEscape={canDismissRename()}
+        closeOnBackdropPress={canDismissRename()}
+        onOpenChange={({ open }) => {
+          if (!open && canDismissRename()) renamingItem.set(null);
+        }}
+        backdropStyle={{ backgroundColor: token('scrim') }}
+        popupStyle={{
+          ...renameLayout.extraGutters(),
+          ...renameLayout.keyboardBounds(),
+          backgroundColor: token('grouped-bg'),
+          borderTopLeftRadius: 20,
+          borderTopRightRadius: 20,
+          borderCurve: 'continuous',
+          paddingTop: 4,
+        }}
+      >
+        <SheetHeader
+          title={tr('Rename conversation')}
+          action={tr('Cancel')}
+          disabled={renamingBusy()}
+          onPress={() => void closeRename()}
+        />
+        {form()}
+      </Sheet>
+    );
+  }
 
   const headerLeftItems = computed(() =>
     selection.editingLayout()
@@ -3001,67 +3147,7 @@ export function ChatListScreen(props: {
             );
           }}
         </If>
-        {/* Rename Conversation Sheet */}
-        <Sheet
-          open={renamingItem() !== null}
-          accessibilityLabel={tr('Rename conversation')}
-          detents={[windowSize().height <= 430 ? 'large' : 'medium']}
-          closeOnSwipe={canDismissRename()}
-          closeOnEscape={canDismissRename()}
-          closeOnBackdropPress={canDismissRename()}
-          onOpenChange={({ open }) => {
-            if (!open && canDismissRename()) renamingItem.set(null);
-          }}
-          backdropStyle={{ backgroundColor: token('scrim') }}
-          popupStyle={{
-            ...renameLayout.extraGutters(),
-            ...renameLayout.keyboardBounds(),
-            backgroundColor: token('grouped-bg'),
-            borderTopLeftRadius: 20,
-            borderTopRightRadius: 20,
-            borderCurve: 'continuous',
-            paddingTop: 4,
-          }}
-        >
-          <SheetHeader
-            title={tr('Rename conversation')}
-            action={tr('Cancel')}
-            disabled={renamingBusy()}
-            onPress={() => void closeRename()}
-          />
-          <Scroll
-            testID="rename-form"
-            style={{ flex: 1, minHeight: 0 }}
-            contentStyle={{ paddingBottom: renameLayout.bottomPadding() }}
-            keyboardShouldPersistTaps="handled"
-          >
-            <InsetGroup elevated>
-              <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-                <Input
-                  accessibilityLabel={tr('Conversation title')}
-                  value={renameValue()}
-                  placeholder={tr('Conversation title')}
-                  onChange={({ value }) => renameValue.set(value)}
-                  style={{
-                    minHeight: 44,
-                    ...type.body,
-                    color: token('foreground'),
-                    placeholderColor: token('muted-foreground'),
-                    backgroundColor: 'transparent',
-                  }}
-                />
-              </View>
-            </InsetGroup>
-            <View style={{ paddingHorizontal: spacing.pageX }}>
-              <ActionButton
-                title={tr('Save')}
-                variant="glassPrimary"
-                disabled={renamingBusy() || !renameValue().trim()}
-                onPress={() => void submitRename()}
-              />
-            </View>
-          </Scroll>
-        </Sheet>
+        <RenameSheet />
       </View>
     );
   }
