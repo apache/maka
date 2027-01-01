@@ -85,9 +85,10 @@ export function DeviceDetailScreen(props: {
     const draft = editedName();
     return canRename() && draft !== null && draft.trim() !== host()!.hostName.trim();
   };
+  const dirty = () => hasNameEdit() || !!relayUrl().trim() || !!relayToken().trim();
   const back = async () => {
     if (savingName()) return;
-    if (!hasNameEdit() || (await confirmDiscard())) props.onBack();
+    if (!dirty() || (await confirmDiscard())) props.onBack();
   };
   const conn = () => activeHostInfo(props.rootId);
   const connState = () => hostConnectionState(props.rootId);
@@ -129,6 +130,7 @@ export function DeviceDetailScreen(props: {
         withRelayToken ? relayToken() : undefined,
       );
       if (ok && withRelayToken) {
+        relayUrl.set('');
         relayToken.set('');
         showRelayAuth.set(false);
       }
@@ -175,15 +177,16 @@ export function DeviceDetailScreen(props: {
       headerBackTitle={host()?.hostName}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      popOnBack={!hasNameEdit() && !savingName()}
+      popOnBack={!dirty() && !savingName()}
       onBackPress={() => {
-        if (hasNameEdit()) void back();
+        if (dirty()) void back();
       }}
       ios={{
         headerRightItems: hasNameEdit()
           ? [
               {
                 key: 'save',
+                systemItem: 'save',
                 label: tr('Save'),
                 disabled: busy(),
                 onPress: () => void handleRename(),
@@ -273,6 +276,7 @@ export function DeviceDetailScreen(props: {
                         <Input
                           accessibilityLabel={tr('Saved Host relay URL')}
                           value={relayUrl()}
+                          disabled={busy()}
                           placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
                           onChange={({ value }) => relayUrl.set(value)}
                           style={{
@@ -292,6 +296,7 @@ export function DeviceDetailScreen(props: {
                         <Input
                           accessibilityLabel={tr('Saved Host relay Bearer token')}
                           value={relayToken()}
+                          disabled={busy()}
                           placeholder={tr('Paste relay token')}
                           masked
                           onChange={({ value }) => relayToken.set(value)}
