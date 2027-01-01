@@ -128,11 +128,9 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
       <View
         class="transition-opacity duration-150 motion-reduce:transition-none"
         style={{
-          position: 'absolute',
-          top: 0,
-          bottom: 0,
-          left: 0,
-          right: 0,
+          ...(copied
+            ? { height: 24 }
+            : { position: 'absolute' as const, top: 0, bottom: 0, left: 0, right: 0 }),
           flexDirection: 'row',
           gap: 4,
           alignItems: 'center',
@@ -152,7 +150,7 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
               color: token('foreground'),
             }}
           >
-            {copied ? tr('Copied') : failed() ? tr('Copy failed') : tr('Copy')}
+            {copied ? tr('Copied') : failed() ? tr('Failed') : tr('Copy')}
           </Text>
         </If>
       </View>
@@ -161,7 +159,7 @@ function CodeCopyLabel(props: { result?: CopyResult }) {
   return (
     <View
       accessibilityElementsHidden
-      style={{ width: compact() ? 34 : 88 * fontScale(), height: 24, pointerEvents: 'none' }}
+      style={{ minWidth: compact() ? 34 : 24, maxWidth: 88 * fontScale(), pointerEvents: 'none' }}
     >
       {label(false)}
       {label(true)}
@@ -227,7 +225,12 @@ export function Markdown(props: TextViewProps & { copyOwner?: string }) {
           <View
             testID={id === 'expand' ? 'chat-code' : undefined}
             hitSlop={{ top: 10, bottom: 10 }}
-            style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
+            style={{
+              width: owner() !== undefined && id === 'expand' && fontScale() <= 1.3 ? 24 : 44,
+              height: 24,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
           >
             <Icon
               name={id === 'expand' ? 'expand' : 'copy'}
