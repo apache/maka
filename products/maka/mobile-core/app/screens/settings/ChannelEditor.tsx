@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { effect, signal, untracked } from 'nsh';
+import { WechatLogin, type LoginSession } from './WechatLogin';
+import { effect, signal, untracked, lifecycle, platform } from 'nsh';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { hostQuery } from '../../bridge';
 import { accountStatus } from '../../state/settings/channels';
@@ -50,6 +51,11 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
   const id = target.id ?? crypto.randomUUID();
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
+  const login = signal<LoginSession | null>(null);
+  const canLogin = () =>
+    platform.os === 'ios' &&
+    kind === 'wechat.ilink' &&
+    activeHostInfo(props.rootId)?.endpoints.includes('channelAccess');
   const data = signal<Awaited<ReturnType<typeof readTarget>> | null>(null);
   const draft = signal<AccountDraft | null>(null);
   const value = () => draft()!;
@@ -71,13 +77,14 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
       data.set(next);
     }, failure());
   effect(() => {
-    if (props.active?.() !== false) untracked(reload);
+    if (props.active?.() !== false && !login()) untracked(reload);
   });
   const account = () => data()?.account;
   const installation = () => data()?.installations.find((i) => JSON.stringify(i.id) === selected());
   const dirty = () =>
     !!data() &&
-    (!!token() ||
+    ((!target.id && kind === 'wechat.ilink') ||
+      !!token() ||
       !!appToken() ||
       JSON.stringify(value()) !== JSON.stringify(accountDraft(kind, account())) ||
       (!target.id && selected() !== JSON.stringify(data()!.installations[0]?.id)));
@@ -89,9 +96,10 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
         token() || appToken() ? () => credential(kind, token(), appToken()) : undefined;
       const change = prepareAccount(kind, draft, current, secret);
       const bot = installation()!;
+      const signIn = canLogin() && !current && draft.enabled;
       if (
         !(await confirmSettingAction(
-          tr('Save account'),
+          tr(signIn ? 'Save and sign in to WeChat' : 'Save account'),
           tr('Save'),
           false,
           [
@@ -116,11 +124,32 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
         return;
       }
       if (!work.canWrite()) return;
-      await submitAccount(rpc, target, current, { id, installationId: bot.id, ...change });
-      if (!work.canWrite()) return;
+      const result = await submitAccount(rpc, target, current, {
+        id,
+        installationId: bot.id,
+        ...change,
+      });
+      const connection = work.writeGeneration();
+      if (connection === undefined) return;
       clear();
-      props.onBack();
+      if (signIn && lifecycle() === 'active')
+        login.set({ accountId: id, generation: result.generation, connection });
+      else props.onBack();
     }, tr('Check the channel settings and credentials.'));
+  const signIn = () =>
+    void work.run(async () => {
+      const current = account();
+      if (
+        !canLogin() ||
+        !current?.enabled ||
+        dirty() ||
+        !(await confirmSettingAction(tr('Sign in to WeChat'), tr('Sign in to WeChat'), false, id))
+      )
+        return;
+      const connection = work.writeGeneration();
+      if (connection !== undefined && lifecycle() === 'active')
+        login.set({ accountId: id, generation: current.generation, connection });
+    }, failure());
   const testSaved = () =>
     void work.run(async () => {
       const current = account();
@@ -169,154 +198,179 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
       work={work}
       ready={!!data()}
       reload={reload}
-      save={save}
-      dirty={dirty()}
+      save={login() ? undefined : save}
+      dirty={!login() && dirty()}
       saveDisabled={
         !installation() ||
         (!account()?.credentialConfigured && kind !== 'wechat.ilink' && !token().trim()) ||
         (kind === 'slack' && !!token().trim() !== !!appToken().trim())
       }
     >
-      <If when={account()}>
-        {(a) => (
-          <InsetGroup>
-            <GroupRow
-              title={tr(accountStatus(a()))}
-              multiline
-              subtitle={tr('Account ID: {id}', { id: a().id })}
-            />
-          </InsetGroup>
+      <If when={login()}>
+        {(session) => (
+          <WechatLogin
+            session={session()}
+            rootId={props.rootId}
+            active={props.active}
+            onBack={props.onBack}
+          />
         )}
       </If>
-      <InsetGroup header={provider()}>
-        <SettingChoice
-          title={tr('Assistant')}
-          multiline
-          value={selected()}
-          options={data()!.installations.map((i) => ({ id: JSON.stringify(i.id), label: i.name }))}
-          change={(id) => selected.set(id)}
-          disabled={!!target.id || work.busy()}
-          divider
-        />
-        <SettingField
-          label={tr('Account name')}
-          value={value().label}
-          edit={(label) => edit({ label })}
-          disabled={work.busy()}
-          divider
-        />
-        <SettingSwitch
-          title={tr('Enabled')}
-          checked={value().enabled}
-          change={(enabled) => edit({ enabled })}
-          disabled={work.busy()}
-        />
-      </InsetGroup>
-      <If when={kind !== 'wechat.ilink'}>
-        <InsetGroup>
-          <If when={kind === 'feishu' || kind === 'dingtalk'}>
-            <SettingField
-              label={kind === 'feishu' ? 'App ID' : 'Client ID'}
-              value={value().identity}
-              edit={(identity) => edit({ identity })}
-              disabled={work.busy()}
-              divider
+      <If when={!login()}>
+        <If when={account()}>
+          {(a) => (
+            <InsetGroup>
+              <GroupRow
+                title={tr(accountStatus(a()))}
+                multiline
+                subtitle={tr('Account ID: {id}', { id: a().id })}
+              />
+            </InsetGroup>
+          )}
+        </If>
+        <If when={canLogin() && account()?.enabled}>
+          <InsetGroup>
+            <GroupRow
+              title={tr('Sign in to WeChat')}
+              tone="primary"
+              disabled={work.busy() || dirty()}
+              onPress={signIn}
             />
-          </If>
-          <If when={kind === 'feishu'}>
-            <SettingChoice
-              title={tr('Domain')}
-              options={[
-                { id: 'feishu', label: tr('Feishu') },
-                { id: 'lark', label: 'Lark' },
-                { id: 'custom', label: tr('Custom') },
-              ]}
-              value={value().domain}
-              change={(domain) => edit({ domain, url: '' })}
-              disabled={work.busy()}
-              divider
-            />
-          </If>
-          <If when={kind !== 'feishu' || value().domain === 'custom'}>
-            <SettingField
-              label={tr('Endpoint URL')}
-              keyboard="url"
-              placeholder={kind === 'feishu' ? 'https://' : tr('Default')}
-              value={value().url}
-              edit={(url) => edit({ url })}
-              disabled={work.busy()}
-              divider
-            />
-          </If>
+          </InsetGroup>
+        </If>
+        <InsetGroup header={provider()}>
           <SettingChoice
-            title={tr('Chat scope')}
+            title={tr('Assistant')}
             multiline
-            value={value().scope}
-            options={scopes[kind].map((id, i) => ({
-              id,
-              label: tr(i ? 'Direct messages and group mentions' : 'Direct messages only'),
+            value={selected()}
+            options={data()!.installations.map((i) => ({
+              id: JSON.stringify(i.id),
+              label: i.name,
             }))}
-            change={(scope) => edit({ scope })}
+            change={(id) => selected.set(id)}
+            disabled={!!target.id || work.busy()}
+            divider
+          />
+          <SettingField
+            label={tr('Account name')}
+            value={value().label}
+            edit={(label) => edit({ label })}
+            disabled={work.busy()}
+            divider
+          />
+          <SettingSwitch
+            title={tr('Enabled')}
+            checked={value().enabled}
+            change={(enabled) => edit({ enabled })}
             disabled={work.busy()}
           />
         </InsetGroup>
-        <InsetGroup
-          footer={
-            account()?.credentialConfigured
-              ? tr('Leave blank to keep credentials. A new destination requires new credentials.')
-              : undefined
-          }
-        >
-          <SettingField
-            label={
-              secretLabel() + (account()?.credentialConfigured ? ' · ' + tr('Configured') : '')
+        <If when={kind !== 'wechat.ilink'}>
+          <InsetGroup>
+            <If when={kind === 'feishu' || kind === 'dingtalk'}>
+              <SettingField
+                label={kind === 'feishu' ? 'App ID' : 'Client ID'}
+                value={value().identity}
+                edit={(identity) => edit({ identity })}
+                disabled={work.busy()}
+                divider
+              />
+            </If>
+            <If when={kind === 'feishu'}>
+              <SettingChoice
+                title={tr('Domain')}
+                options={[
+                  { id: 'feishu', label: tr('Feishu') },
+                  { id: 'lark', label: 'Lark' },
+                  { id: 'custom', label: tr('Custom') },
+                ]}
+                value={value().domain}
+                change={(domain) => edit({ domain, url: '' })}
+                disabled={work.busy()}
+                divider
+              />
+            </If>
+            <If when={kind !== 'feishu' || value().domain === 'custom'}>
+              <SettingField
+                label={tr('Endpoint URL')}
+                keyboard="url"
+                placeholder={kind === 'feishu' ? 'https://' : tr('Default')}
+                value={value().url}
+                edit={(url) => edit({ url })}
+                disabled={work.busy()}
+                divider
+              />
+            </If>
+            <SettingChoice
+              title={tr('Chat scope')}
+              multiline
+              value={value().scope}
+              options={scopes[kind].map((id, i) => ({
+                id,
+                label: tr(i ? 'Direct messages and group mentions' : 'Direct messages only'),
+              }))}
+              change={(scope) => edit({ scope })}
+              disabled={work.busy()}
+            />
+          </InsetGroup>
+          <InsetGroup
+            footer={
+              account()?.credentialConfigured
+                ? tr('Leave blank to keep credentials. A new destination requires new credentials.')
+                : undefined
             }
-            value={token()}
-            edit={(s) => token.set(s)}
-            secret
-            disabled={work.busy()}
-            divider={kind === 'slack'}
-          />
-          <If when={kind === 'slack'}>
+          >
             <SettingField
               label={
-                'App-Level Token' +
-                (account()?.credentialConfigured ? ' · ' + tr('Configured') : '')
+                secretLabel() + (account()?.credentialConfigured ? ' · ' + tr('Configured') : '')
               }
-              value={appToken()}
-              edit={(s) => appToken.set(s)}
+              value={token()}
+              edit={(s) => token.set(s)}
               secret
               disabled={work.busy()}
+              divider={kind === 'slack'}
             />
-          </If>
-        </InsetGroup>
-      </If>
-      <If
-        when={
-          kind !== 'wechat.ilink' &&
-          account()?.enabled &&
-          account()?.credentialConfigured &&
-          activeHostInfo(props.rootId)?.endpoints.includes('channelAccess')
-        }
-      >
-        <InsetGroup>
-          <GroupRow
-            title={tr('Test connection')}
-            tone="primary"
-            disabled={work.busy() || dirty()}
-            onPress={testSaved}
-          />
-        </InsetGroup>
-      </If>
-      <If when={!!target.id}>
-        <InsetGroup>
-          <GroupRow
-            title={tr('Delete account')}
-            tone="destructive"
-            onPress={remove}
-            disabled={work.busy() || dirty()}
-          />
-        </InsetGroup>
+            <If when={kind === 'slack'}>
+              <SettingField
+                label={
+                  'App-Level Token' +
+                  (account()?.credentialConfigured ? ' · ' + tr('Configured') : '')
+                }
+                value={appToken()}
+                edit={(s) => appToken.set(s)}
+                secret
+                disabled={work.busy()}
+              />
+            </If>
+          </InsetGroup>
+        </If>
+        <If
+          when={
+            kind !== 'wechat.ilink' &&
+            account()?.enabled &&
+            account()?.credentialConfigured &&
+            activeHostInfo(props.rootId)?.endpoints.includes('channelAccess')
+          }
+        >
+          <InsetGroup>
+            <GroupRow
+              title={tr('Test connection')}
+              tone="primary"
+              disabled={work.busy() || dirty()}
+              onPress={testSaved}
+            />
+          </InsetGroup>
+        </If>
+        <If when={!!target.id}>
+          <InsetGroup>
+            <GroupRow
+              title={tr('Delete account')}
+              tone="destructive"
+              onPress={remove}
+              disabled={work.busy() || dirty()}
+            />
+          </InsetGroup>
+        </If>
       </If>
     </SettingsForm>
   );

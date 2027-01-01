@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { wechatLogin } from '../channel-access/contract.js';
 import type { Contract } from '../../../packages/plugin-sdk/src/index.js';
 
 export const WECHAT_PACKAGE_ID = 'maka.channel.wechat' as const;
@@ -94,6 +95,7 @@ export const WECHAT_CONTROL_CONTRACT: Contract = {
   interface: {
     kind: 'service',
     methods: {
+      wechatLogin,
       startQrLogin: {
         mode: 'mutation',
         input: {

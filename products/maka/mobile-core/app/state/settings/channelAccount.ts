@@ -145,8 +145,7 @@ function publicConfig(kind: Kind, draft: AccountDraft, url: string, account?: Ac
   const config: Record<string, string> = {};
   if (label) config.label = label;
   if (kind === 'wechat.ilink') {
-    if (!account) throw new LocalizedSettingsError('Unavailable');
-    const data = account.config;
+    const data = account?.config;
     if (data && typeof data === 'object' && 'botId' in data && typeof data.botId === 'string')
       config.botId = data.botId;
     return config;
@@ -254,4 +253,5 @@ export async function submitAccount(
     throw new LocalizedSettingsError(
       result.kind === 'conflict' ? 'Refresh and try again.' : 'Rejected',
     );
+  return result;
 }

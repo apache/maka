@@ -29,6 +29,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Network");
         println!("cargo:rerun-if-changed=src/rotors.m");
         println!("cargo:rerun-if-changed=src/paste.m");
+        println!("cargo:rerun-if-changed=src/login_qr.m");
+        println!("cargo:rustc-link-lib=framework=CoreImage");
         println!("cargo:rerun-if-changed=src/symbols.m");
         println!("cargo:rustc-link-lib=framework=Symbols");
         println!("cargo:rerun-if-changed=src/catalog_search.m");
@@ -44,6 +46,7 @@ fn main() {
             .file("src/network_diagnostics.m")
             .file("src/rotors.m")
             .file("src/paste.m")
+            .file("src/login_qr.m")
             .file("src/symbols.m")
             .file("src/catalog_search.m")
             .file("src/live_activity.m")

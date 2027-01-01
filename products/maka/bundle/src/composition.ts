@@ -290,6 +290,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
         'channel-access',
         {},
         {
+          wechat: [local('channel-wechat', 'wechat')],
           feishu: [local('channel-feishu', 'feishu')],
           slack: [local('channel-slack', 'slack')],
           dingtalk: [local('channel-dingtalk', 'dingtalk')],
@@ -368,7 +369,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
     grant: { methods, recovery },
   });
   const endpoints: Record<string, Endpoint> = {
-    channelAccess: expose('gateway', 'channelAccess', ['testSaved'], false),
+    channelAccess: expose('gateway', 'channelAccess', ['wechatLogin', 'testSaved'], false),
     management: expose(
       'host-deployment-gateway',
       'management',

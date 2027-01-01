@@ -24,6 +24,29 @@ export const accountProperties = {
   accountId: { type: 'string', format: 'uuid' },
   generation: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
 };
+export type LoginEvent =
+  | { status: 'waiting'; qrContent: string; expiresAt: number }
+  | { status: 'scanned' | 'confirmed' | 'expired' | 'failed' };
+export const wechatLogin = {
+  mode: 'subscription',
+  input: {
+    type: 'object',
+    properties: accountProperties,
+    required: ['accountId', 'generation'],
+    additionalProperties: false,
+  },
+  output: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['waiting', 'scanned', 'confirmed', 'expired', 'failed'] },
+      qrContent: { type: 'string', maxLength: 524288 },
+      expiresAt: { type: 'integer', minimum: 0 },
+    },
+    required: ['status'],
+    additionalProperties: false,
+  },
+  resources: {},
+} as const;
 export const channelAccess = {
   name: 'maka.channel.Access',
   version: 1,
@@ -31,6 +54,7 @@ export const channelAccess = {
   interface: {
     kind: 'service',
     methods: {
+      wechatLogin,
       testSaved: {
         mode: 'query',
         input: {

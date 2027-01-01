@@ -26,6 +26,7 @@ import { DINGTALK_CONTROL_CONTRACT } from '../channel-dingtalk/contract.js';
 import { DISCORD_CONTROL_CONTRACT } from '../channel-discord/contract.js';
 import { TELEGRAM_CONTROL_CONTRACT } from '../channel-telegram/contract.js';
 
+import { WECHAT_CONTROL_CONTRACT } from '../channel-wechat/contract.js';
 function optional(contract: Contract, method: string): Import {
   const { interface: service } = contract;
   if (service.kind !== 'service' || !service.methods[method])
@@ -49,6 +50,7 @@ export default localizePackage({
       implementation: { kind: 'javascript', module: 'host.js', realm: 'shared' },
       configuration: empty,
       imports: {
+        wechat: optional(WECHAT_CONTROL_CONTRACT, 'wechatLogin'),
         feishu: optional(FEISHU_CONTROL_CONTRACT, 'testConnection'),
         slack: optional(SLACK_CONTROL_CONTRACT, 'testConnection'),
         dingtalk: optional(DINGTALK_CONTROL_CONTRACT, 'testConnection'),

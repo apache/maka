@@ -75,7 +75,10 @@ export function ChannelsSettingsScreen(
     if (!host) throw new LocalizedSettingsError('Computer is offline');
     if (!host.endpoints.includes('management') || !host.endpoints.includes('settings'))
       throw new LocalizedSettingsError('Access denied.');
-    const data = await readChannels(rpc);
+    const data = await readChannels(
+      rpc,
+      platform.os === 'ios' && host.endpoints.includes('channelAccess'),
+    );
     if (current()) snapshot.set({ ...data, current });
   };
   const reload = () => void work.run(load, tr('Could not load channels.'));
