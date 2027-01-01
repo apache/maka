@@ -58,7 +58,14 @@ import type { RoomComputer } from '../../state/roomInvite';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
+import {
+  ActionButton,
+  BannerNotice,
+  Button,
+  glassSurfaceStyle,
+  Icon,
+  ScreenHeader,
+} from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { OfflineComputer } from '../settings/ComputerContext';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
@@ -107,6 +114,8 @@ export function JoinedRoomScreen(props: {
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
   const byId = computed(() => new Map(messages().map((message, index) => [message.id, index])));
   const reply = signal<RoomReply | undefined>(undefined);
+  const ios = platform.os === 'ios';
+  const composing = signal(false);
   const draft = () => getDraft(rootId, draftSessionId).input;
   let list: ListRef | undefined;
   let opened = false;
@@ -240,6 +249,8 @@ export function JoinedRoomScreen(props: {
       return roomOwnerLabel(members().get('human')?.title, hostName || tr('Room owner'));
     return members().get(id)?.title ?? tr('Unknown');
   };
+  const sendDisabled = () =>
+    generation() === undefined || work.busy() || (ios && composing()) || !draft().text.trim();
   const post = () =>
     work.run(async () => {
       const submitted = draft();
@@ -493,9 +504,24 @@ export function JoinedRoomScreen(props: {
                       />
                     )}
                   </If>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      gap: 8,
+                      ...(ios
+                        ? {
+                            ...glassSurfaceStyle(22),
+                            alignItems: 'flex-end',
+                            paddingLeft: 16,
+                            paddingRight: 4,
+                          }
+                        : { alignItems: 'center' }),
+                    }}
+                  >
                     <Input
                       multiline
+                      scrollbar={ios ? true : undefined}
+                      onCompositionChange={({ composing: active }) => composing.set(active)}
                       value={draft().text}
                       placeholder={tr('Message…')}
                       accessibilityLabel={tr('Message composer')}
@@ -505,23 +531,63 @@ export function JoinedRoomScreen(props: {
                       }}
                       style={{
                         ...type.body,
-                        color: token('foreground'),
-                        backgroundColor: token('inline-card'),
-                        borderRadius: spacing.groupRadius,
                         flex: 1,
                         minHeight: 44,
-                        maxHeight: 140,
-                        padding: 12,
+                        ...(ios
+                          ? {
+                              minWidth: 0,
+                              color: token('glass-foreground'),
+                              placeholderColor: token('glass-muted'),
+                              backgroundColor: 'transparent',
+                              maxHeight: Math.max(116, type.body.lineHeight * fontScale() + 22),
+                              paddingVertical: 11,
+                            }
+                          : {
+                              color: token('foreground'),
+                              backgroundColor: token('inline-card'),
+                              borderRadius: spacing.groupRadius,
+                              maxHeight: 140,
+                              padding: 12,
+                            }),
                       }}
                     />
-                    <ActionButton
-                      pill
-                      compact
-                      minHeight={44}
-                      title={tr('Send')}
-                      disabled={!draft().text.trim() || generation() === undefined || work.busy()}
-                      onPress={() => void post()}
-                    />
+                    <If
+                      when={ios}
+                      else={
+                        <ActionButton
+                          pill
+                          compact
+                          minHeight={44}
+                          title={tr('Send')}
+                          disabled={sendDisabled()}
+                          onPress={() => void post()}
+                        />
+                      }
+                    >
+                      <Button
+                        accessibilityLabel={tr('Send')}
+                        disabled={sendDisabled()}
+                        disabledStyle={{ opacity: 0.35 }}
+                        onPress={() => void post()}
+                        hitSlop={4}
+                        style={{
+                          width: 36,
+                          height: 36,
+                          marginVertical: 4,
+                          borderRadius: 18,
+                          backgroundColor: token('glass-accent'),
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Icon
+                          name="send"
+                          color={token('glass-primary-fg')}
+                          size={18}
+                          strokeWidth={2.3}
+                        />
+                      </Button>
+                    </If>
                   </View>
                 </View>
               </View>

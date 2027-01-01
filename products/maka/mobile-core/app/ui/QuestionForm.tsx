@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
+import { cleanup, platform, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
@@ -154,12 +154,16 @@ export function QuestionFields(props: {
                 }
                 style={{
                   ...type.body,
-                  minHeight: spacing.rowMinHeight,
                   color: token('foreground'),
-                  backgroundColor: token(grouped() ? 'grouped-bg' : 'inline-command'),
-                  borderRadius: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
+                  ...(platform.os === 'ios'
+                    ? { minHeight: 96, maxHeight: 220, backgroundColor: 'transparent' }
+                    : {
+                        minHeight: spacing.rowMinHeight,
+                        backgroundColor: token(grouped() ? 'grouped-bg' : 'inline-command'),
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                      }),
                 }}
               />
             </View>

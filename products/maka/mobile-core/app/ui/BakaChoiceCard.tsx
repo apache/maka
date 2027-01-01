@@ -209,18 +209,12 @@ export function BakaChoiceCard(props: {
         onCompositionChange={({ composing: active }) => composing.set(active)}
         style={{
           ...type.body,
-          minHeight: spacing.rowMinHeight,
+          minHeight: ios ? 96 : spacing.rowMinHeight,
           color: token('foreground'),
-          maxHeight: ios ? spacing.rowMinHeight * 3 : undefined,
-          backgroundColor: token(ios ? 'surface-elevated' : 'inline-command'),
-          borderWidth: ios ? 1 : undefined,
-          borderColor: ios
-            ? editor() === 'focused'
-              ? token('glass-accent')
-              : 'transparent'
-            : undefined,
-          borderRadius: ios ? spacing.groupRadius : 8,
-          paddingLeft: ios ? spacing.pageX : 10,
+          maxHeight: ios ? 220 : undefined,
+          backgroundColor: ios ? 'transparent' : token('inline-command'),
+          borderRadius: ios ? undefined : 8,
+          paddingLeft: ios ? 6 : 10,
           paddingRight: ios ? (draft().note ? spacing.rowMinHeight : spacing.pageX) : 10,
           paddingVertical: ios ? 10 : 6,
         }}

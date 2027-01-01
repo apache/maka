@@ -6820,6 +6820,7 @@ export function ChatScreen(
                 <Input
                   ref={(r) => (inputRef = r)}
                   multiline
+                  scrollbar={platform.os === 'ios' ? true : undefined}
                   accessibilityLabel={tr('Message composer')}
                   accessibilityHint={shortSteerPlaceholder() ? tr('Steer or message…') : undefined}
                   value={composerText()}
