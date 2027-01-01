@@ -62,7 +62,7 @@ import {
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
 import { trimHostWhitespace } from '../../hostText';
-import { codeBlockOpen } from '../../CodeBlockModal';
+import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { citationRowKind, groupCitationItems, mountedCitations } from './inlineCitations';
 import { pendingRequests } from '../../approvalDeck';
 import {
@@ -6510,7 +6510,7 @@ export function ChatScreen(
                     <If
                       when={message().mine}
                       else={
-                        <TextView
+                        <Markdown
                           markdown={message().text}
                           options={{ preserveLineBreaks: true, links: false, images: false }}
                           codeBlockActions={[]}
