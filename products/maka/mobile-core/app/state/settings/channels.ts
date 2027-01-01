@@ -123,15 +123,15 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
 
   const rows: ChannelRow[] = [];
   const requests: ChannelRow[] = [];
-  const available: { target: Omit<AccountTarget, 'source'>; title: UiText }[] = [];
+  const available: Omit<AccountTarget, 'source'>[] = [];
   for (const [providerPackage, { title, accounts }] of providers) {
     const active = hosts.has(providerPackage);
     const kind = active ? providerKind(providerPackage) : undefined;
     const add =
       kind && kind !== 'wechat.ilink' && data.installations.length
-        ? { kind, providerPackage }
+        ? { kind, providerPackage, title }
         : undefined;
-    if (add) available.push({ target: add, title });
+    if (add) available.push(add);
     if (!accounts.length)
       rows.push({
         key: 'provider:' + providerPackage,
@@ -147,7 +147,8 @@ function channelRows(instances: ManagedInstance[], data: Channels) {
       rows.push({
         key: id,
         title,
-        target: kind && kind === channel.channelKind ? { kind, providerPackage, id } : undefined,
+        target:
+          kind && kind === channel.channelKind ? { kind, providerPackage, id, title } : undefined,
         status: active && bot ? accountStatus(channel) : 'Unavailable',
         account: {
           label:

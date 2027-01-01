@@ -45,7 +45,7 @@ import {
 } from '../../state/settings/channels';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, ScreenHeader } from '../../ui';
+import { ActionButton, BannerNotice, Button, GroupRow, Icon, ScreenHeader } from '../../ui';
 import type { AccountTarget } from '../../state/settings/channelAccount';
 import type { SettingsPageProps } from './SettingsForm';
 
@@ -100,6 +100,7 @@ export function ChannelsSettingsScreen(
     const data = visible();
     if (data && !work.busy() && !work.error()) props.open({ ...target, source: data.source });
   };
+  const cannotAdd = () => !visible()?.available.length || work.busy() || !!work.error();
   const addAccount = async () => {
     const data = visible();
     if (!data || work.busy() || work.error()) return;
@@ -107,15 +108,15 @@ export function ChannelsSettingsScreen(
       presentation: 'actionSheet',
       title: tr('Add account'),
       actions: [
-        ...data.available.map(({ target, title }) => ({
-          id: target.providerPackage,
+        ...data.available.map(({ providerPackage, title }) => ({
+          id: providerPackage,
           label: resolveDisplayText(title, currentLocale()),
         })),
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
       ],
     });
-    const choice = data.available.find(({ target }) => target.providerPackage === action);
-    if (choice && data === visible()) edit(choice.target);
+    const choice = data.available.find((target) => target.providerPackage === action);
+    if (choice && data === visible()) edit(choice);
   };
   const openChat = (chat: BotChat) => {
     const data = visible();
@@ -173,7 +174,7 @@ export function ChannelsSettingsScreen(
             key: 'add',
             systemItem: 'add',
             label: tr('Add account'),
-            disabled: !visible()?.available.length || work.busy() || !!work.error(),
+            disabled: cannotAdd(),
             onPress: () => void addAccount(),
           },
           {
@@ -186,14 +187,29 @@ export function ChannelsSettingsScreen(
       }}
       headerRight={
         platform.os === 'android' ? (
-          <ActionButton
-            title={tr('Refresh')}
-            variant="quiet"
-            compact
-            minHeight={spacing.rowMinHeight}
-            disabled={!activeHostInfo(rootId) || work.busy()}
-            onPress={reload}
-          />
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Button
+              accessibilityLabel={tr('Add account')}
+              disabled={cannotAdd()}
+              onPress={() => void addAccount()}
+              style={{
+                minWidth: 48,
+                minHeight: 48,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="plus" color={token('primary')} size={22} />
+            </Button>
+            <ActionButton
+              title={tr('Refresh')}
+              variant="quiet"
+              compact
+              minHeight={spacing.rowMinHeight}
+              disabled={!activeHostInfo(rootId) || work.busy()}
+              onPress={reload}
+            />
+          </View>
         ) : undefined
       }
       header={
@@ -218,20 +234,6 @@ export function ChannelsSettingsScreen(
         </If>
         <If when={visible()?.rows.length === 0}>
           <BannerNotice title={tr('No channels')} />
-        </If>
-        <If
-          when={
-            visible()?.available.length &&
-            (platform.os !== 'ios' || !visible()?.rows.some((r) => !r.request && r.account))
-          }
-        >
-          <View style={{ paddingHorizontal: spacing.pageX, paddingBottom: 12 }}>
-            <ActionButton
-              title={tr('Add account')}
-              disabled={work.busy() || !!work.error()}
-              onPress={() => void addAccount()}
-            />
-          </View>
         </If>
         <List
           each={visible()?.rows ?? []}
@@ -286,6 +288,7 @@ export function ChannelsSettingsScreen(
                   {(target) => (
                     <GroupRow
                       title={tr('Edit account')}
+                      divider={!!summary()?.account?.chat}
                       chevron
                       disabled={work.busy() || !!work.error()}
                       onPress={() => edit(target())}

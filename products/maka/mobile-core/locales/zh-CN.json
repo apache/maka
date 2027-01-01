@@ -554,6 +554,7 @@
   "Chat scope": "聊天范围",
   "Direct messages only": "仅私聊",
   "Direct messages and group mentions": "私聊和群内 @ 提及",
+  "All pairings will be removed. Senders must pair again.": "所有配对都将移除，发送者需要重新配对。",
   "Configuration changes can close pending deliveries.": "修改配置可能会终止待发送的消息。",
   "Enter the application ID.": "请输入应用 ID。",
   "Check the channel settings and credentials.": "请检查渠道设置和凭据。",

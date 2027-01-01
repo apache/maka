@@ -551,6 +551,7 @@
   "Chat scope": "Сообщения",
   "Direct messages only": "Только личные сообщения",
   "Direct messages and group mentions": "Личные сообщения и упоминания в группах",
+  "All pairings will be removed. Senders must pair again.": "Все привязки будут удалены. Отправителям потребуется повторная привязка.",
   "Configuration changes can close pending deliveries.": "Изменения могут отменить отправку ожидающих сообщений.",
   "Enter the application ID.": "Введите ID приложения.",
   "Check the channel settings and credentials.": "Проверьте настройки канала и учётные данные.",

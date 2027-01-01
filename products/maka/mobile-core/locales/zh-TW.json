@@ -553,6 +553,7 @@
   "Chat scope": "聊天範圍",
   "Direct messages only": "僅私訊",
   "Direct messages and group mentions": "私訊和群組 @ 提及",
+  "All pairings will be removed. Senders must pair again.": "所有配對都會移除，傳送者需要重新配對。",
   "Configuration changes can close pending deliveries.": "修改設定可能會終止待傳送的訊息。",
   "Enter the application ID.": "請輸入應用程式 ID。",
   "Check the channel settings and credentials.": "請檢查管道設定和憑證。",

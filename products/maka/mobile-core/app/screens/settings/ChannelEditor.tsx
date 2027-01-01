@@ -19,12 +19,14 @@
 
 import { effect, signal, untracked } from 'nsh';
 import { accountStatus } from '../../state/settings/channels';
-import { tr } from '../../locale';
+import { resolveDisplayText } from '../../../../../../packages/plugin-sdk/src/index.js';
+import { currentLocale, tr } from '../../locale';
 import { GroupRow, InsetGroup } from '../../ui';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import {
   accountDraft,
   credential,
+  prepareAccount,
   readTarget,
   scopes,
   submitAccount,
@@ -42,6 +44,7 @@ import {
 export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget }) {
   const { target } = props;
   const { kind } = target;
+  const provider = () => resolveDisplayText(target.title, currentLocale());
   const id = target.id ?? crypto.randomUUID();
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
@@ -82,6 +85,7 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
       const draft = value();
       const secret =
         token() || appToken() ? () => credential(kind, token(), appToken()) : undefined;
+      const change = prepareAccount(kind, draft, current, secret);
       const bot = installation()!;
       if (
         !(await confirmSettingAction(
@@ -89,10 +93,13 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
           tr('Save'),
           false,
           [
-            target.providerPackage,
+            provider(),
             bot.name,
-            draft.identity,
-            draft.domain === 'custom' || kind !== 'feishu' ? draft.url : draft.domain,
+            draft.identity.trim(),
+            change.config.baseUrl || change.config.apiBaseUrl || change.config.domain,
+            change.resetPairings
+              ? tr('All pairings will be removed. Senders must pair again.')
+              : null,
             current ? tr('Configuration changes can close pending deliveries.') : null,
           ]
             .filter(Boolean)
@@ -103,7 +110,7 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
         return;
       }
       if (!work.canWrite()) return;
-      await submitAccount(rpc, target, current, { id, installationId: bot.id, draft, secret });
+      await submitAccount(rpc, target, current, { id, installationId: bot.id, ...change });
       if (!work.canWrite()) return;
       clear();
       props.onBack();
@@ -115,7 +122,7 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
           tr('Delete account'),
           tr('Delete'),
           true,
-          target.providerPackage + '\n' + id,
+          provider() + '\n' + id,
         )) ||
         !work.canWrite()
       )
@@ -155,7 +162,7 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
           </InsetGroup>
         )}
       </If>
-      <InsetGroup header={target.providerPackage}>
+      <InsetGroup header={provider()}>
         <SettingChoice
           title={tr('Assistant')}
           multiline
@@ -199,7 +206,7 @@ export function ChannelEditor(props: SettingsPageProps & { target: AccountTarget
                 { id: 'custom', label: tr('Custom') },
               ]}
               value={value().domain}
-              change={(domain) => edit({ domain })}
+              change={(domain) => edit({ domain, url: '' })}
               disabled={work.busy()}
               divider
             />

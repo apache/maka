@@ -550,6 +550,7 @@
   "Chat scope": "Chat scope",
   "Direct messages only": "Direct messages only",
   "Direct messages and group mentions": "Direct messages and group mentions",
+  "All pairings will be removed. Senders must pair again.": "All pairings will be removed. Senders must pair again.",
   "Configuration changes can close pending deliveries.": "Configuration changes can close pending deliveries.",
   "Enter the application ID.": "Enter the application ID.",
   "Check the channel settings and credentials.": "Check the channel settings and credentials.",

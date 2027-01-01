@@ -26,7 +26,7 @@ import {
   serializeCredential,
 } from '../../../../../../plugins/application/channel-discord/protocol';
 import {
-  normalizeCustomBaseUrl,
+  resolveFeishuBaseUrl,
   serializeFeishuCredential,
 } from '../../../../../../plugins/application/channel-feishu/protocol';
 import {
@@ -39,7 +39,10 @@ import {
   serializeVaultCredential,
 } from '../../../../../../plugins/application/channel-telegram/protocol';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
-import type { DeploymentRef } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type {
+  DeploymentRef,
+  UiText,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { LocalizedSettingsError, type SettingsRpc } from './rpc';
 
 type Channels = ServiceMethods['settings']['channelQuery']['output'];
@@ -55,6 +58,7 @@ export const scopes = {
 type Kind = keyof typeof scopes;
 export type AccountTarget = {
   kind: Kind;
+  title: UiText;
   providerPackage: string;
   source: DeploymentRef;
   id?: string;
@@ -84,7 +88,10 @@ export function accountDraft(kind: Kind, account?: Account) {
     enabled: account?.enabled ?? true,
     label: field('label'),
     domain: domain as Domain,
-    url: field(kind === 'feishu' ? 'baseUrl' : 'apiBaseUrl'),
+    url:
+      kind === 'feishu' && domain !== 'custom'
+        ? ''
+        : field(kind === 'feishu' ? 'baseUrl' : 'apiBaseUrl'),
     identity: field(kind === 'feishu' ? 'appId' : 'clientId'),
     scope,
   };
@@ -107,7 +114,19 @@ export function credential(kind: Kind, token: string, appToken: string) {
       throw new LocalizedSettingsError('Unavailable');
   }
 }
-export function publicConfig(kind: Kind, draft: AccountDraft, account?: Account) {
+function endpoint(kind: Kind, draft: AccountDraft) {
+  if (kind === 'wechat.ilink') return '';
+  const url = draft.url.trim();
+  if (kind === 'feishu') return resolveFeishuBaseUrl(draft.domain, url);
+  return {
+    dingtalk: normalizeApiBaseUrl,
+    discord: validateApiBaseUrl,
+    slack: normalizeSlackApiBaseUrl,
+    telegram: normalizeTelegramApiBaseUrl,
+  }[kind](url);
+}
+
+function publicConfig(kind: Kind, draft: AccountDraft, url: string, account?: Account) {
   const label = draft.label.trim();
   const config: Record<string, string> = {};
   if (label) config.label = label;
@@ -126,21 +145,30 @@ export function publicConfig(kind: Kind, draft: AccountDraft, account?: Account)
   if (kind === 'feishu') {
     config.appId = identity;
     config.domain = draft.domain;
-    if (draft.domain === 'custom') config.baseUrl = normalizeCustomBaseUrl(draft.url);
+    if (draft.domain === 'custom') config.baseUrl = url;
   } else {
     if (kind === 'dingtalk') config.clientId = identity;
-    if (draft.url.trim()) {
-      const normalize = {
-        dingtalk: normalizeApiBaseUrl,
-        discord: validateApiBaseUrl,
-        slack: normalizeSlackApiBaseUrl,
-        telegram: normalizeTelegramApiBaseUrl,
-      };
-      config.apiBaseUrl = normalize[kind](draft.url);
-    }
+    if (draft.url.trim()) config.apiBaseUrl = url;
   }
   return config;
 }
+
+export function prepareAccount(
+  kind: Kind,
+  draft: AccountDraft,
+  account: Account | undefined,
+  secret?: () => string | undefined,
+) {
+  const url = endpoint(kind, draft);
+  const config = publicConfig(kind, draft, url, account);
+  const old = account && accountDraft(kind, account);
+  const resetPairings =
+    !!old && (old.identity.trim() !== draft.identity.trim() || endpoint(kind, old) !== url);
+  if (kind !== 'wechat.ilink' && !secret && (!account?.credentialConfigured || resetPairings))
+    throw new LocalizedSettingsError('Enter new credentials for this destination.');
+  return { config, enabled: draft.enabled, resetPairings, secret };
+}
+
 export async function readTarget(rpc: SettingsRpc, target: AccountTarget) {
   const [{ source }, data] = await Promise.all([
     rpc.query('deploymentManager', 'instances', { kind: 'start' }),
@@ -165,12 +193,7 @@ export async function submitAccount(
   rpc: SettingsRpc,
   target: AccountTarget,
   account: Account | undefined,
-  change: {
-    id: string;
-    installationId: string[];
-    draft: AccountDraft;
-    secret?: () => string | undefined;
-  } | null,
+  change: (ReturnType<typeof prepareAccount> & { id: string; installationId: string[] }) | null,
 ) {
   const current = await readTarget(rpc, target);
   if (
@@ -180,23 +203,13 @@ export async function submitAccount(
     throw new LocalizedSettingsError('Refresh and try again.');
   let result;
   if (change) {
-    const { draft, installationId, id } = change;
+    const { config, enabled, resetPairings, installationId, id } = change;
     const secret = change.secret?.();
     if (change.secret && !secret)
       throw new LocalizedSettingsError('Enter new credentials for this destination.');
     if (!current.installations.some((i) => JSON.stringify(i.id) === JSON.stringify(installationId)))
       throw new LocalizedSettingsError('Refresh and try again.');
     const kind = target.kind;
-    const old = accountDraft(kind, account);
-    if (
-      kind !== 'wechat.ilink' &&
-      !secret &&
-      (!account?.credentialConfigured ||
-        old.identity !== draft.identity ||
-        old.domain !== draft.domain ||
-        old.url !== draft.url)
-    )
-      throw new LocalizedSettingsError('Enter new credentials for this destination.');
     result = await rpc.mutate(
       'settings',
       'channelSave',
@@ -206,13 +219,13 @@ export async function submitAccount(
         installationId,
         providerPackage: target.providerPackage,
         channelKind: kind,
-        enabled: draft.enabled,
-        config: publicConfig(kind, draft, account),
+        enabled,
+        config,
         credential: secret ? 'replace' : 'keep',
         resetGeneration:
           ((kind === 'slack' || kind === 'dingtalk') && account?.status === 'error') ||
           (kind === 'telegram' && !!account && !!secret),
-        resetPairings: false,
+        resetPairings,
       },
       { secret },
     );

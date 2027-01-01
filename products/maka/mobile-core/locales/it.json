@@ -552,6 +552,7 @@
   "Chat scope": "Ambito della chat",
   "Direct messages only": "Solo messaggi diretti",
   "Direct messages and group mentions": "Messaggi diretti e menzioni nei gruppi",
+  "All pairings will be removed. Senders must pair again.": "Tutti gli abbinamenti verranno rimossi. I mittenti dovranno abbinarsi di nuovo.",
   "Configuration changes can close pending deliveries.": "Le modifiche possono annullare gli invii in sospeso.",
   "Enter the application ID.": "Inserisci l’ID dell’app.",
   "Check the channel settings and credentials.": "Verifica le impostazioni del canale e le credenziali.",

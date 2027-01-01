@@ -554,6 +554,7 @@
   "Chat scope": "受信範囲",
   "Direct messages only": "ダイレクトメッセージのみ",
   "Direct messages and group mentions": "ダイレクトメッセージとグループでのメンション",
+  "All pairings will be removed. Senders must pair again.": "すべてのペアリングが解除されます。送信者は再度ペアリングする必要があります。",
   "Configuration changes can close pending deliveries.": "設定を変更すると送信待ちのメッセージが取り消される場合があります。",
   "Enter the application ID.": "アプリ ID を入力してください。",
   "Check the channel settings and credentials.": "チャンネル設定と認証情報を確認してください。",

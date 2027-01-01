@@ -554,6 +554,7 @@
   "Chat scope": "채팅 범위",
   "Direct messages only": "다이렉트 메시지만",
   "Direct messages and group mentions": "다이렉트 메시지 및 그룹 멘션",
+  "All pairings will be removed. Senders must pair again.": "모든 페어링이 해제됩니다. 발신자는 다시 페어링해야 합니다.",
   "Configuration changes can close pending deliveries.": "설정을 변경하면 대기 중인 전송이 취소될 수 있습니다.",
   "Enter the application ID.": "앱 ID를 입력하세요.",
   "Check the channel settings and credentials.": "채널 설정과 인증 정보를 확인하세요.",
