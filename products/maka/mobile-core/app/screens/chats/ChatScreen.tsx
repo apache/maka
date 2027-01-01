@@ -637,17 +637,17 @@ function WakeSummary(props: {
   row: { child: boolean; title: string; stats: string; duration: string };
 }) {
   const inlineStats = () => props.row.child && windowSize().width >= 360 * fontScale();
-  const muted: TextStyle = {
+  const muted = (): TextStyle => ({
     ...type.footnote,
     color: token('muted-foreground'),
     fontVariant: ['tabular-nums'],
-  };
+  });
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 8 }}>
         <Text
           style={{
-            ...muted,
+            ...muted(),
             ...(!props.row.child ? { ...type.subheadlineMedium, color: token('foreground') } : {}),
             flexGrow: 1,
             flexBasis: 100 * fontScale(),
@@ -657,13 +657,13 @@ function WakeSummary(props: {
           {props.row.title + (inlineStats() && props.row.stats ? ' · ' + props.row.stats : '')}
         </Text>
         <If when={props.row.duration}>
-          <Text style={{ ...muted, numberOfLines: 1, flexShrink: 0, marginLeft: 'auto' }}>
+          <Text style={{ ...muted(), numberOfLines: 1, flexShrink: 0, marginLeft: 'auto' }}>
             {props.row.duration}
           </Text>
         </If>
       </View>
       <If when={!inlineStats() && props.row.stats}>
-        <Text style={muted}>{props.row.stats}</Text>
+        <Text style={muted()}>{props.row.stats}</Text>
       </If>
     </View>
   );
