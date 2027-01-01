@@ -6429,18 +6429,25 @@ export function ChatScreen(
                   )}
                 </If>
                 <If when={localRow()}>
-                  {(message) => {
-                    const body = () => (
-                      <Text style={{ ...type.body, color: token('foreground') }}>
-                        {message().text}
-                      </Text>
-                    );
-                    return (
-                      <If when={message().mine} else={body()}>
-                        <UserBubble>{body()}</UserBubble>
-                      </If>
-                    );
-                  }}
+                  {(message) => (
+                    <If
+                      when={message().mine}
+                      else={
+                        <TextView
+                          markdown={message().text}
+                          options={{ preserveLineBreaks: true, links: false, images: false }}
+                          codeBlockActions={[]}
+                          styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                        />
+                      }
+                    >
+                      <UserBubble>
+                        <Text style={{ ...type.body, color: token('foreground') }}>
+                          {message().text}
+                        </Text>
+                      </UserBubble>
+                    </If>
+                  )}
                 </If>
                 <If when={turnRow() ?? roomRow()}>
                   {(visible) => <MessageCaption row={visible()} />}
