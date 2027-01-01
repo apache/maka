@@ -18,12 +18,11 @@
  */
 
 import { Scroll, Text, token, View } from 'nsh';
-import { Sheet } from 'nsh/base';
 import type { AgentSession } from '../../bridge';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, GroupRow, InsetGroup } from '../../ui';
-import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { ConversationSheet } from './ChatSheet';
 
 export function SideQuestionList(props: {
   open: boolean;
@@ -33,21 +32,12 @@ export function SideQuestionList(props: {
   onClose: () => void;
   onOpen?: (session: AgentSession) => void;
 }) {
-  const layout = sheetInsets();
   return (
-    <Sheet
-      open={props.open}
-      accessibilityLabel={props.title}
-      detents={['large']}
-      closeOnSwipe
-      onOpenChange={({ open }) => {
-        if (!open) props.onClose();
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{ backgroundColor: token('grouped-bg'), ...layout.extraGutters() }}
-    >
-      <SheetHeader title={props.title} action={tr('Done')} onPress={props.onClose} />
-      <Scroll style={{ flex: 1 }} contentStyle={{ paddingBottom: layout.bottomPadding(), gap: 8 }}>
+    <ConversationSheet open={props.open} title={props.title} largeOnly onClose={props.onClose}>
+      <Scroll
+        style={{ flex: 1 }}
+        contentStyle={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)', gap: 8 }}
+      >
         <If when={props.error}>
           <View style={{ marginHorizontal: spacing.pageX }}>
             <BannerNotice tone="destructive" title={props.error!} />
@@ -90,6 +80,6 @@ export function SideQuestionList(props: {
           </InsetGroup>
         </If>
       </Scroll>
-    </Sheet>
+    </ConversationSheet>
   );
 }

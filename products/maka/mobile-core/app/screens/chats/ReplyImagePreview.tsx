@@ -136,7 +136,11 @@ export function ReplyImagePreview(props: {
           gap: 8,
         }}
       >
-        <SheetHeader title={tr('Image preview')} action={tr('Cancel')} onPress={close} />
+        <SheetHeader
+          title={tr('Image preview')}
+          action={image() ? tr('Done') : tr('Cancel')}
+          onPress={close}
+        />
         <View
           style={{ flex: 1, justifyContent: 'center' }}
           onLayout={({ bounds }) => width.set(bounds.size.width)}
