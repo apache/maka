@@ -423,7 +423,7 @@ fn notes_reader_follows_links_and_loads_long_note_outline_without_asset_fetches(
     app.wait_for("Long spec").unwrap();
     assert!(!app.screen().texts().join(" ").contains("SECRET_SNIPPET"));
     app.press("Long spec").unwrap();
-    app.wait_for("Could not load notes.").unwrap();
+    app.wait_for("Could not load this note.").unwrap();
     app.press("role:button[Retry]").unwrap();
     app.wait_for("This note is long; showing by section.")
         .unwrap();
