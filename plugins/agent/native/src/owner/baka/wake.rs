@@ -6697,6 +6697,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn report_lifecycle_active_retry_owns_a_mixed_handoff_chain_until_completion() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("mixed_handoff");
+        let (run, steering) = steering_handoff_reader(&fx, &baka, &worker).await;
+        fx.finish_run(steering, Terminal::Failed, 111).await;
+        {
+            let _runs = fx.owner.runs.state().await;
+            let successor = fx.admit_continuation_run(&baka, steering, 115).await;
+            let reader = fx.owner.durable.claim(successor).await.unwrap();
+            fx.retire_reader(&reader).await;
+        }
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 140)
+            .await;
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        assert_eq!(
+            queue
+                .claimable_completion(
+                    baka.clone(),
+                    RequestId(finished_run_identity(&worker, run)),
+                    Some(wake),
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(queue.read(baka.clone()).await.unwrap().entries.is_empty());
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn report_lifecycle_full_read_claims_an_exhausted_wake_after_a_retired_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("wake_first");
+        fx.create_worker_from(&baka, &worker, "Wake first", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let blocker = fx.claimed_run(&baka, 90).await;
+        let run = fx.complete_run(&worker, 100).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let first = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 105)
+            .await;
+        fx.finish_run(first.run(), Terminal::Failed, 107).await;
+        fx.complete_run(&baka, 108).await;
+        let blocker = fx.claimed_run(&baka, 110).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let completion = RequestId(finished_run_identity(&worker, run));
+        let retry = fx
+            .consume_report(&baka, blocker.run(), completion.clone(), 115)
+            .await;
+        fx.retire_reader(&retry).await;
+
+        let reader = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue
+                .claimable_completion(baka.clone(), completion, Some(wake.clone()))
+                .await
+                .unwrap(),
+            Some((revision, wake))
+        );
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+        fx.finish_run(reader.run(), Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
     async fn replaced_steering_successor_allows_session_read_to_settle_the_report() {
         let fx = WakeFixture::open().await;
         let gate = fx.owner.producer_gate.lock().await;
