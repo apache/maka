@@ -28,6 +28,7 @@ import {
   computed,
   cleanup,
   effect,
+  keyboardFrame,
   List,
   platform,
   reduceMotion,
@@ -154,7 +155,7 @@ function TimeZonePage(props: { selected: string; select: (zone: string) => void 
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         style={{ flex: 1 }}
-        contentStyle={{ paddingBottom: insets().bottom }}
+        contentStyle={{ paddingBottom: keyboardFrame().height > 0 ? 0 : insets().bottom }}
       >
         {(zone) => (
           <GroupRow
@@ -534,14 +535,6 @@ export function AutomationEditor(props: {
                   <If when={loading()}>
                     <GroupRow title={tr('Loading…')} />
                   </If>
-                  <If when={listError()}>
-                    <BannerNotice
-                      tone="destructive"
-                      title={listError()}
-                      actionLabel={tr('Retry')}
-                      onAction={() => void list()}
-                    />
-                  </If>
                   <If when={!loading() && !listError() && catalog()}>
                     <If when={catalog()?.after}>
                       <GroupRow title={tr('Load more')} onPress={() => void list()} />
@@ -594,6 +587,14 @@ export function AutomationEditor(props: {
             </Each>
           </If>
         </InsetGroup>
+        <If when={!props.scope.room && expandedSessions() && listError()}>
+          <BannerNotice
+            tone="destructive"
+            title={listError()}
+            actionLabel={tr('Retry')}
+            onAction={() => void list()}
+          />
+        </If>
         <InsetGroup header={tr('Schedule')}>
           {choose(tr('Trigger'), 'triggerKind', [
             { id: 'once', label: tr('Once') },
