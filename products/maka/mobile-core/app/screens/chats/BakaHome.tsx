@@ -42,10 +42,12 @@ import { formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectSavedHost,
+  directoryStatus,
   hostById,
   hostConnectionProgress,
   hostConnectionState,
   hostStatusText,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
   showToast,
@@ -484,14 +486,15 @@ export function BakaHome(props: {
   const busy = () => connecting(props.feedback);
   const opacity = pulse(() => props.active() && busy(), 0.65, motion.avatarPulse);
   const openFailed = () => failed() && generation() !== undefined;
-  const retryable = () =>
-    !root() ||
-    openFailed() ||
-    (disconnected(props.feedback) && !progress() && !activeHostInfo(root()!));
+  const retryable = () => {
+    const id = root();
+    if (!id) return joinedServer()?.sync !== 'loading';
+    return openFailed() || (disconnected(props.feedback) && !progress() && !activeHostInfo(id));
+  };
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
     const id = root();
-    if (!id) return;
+    if (!id) return directoryStatus();
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
@@ -557,7 +560,7 @@ export function BakaHome(props: {
         </Text>
         <View
           style={{
-            height: unavailable() || openFailed() ? undefined : 22,
+            minHeight: 22,
             justifyContent: 'center',
             maxWidth: 308,
           }}
@@ -568,7 +571,6 @@ export function BakaHome(props: {
               ...type.subheadline,
               color: token('muted-foreground'),
               textAlign: 'center',
-              numberOfLines: unavailable() || openFailed() ? undefined : 1,
               opacity: status() ? 1 : 0,
             }}
           >
