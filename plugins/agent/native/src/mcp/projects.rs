@@ -196,9 +196,13 @@ impl Catalog {
                 generation
                     .as_deref()
                     .is_none_or(|id| id.starts_with("mcp:"))
-            }) && !bindings
-                .get(*name)
-                .is_some_and(|binding| binding.available())
+            }) && !bindings.get(*name).is_some_and(|binding| {
+                binding.available()
+                    || self
+                        .live_servers
+                        .get(binding.server())
+                        .is_some_and(|server| matches!(server.origin, McpLayerOrigin::File { .. }))
+            })
         })
     }
     pub(crate) fn for_run(
@@ -771,8 +775,7 @@ impl Projects {
         let client_scope = format!("client:{session}");
         let snapshots = self.snapshots.read().expect("MCP snapshots");
         let mut layer = Self::strip_plugin_overlay(activation);
-        // The layers this Run started with whose connections are all open.
-        let mut usable = BTreeMap::new();
+        let mut admitted = BTreeMap::new();
         while !Arc::ptr_eq(layer, &self.base) {
             let original = layer
                 .revision
@@ -782,26 +785,22 @@ impl Projects {
                 .chain(&snapshots.replaced)
                 .find(|snapshot| Arc::ptr_eq(&snapshot.catalog, layer))
                 .ok_or("agent_mcp_activation_unavailable")?;
-            if !original.scope.is_empty() && original.scope != key && original.scope != client_scope
-            {
+            if original.scope.is_empty() || original.scope == key {
+                admitted.insert(original.scope.as_str(), original);
+            } else if original.scope != client_scope {
                 return Err("agent_mcp_activation_unavailable".into());
-            }
-            if original.layer_servers.values().all(LiveServer::available) {
-                usable.insert(original.scope.as_str(), original);
             }
             layer = layer
                 ._parent
                 .as_ref()
                 .ok_or("agent_mcp_activation_unavailable")?;
         }
-        // A later Run may have listed the tools again under the same revision. This Run
-        // keeps the ones it started with, or a withdrawn tool it never called would end it.
         let published = |scope: &str| -> Result<Option<Arc<Snapshot>>, String> {
             snapshots
                 .current
                 .get(scope)
                 .map(|revision| {
-                    usable
+                    admitted
                         .get(scope)
                         .copied()
                         .filter(|original| original.catalog.revision.as_ref() == Some(revision))
