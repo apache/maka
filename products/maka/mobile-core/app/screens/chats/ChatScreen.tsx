@@ -287,6 +287,7 @@ import {
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   quoteTurnIndex,
+  quoteReturnKey,
   passageSources,
   exceedsQuoteLimit,
   foldedReplySegment,
@@ -5101,7 +5102,10 @@ export function ChatScreen(
 
         // Older pages can extend the first turn above its existing text.
         const headHeight =
-          origin && position?.index === 0 && hasMoreBefore() && headSize?.key === origin.key
+          origin &&
+          origin.key === turns()[0]?.key &&
+          hasMoreBefore() &&
+          headSize?.key === origin.key
             ? headSize.height
             : undefined;
         const reached = (row: AgentHistoryChunk) => {
@@ -5150,7 +5154,7 @@ export function ChatScreen(
         const fromEnd = headHeight !== undefined;
         quoteJump.set({
           kind: 'position',
-          key: origin.key,
+          key: quoteReturnKey(origin),
           fromEnd,
           offset: fromEnd ? position.offset - headHeight : position.offset,
         });
@@ -5165,7 +5169,7 @@ export function ChatScreen(
       const jump = quoteJump();
       cancelJump();
       if (!jump || jump.kind === 'seeking') return;
-      const index = displayRows().findIndex((row) => row.key === jump.key);
+      const index = displayRows().findIndex((row) => quoteReturnKey(row) === jump.key);
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
       followLatest.set(!ctrl.loadingEarlier());
