@@ -41,7 +41,7 @@ import {
 } from '../../state/settings/models';
 import { DECISION_PROTOCOL_PRESETS } from '../../state/settings/decisions';
 import { imageGenerationMenu } from '../../state/settings/imageGeneration';
-import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import {
   SettingChoice,
   SettingSwitch,
@@ -89,27 +89,28 @@ export function ModelsSettingsScreen(
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
   const readDecision = () => rpc.query('workspaceDecisionsApi', 'snapshot', {});
   const decision = signal<Awaited<ReturnType<typeof readDecision>> | null | undefined>(undefined);
-  effect(() => {
-    if (props.active?.() === false || generation() === undefined) return;
-    const current = work.fence();
-    decision.set(undefined);
-    if (hasDecision())
-      void readDecision().then(
-        (value) => {
-          if (current()) decision.set(value);
-        },
-        () => {
-          if (current()) decision.set(null);
-        },
-      );
-  });
+  const showPolicies = () =>
+    !!(decision()?.settings.enabled && decision()?.configured && data()?.preferences);
+  const loadDecision = () =>
+    readDecision().then(
+      (value) => ({ value }),
+      (error: unknown) => ({ value: null, error }),
+    );
+  const acceptDecision = (result: Awaited<ReturnType<typeof loadDecision>>) => {
+    if (!work.canWrite() || !hasDecision()) return;
+    decision.set(result.value);
+    if ('error' in result)
+      throw new LocalizedSettingsError('Could not read or update settings.', {
+        cause: result.error,
+      });
+  };
   const decisionSummary = () => {
     const snapshot = decision();
     if (!snapshot) return tr(snapshot === undefined ? 'Loading…' : 'Unavailable');
     const { settings } = snapshot;
-    const preset = DECISION_PROTOCOL_PRESETS.find((p) => p.protocol === settings.protocol)!;
+    const preset = DECISION_PROTOCOL_PRESETS.find((p) => p.protocol === settings.protocol);
     return [
-      preset.label,
+      preset?.label ?? settings.protocol,
       settings.model,
       tr(!settings.enabled ? 'Off' : snapshot.configured ? 'Enabled' : 'Not configured'),
     ].join(' · ');
@@ -137,11 +138,12 @@ export function ModelsSettingsScreen(
     const started = generation();
     const revision = props.revision;
     if (started === undefined) return;
-    const [catalog, models, external, preferences] = await Promise.all([
+    const [catalog, models, external, preferences, summary] = await Promise.all([
       connectionCatalog(rpc),
       modelChoices(rpc),
       loadExternal(),
       loadPreferences(),
+      hasDecision() ? loadDecision() : null,
     ]);
     if (started === generation() && revision === props.revision) {
       data.set({
@@ -152,16 +154,27 @@ export function ModelsSettingsScreen(
         generation: started,
         revision,
       });
+      if (summary) acceptDecision(summary);
       if ('error' in preferences) throw preferences.error;
     }
   };
   const reload = () => void work.run(load);
   let requested: { generation: number; revision: number } | undefined;
+  let refreshDecision = false;
   effect(() => {
     const connected = generation();
     const revision = props.revision;
-    if (work.busy() || connected === undefined) return;
-    if (requested?.generation === connected && requested.revision === revision) return;
+    if (!hasDecision() || requested?.generation !== connected) decision.set(undefined);
+    if (props.active?.() === false || !hasDecision()) refreshDecision = true;
+    if (props.active?.() === false || work.busy() || connected === undefined) return;
+    if (requested?.generation === connected && requested.revision === revision) {
+      if (refreshDecision && hasDecision()) {
+        refreshDecision = false;
+        untracked(() => void work.run(async () => acceptDecision(await loadDecision())));
+      }
+      return;
+    }
+    refreshDecision = !hasDecision();
     requested = { generation: connected, revision };
     untracked(reload);
   });
@@ -302,6 +315,7 @@ export function ModelsSettingsScreen(
       work={work}
       ready={ready()}
       initialList={!data()}
+      refreshable={ready()}
       reload={reload}
     >
       <If when={data()?.models.length || selected()}>
@@ -402,11 +416,12 @@ export function ModelsSettingsScreen(
             title={tr('Decision model')}
             multiline
             subtitle={decisionSummary()}
+            divider={showPolicies()}
             chevron
             disabled={work.busy()}
             onPress={() => props.openSettings('decisions')}
           />
-          <If when={decision()?.settings.enabled && decision()?.configured && data()?.preferences}>
+          <If when={showPolicies()}>
             <Each of={policies} key={(p) => p[0]}>
               {(p, i) => (
                 <SettingSwitch

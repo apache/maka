@@ -17,11 +17,12 @@
  * under the License.
  */
 
-import { effect, signal, untracked } from 'nsh';
+import { computed, effect, signal, untracked } from 'nsh';
 import type {
   DecisionsSettings,
   DecisionsSnapshot,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import { activeHostInfo } from '../../state/hostPool';
 import { tr } from '../../locale';
 import { GroupRow, InsetGroup } from '../../ui';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
@@ -36,43 +37,68 @@ import {
   SettingSwitch,
   SettingField,
   SettingChoice,
-  confirmDeleteApiKey,
   confirmSettingAction,
   type SettingsPageProps,
 } from './SettingsForm';
 
 export function DecisionScreen(props: SettingsPageProps) {
-  const work = settingsWork(props.rootId, props.active);
+  const generation = computed(() => {
+    const host = activeHostInfo(props.rootId);
+    return host?.endpoints.includes('decisions_api') ? host.generation : undefined;
+  });
+  const active = () => props.active?.() !== false && generation() !== undefined;
+  const work = settingsWork(props.rootId, active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
 
-  const saved = signal<DecisionsSnapshot | null>(null);
+  const loaded = signal<{ generation: number; snapshot: DecisionsSnapshot } | null>(null);
+  const saved = () => {
+    const current = loaded();
+    return current && current.generation === generation() ? current.snapshot : null;
+  };
   const draft = signal<DecisionsSettings | null>(null);
   const key = work.secret('decisions_api');
   const timeout = signal('');
   const value = () => draft()!;
   const apply = (snapshot: DecisionsSnapshot) => {
-    if (/[?#]|^https?:\/\/[^/]*@/i.test(snapshot.settings.url))
-      throw new LocalizedSettingsError('Check the endpoint, model and timeout.');
+    const connected = work.writeGeneration();
+    if (connected === undefined || connected !== generation()) return;
     key.set('');
+    const url = snapshot.settings.url;
+    if (
+      /#|^https?:\/\/[^/]*@/i.test(url) ||
+      (url.includes('?') && !/^[^?]+\?api-version=\d{4}-\d{2}-\d{2}(-preview)?$/.test(url))
+    ) {
+      loaded.set(null);
+      throw new LocalizedSettingsError('Check the endpoint, model and timeout.');
+    }
     draft.set(snapshot.settings);
     timeout.set(String(snapshot.settings.timeoutMs));
-    saved.set(snapshot);
+    loaded.set({ generation: connected, snapshot });
   };
   const failure = () => tr('Could not read or update settings.');
   const reload = () =>
     void work.run(async () => {
       const snapshot = await rpc.query('workspaceDecisionsApi', 'snapshot', {});
-      if (work.canWrite()) apply(snapshot);
+      apply(snapshot);
     }, failure());
+  let requested: number | undefined;
   effect(() => {
-    if (props.active?.() !== false) untracked(reload);
+    const connected = generation();
+    if (!active()) {
+      loaded.set(null);
+      requested = undefined;
+      return;
+    }
+    if (work.busy() || requested === connected) return;
+    requested = connected;
+    untracked(reload);
   });
   const settingsDirty = () =>
     !!saved() &&
     (value().enabled
       ? (value() !== saved()!.settings &&
           JSON.stringify(value()) !== JSON.stringify(saved()!.settings)) ||
-        timeout() !== String(saved()!.settings.timeoutMs)
+        timeout().trim() !== String(saved()!.settings.timeoutMs)
       : saved()!.settings.enabled);
   const edit = (patch: Partial<DecisionsSettings>) => {
     key.set('');
@@ -80,8 +106,10 @@ export function DecisionScreen(props: SettingsPageProps) {
   };
   const save = () =>
     void work.run(async () => {
+      const current = saved();
+      if (!current || !settingsDirty()) return;
       const settings = !value().enabled
-        ? { ...saved()!.settings, enabled: false }
+        ? { ...current.settings, enabled: false }
         : {
             ...value(),
             url: value().url.trim(),
@@ -90,16 +118,16 @@ export function DecisionScreen(props: SettingsPageProps) {
           };
       const next = updatedDecision(
         await rpc.mutate('workspaceDecisionsApi', 'save', {
-          revision: saved()!.revision ?? null,
+          revision: current.revision ?? null,
           settings,
         }),
       );
-      if (work.canWrite()) apply(next);
+      apply(next);
     }, failure());
   const replace = () =>
     void work.run(async () => {
-      const current = saved()!;
-      if (settingsDirty() || !key().trim()) return;
+      const current = saved();
+      if (!current || !value().enabled || settingsDirty() || !key().trim()) return;
       const confirmed = await confirmSettingAction(
         tr('Save API key'),
         tr('Save'),
@@ -126,12 +154,22 @@ export function DecisionScreen(props: SettingsPageProps) {
           { secret },
         ),
       );
-      if (work.canWrite()) apply(next);
+      apply(next);
     }, failure());
   const remove = () =>
     void work.run(async () => {
-      const current = saved()!;
-      if (!(await confirmDeleteApiKey()) || !work.canWrite()) return;
+      const current = saved();
+      if (!current?.apiKeyConfigured || settingsDirty() || key()) return;
+      if (
+        !(await confirmSettingAction(
+          tr('Delete API key'),
+          tr('Delete'),
+          true,
+          current.settings.url,
+        )) ||
+        !work.canWrite()
+      )
+        return;
       const next = updatedDecision(
         await rpc.mutate('workspaceDecisionsApi', 'credential', {
           url: current.settings.url,
@@ -140,7 +178,7 @@ export function DecisionScreen(props: SettingsPageProps) {
           change: 'remove',
         }),
       );
-      if (work.canWrite()) apply(next);
+      apply(next);
     }, failure());
   return (
     <SettingsForm
@@ -157,7 +195,7 @@ export function DecisionScreen(props: SettingsPageProps) {
       saveDisabled={
         !settingsDirty() ||
         (!!draft()?.enabled &&
-          (!/^\d+$/.test(timeout()) ||
+          (!/^\d+$/.test(timeout().trim()) ||
             !Number.isSafeInteger(Number(timeout())) ||
             Number(timeout()) <= 0 ||
             !value().model.trim() ||
@@ -215,39 +253,45 @@ export function DecisionScreen(props: SettingsPageProps) {
             }}
           />
         </InsetGroup>
+      </Presence>
+      <If when={value().enabled || saved()?.apiKeyConfigured}>
         <InsetGroup
+          header={tr('API key')}
           footer={
             settingsDirty()
               ? tr('Save your provider settings before changing its API key.')
               : undefined
           }
         >
-          <SettingField
-            label={saved()!.apiKeyConfigured ? tr('Replace API key') : tr('API key')}
-            placeholder={saved()!.apiKeyConfigured ? tr('Stored API key') : undefined}
-            secret
-            value={key()}
-            edit={key.set}
-            disabled={work.busy() || settingsDirty()}
-            divider
-          />
-          <GroupRow
-            title={tr('Save API key')}
-            tone="primary"
-            disabled={work.busy() || settingsDirty() || !key().trim()}
-            onPress={replace}
-            divider={saved()!.apiKeyConfigured}
-          />
-          <If when={saved()!.apiKeyConfigured}>
+          <If when={value().enabled}>
+            <SettingField
+              label={saved()?.apiKeyConfigured ? tr('Replace API key') : tr('API key')}
+              placeholder={saved()?.apiKeyConfigured ? tr('Stored API key') : undefined}
+              secret
+              value={key()}
+              edit={key.set}
+              disabled={work.busy() || settingsDirty()}
+              divider
+            />
+            <GroupRow
+              title={tr('Save API key')}
+              tone="primary"
+              disabled={work.busy() || settingsDirty() || !key().trim()}
+              onPress={replace}
+              divider={saved()?.apiKeyConfigured}
+            />
+          </If>
+          <If when={saved()?.apiKeyConfigured}>
             <GroupRow
               title={tr('Delete API key')}
+              subtitle={!value().enabled ? saved()?.settings.url : undefined}
               tone="destructive"
               disabled={settingsDirty() || !!key() || work.busy()}
               onPress={remove}
             />
           </If>
         </InsetGroup>
-      </Presence>
+      </If>
     </SettingsForm>
   );
 }

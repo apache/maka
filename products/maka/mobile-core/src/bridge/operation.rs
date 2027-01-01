@@ -487,7 +487,20 @@ fn decision_url(value: &Value) -> bool {
                 && url.has_host()
                 && url.username().is_empty()
                 && url.password().is_none()
-                && url.query().is_none()
+                && url.query().is_none_or(|query| {
+                    let Some(version) = query.strip_prefix("api-version=") else {
+                        return false;
+                    };
+                    let date = version.strip_suffix("-preview").unwrap_or(version);
+                    date.len() == 10
+                        && date.bytes().enumerate().all(|(i, b)| {
+                            if matches!(i, 4 | 7) {
+                                b == b'-'
+                            } else {
+                                b.is_ascii_digit()
+                            }
+                        })
+                })
                 && url.fragment().is_none()
         })
     })
@@ -580,7 +593,13 @@ mod credential_boundary {
         for invalid in [None, Some(" ".into()), Some("a\nb".into())] {
             assert!(credential_attachments(&rpc, invalid).is_err());
         }
+        for version in ["2025-01-01", "2025-01-01-preview"] {
+            rpc.input["url"] = json!(format!("https://example.invalid/?api-version={version}"));
+            assert_eq!(credential_attachments(&rpc, key()).unwrap().len(), 1);
+        }
         for url in [
+            "https://example.invalid/?api-version=2025-01-01&key=private",
+            "https://example.invalid/?api-version=private",
             "https://example.invalid/?key=private",
             "https://user:private@example.invalid",
             "https://example.invalid/#key",
