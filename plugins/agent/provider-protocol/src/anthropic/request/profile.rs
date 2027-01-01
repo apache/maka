@@ -33,6 +33,7 @@ pub struct Profile {
     pub reject_forced: bool,
     pub between_tools: bool,
     pub effort_updates: bool,
+    pub medium_effort_by_default: bool,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -49,6 +50,7 @@ impl Default for Profile {
             reject_forced: false,
             between_tools: false,
             effort_updates: false,
+            medium_effort_by_default: false,
         }
     }
 }
@@ -64,10 +66,10 @@ impl Profile {
             .iter()
             .any(|name| id.contains(name))
         {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, effort_updates);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_disabled, reject_budget, reject_forced, effort_updates, medium_effort_by_default);
         }
         if id.contains("claude-haiku-5-5") {
-            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_budget, effort_updates);
+            return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, reject_budget, effort_updates, medium_effort_by_default);
         }
         if id.contains("claude-opus-5") {
             return profile!(128000; structured, adaptive, reject_sampling, xhigh, cap_disabled_effort, effort_updates);

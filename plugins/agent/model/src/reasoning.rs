@@ -23,6 +23,7 @@ use crate::{
 };
 use maka_agent_facts::model::PlaintextReasoningReplay;
 use maka_agent_facts::model::PlaintextResponses;
+use maka_provider_protocol::anthropic::request::profile::Profile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -206,6 +207,15 @@ pub fn anchor_thinking_level(
         ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => None,
     }?;
     parse_effort_str(effort)
+}
+
+pub fn claude_default_effort(model: &str) -> maka_agent_facts::execution::ThinkingLevel {
+    use maka_agent_facts::execution::ThinkingLevel;
+    if Profile::for_model(model).medium_effort_by_default {
+        ThinkingLevel::Medium
+    } else {
+        ThinkingLevel::High
+    }
 }
 
 /// Build an ephemeral mid-conversation effort directive message for protocols

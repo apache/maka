@@ -10854,6 +10854,15 @@ mod prompt_tests {
         models: &[&str],
     ) -> String {
         use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+        let model_override = if provider == "anthropic" {
+            serde_json::json!({
+                "codeMode": false,
+                "contextWindow": 1_000_000,
+                "thinkingLevels": ["low", "medium", "high"]
+            })
+        } else {
+            serde_json::json!({ "codeMode": false })
+        };
         let provider = serde_json::json!({
             "packageId": "maka.providers",
             "entryId": "maka.providers",
@@ -10862,7 +10871,7 @@ mod prompt_tests {
         });
         let overrides: serde_json::Map<String, Value> = models
             .iter()
-            .map(|id| ((*id).to_owned(), serde_json::json!({ "codeMode": false })))
+            .map(|id| ((*id).to_owned(), model_override.clone()))
             .collect();
         let rev = fx.config.catalog().await.expect("catalog").revision;
         let maka_agent_facts::configuration::CatalogMutationResult::Committed {
@@ -11279,7 +11288,7 @@ mod prompt_tests {
         .await;
         let base_url = mock.base_url();
         let observe_canonical: crate::model::Observation = |binding, model| {
-            if binding.model == "claude-fable-5-1" {
+            if binding.model == "claude-opus-5-6" {
                 model.ephemeral_effort = true;
             }
             None
@@ -11295,15 +11304,16 @@ mod prompt_tests {
             "anthropic",
             &base_url,
             "messages-effort-fixture",
-            &["claude-fable-5-1"],
+            &["claude-opus-5-6"],
         )
         .await;
         let baka_id = open_baka_on(&fx).await;
-        for (dynamic, message) in [
-            (true, "OK, got it!"),
-            (false, "Thanks!"),
-            (true, "Good night!"),
-            (true, "Bye!"),
+        for (dynamic, level, message) in [
+            (true, Some("high"), "OK, got it!"),
+            (false, Some("high"), "Thanks!"),
+            (true, Some("high"), "Good night!"),
+            (true, Some("high"), "Bye!"),
+            (false, None, "See you!"),
         ] {
             set_dynamic_effort(&fx, dynamic).await;
             let sent = fx
@@ -11314,8 +11324,8 @@ mod prompt_tests {
                         "backend": {
                             "kind": "model",
                             "connectionId": conn_id,
-                            "modelId": "claude-fable-5-1",
-                            "thinkingLevel": "high"
+                            "modelId": "claude-opus-5-6",
+                            "thinkingLevel": level
                         }
                     }),
                 )
@@ -11340,7 +11350,8 @@ mod prompt_tests {
                 vec!["low"],
                 vec!["low", "high"],
                 vec!["low"],
-                vec!["low"]
+                vec!["low"],
+                vec!["low", "medium"]
             ]
         );
         let (before_compaction, after_compaction) = requests.split_at(3);

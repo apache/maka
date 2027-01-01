@@ -341,7 +341,10 @@ fn effort_update(
     routed: Option<ThinkingLevel>,
 ) -> Option<(ThinkingLevel, Message)> {
     let in_force = messages.effort_in_force();
-    let level = routed.or_else(|| in_force.map(|_| anchor.unwrap_or(ThinkingLevel::High)))?;
+    let level = routed.or_else(|| {
+        let model_default = || maka_model::reasoning::claude_default_effort(&model.provider.model);
+        in_force.map(|_| anchor.unwrap_or_else(model_default))
+    })?;
     let directive = maka_model::reasoning::ephemeral_effort_directive(
         &model.provider.kind,
         in_force.unwrap_or(&model.options),
