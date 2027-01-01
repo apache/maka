@@ -703,6 +703,7 @@ pub(in crate::owner) enum BusyRead {
     RetryFrontier,
     DriverSession,
     CurrentAuthority,
+    Terminalize,
 }
 
 struct Fault {
@@ -1095,6 +1096,182 @@ async fn mcp_last_driver_retry_without_withdrawal_preserves_error() {
     tokio::time::timeout(Duration::from_secs(40), exhaust_driver_retries(false))
         .await
         .expect("driver did not exhaust retries");
+}
+
+#[derive(Clone, Copy)]
+enum TerminalizeOutcome {
+    Recorded,
+    Exhausted,
+}
+
+#[tokio::test]
+async fn transient_terminalize_failure_retries_and_records_the_failure() {
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        transient_terminalize(TerminalizeOutcome::Recorded),
+    )
+    .await
+    .expect("terminalize retry did not complete");
+}
+
+#[tokio::test]
+async fn exhausted_transient_terminalize_failure_does_not_pin_the_run() {
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        transient_terminalize(TerminalizeOutcome::Exhausted),
+    )
+    .await
+    .expect("run did not resume after unrecorded transient failure");
+}
+
+#[tokio::test]
+async fn withdrawal_during_terminalize_retry_does_not_pin_the_run() {
+    tokio::time::timeout(Duration::from_secs(90), withdraw_during_terminalize_retry())
+        .await
+        .expect("run did not resume after interrupted terminalize retry");
+}
+
+async fn withdraw_during_terminalize_retry() {
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let server = McpServer::default();
+    server.publish.cancel();
+    let request = fx.request();
+    let mut client = server.subscribe(&request, &session).await;
+    client.recv().await.expect("attached");
+    let first = BusyRead::DriverSession.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let mut pending = first.await.expect("initial attempt");
+    let (run, completion) = {
+        let runs = fx.owner.runs.state().await;
+        let preparing = &runs.preparing[&session];
+        (preparing.run, preparing.completion.clone())
+    };
+    let state = &fx.owner.durable;
+    let revision = state.frontier(run).await.unwrap().revision;
+    for delay in super::DRIVER_RETRY_DELAYS {
+        pending = pending
+            .retry(&session, BusyRead::DriverSession, delay)
+            .await;
+    }
+    let terminalize = BusyRead::Terminalize.inject(&session, None);
+    pending.fail().await;
+    let terminalize = tokio::time::timeout(Duration::from_secs(10), terminalize)
+        .await
+        .expect("terminalize not reached")
+        .expect("terminalize attempt");
+    let started = terminalize.fail().await;
+    client.cancel();
+    tokio::time::timeout_at(
+        started + super::DRIVER_RETRY_DELAYS[0],
+        server.closing.cancelled(),
+    )
+    .await
+    .expect("withdrawal must interrupt the terminalize retry");
+    assert_eq!(completion.await, super::OperationCleanup::Confirmed);
+    assert_eq!(RETIRED.get(), Some(run));
+    let runs = fx.owner.runs.state().await;
+    assert!(!runs.failed_frontiers.contains_key(&session));
+    assert!(runs.can_probe(&session, run, revision));
+    drop(runs);
+    assert_eq!(state.frontier(run).await.unwrap().revision, revision);
+    server.release.cancel();
+    client.completion().await.cleanup.expect("client cleanup");
+    fx.wait_done(&session, &sent).await;
+    assert_eq!(
+        state.frontier(run).await.unwrap().terminal,
+        Some(Terminal::Completed)
+    );
+    assert_eq!(script.calls.load(Ordering::SeqCst), 1);
+}
+
+async fn transient_terminalize(outcome: TerminalizeOutcome) {
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let server = McpServer::default();
+    server.publish.cancel();
+    let request = fx.request();
+    let mut client = server.subscribe(&request, &session).await;
+    client.recv().await.expect("attached");
+    let first = BusyRead::DriverSession.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let mut pending = first.await.expect("initial attempt");
+    let (run, completion) = {
+        let runs = fx.owner.runs.state().await;
+        let preparing = &runs.preparing[&session];
+        (preparing.run, preparing.completion.clone())
+    };
+    let state = &fx.owner.durable;
+    let revision = state.frontier(run).await.unwrap().revision;
+    for delay in super::DRIVER_RETRY_DELAYS {
+        pending = pending
+            .retry(&session, BusyRead::DriverSession, delay)
+            .await;
+    }
+    let terminalize = BusyRead::Terminalize.inject(&session, None);
+    pending.fail().await;
+    let mut terminalize = terminalize.await.expect("terminalize attempt");
+    match outcome {
+        TerminalizeOutcome::Recorded => {
+            terminalize.fail().await;
+            tokio::time::pause();
+            tokio::time::advance(super::DRIVER_RETRY_DELAYS[0]).await;
+            tokio::time::resume();
+        }
+        TerminalizeOutcome::Exhausted => {
+            for delay in super::DRIVER_RETRY_DELAYS {
+                let next = BusyRead::Terminalize.inject(&session, None);
+                terminalize.fail().await;
+                tokio::time::pause();
+                tokio::time::advance(delay).await;
+                tokio::time::resume();
+                terminalize = tokio::time::timeout(Duration::from_secs(10), next)
+                    .await
+                    .expect("terminalize retry not reached")
+                    .expect("terminalize retry");
+            }
+            terminalize.fail().await;
+        }
+    }
+    assert_eq!(completion.await, super::OperationCleanup::Confirmed);
+    match outcome {
+        TerminalizeOutcome::Recorded => {
+            let history = state.history(run, revision, 10).await.unwrap();
+            assert!(matches!(
+                &history.last().expect("terminal fact").fact,
+                Fact::RunTerminated { terminal: Terminal::Failed, diagnostic: Some(reason) }
+                    if reason.contains(&StoreError::WriterBusy.to_string())
+            ));
+            let runs = fx.owner.runs.state().await;
+            assert!(!runs.failed_frontiers.contains_key(&session));
+            assert!(runs.can_probe(&session, run, revision));
+            drop(runs);
+            assert_eq!(
+                state.frontier(run).await.unwrap().terminal,
+                Some(Terminal::Failed)
+            );
+            assert_eq!(script.calls.load(Ordering::SeqCst), 0);
+        }
+        TerminalizeOutcome::Exhausted => {
+            fx.wait_done(&session, &sent).await;
+            assert_eq!(
+                state.frontier(run).await.unwrap().terminal,
+                Some(Terminal::Completed)
+            );
+            let runs = fx.owner.runs.state().await;
+            assert!(!runs.failed_frontiers.contains_key(&session));
+            assert!(runs.can_probe(&session, run, revision));
+            drop(runs);
+            assert_eq!(script.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+    client.cancel();
+    server.release.cancel();
+    client.completion().await.cleanup.expect("client cleanup");
 }
 
 #[tokio::test]
