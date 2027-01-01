@@ -24,6 +24,7 @@ import {
   platform,
   reduceMotion,
   Scroll,
+  type Signal,
   signal,
   Text,
   token,
@@ -383,7 +384,8 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const skillsLoaded = signal(false);
   const skillsError = signal('');
   const skillsSheetOpen = signal(false);
-  const skillQuery = signal('');
+  const emptyQuery = { value: '', composing: false };
+  const skillQuery = signal(emptyQuery);
   let slugTouched = false;
   let baseline = '';
   let skillRead = 0;
@@ -590,7 +592,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   };
 
   const availableSkills = () => {
-    const terms = skillQuery().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const terms = skillQuery().value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return skillCatalog()
       .filter((entry) => {
         if (!entry.valid) return false;
@@ -610,7 +612,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   };
 
   const unavailableSelected = () => {
-    const terms = skillQuery().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const terms = skillQuery().value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const result: Array<{ name: string; status?: string }> = [];
     for (const name of draft()?.skills ?? []) {
       const entry = findCatalogSkill(name);
@@ -625,25 +627,21 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   };
 
   const canAddCustomSkill = (): string | null => {
-    const trimmed = normalizeSkillName(skillQuery());
+    const { value, composing } = skillQuery();
+    if (composing) return null;
+    const trimmed = normalizeSkillName(value);
     if (!trimmed) return null;
     if (findCatalogSkill(trimmed)) return null;
     if (isSkillSelected(trimmed)) return null;
     return trimmed;
   };
 
-  const addCustomSkill = (raw: string) => {
+  const addCustomSkill = () => {
     const current = draft();
-    if (!current || work.busy()) return;
-    const trimmed = normalizeSkillName(raw);
-    if (!trimmed) return;
-    const existing = findCatalogSkill(trimmed);
-    if (existing && !existing.valid) return;
-    const canonical = existing ? existing.name : trimmed;
-    if (!isSkillSelected(existing ?? canonical)) {
-      edit({ skills: [...current.skills, canonical] });
-    }
-    skillQuery.set('');
+    const name = canAddCustomSkill();
+    if (!current || work.busy() || !name) return;
+    edit({ skills: [...current.skills, name] });
+    skillQuery.set(emptyQuery);
   };
 
   const skillsSummaryValue = () => {
@@ -944,7 +942,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           chevron
           disabled={work.busy()}
           onPress={() => {
-            skillQuery.set('');
+            skillQuery.set(emptyQuery);
             skillsSheetOpen.set(true);
             if (!skillsLoaded() && !skillsLoading() && draft()) {
               void loadSkills(draft()!.location);
@@ -967,7 +965,6 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <If when={skillsSheetOpen() && draft()}>
         <RoleSkillsSheet
           query={skillQuery}
-          onQueryChange={(value) => skillQuery.set(value)}
           loading={skillsLoading}
           loaded={skillsLoaded}
           error={skillsError}
@@ -980,7 +977,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           onAddCustom={addCustomSkill}
           onClose={() => {
             skillsSheetOpen.set(false);
-            skillQuery.set('');
+            skillQuery.set(emptyQuery);
           }}
         />
       </If>
@@ -989,8 +986,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
 }
 
 function RoleSkillsSheet(props: {
-  query: () => string;
-  onQueryChange: (value: string) => void;
+  query: Signal<{ value: string; composing: boolean }>;
   loading: () => boolean;
   loaded: () => boolean;
   error: () => string;
@@ -1000,7 +996,7 @@ function RoleSkillsSheet(props: {
   isSelected: (entry: SkillLibraryEntry) => boolean;
   onToggle: (entry: SkillLibraryEntry) => void;
   onRemove: (name: string) => void;
-  onAddCustom: (name: string) => void;
+  onAddCustom: () => void;
   onClose: () => void;
 }) {
   const list = () => (
@@ -1062,7 +1058,7 @@ function RoleSkillsSheet(props: {
             <GroupRow
               leading={<Icon name="plus" color={token('primary')} size={18} />}
               title={tr('Add "{name}"', { name: props.customSkill()! })}
-              onPress={() => props.onAddCustom(props.customSkill()!)}
+              onPress={props.onAddCustom}
             />
           </If>
         </InsetGroup>
@@ -1078,7 +1074,9 @@ function RoleSkillsSheet(props: {
       >
         <InsetGroup>
           <GroupRow
-            title={props.query().trim() ? tr('No skills match this search.') : tr('No skills')}
+            title={
+              props.query().value.trim() ? tr('No skills match this search.') : tr('No skills')
+            }
           />
         </InsetGroup>
       </If>
@@ -1115,9 +1113,9 @@ function RoleSkillsSheet(props: {
             >
               <CatalogSearch
                 style={{ position: 'absolute', width: 0, height: 0 }}
-                initialQuery={props.query() ? undefined : ''}
+                initialQuery={props.query().value || props.query().composing ? undefined : ''}
                 placeholder={tr('Search skills')}
-                onQuery={({ value }) => props.onQueryChange(value)}
+                onQuery={(query) => props.query.set(query)}
               />
               {list()}
             </NavPage>
@@ -1146,9 +1144,9 @@ function RoleSkillsSheet(props: {
     >
       <SheetHeader title={tr('Skills')} action={tr('Done')} onPress={props.onClose} />
       <SearchField
-        value={props.query()}
+        value={props.query().value}
         placeholder={tr('Search skills')}
-        onChange={props.onQueryChange}
+        onChange={(value) => props.query.set({ value, composing: false })}
       />
       {list()}
     </Sheet>
