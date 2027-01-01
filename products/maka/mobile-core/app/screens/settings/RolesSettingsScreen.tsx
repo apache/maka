@@ -17,8 +17,20 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
-import { Sheet } from 'nsh/base';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
+import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
 import type {
   AgentModelChoice,
   AgentWorkspace,
@@ -62,7 +74,15 @@ import {
 } from '../../../../workbench/app/roleSettingsCore';
 import { hapticSelection } from '../../state/preferences';
 import { readSkills } from '../../state/settings/skills';
-import { BannerNotice, Button, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import {
+  BannerNotice,
+  Button,
+  CatalogSearch,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  SearchField,
+} from '../../ui';
 import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { spacing, type } from '../../theme/tokens';
@@ -983,6 +1003,126 @@ function RoleSkillsSheet(props: {
   onAddCustom: (name: string) => void;
   onClose: () => void;
 }) {
+  const list = () => (
+    <Scroll
+      style={{ flex: 1 }}
+      keyboardDismissMode="interactive"
+      keyboardShouldPersistTaps="handled"
+      contentStyle={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)' }}
+    >
+      <If when={props.error()}>
+        <BannerNotice title={props.error()} tone="destructive" />
+      </If>
+      <If when={props.loading() && !props.loaded()}>
+        <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+            {tr('Loading…')}
+          </Text>
+        </View>
+      </If>
+      <If when={props.unavailableSelected().length > 0}>
+        <InsetGroup header={tr('Selected')}>
+          <Each of={props.unavailableSelected()} key={(item) => item.name}>
+            {(item, index) => (
+              <GroupRow
+                title={item().name}
+                value={item().status}
+                selected
+                trailing={<Icon name="check" color={token('accent')} size={18} />}
+                divider={index() < props.unavailableSelected().length - 1}
+                onPress={() => props.onRemove(item().name)}
+              />
+            )}
+          </Each>
+        </InsetGroup>
+      </If>
+      <If when={props.available().length > 0 || Boolean(props.customSkill())}>
+        <InsetGroup>
+          <Each of={props.available()} key={(entry) => entry.reference}>
+            {(entry, index) => (
+              <GroupRow
+                title={entry().name}
+                subtitle={entry().description || undefined}
+                value={skillRowMeta(entry())}
+                selected={props.isSelected(entry())}
+                trailing={
+                  <If when={props.isSelected(entry())}>
+                    <Icon name="check" color={token('accent')} size={18} />
+                  </If>
+                }
+                divider={index() < props.available().length - 1 || Boolean(props.customSkill())}
+                onPress={() => props.onToggle(entry())}
+              />
+            )}
+          </Each>
+          <If when={props.customSkill()}>
+            <GroupRow
+              leading={<Icon name="plus" color={token('accent')} size={18} />}
+              title={tr('Add "{name}"', { name: props.customSkill()! })}
+              onPress={() => props.onAddCustom(props.customSkill()!)}
+            />
+          </If>
+        </InsetGroup>
+      </If>
+      <If
+        when={
+          !props.loading() &&
+          !props.error() &&
+          props.available().length === 0 &&
+          props.unavailableSelected().length === 0 &&
+          !props.customSkill()
+        }
+      >
+        <InsetGroup>
+          <GroupRow
+            title={props.query().trim() ? tr('No skills match this search.') : tr('No skills')}
+          />
+        </InsetGroup>
+      </If>
+    </Scroll>
+  );
+  if (platform.os === 'ios') {
+    const nav = createNavStack(['skills']);
+    return (
+      <Dialog
+        open
+        presentation="pageSheet"
+        detents={['large']}
+        animation={reduceMotion() ? 'none' : 'slide'}
+        accessibilityLabel={tr('Skills')}
+        onOpenChange={({ open }) => {
+          if (!open) props.onClose();
+        }}
+        style={{ flex: 1 }}
+      >
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {() => (
+            <NavPage
+              title={tr('Skills')}
+              ios={{
+                headerRightItems: [
+                  { key: 'done', systemItem: 'done', label: tr('Done'), onPress: props.onClose },
+                ],
+              }}
+              style={{
+                flex: 1,
+                backgroundColor: token('grouped-bg'),
+                paddingBottom: 'env(keyboard-inset-height)',
+              }}
+            >
+              <CatalogSearch
+                style={{ position: 'absolute', width: 0, height: 0 }}
+                initialQuery={props.query() ? undefined : ''}
+                placeholder={tr('Search skills')}
+                onQuery={({ value }) => props.onQueryChange(value)}
+              />
+              {list()}
+            </NavPage>
+          )}
+        </NavStack>
+      </Dialog>
+    );
+  }
   const sheet = sheetInsets();
   return (
     <Sheet
@@ -1007,77 +1147,7 @@ function RoleSkillsSheet(props: {
         placeholder={tr('Search skills')}
         onChange={props.onQueryChange}
       />
-      <Scroll style={{ flex: 1 }} contentStyle={{ paddingBottom: sheet.bottomPadding() }}>
-        <If when={props.error()}>
-          <BannerNotice title={props.error()} tone="destructive" />
-        </If>
-        <If when={props.loading() && !props.loaded()}>
-          <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
-            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-              {tr('Loading…')}
-            </Text>
-          </View>
-        </If>
-        <If when={props.unavailableSelected().length > 0}>
-          <InsetGroup header={tr('Selected')}>
-            <Each of={props.unavailableSelected()} key={(item) => item.name}>
-              {(item, index) => (
-                <GroupRow
-                  title={item().name}
-                  value={item().status}
-                  selected
-                  trailing={<Icon name="check" color={token('accent')} size={18} />}
-                  divider={index() < props.unavailableSelected().length - 1}
-                  onPress={() => props.onRemove(item().name)}
-                />
-              )}
-            </Each>
-          </InsetGroup>
-        </If>
-        <If when={props.available().length > 0 || Boolean(props.customSkill())}>
-          <InsetGroup>
-            <Each of={props.available()} key={(entry) => entry.reference}>
-              {(entry, index) => (
-                <GroupRow
-                  title={entry().name}
-                  subtitle={entry().description || undefined}
-                  value={skillRowMeta(entry())}
-                  selected={props.isSelected(entry())}
-                  trailing={
-                    <If when={props.isSelected(entry())}>
-                      <Icon name="check" color={token('accent')} size={18} />
-                    </If>
-                  }
-                  divider={index() < props.available().length - 1 || Boolean(props.customSkill())}
-                  onPress={() => props.onToggle(entry())}
-                />
-              )}
-            </Each>
-            <If when={props.customSkill()}>
-              <GroupRow
-                leading={<Icon name="plus" color={token('accent')} size={18} />}
-                title={tr('Add "{name}"', { name: props.customSkill()! })}
-                onPress={() => props.onAddCustom(props.customSkill()!)}
-              />
-            </If>
-          </InsetGroup>
-        </If>
-        <If
-          when={
-            !props.loading() &&
-            !props.error() &&
-            props.available().length === 0 &&
-            props.unavailableSelected().length === 0 &&
-            !props.customSkill()
-          }
-        >
-          <InsetGroup>
-            <GroupRow
-              title={props.query().trim() ? tr('No skills match this search.') : tr('No skills')}
-            />
-          </InsetGroup>
-        </If>
-      </Scroll>
+      {list()}
     </Sheet>
   );
 }

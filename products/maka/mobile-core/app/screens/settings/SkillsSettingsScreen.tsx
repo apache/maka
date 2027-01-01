@@ -119,6 +119,7 @@ export function SkillsSettingsScreen(
       title={tr('Skills')}
       work={work}
       ready={!!inventory()}
+      dirty={!!source().trim()}
       initialList
       reload={reload}
     >

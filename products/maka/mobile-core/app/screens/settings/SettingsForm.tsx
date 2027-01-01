@@ -92,6 +92,8 @@ export function SettingsForm(
     if (current() && action === 'discard') props.onBack();
   };
   const backLabel = () => props.backLabel ?? hostById(props.rootId)?.hostName ?? tr('Settings');
+  const workingInBar = () =>
+    platform.os === 'ios' && props.save !== undefined && props.ready && props.work.busy();
   return (
     <NavPage
       title={props.title}
@@ -107,7 +109,8 @@ export function SettingsForm(
           ? [
               {
                 key: 'save',
-                label: tr('Save'),
+                systemItem: workingInBar() ? undefined : 'save',
+                label: workingInBar() ? tr('Working…') : tr('Save'),
                 disabled: saveDisabled(),
                 onPress: props.save,
               },
@@ -160,7 +163,7 @@ export function SettingsForm(
               onAction={props.reload}
             />
           </If>
-          <If when={props.work.busy() && !props.refreshable}>
+          <If when={props.work.busy() && !props.refreshable && !workingInBar()}>
             <If
               when={props.initialList && !props.ready}
               else={
