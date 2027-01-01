@@ -230,6 +230,19 @@ enum Admission {
     },
 }
 
+impl Admission {
+    fn via_server(&self) -> bool {
+        matches!(
+            self,
+            Self::Connecting(_, Authority::Server)
+                | Self::Error {
+                    server_failure: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
 struct Redeeming {
     root: String,
     pause_on_save: bool,
@@ -944,13 +957,22 @@ impl Bridge {
                         host,
                     ),
                 };
-                hosts.push(json!({
+                let paired = state
+                    .profiles
+                    .get(root)
+                    .filter(|profile| profile.host_peer_id() == host.peer_id.as_str());
+                let mut entry = json!({
                     "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
-                    "paired": state.profiles.get(root)
-                        .is_some_and(|profile| profile.host_peer_id() == host.peer_id.as_str()),
-                }));
+                    "paired": paired.is_some(),
+                });
+                if let Some(profile) = paired {
+                    entry["pairingId"] = json!(profile.pairing_id());
+                    entry["endpoints"] = json!(profile.direct_endpoints());
+                    entry["platform"] = json!(profile.platform());
+                }
+                hosts.push(entry);
             }
         }
         if let Some(DirectorySync::DeviceDenied(denial, roots)) =
@@ -1603,16 +1625,11 @@ impl Bridge {
     }
 
     fn retire_server_host(&self, state: &mut State, root: &RootId) {
-        if matches!(
-            state.admissions.get(root.as_str()),
-            Some(
-                Admission::Connecting(_, Authority::Server)
-                    | Admission::Error {
-                        server_failure: Some(_),
-                        ..
-                    }
-            )
-        ) {
+        if state
+            .admissions
+            .get(root.as_str())
+            .is_some_and(Admission::via_server)
+        {
             state.clear_admission(root.as_str());
         }
         if state
@@ -2108,8 +2125,20 @@ impl Bridge {
         {
             state.cancel_pairing();
         }
-        state.clear_admission(root);
-        self.end_connection(&mut state, root_id, "unpair", None);
+        if !state
+            .admissions
+            .get(root)
+            .is_some_and(Admission::via_server)
+        {
+            state.clear_admission(root);
+        }
+        if state
+            .connections
+            .get(root)
+            .is_some_and(|active| active.authority == Authority::Independent)
+        {
+            self.end_connection(&mut state, root_id, "unpair", None);
+        }
         Ok(self.snapshot(&state))
     }
 
