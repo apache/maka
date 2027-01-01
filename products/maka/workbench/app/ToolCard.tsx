@@ -74,22 +74,19 @@ import { VideoViewCard } from './VideoViewCard';
 import { Presence } from 'nsh/base';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  Disclosure,
   DisclosureChevron,
-  disclosureContentInset,
-  disclosureTitleStyle,
   IconButton,
-  IconSwap,
-  lineWidth,
-  motion,
-  sheetStyle,
-  textTooltip,
-} from './ui';
+  Tooltip,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveDisclosureContentInset,
+  resolveDisclosureTitleStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveSecondaryTextStyle,
+  resolveSheetStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { Disclosure, IconSwap } from './Disclosure';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
@@ -105,21 +102,26 @@ const detailsGap = 8;
  * text lane.
  */
 const cardOutset = 8;
-const cardPadding = {
+const cardPadding = () => ({
   top: 12,
   right: 12 + cardOutset,
   bottom: 12,
-  left: disclosureContentInset(0) + cardOutset,
-};
-/** A sheet; its padding gives back the line's width so the text stays on its lane. */
-const cardStyle = () => ({
-  ...sheetStyle(12),
-  marginHorizontal: -cardOutset,
-  paddingTop: cardPadding.top - lineWidth(),
-  paddingRight: cardPadding.right - lineWidth(),
-  paddingBottom: cardPadding.bottom - lineWidth(),
-  paddingLeft: cardPadding.left - lineWidth(),
+  left: resolveDisclosureContentInset(useResolvedTheme(), 0) + cardOutset,
 });
+/** A sheet; its padding gives back the line's width so the text stays on its lane. */
+const cardStyle = () => {
+  const theme = useResolvedTheme();
+  const padding = cardPadding();
+  const lw = theme.geometry.lineWidth;
+  return {
+    ...resolveSheetStyle(theme, { radius: 12 }),
+    marginHorizontal: -cardOutset,
+    paddingTop: padding.top - lw,
+    paddingRight: padding.right - lw,
+    paddingBottom: padding.bottom - lw,
+    paddingLeft: padding.left - lw,
+  };
+};
 
 type StatusKind =
   | 'recorded'
@@ -151,18 +153,21 @@ function Status(props: { label: string; kind?: StatusKind }) {
   effect(() => {
     if (silent()) animateEntry.set(true);
   });
-  const color = () =>
-    props.kind === 'error'
-      ? C.danger
+  const theme = () => useResolvedTheme();
+  const color = () => {
+    const c = theme().colors;
+    return props.kind === 'error'
+      ? c.danger
       : props.kind === 'unknown' || props.kind === 'rejected'
-        ? C.warning
-        : C.muted;
+        ? c.warning
+        : c.muted;
+  };
   return (
     <View
       accessible={!silent()}
       role={active() ? 'progressbar' : undefined}
       accessibilityLabel={props.label}
-      tooltip={silent() ? undefined : textTooltip(() => props.label)}
+      tooltip={silent() ? undefined : <Tooltip content={props.label} />}
       style={{
         width: 20,
         height: 20,
@@ -174,17 +179,15 @@ function Status(props: { label: string; kind?: StatusKind }) {
       <Presence
         when={!silent()}
         class={
-          platform.idiom === 'terminal'
+          theme().terminal
             ? undefined
-            : `transition-[opacity,transform] duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`
+            : `transition-[opacity,transform] duration-${theme().motion.indicatorIn} ease-in-out motion-reduce:transition-none`
         }
-        startingClass={
-          platform.idiom === 'terminal' || !animateEntry() ? undefined : 'opacity-0 scale-[0.75]'
-        }
+        startingClass={theme().terminal || !animateEntry() ? undefined : 'opacity-0 scale-[0.75]'}
         endingClass={
-          platform.idiom === 'terminal'
+          theme().terminal
             ? undefined
-            : `opacity-0 scale-[0.75] duration-${motion.indicatorOut}`
+            : `opacity-0 scale-[0.75] duration-${theme().motion.indicatorOut}`
         }
       >
         <If
@@ -202,8 +205,8 @@ function Status(props: { label: string; kind?: StatusKind }) {
           <AgentLoader
             state={() => (active() ? 'working' : 'error')}
             size={14}
-            surface={() => C.panel}
-            color={() => (active() ? C.text : color())}
+            surface={() => theme().surfaces.panel.background}
+            color={() => (active() ? theme().colors.text : color())}
             nudgeY={0}
           />
         </If>
@@ -466,12 +469,17 @@ function Field(props: {
         when={fieldReady()}
         else={
           <If when={showFieldLoading()}>
-            <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+            <LoadingIndicator
+              label={tr('Reading details…')}
+              color={useResolvedTheme().colors.muted}
+            />
           </If>
         }
       >
         <If when={terminalRef()}>
           <Button
+            emphasis="subtle"
+            surface="sheet"
             ref={(node) => {
               terminalLink = node;
             }}
@@ -485,16 +493,27 @@ function Field(props: {
               });
             }}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(useResolvedTheme()),
               alignSelf: 'flex-start',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
-            focusStyle={controlFocusStyle()}
+            focusVisibleStyle={resolveControlFocusStyle(useResolvedTheme())}
           >
-            <Icon name="terminal" size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('View output')}</Text>
+            <Icon
+              name="terminal"
+              size={14}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').secondary}
+            />
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(useResolvedTheme()),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'sheet').text,
+              }}
+            >
+              {tr('View output')}
+            </Text>
           </Button>
         </If>
         <If
@@ -614,7 +633,7 @@ export function LiveToolRow(props: { activity(): ToolActivity }) {
       icon="activity"
       open={false}
       foldable={false}
-      terminalInset={controlStyle().paddingHorizontal}
+      terminalInset={resolveControlStyle(useResolvedTheme()).paddingHorizontal}
       onPress={() => {}}
       trailing={
         <If when={!useToolShimmer()}>
@@ -624,9 +643,18 @@ export function LiveToolRow(props: { activity(): ToolActivity }) {
     >
       <If
         when={useToolShimmer()}
-        else={<Text style={{ ...disclosureTitleStyle, color: C.secondary }}>{title()}</Text>}
+        else={
+          <Text
+            style={{
+              ...resolveDisclosureTitleStyle(useResolvedTheme()),
+              color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary,
+            }}
+          >
+            {title()}
+          </Text>
+        }
       >
-        <ShimmerText text={title()} style={disclosureTitleStyle} />
+        <ShimmerText text={title()} style={resolveDisclosureTitleStyle(useResolvedTheme())} />
       </If>
     </Disclosure>
   );
@@ -862,7 +890,7 @@ export function ToolCard(props: {
         tooltip={headerTooltip()}
         icon={icon()}
         open={props.expanded()}
-        terminalInset={controlStyle().paddingHorizontal}
+        terminalInset={resolveControlStyle(useResolvedTheme()).paddingHorizontal}
         onPress={inputAction(props.expand, {
           sessionId: props.sessionId,
           key: props.ownerKey(),
@@ -944,10 +972,13 @@ export function ToolCard(props: {
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
+                      ...resolveSecondaryTextStyle(useResolvedTheme()),
                       minWidth: 0,
                       flexShrink: snapshotSummary() ? 0 : 1,
-                      color: props.expanded() ? C.text : C.secondary,
+                      color: props.expanded()
+                        ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').text
+                        : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                            .secondary,
                     },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
@@ -967,10 +998,14 @@ export function ToolCard(props: {
               </>
             }
           >
-            <ShimmerText text={title()} style={captionTextStyle} />
+            <ShimmerText text={title()} style={resolveSecondaryTextStyle(useResolvedTheme())} />
           </If>
-          <If when={platform.idiom !== 'terminal'}>
-            <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
+          <If when={!useResolvedTheme().terminal}>
+            <DisclosureChevron
+              open={props.expanded()}
+              size={12}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted}
+            />
           </If>
         </View>
       </Disclosure>
@@ -985,15 +1020,22 @@ export function ToolCard(props: {
               maxHeight: Math.max(
                 16,
                 props.maxHeight() -
-                  controlStyle().minHeight -
+                  resolveControlStyle(useResolvedTheme()).minHeight -
                   detailsGap -
-                  (platform.idiom === 'terminal' ? 0 : cardPadding.top + cardPadding.bottom),
+                  (useResolvedTheme().terminal ? 0 : cardPadding().top + cardPadding().bottom),
               ),
             }}
             contentStyle={{ gap: 12 }}
           >
             <If when={resultDetails() !== ''}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{resultDetails()}</Text>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(useResolvedTheme()),
+                  color: useResolvedTheme().colors.secondary,
+                }}
+              >
+                {resultDetails()}
+              </Text>
             </If>
             <Each of={searchFields()} key={(fields) => fields.key}>
               {(fields) => (
@@ -1138,7 +1180,15 @@ export function ToolCard(props: {
                 images().length === 0
               }
             >
-              <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+              <Text
+                style={[
+                  {
+                    ...resolveSecondaryTextStyle(useResolvedTheme()),
+                    color: useResolvedTheme().colors.muted,
+                  },
+                  { userSelect: 'text' },
+                ]}
+              >
                 {presentation()
                   ? result()
                     ? tr('No additional details')

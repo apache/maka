@@ -35,6 +35,7 @@ pub(super) struct WakeSource {
     pub(super) run: RunId,
     pub(super) worker: String,
     pub(super) revision: u64,
+    pub(super) older_review: bool,
 }
 
 impl WakeSource {
@@ -55,7 +56,11 @@ pub(super) enum NotificationAdmission {
 #[derive(Clone, Copy)]
 pub(super) enum BackgroundGuard<'a> {
     Target(Option<&'a ScheduledTarget>),
-    Watch { worker: &'a str, revision: u64 },
+    Watch {
+        worker: &'a str,
+        revision: u64,
+        older_review: bool,
+    },
 }
 
 /// Captured policy for background execution.
@@ -313,6 +318,7 @@ impl Owner {
             BackgroundGuard::Watch {
                 worker: &wake.worker,
                 revision: wake.revision,
+                older_review: wake.older_review,
             },
             effort,
             UnixMillis(now() as i64),
@@ -551,6 +557,37 @@ impl Owner {
         {
             return Ok(Some(original.request));
         }
+        if let Some(MessageOrigin::BakaWorker {
+            session_id,
+            run_id: Some(run),
+        }) = &source.message.origin
+        {
+            use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
+            let wake = worker_wake_identity(session_id, *run);
+            let completion = finished_run_identity(session_id, *run);
+            let other = if key == wake {
+                Some(completion)
+            } else if key == completion {
+                Some(wake)
+            } else {
+                None
+            };
+            let older_review = matches!(
+                guard,
+                BackgroundGuard::Watch {
+                    older_review: true,
+                    ..
+                }
+            );
+            if let Some(other) = other
+                && queue
+                    .has_effective_entry(session.to_owned(), RequestId(other), older_review)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
+        }
         self.validate_background(basis).await?;
         let current = self.session(session).await?;
         basis.validate_background_target(
@@ -603,8 +640,8 @@ impl Owner {
                 };
             }
         }
-        let current = queue
-            .read(session.to_owned())
+        let expected_revision = queue
+            .revision(session.to_owned())
             .await
             .map_err(|e| e.to_string())?;
         let digest = Sha256::digest(format!("background-enqueue/{session}/{key}").as_bytes());
@@ -615,14 +652,16 @@ impl Owner {
         let command = QueueCommand {
             id,
             at,
-            expected_revision: current.revision,
+            expected_revision,
             edit: QueueEdit::Enqueue {
                 request: Box::new(request.clone()),
                 placement,
             },
         };
         match guard {
-            BackgroundGuard::Watch { worker, revision } => {
+            BackgroundGuard::Watch {
+                worker, revision, ..
+            } => {
                 let enqueue = PreparedEnqueue {
                     session: session.to_owned(),
                     command,

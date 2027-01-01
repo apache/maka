@@ -82,6 +82,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['recommend-tools', 'Recommend tools', '推荐工具 decision model'],
     ['recommend-skills', 'Recommend skills', '推荐 Skill decision model'],
     ['connections', 'Connections', '模型连接 providers'],
+    [
+      'builtin-local-models',
+      'Built-in Local Models',
+      '内置本地模型 离线模型 开源模型 端侧大模型 qwen3 local llm gguf metal',
+    ],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
   memory: [['baka-memories', 'Baka memories', 'Baka 记忆 置顶 自动 提取 recall memory']],
@@ -182,7 +187,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],
     ['dictation-model', 'Model', '语音转写 模型 whisper'],
-    ['dictation-local-model', 'Local model', '本地模型 离线模型 whisper qwen3 metal gpu cpu'],
+    [
+      'dictation-local-model',
+      'Local model',
+      '本地模型 离线模型 whisper qwen3 0.6b 1.7b metal gpu cpu',
+    ],
     ['dictation-polish', 'Post-processing', '润色 去口癖 改口 标点 纠偏 polish post-processing'],
     [
       'dictation-polish-dictionary',
@@ -192,7 +201,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'dictation-local-assets',
       'Local voice assets',
-      '本地模型 语音资产 下载 磁盘空间 whisper qwen3 metal onnx runtime',
+      '本地模型 语音资产 下载 磁盘空间 whisper qwen3 0.6b 1.7b metal onnx runtime',
     ],
   ],
   screenshot: [

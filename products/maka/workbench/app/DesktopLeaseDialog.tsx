@@ -33,7 +33,14 @@ import {
 } from './desktopLeaseHost';
 import { tr, type MessageKey } from './locale';
 import { names, type DesktopGrantState, type DesktopStatus } from './permissionSettingsState';
-import { C, bodyTextStyle, captionTextStyle, fontWeights, lineWidth, radius } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 
 export function capabilityTitleKey(capability: UiDesktopCapability): MessageKey {
   return capability === 'keyMapping'
@@ -53,16 +60,23 @@ function grantStateLabel(state: DesktopGrantState | undefined): MessageKey {
   return 'permissionSetup.notEnabled';
 }
 
-function grantStateColor(state: DesktopGrantState | undefined): string {
-  if (state === 'effective') return C.success;
-  if (state === 'pendingRestart') return C.warning;
-  return C.danger;
+function grantStateColor(theme: ResolvedTheme, state: DesktopGrantState | undefined): string {
+  if (state === 'effective') return resolveSurfaceStatusForeground(theme, 'inline', 'success');
+  if (state === 'pendingRestart') return resolveSurfaceStatusForeground(theme, 'inline', 'warning');
+  return resolveSurfaceStatusForeground(theme, 'inline', 'danger');
 }
 
 function DesktopLeasePromptContent(props: {
   prompt: PendingDesktopLeasePrompt;
   openSystemPermissions(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const cardRadius = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
   const needsOsPermissions = props.prompt.requiredGrants.length > 0;
   const isWindowsKeyMapping =
     !needsOsPermissions && platform.os === 'windows' && props.prompt.capability === 'keyMapping';
@@ -195,27 +209,42 @@ function DesktopLeasePromptContent(props: {
           style={{
             padding: 12,
             gap: 4,
-            borderRadius: radius(12),
-            backgroundColor: C.cardRaised,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
+            borderRadius: cardRadius(12),
+            backgroundColor: theme().surfaces.inline.background,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.lineSoft,
           }}
         >
-          <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.semibold, color: C.text }}>
+          <Text
+            style={{
+              ...bodyStyle(),
+              fontWeight: FONT_WEIGHTS.semibold,
+              color: theme().surfaces.inline.foregrounds.text,
+            }}
+          >
             {tr('desktopLeases.dialogIdentity', {
               plugin: props.prompt.pluginName,
               packageId: props.prompt.packageId,
             })}
           </Text>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text style={{ ...captionStyle(), color: theme().surfaces.inline.foregrounds.muted }}>
             {tr('desktopLeases.requestedAccess')}
           </Text>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{props.prompt.summary}</Text>
+          <Text style={{ ...bodyStyle(), color: theme().surfaces.inline.foregrounds.text }}>
+            {props.prompt.summary}
+          </Text>
           <If when={visibleDetails.length > 0}>
             <View style={{ gap: 2, paddingTop: 4 }}>
               <Each of={visibleDetails} key={(item) => item.index}>
                 {(detail) => (
-                  <Text style={{ ...captionTextStyle, color: C.secondary }}>{detail().text}</Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: theme().surfaces.inline.foregrounds.secondary,
+                    }}
+                  >
+                    {detail().text}
+                  </Text>
                 )}
               </Each>
             </View>
@@ -226,13 +255,18 @@ function DesktopLeasePromptContent(props: {
           <View
             style={{
               padding: 10,
-              borderRadius: radius(10),
-              backgroundColor: C.cardRaised,
-              borderWidth: lineWidth(),
-              borderColor: C.warning,
+              borderRadius: cardRadius(10),
+              backgroundColor: theme().surfaces.inline.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: resolveSurfaceStatusForeground(theme(), 'inline', 'warning'),
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.warning }}>
+            <Text
+              style={{
+                ...captionStyle(),
+                color: resolveSurfaceStatusForeground(theme(), 'inline', 'warning'),
+              }}
+            >
               {tr('desktopLeases.supersedeWarning', { plugin: supersededOwner()! })}
             </Text>
           </View>
@@ -243,26 +277,37 @@ function DesktopLeasePromptContent(props: {
             style={{
               padding: 12,
               gap: 6,
-              borderRadius: radius(12),
-              backgroundColor: C.cardRaised,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderRadius: cardRadius(12),
+              backgroundColor: theme().surfaces.inline.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
             }}
           >
             <Text
-              style={{ ...captionTextStyle, fontWeight: fontWeights.semibold, color: C.secondary }}
+              style={{
+                ...captionStyle(),
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: theme().surfaces.inline.foregrounds.secondary,
+              }}
             >
               {tr('desktopLeases.permissionsHeading')}
             </Text>
             <Each of={[...props.prompt.requiredGrants]} key={(grant) => grant}>
               {(grant) => (
                 <View class="flex-row items-center justify-between gap-2">
-                  <Text style={{ ...captionTextStyle, color: C.text }}>{tr(names[grant()])}</Text>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: grantStateColor(grantState(grant())),
+                      ...captionStyle(),
+                      color: theme().surfaces.inline.foregrounds.text,
+                    }}
+                  >
+                    {tr(names[grant()])}
+                  </Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: grantStateColor(theme(), grantState(grant())),
                     }}
                   >
                     {tr(grantStateLabel(grantState(grant())))}
@@ -271,14 +316,27 @@ function DesktopLeasePromptContent(props: {
               )}
             </Each>
             <If when={!probing() && hasPendingRestart() && desktopStatus()}>
-              <Text style={{ ...captionTextStyle, color: C.warning, paddingTop: 4 }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'inline', 'warning'),
+                  paddingTop: 4,
+                }}
+              >
                 {tr(canRestart() ? 'permissionGuide.restartHint' : 'permissionGuide.pending', {
                   application: desktopStatus()!.application,
                 })}
               </Text>
             </If>
             <If when={restartError()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{restartError()!}</Text>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'inline', 'danger'),
+                }}
+              >
+                {restartError()!}
+              </Text>
             </If>
             <If when={!probing() && !permissionsReady()}>
               <View class="flex-row items-center gap-2" style={{ paddingTop: 6 }}>
@@ -325,24 +383,30 @@ function DesktopLeasePromptContent(props: {
             style={{
               padding: 12,
               gap: 4,
-              borderRadius: radius(12),
-              backgroundColor: C.cardRaised,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderRadius: cardRadius(12),
+              backgroundColor: theme().surfaces.inline.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
             }}
           >
             <Text
-              style={{ ...captionTextStyle, fontWeight: fontWeights.semibold, color: C.secondary }}
+              style={{
+                ...captionStyle(),
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: theme().surfaces.inline.foregrounds.secondary,
+              }}
             >
               {tr('desktopLeases.windowsScopeHeading')}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{ ...captionStyle(), color: theme().surfaces.inline.foregrounds.secondary }}
+            >
               {tr('desktopLeases.windowsScopeNote')}
             </Text>
           </View>
         </If>
 
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionStyle(), color: theme().surfaces.modal.foregrounds.muted }}>
           {tr('desktopLeases.ephemeralNote')}
         </Text>
       </View>

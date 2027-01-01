@@ -29,14 +29,13 @@ import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
+  FONT_SIZES,
+  lookRadius,
   PILL,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  resolveFocusRingStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
@@ -238,21 +237,34 @@ export function ToolImageStrip(props: {
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
       <If when={hidden() > 0}>
         <Button
+          emphasis="quiet"
           ref={(node) => {
             more = node;
           }}
           accessibilityLabel={tr('Show all {count} images', { count: String(count()) })}
-          tooltip={textTooltip(() => tr('Show all {count} images', { count: String(count()) }))}
+          tooltip={<Tooltip content={tr('Show all {count} images', { count: String(count()) })} />}
           onPress={() => void open()}
           style={{
             height: 24,
+            minHeight: 24,
             paddingHorizontal: 4,
+            paddingVertical: 0,
             justifyContent: 'center',
-            borderRadius: radius(PILL),
+            borderRadius: useResolvedTheme().terminal
+              ? 0
+              : lookRadius(useResolvedTheme().look, PILL),
           }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(useResolvedTheme())}
         >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{`+${hidden()}`}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: useResolvedTheme().surfaces.panel.foregrounds.muted,
+            }}
+          >
+            {`+${hidden()}`}
+          </Text>
         </Button>
       </If>
       <Each of={shown()} key={(value: ToolImageRef) => value.key}>

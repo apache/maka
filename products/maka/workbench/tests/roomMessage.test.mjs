@@ -50,6 +50,7 @@ import {
   roomStoppableDeliveries,
   roomStoppingDeliveries,
   visibleRoomExtraMentions,
+  visibleRoomMessageMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
@@ -210,6 +211,74 @@ test('extractInlineMentionIds and extractInlineRoleMentions match shared inline 
 
   assert.deepEqual(extractInlineMentionIds(body), ['s1', REMOTE_SESSION]);
   assert.deepEqual(extractInlineRoleMentions(body), ['code-reviewer']);
+});
+
+test('visibleRoomMessageMentions returns structured-only mentions across local, remote, and guest IDs', () => {
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text: 'Hello team',
+      mentions: ['s_local', REMOTE_SESSION, 'agent_0123456789abcdef'],
+    }),
+    ['s_local', REMOTE_SESSION, 'agent_0123456789abcdef'],
+  );
+  assert.deepEqual(visibleRoomMessageMentions({ text: 'Hello team' }), []);
+  assert.deepEqual(visibleRoomMessageMentions({ text: 'Hello team', mentions: null }), []);
+});
+
+test('visibleRoomMessageMentions deduplicates inline links and session-prefixed mentions', () => {
+  const text = `ping [@Local](maka://session/s_local) [@Remote](${REMOTE_SESSION})`;
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text,
+      mentions: ['s_local', 'maka://session/s_local', REMOTE_SESSION, 's_other'],
+    }),
+    ['s_other'],
+  );
+  assert.deepEqual(
+    visibleRoomMessageMentions({
+      text: '',
+      mentions: ['s_local', 'maka://session/s_local', ' s_local '],
+    }),
+    ['s_local'],
+  );
+});
+
+test('visibleRoomMessageMentions keeps structured chips when only plain-text @Name appears', () => {
+  assert.deepEqual(
+    visibleRoomMessageMentions({ text: '@Local please check', mentions: ['s_local'] }),
+    ['s_local'],
+  );
+});
+
+test('visibleRoomMessageMentions ignores blockquoted inline links', () => {
+  const text = `> [@Local](maka://session/s_local)\n[@Other](maka://session/s_other)`;
+  assert.deepEqual(visibleRoomMessageMentions({ text, mentions: ['s_local', 's_other'] }), [
+    's_local',
+  ]);
+});
+
+test('visibleRoomMessageMentions keeps structured chips when literal mention appears only in code or escaped brackets', () => {
+  const fenced = '```markdown\n[@Local](maka://session/s_local)\n```\nPlease check.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: fenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const tildeFenced = '~~~\n[@Local](maka://session/s_local)\n~~~';
+  assert.deepEqual(visibleRoomMessageMentions({ text: tildeFenced, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const inlineCode = 'Use `[@Local](maka://session/s_local)` as an example.';
+  assert.deepEqual(visibleRoomMessageMentions({ text: inlineCode, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escaped = 'Literal \\[@Local](maka://session/s_local) syntax';
+  assert.deepEqual(visibleRoomMessageMentions({ text: escaped, mentions: ['s_local'] }), [
+    's_local',
+  ]);
+  const escapedBackslashThenLink = 'Prefix \\\\[@Local](maka://session/s_local) real link';
+  assert.deepEqual(
+    visibleRoomMessageMentions({ text: escapedBackslashThenLink, mentions: ['s_local'] }),
+    [],
+  );
 });
 
 test('isGroupContinuation respects explicit timeZone across UTC midnight', () => {

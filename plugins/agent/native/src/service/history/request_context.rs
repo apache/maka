@@ -396,6 +396,7 @@ fn build_parameters(
         tool_choice: frozen.map(|value| match value.tool_choice {
             ToolChoiceMode::Auto => "auto".into(),
             ToolChoiceMode::None => "none".into(),
+            ToolChoiceMode::Required => "required".into(),
         }),
         max_output_tokens: spec.composition.max_output_tokens,
         protocol: spec.protocol.clone(),
@@ -1494,6 +1495,7 @@ fn reconstruct_history_source<'a>(
                     | RunInput::ContextCompact { .. }
                     | RunInput::Continuation { .. }
                     | RunInput::CheckpointHandoff { .. }
+                    | RunInput::Realtime { .. }
                     | RunInput::HistorySource { .. } => {}
                 }
             }

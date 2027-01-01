@@ -65,6 +65,10 @@ pub struct QuoteRef {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_turn_id: Option<String>,
+    /// Complete source text for outbox-backed messages whose quoted excerpt may be partial.
+    /// The Host fills this from the canonical Baka outbox before persisting the user input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snapshot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SessionQuoteSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,9 +158,77 @@ pub fn extract_room_session_references(text: &str) -> Vec<SessionReference> {
     extract_references(text, true)
 }
 
+/// Rewrite explicit Room `@mention` link URIs using the shared reference parser,
+/// returning `text` unchanged without allocation when no URI changes.
+pub fn rewrite_room_explicit_mention_uris(
+    text: String,
+    mut rewrite: impl FnMut(&str) -> Option<String>,
+) -> String {
+    if !text.contains("maka://") {
+        return text;
+    }
+    let mut last_copied = 0;
+    let mut out: Option<String> = None;
+    visit_session_references(&text, true, |hit| {
+        if hit.kind != SessionReferenceKind::Conversation || !hit.explicit_mention {
+            return;
+        }
+        let Some(replacement) = rewrite(hit.candidate) else {
+            return;
+        };
+        if text[hit.uri_range.clone()] == replacement {
+            return;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+        buf.push_str(&text[last_copied..hit.uri_range.start]);
+        buf.push_str(&replacement);
+        last_copied = hit.uri_range.end;
+    });
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last_copied..]);
+            buf
+        }
+        None => text,
+    }
+}
+
+struct ReferenceHit<'a> {
+    kind: SessionReferenceKind,
+    explicit_mention: bool,
+    label: String,
+    candidate: &'a str,
+    uri_range: std::ops::Range<usize>,
+}
+
 fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference> {
     let mut found: Vec<SessionReference> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    visit_session_references(text, allow_qualified, |hit| {
+        if let Some(&idx) = seen.get(hit.candidate) {
+            if hit.explicit_mention && !found[idx].explicit_mention {
+                found[idx].kind = hit.kind;
+                found[idx].explicit_mention = true;
+                found[idx].label = hit.label;
+            }
+        } else {
+            seen.insert(hit.candidate.to_owned(), found.len());
+            found.push(SessionReference {
+                kind: hit.kind,
+                label: hit.label,
+                session_id: hit.candidate.to_owned(),
+                explicit_mention: hit.explicit_mention,
+            });
+        }
+    });
+    found
+}
+
+fn visit_session_references<'a>(
+    text: &'a str,
+    allow_qualified: bool,
+    mut on_hit: impl FnMut(ReferenceHit<'a>),
+) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -210,7 +282,8 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             i += 1;
             continue;
         };
-        let candidate = text[id_start..id_start + rel_end].trim_end_matches('/');
+        let uri_end = id_start + rel_end;
+        let candidate = text[id_start..uri_end].trim_end_matches('/');
         let qualified_session = || {
             use crate::read::ResourceAddress;
             let Ok(Some(ResourceAddress::RootSession(address))) = ResourceAddress::parse(candidate)
@@ -250,26 +323,16 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             } else {
                 clean_label
             };
-            if let Some(&idx) = seen.get(candidate) {
-                // Upgrade an earlier plain link if an explicit @mention for the same session appears later.
-                if explicit_mention && !found[idx].explicit_mention {
-                    found[idx].kind = kind;
-                    found[idx].explicit_mention = true;
-                    found[idx].label = label;
-                }
-            } else {
-                seen.insert(candidate.to_owned(), found.len());
-                found.push(SessionReference {
-                    kind,
-                    label,
-                    session_id: candidate.to_owned(),
-                    explicit_mention,
-                });
-            }
+            on_hit(ReferenceHit {
+                kind,
+                explicit_mention,
+                label,
+                candidate,
+                uri_range: (j + 1)..uri_end,
+            });
         }
-        i = id_start + rel_end + 1;
+        i = uri_end + 1;
     }
-    found
 }
 
 pub(super) fn escape_xml_json(json: &str, out: &mut String) {
@@ -297,11 +360,32 @@ pub(super) fn append_escaped_quote(output: &mut String, value: &str, attribute: 
     }
 }
 
+fn append_source_snapshot(output: &mut String, quote: &QuoteRef) {
+    let Some(snapshot) = &quote.source_snapshot else {
+        return;
+    };
+    output.push_str("<source_message");
+    if let Some(message_id) = &quote.source_message_id {
+        output.push_str(" message_id=\"");
+        append_escaped_quote(output, message_id, true);
+        output.push('"');
+    }
+    if let Some(turn_id) = &quote.source_turn_id {
+        output.push_str(" turn_id=\"");
+        append_escaped_quote(output, turn_id, true);
+        output.push('"');
+    }
+    output.push_str(">\n");
+    append_escaped_quote(output, snapshot, false);
+    output.push_str("\n</source_message>\n");
+}
+
 pub fn render_quotes(
     quotes: &[QuoteRef],
     language: crate::language::Language,
 ) -> Result<String, String> {
     let mut text = String::new();
+    let mut rendered_snapshots = std::collections::HashSet::new();
     for (index, quote) in quotes.iter().enumerate() {
         if index != 0 {
             text.push('\n');
@@ -346,6 +430,19 @@ pub fn render_quotes(
             }
             continue;
         }
+        let publication = quote.source_message_id.as_deref().map(|message_id| {
+            (
+                quote
+                    .source
+                    .as_ref()
+                    .map(|source| source.session_id.as_str()),
+                message_id,
+            )
+        });
+        let render_snapshot = quote.source_snapshot.is_some()
+            && publication
+                .as_ref()
+                .is_none_or(|key| rendered_snapshots.insert(*key));
         let Some(note) = &quote.note else {
             text.push_str("<quoted_excerpt");
             if let Some(label) = &quote.label {
@@ -360,7 +457,14 @@ pub fn render_quotes(
                 escape_xml_json(&provenance, &mut text);
                 text.push('\n');
             }
-            append_escaped_quote(&mut text, &quote.text, false);
+            if render_snapshot {
+                append_source_snapshot(&mut text, quote);
+                text.push_str("<excerpt>\n");
+                append_escaped_quote(&mut text, &quote.text, false);
+                text.push_str("\n</excerpt>");
+            } else {
+                append_escaped_quote(&mut text, &quote.text, false);
+            }
             text.push_str("\n</quoted_excerpt>");
             continue;
         };
@@ -376,6 +480,9 @@ pub fn render_quotes(
             text.push_str(crate::i18n::session::quote_provenance_prefix(language));
             escape_xml_json(&provenance, &mut text);
             text.push('\n');
+        }
+        if render_snapshot {
+            append_source_snapshot(&mut text, quote);
         }
         text.push_str("<excerpt>\n");
         append_escaped_quote(&mut text, &quote.text, false);
@@ -824,6 +931,7 @@ mod note_ref_tests {
             text: "## Summary\nSecond build failed on macOS.".into(),
             label: Some("Baka · macOS CI".into()),
             source_turn_id: Some("turn-9".into()),
+            source_snapshot: Some("direct replies never render snapshots".into()),
             source: None,
             note: None,
             transcript: None,
@@ -834,6 +942,7 @@ mod note_ref_tests {
             text: "Ordinary excerpt".into(),
             label: Some("Baka".into()),
             source_turn_id: Some("turn-9".into()),
+            source_snapshot: None,
             source: None,
             note: None,
             transcript: None,
@@ -851,10 +960,85 @@ mod note_ref_tests {
         );
         assert!(rendered.contains("Second build failed on macOS."));
         assert!(rendered.contains("</reply_to_message>"));
+        assert!(!rendered.contains("direct replies never render snapshots"));
         assert!(rendered.contains(r#"<quoted_excerpt label="Baka">"#));
 
         // Multiple is_reply entries must be rejected.
         let err = super::super::validate_quotes(&[reply.clone(), reply]).unwrap_err();
         assert_eq!(err, "at most one reply target is allowed");
+    }
+
+    #[test]
+    fn render_quotes_separates_outbox_source_from_selected_excerpt_and_comment() {
+        let plain = QuoteRef {
+            source_message_id: Some("baka/7".into()),
+            text: "chosen <excerpt>".into(),
+            label: Some("Baka".into()),
+            source_turn_id: Some("turn-7".into()),
+            source_snapshot: Some("Original <summary> & details".into()),
+            source: None,
+            note: None,
+            transcript: None,
+            is_reply: false,
+        };
+        let mut annotated = plain.clone();
+        annotated.note = Some(QuoteNote::try_from("Why & how?".to_owned()).unwrap());
+        let rendered = render_quotes(&[plain, annotated.clone()], crate::language::Language::EN)
+            .expect("render quotes");
+        let source = concat!(
+            "<source_message message_id=\"baka/7\" turn_id=\"turn-7\">\n",
+            "Original &lt;summary&gt; &amp; details\n",
+            "</source_message>\n",
+            "<excerpt>\n",
+            "chosen &lt;excerpt&gt;\n",
+            "</excerpt>"
+        );
+        assert!(rendered.contains(&format!(
+            "<quoted_excerpt label=\"Baka\">\n{source}\n</quoted_excerpt>"
+        )));
+        assert!(rendered.contains(
+            "<annotated_excerpt label=\"Baka\">\n<excerpt>\nchosen &lt;excerpt&gt;\n</excerpt>\n<user_comment>\nWhy &amp; how?\n</user_comment>\n</annotated_excerpt>"
+        ));
+        assert_eq!(rendered.matches("<source_message").count(), 1);
+        assert_eq!(
+            rendered
+                .matches("Original &lt;summary&gt; &amp; details")
+                .count(),
+            1
+        );
+        let mut invalid = annotated;
+        invalid.source_snapshot = Some("  ".into());
+        assert_eq!(
+            super::super::validate_quotes(&[invalid]),
+            Err("invalid draft quotes")
+        );
+    }
+
+    #[test]
+    fn rewrite_room_explicit_mention_uris_rewrites_only_explicit_mentions_and_avoids_noop_clone() {
+        let plain = String::from("no links at all");
+        let plain_ptr = plain.as_ptr();
+        let kept = rewrite_room_explicit_mention_uris(plain, |_| Some("maka://session/x".into()));
+        assert_eq!(kept.as_ptr(), plain_ptr);
+
+        let unchanged =
+            String::from("ping [@Guest](maka://session/guest_agent_1) [notes](maka://session/s1)");
+        let unchanged_ptr = unchanged.as_ptr();
+        let same = rewrite_room_explicit_mention_uris(unchanged, |candidate| {
+            (candidate == "guest_agent_1").then(|| "maka://session/guest_agent_1".into())
+        });
+        assert_eq!(same.as_ptr(), unchanged_ptr);
+
+        let root = "a".repeat(64);
+        let input = format!(
+            "ping [@Local](maka://session/s1) [@Qualified](maka://root/{root}/session/s1) [notes](maka://session/s1)"
+        );
+        let rewritten = rewrite_room_explicit_mention_uris(input, |_| {
+            Some("maka://session/agent_projected".into())
+        });
+        assert_eq!(
+            rewritten,
+            "ping [@Local](maka://session/agent_projected) [@Qualified](maka://session/agent_projected) [notes](maka://session/s1)"
+        );
     }
 }

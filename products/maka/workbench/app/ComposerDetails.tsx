@@ -52,24 +52,21 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  isDark,
-  isTouchIdiom,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  Tooltip,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+  useUiShared,
+  withAlpha,
+} from '@maka-agent/ui';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -92,6 +89,28 @@ export function ComposerDetails(props: {
   statuses?(): readonly ComposerShelfStatus[];
   onVisibleChange?(visible: boolean): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const trayBackdrops = () => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const sel = resolveOpaqueLayer(t.surfaces.group.states.selected, bg);
+    const hover = resolveOpaqueLayer(t.surfaces.group.states.hover, bg);
+    const press = resolveOpaqueLayer(t.surfaces.group.states.press, bg);
+    return t.terminal ? [bg, t.colors.raised, t.colors.pressed] : [bg, sel, hover, press];
+  };
+  const trayFg = (role: 'text' | 'secondary' | 'muted' | 'warning' | 'success') => {
+    const t = theme();
+    const base =
+      role === 'warning' || role === 'success'
+        ? t.colors[role]
+        : t.surfaces.group.foregrounds[role];
+    return resolveReadableToneAcross(base, trayBackdrops(), t);
+  };
   const session = props.session;
   const height = () => windowSize().height / 4;
   const goal = () => session.goal?.view()?.current;
@@ -132,15 +151,15 @@ export function ComposerDetails(props: {
                 !!session.goal?.error() ||
                 goal()?.status === 'blocked' ||
                 goal()?.status === 'budget_limited'
-                  ? C.warning
+                  ? trayFg('warning')
                   : goal()?.status === 'achieved'
-                    ? C.success
-                    : C.secondary
+                    ? trayFg('success')
+                    : trayFg('secondary')
               }
             />
           }
         >
-          <LoadingIndicator color={C.secondary} />
+          <LoadingIndicator color={trayFg('secondary')} />
         </If>
       ),
       summary: () => tr(goalStatusLabel(goal()!.status)),
@@ -172,9 +191,14 @@ export function ComposerDetails(props: {
       mark: () => (
         <If
           when={sendsBusy()}
-          else={<Icon name="queue" color={messages.problem() ? C.warning : C.secondary} />}
+          else={
+            <Icon
+              name="queue"
+              color={messages.problem() ? trayFg('warning') : trayFg('secondary')}
+            />
+          }
         >
-          <LoadingIndicator color={C.secondary} />
+          <LoadingIndicator color={trayFg('secondary')} />
         </If>
       ),
     },
@@ -223,24 +247,24 @@ export function ComposerDetails(props: {
   // pointer and the chevron points the way the list opens.
   const chevron = (key: Panel) => (
     <Icon
-      name={selected() === key ? 'down' : platform.idiom === 'terminal' ? 'right' : 'up'}
-      color={C.muted}
+      name={selected() === key ? 'down' : theme().terminal ? 'right' : 'up'}
+      color={trayFg('muted')}
     />
   );
   const summary = (key: Panel) => (
     <If when={!!panels[key].summary()}>
       <Text
         style={{
-          ...(key === 'todo' && platform.idiom !== 'terminal'
+          ...(key === 'todo' && !theme().terminal
             ? {
-                fontSize: fontSizes.small,
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                fontWeight: fontWeights.medium,
-                color: panels[key].problem() ? C.warning : C.secondary,
+                fontWeight: FONT_WEIGHTS.medium,
+                color: panels[key].problem() ? trayFg('warning') : trayFg('secondary'),
               }
             : {
-                ...captionTextStyle,
-                color: panels[key].problem() ? C.warning : C.muted,
+                ...captionStyle(),
+                color: panels[key].problem() ? trayFg('warning') : trayFg('muted'),
               }),
           fontVariant: ['tabular-nums'],
           flexShrink: 0,
@@ -254,31 +278,34 @@ export function ComposerDetails(props: {
     <Text
       style={[
         {
-          ...captionTextStyle,
+          ...captionStyle(),
           flex: 1,
           minWidth: 0,
           color: panels[key].problem()
-            ? C.warning
-            : key === 'todo' && platform.idiom !== 'terminal'
-              ? C.text
-              : C.muted,
+            ? trayFg('warning')
+            : key === 'todo' && !theme().terminal
+              ? trayFg('text')
+              : trayFg('muted'),
         },
-        singleLineText,
+        SINGLE_LINE_TEXT,
       ]}
     >
       {panels[key].preview()}
     </Text>
   );
   const dismissButton = (key: Panel) => {
-    const compactDesktop = platform.idiom !== 'terminal';
-    const compactSize = isTouchIdiom() ? 36 : 28;
+    const compactDesktop = !theme().terminal;
+    const compactSize = shared.isTouchIdiom() ? 36 : 28;
     return (
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="group"
         accessibilityLabel={panels[key].dismissLabel()}
-        tooltip={textTooltip(panels[key].dismissLabel)}
+        tooltip={<Tooltip content={panels[key].dismissLabel()} />}
         onPress={inputAction(dismiss, key)}
         style={{
-          ...controlStyle(),
+          ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
           ...(compactDesktop
             ? {
                 width: compactSize,
@@ -294,7 +321,7 @@ export function ComposerDetails(props: {
           backgroundColor: 'transparent',
         }}
       >
-        <Icon name="close" color={C.muted} />
+        <Icon name="close" color={trayFg('muted')} />
       </Button>
     );
   };
@@ -311,29 +338,34 @@ export function ComposerDetails(props: {
             ...(single() ? { flex: 1, minWidth: 0, gap: 4 } : { flexShrink: 0 }),
             flexDirection: 'row',
             alignItems: 'center',
-            borderRadius: controlStyle().borderRadius,
-            backgroundColor: !single() && selected() === key ? C.cardRaised : 'transparent',
+            borderRadius: resolveControlStyle(theme()).borderRadius,
+            backgroundColor:
+              !single() && selected() === key ? theme().colors.raised : 'transparent',
           }}
         >
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="group"
             accessibilityLabel={accessibilityLabels[key]()}
-            tooltip={textTooltip(() => toggleTooltipText(key))}
+            tooltip={<Tooltip content={toggleTooltipText(key)} />}
             selected={selected() === key}
             onPress={inputAction(toggle, key)}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               flexDirection: 'row',
               gap: 8,
               alignItems: 'center',
               flexShrink: 0,
-              backgroundColor: single() && selected() === key ? C.cardRaised : 'transparent',
+              backgroundColor:
+                single() && selected() === key ? theme().colors.raised : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            activeStyle={{ backgroundColor: C.pressed }}
-            focusVisibleStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: theme().colors.raised }}
+            activeStyle={{ backgroundColor: theme().colors.pressed }}
+            focusVisibleStyle={{ backgroundColor: theme().colors.pressed }}
           >
             {panels[key].mark()}
-            <Text style={{ ...captionTextStyle, color: C.text }}>{labels[key]()}</Text>
+            <Text style={{ ...captionStyle(), color: trayFg('text') }}>{labels[key]()}</Text>
             {summary(key)}
             {chevron(key)}
           </Button>
@@ -358,20 +390,26 @@ export function ComposerDetails(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: single() && hasDismiss() ? 4 : 0,
-          borderRadius: controlStyle().borderRadius,
-          backgroundColor: !single() && selected() === key ? stateLayer('selected') : 'transparent',
+          borderRadius: resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }).borderRadius,
+          backgroundColor:
+            !single() && selected() === key
+              ? theme().surfaces.group.states.selected
+              : 'transparent',
         }}
       >
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="group"
           accessibilityLabel={accessibilityLabels[key]()}
-          tooltip={textTooltip(() => toggleTooltipText(key))}
+          tooltip={<Tooltip content={toggleTooltipText(key)} />}
           selected={!single() && selected() === key}
           onPress={inputAction(toggle, key)}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             ...(key === 'todo'
               ? {
-                  minHeight: isTouchIdiom() ? 36 : 30,
+                  minHeight: shared.isTouchIdiom() ? 36 : 30,
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                 }
@@ -389,10 +427,10 @@ export function ComposerDetails(props: {
                 {panels.todo.mark()}
                 <Text
                   style={{
-                    fontSize: fontSizes.small,
+                    fontSize: FONT_SIZES.small,
                     lineHeight: 16,
-                    fontWeight: fontWeights.medium,
-                    color: C.muted,
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: trayFg('muted'),
                     flexShrink: 0,
                   }}
                 >
@@ -402,9 +440,9 @@ export function ComposerDetails(props: {
               <View
                 accessibilityElementsHidden
                 style={{
-                  width: lineWidth(),
+                  width: theme().geometry.lineWidth,
                   height: 12,
-                  backgroundColor: C.line,
+                  backgroundColor: theme().colors.line,
                   flexShrink: 0,
                 }}
               />
@@ -425,7 +463,7 @@ export function ComposerDetails(props: {
           ) : (
             <>
               {panels[key].mark()}
-              <Text style={{ ...captionTextStyle, color: C.text }}>{labels[key]()}</Text>
+              <Text style={{ ...captionStyle(), color: trayFg('text') }}>{labels[key]()}</Text>
               {summary(key)}
               {single() ? preview(key) : null}
               {chevron(key)}
@@ -436,9 +474,9 @@ export function ComposerDetails(props: {
           <View
             accessibilityElementsHidden
             style={{
-              width: lineWidth(),
+              width: theme().geometry.lineWidth,
               height: 14,
-              backgroundColor: C.lineSoft,
+              backgroundColor: theme().colors.lineSoft,
               flexShrink: 0,
             }}
           />
@@ -474,9 +512,9 @@ export function ComposerDetails(props: {
             minHeight: 0,
             flexShrink: 1,
             maxHeight: selected() === 'goal' ? windowSize().height / 2 : height(),
-            ...(platform.idiom === 'terminal'
-              ? { borderTopWidth: 1, borderTopColor: C.line }
-              : { borderBottomWidth: 1, borderBottomColor: C.lineSoft }),
+            ...(theme().terminal
+              ? { borderTopWidth: 1, borderTopColor: theme().colors.line }
+              : { borderBottomWidth: 1, borderBottomColor: theme().colors.lineSoft }),
           }}
         >
           {panels[key()].content()}
@@ -573,8 +611,10 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
     return keymap.bind('escape', cancelDismissConfirm, { when: 'always' });
   });
 
-  const isTerminal = () => platform.idiom === 'terminal';
-  const isTouch = () => !isTerminal() && isTouchIdiom();
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const isTerminal = () => theme().terminal;
+  const isTouch = () => !isTerminal() && shared.isTouchIdiom();
   const prevTarget = () => strip().prevTarget;
   const nextTarget = () => strip().nextTarget;
   const canStepUp = () => prevTarget() !== null;
@@ -584,12 +624,49 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
   const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
   const pillLabel = () => tr('bakaChoice.pillCount', { count: strip().openCount });
   const pendingCountLabel = () => tr('bakaChoice.pendingCount', { count: strip().openCount });
-  const confirmDismissFill = () =>
-    isTerminal() ? C.raised : `${C.danger.slice(0, 7)}${isDark() ? '2e' : '1a'}`;
-  const confirmDismissHover = () =>
-    isTerminal() ? C.pressed : `${C.danger.slice(0, 7)}${isDark() ? '42' : '29'}`;
-  const confirmDismissActive = () =>
-    isTerminal() ? C.pressed : `${C.danger.slice(0, 7)}${isDark() ? '52' : '38'}`;
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const confirmDismissFill = () => {
+    const t = theme();
+    return t.terminal ? t.colors.raised : withAlpha(t.colors.danger, t.dark ? 0.18 : 0.1);
+  };
+  const confirmDismissHover = () => {
+    const t = theme();
+    return t.terminal ? t.colors.pressed : withAlpha(t.colors.danger, t.dark ? 0.26 : 0.16);
+  };
+  const confirmDismissActive = () => {
+    const t = theme();
+    return t.terminal ? t.colors.pressed : withAlpha(t.colors.danger, t.dark ? 0.32 : 0.22);
+  };
+  const stripFg = (role: 'text' | 'secondary' | 'muted') => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'group' });
+    return resolveReadableToneAcross(
+      t.surfaces.group.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const confirmDismissFg = () => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    return resolveReadableToneAcross(
+      t.colors.danger,
+      [
+        resolveOpaqueLayer(confirmDismissFill(), bg),
+        resolveOpaqueLayer(confirmDismissHover(), bg),
+        resolveOpaqueLayer(confirmDismissActive(), bg),
+      ],
+      t,
+    );
+  };
 
   const jumpActive = () => {
     cancelDismissConfirm();
@@ -632,10 +709,10 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
           height: isTerminal() ? undefined : isTouch() ? 36 : 28,
           paddingHorizontal: isTerminal() ? 4 : isTouch() ? 0 : 2,
           paddingVertical: isTerminal() ? 2 : 0,
-          borderRadius: radius(isTerminal() ? 6 : PILL),
-          backgroundColor: C.card,
-          borderWidth: lineWidth(),
-          borderColor: isTerminal() ? C.line : C.lineSoft,
+          borderRadius: isTerminal() ? 0 : lookRadius(theme().look, PILL),
+          backgroundColor: theme().surfaces.group.background,
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: isTerminal() ? theme().colors.line : theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: isTerminal() ? 2 : isTouch() ? 0 : 1,
@@ -643,51 +720,57 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
         }}
       >
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="group"
           disabled={!canStepUp()}
           accessibilityLabel={tr('Previous pending choice')}
           tooltip={
-            isTerminal() || !canStepUp()
-              ? undefined
-              : textTooltip(() => tr('Previous pending choice'))
+            isTerminal() || !canStepUp() ? undefined : (
+              <Tooltip content={tr('Previous pending choice')} />
+            )
           }
           onPress={() => stepChoice(-1)}
           style={{
             width: arrowWidth(),
-            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
-            borderRadius: radius(isTerminal() ? 4 : PILL),
+            ...(isTouch()
+              ? { alignSelf: 'stretch' }
+              : { height: controlSize(), minHeight: controlSize() }),
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: isTerminal() ? 0 : lookRadius(theme().look, PILL),
             alignItems: 'center',
             justifyContent: 'center',
             cursor: canStepUp() ? 'pointer' : 'default',
           }}
-          hoverStyle={canStepUp() ? quietHoverStyle() : undefined}
-          activeStyle={canStepUp() ? quietActiveStyle() : undefined}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
         >
-          <Icon name="send" size={12} color={C.secondary} />
+          <Icon name="send" size={12} color={stripFg('secondary')} />
         </Button>
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="group"
           accessibilityLabel={pendingCountLabel()}
-          tooltip={isTerminal() ? undefined : textTooltip(() => tr('Jump to pending choice'))}
+          tooltip={isTerminal() ? undefined : <Tooltip content={tr('Jump to pending choice')} />}
           onPress={jumpActive}
           style={{
-            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            ...(isTouch()
+              ? { alignSelf: 'stretch' }
+              : { height: controlSize(), minHeight: controlSize() }),
             paddingHorizontal: isTerminal() ? 4 : isTouch() ? 8 : 4,
-            borderRadius: radius(isTerminal() ? 4 : PILL),
+            paddingVertical: 0,
+            borderRadius: isTerminal() ? 0 : lookRadius(theme().look, PILL),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'center',
             cursor: 'pointer',
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Text
             style={{
-              ...captionTextStyle,
-              fontWeight: fontWeights.medium,
-              color: C.text,
+              ...captionStyle(),
+              fontWeight: FONT_WEIGHTS.medium,
+              color: stripFg('text'),
               fontVariant: ['tabular-nums'],
               flexShrink: 0,
             }}
@@ -696,41 +779,47 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
           </Text>
         </Button>
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="group"
           disabled={!canStepDown()}
           accessibilityLabel={tr('Next pending choice')}
           tooltip={
-            isTerminal() || !canStepDown()
-              ? undefined
-              : textTooltip(() => tr('Next pending choice'))
+            isTerminal() || !canStepDown() ? undefined : (
+              <Tooltip content={tr('Next pending choice')} />
+            )
           }
           onPress={() => stepChoice(1)}
           style={{
             width: arrowWidth(),
-            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
-            borderRadius: radius(isTerminal() ? 4 : PILL),
+            ...(isTouch()
+              ? { alignSelf: 'stretch' }
+              : { height: controlSize(), minHeight: controlSize() }),
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: isTerminal() ? 0 : lookRadius(theme().look, PILL),
             alignItems: 'center',
             justifyContent: 'center',
             cursor: canStepDown() ? 'pointer' : 'default',
           }}
-          hoverStyle={canStepDown() ? quietHoverStyle() : undefined}
-          activeStyle={canStepDown() ? quietActiveStyle() : undefined}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
         >
-          <Icon name="latest" size={12} color={C.secondary} />
+          <Icon name="latest" size={12} color={stripFg('secondary')} />
         </Button>
         <If when={hasDismissAll()}>
           <View
             accessibilityElementsHidden
             style={{
-              width: lineWidth(),
+              width: theme().geometry.lineWidth,
               height: isTerminal() ? 10 : 12,
-              backgroundColor: C.lineSoft,
+              backgroundColor: theme().colors.lineSoft,
               marginHorizontal: isTerminal() ? 1 : isTouch() ? 0 : 1,
               flexShrink: 0,
             }}
           />
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="group"
             disabled={dismissingAll()}
             accessibilityLabel={
               confirmingDismissAll()
@@ -738,21 +827,26 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
                 : tr('Dismiss all pending choices')
             }
             tooltip={
-              isTerminal() || dismissingAll()
-                ? undefined
-                : textTooltip(() =>
+              isTerminal() || dismissingAll() ? undefined : (
+                <Tooltip
+                  content={
                     confirmingDismissAll()
                       ? tr('Confirm dismiss all pending choices')
-                      : tr('Dismiss all pending choices'),
-                  )
+                      : tr('Dismiss all pending choices')
+                  }
+                />
+              )
             }
             onPress={pressDismissAll}
             style={{
               ...(confirmingDismissAll()
                 ? { paddingHorizontal: isTerminal() ? 4 : isTouch() ? 10 : 6 }
-                : { width: arrowWidth() }),
-              ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
-              borderRadius: radius(isTerminal() ? 4 : PILL),
+                : { width: arrowWidth(), paddingHorizontal: 0 }),
+              ...(isTouch()
+                ? { alignSelf: 'stretch' }
+                : { height: controlSize(), minHeight: controlSize() }),
+              paddingVertical: 0,
+              borderRadius: isTerminal() ? 0 : lookRadius(theme().look, PILL),
               backgroundColor: confirmingDismissAll() ? confirmDismissFill() : undefined,
               flexDirection: 'row',
               alignItems: 'center',
@@ -765,27 +859,25 @@ export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
                 ? undefined
                 : confirmingDismissAll()
                   ? { backgroundColor: confirmDismissHover() }
-                  : quietHoverStyle()
+                  : undefined
             }
             activeStyle={
               dismissingAll()
                 ? undefined
                 : confirmingDismissAll()
                   ? { backgroundColor: confirmDismissActive() }
-                  : quietActiveStyle()
+                  : undefined
             }
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
           >
             <If
               when={confirmingDismissAll()}
-              else={<Icon name="close" size={isTerminal() ? 11 : 12} color={C.muted} />}
+              else={<Icon name="close" size={isTerminal() ? 11 : 12} color={stripFg('muted')} />}
             >
               <Text
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: C.danger,
+                  ...captionStyle(),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: confirmDismissFg(),
                   flexShrink: 0,
                 }}
               >

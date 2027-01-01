@@ -25,7 +25,12 @@ import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { roomResult } from './roomMessage';
-import { ActionButton, bodyTextStyle, C, captionTextStyle } from './ui';
+import {
+  Button,
+  FONT_SIZES,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type RoomRemoval =
   | { action: 'remove'; confirmedMemberIds: string[] }
@@ -42,6 +47,13 @@ export function RoomRemovalDialog(props: {
   onConfirm(removal: RoomRemoval): void;
 }) {
   const host = useHost();
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const dangerColor = () => resolveSurfaceStatusForeground(theme(), 'modal', 'danger');
   const preview = signal<Extract<RoomManageOutput, { kind: 'removal_preview' }> | null>(null);
   const previewError = signal('');
   const keepMembers = signal(false);
@@ -87,7 +99,7 @@ export function RoomRemovalDialog(props: {
           <LoadingIndicator />
         </If>
         <If when={preview()?.externalHumanCount}>
-          <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+          <Text style={{ ...bodyStyle(), color: theme().surfaces.modal.foregrounds.secondary }}>
             {tr('Others collaborating in this room ({count})', {
               count: preview()!.externalHumanCount,
             })}
@@ -95,7 +107,7 @@ export function RoomRemovalDialog(props: {
         </If>
         <If when={preview()?.exclusiveSessionIds.length}>
           <If when={!keepMembers()}>
-            <Text style={{ ...bodyTextStyle, color: C.danger }}>
+            <Text style={{ ...bodyStyle(), color: dangerColor() }}>
               {tr('Room agents that will also be deleted ({count})', {
                 count: preview()!.exclusiveSessionIds.length,
               })}
@@ -111,29 +123,32 @@ export function RoomRemovalDialog(props: {
             onChange={() => keepMembers.set(!keepMembers())}
             style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
           >
-            <Text style={{ ...bodyTextStyle, flex: 1, color: C.text }}>
+            <Text
+              style={{ ...bodyStyle(), flex: 1, color: theme().surfaces.modal.foregrounds.text }}
+            >
               {tr('Keep room agents in Conversations')}
             </Text>
           </Checkbox>
         </If>
         <If when={previewError() || props.error}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>
+          <Text style={{ ...captionStyle(), color: dangerColor() }}>
             {previewError() || props.error}
           </Text>
         </If>
       </Scroll>
       <DialogFooter>
-        <ActionButton
+        <Button
+          emphasis="quiet"
           label={tr('Cancel')}
-          tone="quiet"
           autoFocus
           onPress={props.onCancel}
           disabled={props.busy}
         />
-        <ActionButton
+        <Button
+          emphasis="default"
+          tone="danger"
           label={tr('Delete')}
           accessibilityLabel={tr('Confirm delete room')}
-          tone="danger"
           onPress={confirm}
           disabled={props.busy || !preview()}
         />

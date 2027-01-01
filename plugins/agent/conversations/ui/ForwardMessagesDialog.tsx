@@ -49,22 +49,21 @@ import {
   UiError,
 } from '../../../../products/maka/workbench/app/text';
 import {
-  bodyTextStyle,
-  ActionButton,
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  dropdownMotionProps,
-  fieldBoxStyle,
-  floatingStyle,
-  menuRowStyle,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-} from '../../../../products/maka/workbench/app/ui';
+  dropdownMotionConfig,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  resolveDisabledStyle,
+  resolveFieldBoxStyle,
+  resolveFocusRingStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   prepareForward,
   type ForwardQuote,
@@ -239,6 +238,7 @@ function ForwardMessagesDialog(props: {
     }
   };
 
+  const theme = () => useResolvedTheme();
   return (
     <ModalDialog
       size="form"
@@ -266,10 +266,20 @@ function ForwardMessagesDialog(props: {
         </If>
       </If>
       <If when={error()}>
-        <Text style={{ ...bodyTextStyle, color: C.danger }}>{error()}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.body,
+            lineHeight: theme().terminal ? 16 : 22,
+            color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+          }}
+        >
+          {error()}
+        </Text>
       </If>
       <If when={retrySession()}>
-        <ActionButton
+        <Button
+          emphasis="default"
+          surface="sheet"
           label={tr('Retry')}
           loading={!!saving()}
           onPress={() => void submit(retrySession()!)}
@@ -407,6 +417,90 @@ function ForwardSessionPicker(props: {
       .filter(Boolean)
       .join(' · ');
   };
+  const theme = () => useResolvedTheme();
+  const r = (nominal: number) =>
+    theme().terminal ? 0 : resolveThemeNominalRadius(theme(), nominal);
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 22,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const checkAccentFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.accentText, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const plusAccentFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.accentText, [t.surfaces.group.background], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const modalRowBgs = () => {
+    const t = theme();
+    const bg = t.surfaces.modal.background;
+    return [
+      bg,
+      resolveOpaqueLayer(t.surfaces.modal.states.hover, bg),
+      resolveOpaqueLayer(t.surfaces.modal.states.press, bg),
+    ];
+  };
+  const modalRowMutedFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.muted, modalRowBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const modalRowSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, modalRowBgs(), {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const fieldTriggerSecondaryFg = () => {
+    const t = theme();
+    const bg = t.colors.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.modal.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const fieldTriggerMutedFg = () => {
+    const t = theme();
+    const bg = t.colors.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.modal.states.hover, bg);
+    return resolveReadableToneAcross(t.colors.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const floatingItemMutedFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    return resolveReadableToneAcross(t.surfaces.floating.foregrounds.muted, [bg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
+  const groupIconSecondaryFg = () => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors.secondary, [t.surfaces.group.background], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -419,28 +513,28 @@ function ForwardSessionPicker(props: {
           disabled={!!props.saving()}
           style={{ maxWidth: '48%', minWidth: 0 }}
           offset={4}
-          {...dropdownMotionProps('bottom', 'start')}
-          popupStyle={{ ...floatingStyle(), width: 284, maxHeight: 300, padding: 4 }}
+          {...dropdownMotionConfig(theme(), 'bottom', 'start')}
+          popupStyle={{ ...floatingSurfaceStyle(theme()), width: 284, maxHeight: 300, padding: 4 }}
           onChange={({ value }) => {
             if (value) project.set(value);
           }}
           trigger={
             <View
               style={{
-                ...menuRowStyle(),
-                ...fieldBoxStyle(),
+                ...resolveMenuRowStyle(theme()),
+                ...resolveFieldBoxStyle(theme()),
                 height: 34,
-                borderRadius: radius(9),
+                borderRadius: r(9),
                 paddingHorizontal: 10,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusVisibleStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.modal.states.hover }}
+              focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="folder" size={15} color={C.secondary} />
+              <Icon name="folder" size={15} color={fieldTriggerSecondaryFg()} />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.text,
+                  ...captionStyle(),
+                  color: theme().colors.text,
                   flexShrink: 1,
                   numberOfLines: 1,
                   textOverflow: 'ellipsis',
@@ -448,17 +542,17 @@ function ForwardSessionPicker(props: {
               >
                 {scopeTitle()}
               </Text>
-              <Icon name="down" size={14} color={C.muted} />
+              <Icon name="down" size={14} color={fieldTriggerMutedFg()} />
             </View>
           }
-          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+          itemClass={`rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`}
           renderItem={(item) => (
-            <View style={menuRowStyle()}>
+            <View style={resolveMenuRowStyle(theme())}>
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text
                   style={{
-                    ...bodyTextStyle,
-                    color: C.text,
+                    ...bodyStyle(),
+                    color: theme().surfaces.floating.foregrounds.text,
                     numberOfLines: 1,
                     textOverflow: 'ellipsis',
                   }}
@@ -468,8 +562,8 @@ function ForwardSessionPicker(props: {
                 <If when={projectsById().get(item.value)?.path}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.muted,
+                      ...captionStyle(),
+                      color: floatingItemMutedFg(),
                       numberOfLines: 1,
                       textOverflow: 'ellipsis-middle',
                     }}
@@ -479,7 +573,7 @@ function ForwardSessionPicker(props: {
                 </If>
               </View>
               <If when={item.value === project()}>
-                <Icon name="check" color={C.accentText} size={14} />
+                <Icon name="check" color={checkAccentFg()} size={14} />
               </If>
             </View>
           )}
@@ -493,35 +587,43 @@ function ForwardSessionPicker(props: {
           autoCorrect={false}
           autoCapitalize="none"
           style={{
-            ...fieldBoxStyle(),
-            ...bodyTextStyle,
-            color: C.text,
+            ...resolveFieldBoxStyle(theme()),
+            ...bodyStyle(),
+            color: theme().colors.text,
             flex: 1,
             minWidth: 0,
             height: 34,
-            borderRadius: radius(9),
+            borderRadius: r(9),
             paddingHorizontal: 10,
           }}
-          focusStyle={{ borderColor: C.accent }}
+          focusStyle={{ borderColor: theme().colors.accent }}
         />
       </View>
       <Scroll style={{ maxHeight: 320, minHeight: 0, flexShrink: 1 }}>
         <View style={{ gap: 2 }}>
           <Button
+            emphasis="quiet"
+            surface="sheet"
             accessibilityLabel={createLabel()}
+            accessibilityState={{ busy: creating() }}
             disabled={!!props.saving() || unavailable()}
-            disabledStyle={controlDisabledStyle}
-            busy={creating()}
+            disabledStyle={resolveDisabledStyle(theme())}
             onPress={start}
-            style={{ ...menuRowStyle(), gap: 10, paddingVertical: 9 }}
+            style={{ ...resolveMenuRowStyle(theme()), gap: 10, paddingVertical: 9 }}
           >
-            <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
-              <Icon name="plus" size={17} color={C.accentText} />
+            <View
+              style={{
+                padding: 8,
+                backgroundColor: theme().surfaces.group.background,
+                borderRadius: r(9),
+              }}
+            >
+              <Icon name="plus" size={17} color={plusAccentFg()} />
             </View>
             <Text
               style={{
-                ...bodyTextStyle,
-                color: C.text,
+                ...bodyStyle(),
+                color: theme().colors.text,
                 flex: 1,
                 numberOfLines: 1,
                 textOverflow: 'ellipsis',
@@ -533,10 +635,12 @@ function ForwardSessionPicker(props: {
               when={creating()}
               else={
                 <>
-                  <Text style={{ ...captionTextStyle, color: C.secondary, maxWidth: '40%' }}>
+                  <Text
+                    style={{ ...captionStyle(), color: modalRowSecondaryFg(), maxWidth: '40%' }}
+                  >
                     {project() === 'all' ? tr('Choose project…') : tr('Add to draft')}
                   </Text>
-                  <Icon name="right" size={14} color={C.muted} />
+                  <Icon name="right" size={14} color={modalRowMutedFg()} />
                 </>
               }
             >
@@ -547,14 +651,14 @@ function ForwardSessionPicker(props: {
             <View
               style={{
                 height: 1,
-                backgroundColor: C.lineSoft,
+                backgroundColor: theme().colors.lineSoft,
                 marginVertical: 6,
                 marginHorizontal: 8,
               }}
             />
           </If>
           <If when={unavailable()}>
-            <Text style={{ ...captionTextStyle, color: C.secondary, padding: 10 }}>
+            <Text style={{ ...captionStyle(), color: theme().colors.secondary, padding: 10 }}>
               {tr('The selected workspace is unavailable. Choose another folder.')}
             </Text>
           </If>
@@ -563,7 +667,7 @@ function ForwardSessionPicker(props: {
               query().trim() && !loading() && !error() && targets().length === 0 && !page()?.after
             }
           >
-            <Text style={{ ...bodyTextStyle, color: C.secondary, padding: 10 }}>
+            <Text style={{ ...bodyStyle(), color: theme().colors.secondary, padding: 10 }}>
               {tr('No matching conversations')}
             </Text>
           </If>
@@ -572,22 +676,31 @@ function ForwardSessionPicker(props: {
               const clipped = signal(false);
               return (
                 <Button
+                  emphasis="quiet"
+                  surface="sheet"
                   accessibilityLabel={`${tr('Add to draft')} · ${label(target())}`}
-                  tooltip={textTooltip(() => (clipped() ? label(target()) : undefined))}
+                  accessibilityState={{ busy: savingTo(target().id) }}
+                  tooltip={<Tooltip content={clipped() ? label(target()) : undefined} />}
                   disabled={!!props.saving()}
-                  busy={savingTo(target().id)}
                   onPress={() => props.submit(target())}
                   style={{
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 10,
                     paddingHorizontal: 8,
                     paddingVertical: 9,
-                    borderRadius: radius(10),
+                    borderRadius: r(10),
                   }}
                 >
-                  <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
-                    <Icon name="conversation" size={17} color={C.secondary} />
+                  <View
+                    style={{
+                      padding: 8,
+                      backgroundColor: theme().surfaces.group.background,
+                      borderRadius: r(9),
+                    }}
+                  >
+                    <Icon name="conversation" size={17} color={groupIconSecondaryFg()} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text
@@ -602,8 +715,8 @@ function ForwardSessionPicker(props: {
                         );
                       }}
                       style={{
-                        ...bodyTextStyle,
-                        color: C.text,
+                        ...bodyStyle(),
+                        color: theme().colors.text,
                         numberOfLines: 2,
                         textOverflow: 'ellipsis',
                       }}
@@ -613,8 +726,8 @@ function ForwardSessionPicker(props: {
                     <If when={detail(target())}>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: C.muted,
+                          ...captionStyle(),
+                          color: modalRowMutedFg(),
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
                         }}
@@ -627,7 +740,7 @@ function ForwardSessionPicker(props: {
                     <LoadingIndicator />
                   </If>
                   <If when={!savingTo(target().id)}>
-                    <Icon name="right" size={14} color={C.muted} />
+                    <Icon name="right" size={14} color={modalRowMutedFg()} />
                   </If>
                 </Button>
               );
@@ -637,15 +750,26 @@ function ForwardSessionPicker(props: {
             <LoadingIndicator label={tr('Loading…')} />
           </If>
           <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-            <ActionButton
+            <Text
+              style={{
+                ...captionStyle(),
+                color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+              }}
+            >
+              {error()}
+            </Text>
+            <Button
+              emphasis="default"
+              surface="sheet"
               label={tr('Retry')}
               disabled={!!props.saving()}
               onPress={() => void read(null)}
             />
           </If>
           <If when={page()?.after && !loading() && !error()}>
-            <ActionButton
+            <Button
+              emphasis="default"
+              surface="sheet"
               label={tr('Load more conversations')}
               disabled={!!props.saving()}
               onPress={() => void read(page())}

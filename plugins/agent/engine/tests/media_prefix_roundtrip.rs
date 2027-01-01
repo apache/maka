@@ -399,6 +399,8 @@ async fn roundtrip(png_a_b64: &str, prov: ProviderConfig) {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: input_ref.clone(),
         source_digest: input_ref.digest.clone(),
         effective_source_digest: input_ref.digest.clone(),
@@ -1025,4 +1027,305 @@ async fn summary_compaction_preserves_degradable_media_provenance() {
     raw_user.close().await.unwrap();
 
     work_lease.finish();
+}
+
+#[tokio::test]
+async fn builtin_local_prepare_wire_and_request_succeeds_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let ns = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner_root = Arc::new(RootOwner::create(&temp.path().join("root"), &ns).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("builtin-local-wire-test", "fp-local", &json!({}), 1)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(cancel.clone());
+    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let res = resources();
+
+    let mut prov = provider();
+    prov.kind = ProviderKind::BuiltinLocal;
+    prov.adapter = Some("builtin-local".into());
+    prov.model = "qwen3-0.6b-q4km".into();
+    prov.base_url = "http://127.0.0.1/maka-builtin-local".into();
+    prov.auth = ProviderAuth::RequestHeaders(Default::default());
+
+    let opts = json!({ "builtinLocal": { "disableThinking": true } });
+    let settings = PromptSettings {
+        operation: ModelOperation::Inference,
+        codex: None,
+        language: Language::EN,
+        provider: &prov,
+        options: &opts,
+        context_window: Some(32_768),
+        tool_choice: maka_model::ToolChoiceMode::Auto,
+    };
+
+    let mut builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    builder
+        .append(Message::user("hello local wire"))
+        .await
+        .unwrap();
+    let sys = Arc::new(String::from("You are a concise local assistant."));
+    let (mut prepared, _) = prepare_dispatch_prompt(builder, &settings, &cancel, sys)
+        .await
+        .unwrap();
+
+    // Exercises WireEncoding::new -> chat_options -> count_prompt -> prepare_wire for BuiltinLocal.
+    prepare_wire(&settings, &mut prepared, &[], None, &cancel)
+        .await
+        .expect("prepare_wire must succeed for ProviderKind::BuiltinLocal");
+
+    let logical = prepared.model();
+    assert!(
+        logical.recipes().is_some(),
+        "PromptBuilder must produce a frozen recipe-backed Prompt::from_recipes"
+    );
+    assert!(
+        logical
+            .wire(maka_model::prompt::WireFormat::ChatCompletions)
+            .is_some(),
+        "BuiltinLocal must populate ChatCompletions wire projection"
+    );
+
+    // Execute the exact PromptBuilder-produced Prompt::from_recipes() end-to-end through
+    // ModelExecutor -> BuiltinLocal adapter -> Candle Qwen3 GGUF -> ModelEvent::Finished.
+    let models_root = temp.path().join("builtin-models");
+    let rel = maka_model::local::relative_gguf_path_for_model(&prov.model)
+        .expect("known builtin local model path");
+    write_minimal_synthetic_qwen3_gguf(&models_root.join(rel));
+
+    let runtime = maka_model::local::LocalModelRuntime::with_root_and_ttl(
+        &models_root,
+        std::time::Duration::from_secs(30),
+        true,
+    );
+    let executor = maka_model::ModelExecutor::new(std::time::Duration::from_secs(10))
+        .expect("executor")
+        .with_local_runtime(runtime);
+
+    let request = maka_model::ModelRequest {
+        operation: ModelOperation::Inference,
+        language: Language::EN,
+        provider: prov.clone(),
+        prompt: logical.clone(),
+        tools: Vec::new(),
+        tool_choice: maka_model::ToolChoiceMode::Auto,
+        provider_options: opts.clone(),
+        max_output_tokens: Some(4),
+    };
+
+    let mut stream = executor
+        .stream(request, CancellationToken::new())
+        .await
+        .expect("BuiltinLocal stream must open from Prompt::from_recipes()");
+    let mut saw_delta = false;
+    let mut saw_finished = false;
+    while let Some(item) = stream.next().await {
+        let emission = item.expect("Prompt::from_recipes stream event must succeed");
+        match emission.event {
+            maka_model::ModelEvent::PartDelta { text, .. } if !text.is_empty() => {
+                saw_delta = true;
+            }
+            maka_model::ModelEvent::Finished { usage, .. } => {
+                assert!(usage.input_tokens.unwrap_or(0) > 0);
+                assert_eq!(usage.output_tokens, Some(4));
+                saw_finished = true;
+            }
+            _ => {}
+        }
+    }
+    stream.cancel_and_wait().await.expect("stream cleanup");
+    assert!(
+        saw_delta,
+        "expected streaming PartDelta from Prompt::from_recipes"
+    );
+    assert!(
+        saw_finished,
+        "expected terminal ModelEvent::Finished from Prompt::from_recipes"
+    );
+
+    prepared.close().await.unwrap();
+    work_lease.finish();
+}
+
+/// Write a tiny (~12 KB) synthetic GGUF v3 Qwen3 fixture for end-to-end PromptBuilder ->
+/// ModelExecutor -> BuiltinLocal adapter testing without downloading multi-GB weights.
+fn write_minimal_synthetic_qwen3_gguf(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create gguf dir");
+    }
+    const HIDDEN: usize = 8;
+    const FFN: usize = 16;
+    const Q_HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const HEAD_DIM: usize = 4;
+    const VOCAB: usize = 16;
+
+    let vocab = [
+        "hello",
+        "Ġworld",
+        "!",
+        "Ċ",
+        "Ġ",
+        "a",
+        "b",
+        "ok",
+        "local",
+        "wire",
+        "You",
+        "are",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+    ];
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    }
+    fn push_kv_str_arr(buf: &mut Vec<u8>, k: &str, vals: &[&str]) {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            push_str(buf, s);
+        }
+    }
+
+    let ones = |n: usize| vec![1.0f32; n];
+    let small = |n: usize, v: f32| vec![v; n];
+    let mut out_w = vec![0.0f32; VOCAB * HIDDEN];
+    for c in 0..HIDDEN {
+        out_w[HIDDEN + c] = 5.0; // strongly favor token 1 ("Ġworld")
+    }
+    let tensors: Vec<(&str, Vec<u64>, Vec<f32>)> = vec![
+        (
+            "token_embd.weight",
+            vec![HIDDEN as u64, VOCAB as u64],
+            small(VOCAB * HIDDEN, 0.2),
+        ),
+        ("output.weight", vec![HIDDEN as u64, VOCAB as u64], out_w),
+        ("output_norm.weight", vec![HIDDEN as u64], ones(HIDDEN)),
+        ("blk.0.attn_norm.weight", vec![HIDDEN as u64], ones(HIDDEN)),
+        (
+            "blk.0.attn_q.weight",
+            vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
+            small(HIDDEN * Q_HEADS * HEAD_DIM, 0.05),
+        ),
+        (
+            "blk.0.attn_k.weight",
+            vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+            small(HIDDEN * KV_HEADS * HEAD_DIM, 0.05),
+        ),
+        (
+            "blk.0.attn_v.weight",
+            vec![HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
+            small(HIDDEN * KV_HEADS * HEAD_DIM, 0.05),
+        ),
+        (
+            "blk.0.attn_output.weight",
+            vec![(Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+            small(HIDDEN * Q_HEADS * HEAD_DIM, 0.05),
+        ),
+        (
+            "blk.0.attn_q_norm.weight",
+            vec![HEAD_DIM as u64],
+            ones(HEAD_DIM),
+        ),
+        (
+            "blk.0.attn_k_norm.weight",
+            vec![HEAD_DIM as u64],
+            ones(HEAD_DIM),
+        ),
+        ("blk.0.ffn_norm.weight", vec![HIDDEN as u64], ones(HIDDEN)),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![HIDDEN as u64, FFN as u64],
+            small(HIDDEN * FFN, 0.05),
+        ),
+        (
+            "blk.0.ffn_up.weight",
+            vec![HIDDEN as u64, FFN as u64],
+            small(HIDDEN * FFN, 0.05),
+        ),
+        (
+            "blk.0.ffn_down.weight",
+            vec![FFN as u64, HIDDEN as u64],
+            small(FFN * HIDDEN, 0.05),
+        ),
+    ];
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&11u64.to_le_bytes());
+
+    push_kv_str(&mut buf, "general.architecture", "qwen3");
+    push_kv_u32(&mut buf, "qwen3.block_count", 1);
+    push_kv_u32(&mut buf, "qwen3.embedding_length", HIDDEN as u32);
+    push_kv_u32(&mut buf, "qwen3.attention.head_count", Q_HEADS as u32);
+    push_kv_u32(&mut buf, "qwen3.attention.head_count_kv", KV_HEADS as u32);
+    push_kv_u32(&mut buf, "qwen3.attention.key_length", HEAD_DIM as u32);
+    push_kv_u32(&mut buf, "qwen3.context_length", 128);
+    push_kv_f32(&mut buf, "qwen3.rope.freq_base", 1_000_000.0);
+    push_kv_f32(&mut buf, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 13);
+    push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &vocab);
+
+    let mut data_block = Vec::new();
+    for (name, dims, values) in &tensors {
+        while data_block.len() % 32 != 0 {
+            data_block.push(0);
+        }
+        let offset = data_block.len() as u64;
+        push_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&offset.to_le_bytes());
+        for v in values {
+            data_block.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&data_block);
+    std::fs::write(path, buf).expect("write synthetic gguf");
 }

@@ -657,24 +657,58 @@ fn blocks(value: &Value) -> Vec<&Value> {
     }
 }
 
+/// Pictures or sounds. Codex embeds a local file as a `data:` URI in the full record, while the
+/// event that mirrors it only keeps the path.
+#[derive(Default)]
+struct PairedClaims {
+    inline: BTreeMap<[u8; 32], usize>,
+    local_paths: BTreeMap<[u8; 32], usize>,
+}
+
 #[derive(Default)]
 struct MediaClaims {
-    inline_images: BTreeMap<[u8; 32], usize>,
-    local_image_paths: BTreeMap<[u8; 32], usize>,
+    images: PairedClaims,
+    audio: PairedClaims,
     exact: BTreeMap<[u8; 32], usize>,
 }
 
 impl MediaClaims {
     fn merge(&mut self, other: &Self) {
-        for (&digest, &count) in &other.inline_images {
-            *self.inline_images.entry(digest).or_default() += count;
+        for (into, from) in [
+            (&mut self.images.inline, &other.images.inline),
+            (&mut self.images.local_paths, &other.images.local_paths),
+            (&mut self.audio.inline, &other.audio.inline),
+            (&mut self.audio.local_paths, &other.audio.local_paths),
+            (&mut self.exact, &other.exact),
+        ] {
+            for (&digest, &count) in from {
+                *into.entry(digest).or_default() += count;
+            }
         }
-        for (&digest, &count) in &other.local_image_paths {
-            *self.local_image_paths.entry(digest).or_default() += count;
+    }
+
+    fn paired(&self, kind: MediaKind) -> &PairedClaims {
+        match kind {
+            MediaKind::Image => &self.images,
+            MediaKind::Audio => &self.audio,
         }
-        for (&digest, &count) in &other.exact {
-            *self.exact.entry(digest).or_default() += count;
-        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaKind {
+    Image,
+    Audio,
+}
+
+impl MediaKind {
+    fn matches(self, mime: &str) -> bool {
+        let prefix = match self {
+            Self::Image => "image/",
+            Self::Audio => "audio/",
+        };
+        mime.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     }
 }
 
@@ -704,7 +738,12 @@ fn validate_media_mirrors(
         budget: usize,
     }
 
-    for category in ["user", "system"] {
+    for (category, kind) in [
+        ("user", MediaKind::Image),
+        ("user", MediaKind::Audio),
+        ("system", MediaKind::Image),
+        ("system", MediaKind::Audio),
+    ] {
         let mut surpluses: Vec<TurnSurplus> = Vec::new();
         let mut cross_turn_deficits: BTreeMap<[u8; 32], usize> = BTreeMap::new();
 
@@ -713,6 +752,7 @@ fn validate_media_mirrors(
                 continue;
             }
             let selected = &pref.layers[usize::from(pref.priority)];
+            let selected_paired = selected.paired(kind);
             let mut max_paired_inline: BTreeMap<[u8; 32], usize> = BTreeMap::new();
             let mut max_turn_deficit: BTreeMap<[u8; 32], usize> = BTreeMap::new();
             let mut max_unmatched_local = 0usize;
@@ -728,8 +768,8 @@ fn validate_media_mirrors(
                     }
                 }
                 let mut paired_in_layer = 0usize;
-                for (digest, &need) in &mirror.inline_images {
-                    let have = selected.inline_images.get(digest).copied().unwrap_or(0);
+                for (digest, &need) in &mirror.paired(kind).inline {
+                    let have = selected_paired.inline.get(digest).copied().unwrap_or(0);
                     let matched = need.min(have);
                     paired_in_layer += matched;
                     let entry = max_paired_inline.entry(*digest).or_default();
@@ -740,18 +780,22 @@ fn validate_media_mirrors(
                     }
                 }
                 let mut unmatched_local = 0usize;
-                for (digest, &need) in &mirror.local_image_paths {
-                    let have = selected.local_image_paths.get(digest).copied().unwrap_or(0);
+                for (digest, &need) in &mirror.paired(kind).local_paths {
+                    let have = selected_paired
+                        .local_paths
+                        .get(digest)
+                        .copied()
+                        .unwrap_or(0);
                     if need > have {
                         unmatched_local += need - have;
                     }
                 }
                 if unmatched_local > 0 {
-                    // Codex embeds pasted/local images inline as `data:image/...` URIs in
+                    // Codex embeds pasted/local images and sounds inline as `data:` URIs in
                     // priority-2 `response_item` messages while lower-priority event mirrors
-                    // retain ephemeral local file paths. Only inline images in this turn's
+                    // retain ephemeral local file paths. Only inline media of this kind in this turn's
                     // priority-2 record not already paired in this mirror layer may cover them.
-                    let total_selected_inline: usize = selected.inline_images.values().sum();
+                    let total_selected_inline: usize = selected_paired.inline.values().sum();
                     let free_in_layer = total_selected_inline.saturating_sub(paired_in_layer);
                     if pref.priority != 2 || free_in_layer < unmatched_local {
                         return Err(Error::Unsupported(
@@ -769,7 +813,7 @@ fn validate_media_mirrors(
 
             let mut per_digest = BTreeMap::new();
             let mut total_unpaired = 0usize;
-            for (digest, &have) in &selected.inline_images {
+            for (digest, &have) in &selected_paired.inline {
                 let paired = max_paired_inline.get(digest).copied().unwrap_or(0);
                 if have > paired {
                     let spare = have - paired;
@@ -783,8 +827,8 @@ fn validate_media_mirrors(
             }
         }
 
-        // Satisfy cross-turn inline-image mirror shifts (e.g. migrated turn boundaries)
-        // strictly from unpaired, uncommitted selected inline images of active turns
+        // Satisfy cross-turn inline mirror shifts (e.g. migrated turn boundaries)
+        // strictly from unpaired, uncommitted selected inline media of active turns
         // within the same category.
         for (digest, mut remaining) in cross_turn_deficits {
             for surplus in &mut surpluses {
@@ -812,10 +856,10 @@ fn validate_media_mirrors(
     Ok(())
 }
 
-fn is_inline_image_data_uri(locator: &str) -> bool {
+fn is_inline_data_uri(locator: &str, kind: MediaKind) -> bool {
     locator
-        .get(..11)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+        .split_at_checked(5)
+        .is_some_and(|(scheme, mime)| scheme.eq_ignore_ascii_case("data:") && kind.matches(mime))
 }
 
 fn is_local_path_locator(locator: &str) -> bool {
@@ -834,7 +878,7 @@ fn is_local_path_locator(locator: &str) -> bool {
 
 fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
     let mut claims = MediaClaims::default();
-    let mut observe = |value: &Value, is_image_slot: bool| -> Result<(), Error> {
+    let mut observe = |value: &Value, kind: Option<MediaKind>| -> Result<(), Error> {
         let source = value.get("source").unwrap_or(value);
         let locator = value
             .as_str()
@@ -845,24 +889,23 @@ fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
                         .or_else(|| value.get("url").and_then(Value::as_str))
                 })
             })
+            .or_else(|| value.get("audio_url").and_then(Value::as_str))
             .or_else(|| source.get("url").and_then(Value::as_str))
             .or_else(|| value.get("path").and_then(Value::as_str))
             .or_else(|| value.get("image_path").and_then(Value::as_str));
         let mut hash = Sha256::new();
         enum Bucket {
-            InlineImage,
-            LocalImagePath,
+            Inline(MediaKind),
+            LocalPath(MediaKind),
             Exact,
         }
         let bucket = if let Some(locator) = locator {
             let normalized = crate::exact::content::canonical_media_locator(locator);
             hash.update(normalized.as_bytes());
-            if is_image_slot && is_inline_image_data_uri(locator) {
-                Bucket::InlineImage
-            } else if is_image_slot && is_local_path_locator(locator) {
-                Bucket::LocalImagePath
-            } else {
-                Bucket::Exact
+            match kind {
+                Some(kind) if is_inline_data_uri(locator, kind) => Bucket::Inline(kind),
+                Some(kind) if is_local_path_locator(locator) => Bucket::LocalPath(kind),
+                _ => Bucket::Exact,
             }
         } else if let Some(data) = source.get("data").and_then(Value::as_str) {
             let mime = source
@@ -876,14 +919,9 @@ fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
             hash.update(mime.as_bytes());
             hash.update(b";base64,");
             hash.update(data.as_bytes());
-            if is_image_slot
-                && mime
-                    .get(..6)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-            {
-                Bucket::InlineImage
-            } else {
-                Bucket::Exact
+            match kind {
+                Some(kind) if kind.matches(mime) => Bucket::Inline(kind),
+                _ => Bucket::Exact,
             }
         } else {
             return Err(Error::Unsupported(
@@ -891,25 +929,28 @@ fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
             ));
         };
         let digest: [u8; 32] = hash.finalize().into();
-        match bucket {
-            Bucket::InlineImage => *claims.inline_images.entry(digest).or_default() += 1,
-            Bucket::LocalImagePath => *claims.local_image_paths.entry(digest).or_default() += 1,
-            Bucket::Exact => *claims.exact.entry(digest).or_default() += 1,
-        }
+        let counts = match bucket {
+            Bucket::Inline(MediaKind::Image) => &mut claims.images.inline,
+            Bucket::Inline(MediaKind::Audio) => &mut claims.audio.inline,
+            Bucket::LocalPath(MediaKind::Image) => &mut claims.images.local_paths,
+            Bucket::LocalPath(MediaKind::Audio) => &mut claims.audio.local_paths,
+            Bucket::Exact => &mut claims.exact,
+        };
+        *counts.entry(digest).or_default() += 1;
         Ok(())
     };
-    for (field, is_image) in [
-        ("images", true),
-        ("local_images", true),
-        ("audio", false),
-        ("local_audio", false),
+    for (field, kind) in [
+        ("images", MediaKind::Image),
+        ("local_images", MediaKind::Image),
+        ("audio", MediaKind::Audio),
+        ("local_audio", MediaKind::Audio),
     ] {
         if let Some(values) = item.get(field).filter(|value| !value.is_null()) {
             for value in values
                 .as_array()
                 .ok_or(Error::Invalid("Codex source media is not an array"))?
             {
-                observe(value, is_image)?;
+                observe(value, Some(kind))?;
             }
         }
     }
@@ -917,10 +958,13 @@ fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
         for value in values {
             match value.get("type").and_then(Value::as_str) {
                 Some("image" | "input_image" | "local_image" | "Image" | "LocalImage") => {
-                    observe(value, true)?;
+                    observe(value, Some(MediaKind::Image))?;
                 }
-                Some("audio" | "input_audio" | "Audio" | "document" | "file") => {
-                    observe(value, false)?;
+                Some("audio" | "input_audio" | "local_audio" | "Audio" | "LocalAudio") => {
+                    observe(value, Some(MediaKind::Audio))?;
+                }
+                Some("document" | "file") => {
+                    observe(value, None)?;
                 }
                 _ => {}
             }

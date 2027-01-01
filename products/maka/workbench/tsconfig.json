@@ -8,7 +8,9 @@
       "nsh": ["./.nsh/types/nsh/index.d.ts"],
       "nsh/*": ["./.nsh/types/nsh/*.d.ts"],
       "*": ["./.nsh/types/*.d.ts"],
-      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"]
+      "@maka-agent/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"],
+      "@maka-agent/ui": ["../../../packages/maka-ui/src/index.ts"],
+      "@maka-agent/ui/tokens": ["../../../packages/maka-ui/src/tokens/index.ts"]
     }
   },
   "include": [
@@ -17,6 +19,7 @@
     "../../../products/maka/web-nsh/App.tsx",
     "../../../products/maka/workbench/app/Bootstrap.tsx",
     "../../../products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
+    "../../../products/maka/workbench/app/StartupProgressEntry.tsx",
     "../../../products/maka/workbench/app/App.tsx",
     "../../../products/maka/workbench/app/CapabilityRequest.tsx",
     "../../../products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
@@ -47,8 +50,18 @@
     "../../../products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
     "../../../products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
+    "../../../products/maka/workbench/tests/fixtures/unread-sync.tsx",
     "../../../products/maka/workbench/tests/fixtures/rich-input-height.tsx",
     "../../../products/maka/workbench/tests/fixtures/composer-selection.tsx",
+    "../../../packages/maka-ui/src/gallery/entry.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-patterns.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr5-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr6-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr7-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr8-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr9/maka-ui-pr9-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-pr15/maka-ui-pr15-migration.tsx",
+    "../../../products/maka/workbench/tests/fixtures/maka-ui-provider.tsx",
     "../../../products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
     "../../../products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",
     "../../../products/maka/workbench/tests/fixtures/role-select.tsx",

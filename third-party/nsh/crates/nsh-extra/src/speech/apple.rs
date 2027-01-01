@@ -57,8 +57,8 @@ struct Session {
     audio: Option<Audio>,
     /// `stop()` came: the recognizer finishes what it heard.
     stopping: bool,
-    /// Only macOS can use an interim transcript when the recognizer stops.
-    #[cfg(target_os = "macos")]
+    /// The latest non-empty interim transcript, promoted on stop timeout or
+    /// stopping-state cancellation.
     text: String,
 }
 
@@ -160,7 +160,6 @@ fn begin(id: u64, request: SpeechRequest, sink: SpeechSink) {
             sink,
             audio: None,
             stopping: false,
-            #[cfg(target_os = "macos")]
             text: String::new(),
         })
     });
@@ -406,12 +405,13 @@ unsafe fn recognized(id: u64, result: Option<&AnyObject>, error: Option<&AnyObje
             let is_final: bool = msg_send![result, isFinal];
             (text.to_string(), is_final)
         };
-        #[cfg(target_os = "macos")]
-        SESSION.with(|s| {
-            if let Some(session) = s.borrow_mut().as_mut().filter(|s| s.id == id) {
-                session.text = text.clone();
-            }
-        });
+        if !text.is_empty() {
+            SESSION.with(|s| {
+                if let Some(session) = s.borrow_mut().as_mut().filter(|s| s.id == id) {
+                    session.text = text.clone();
+                }
+            });
+        }
         sink.result(text, is_final);
         if is_final {
             finish(id, None);
@@ -426,46 +426,62 @@ unsafe fn recognized(id: u64, result: Option<&AnyObject>, error: Option<&AnyObje
             (domain.to_string(), code)
         };
         log::debug!("speech recognition ended: {domain} {code}");
-        let stopping = SESSION.with(|s| {
-            s.borrow()
-                .as_ref()
-                .is_some_and(|s| s.id == id && s.stopping)
-        });
-        let error = speech_error(&domain, code, stopping);
-        // Only macOS treats cancellation as a final result.
-        #[cfg(target_os = "macos")]
-        if error.is_none() {
-            let text = SESSION.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .filter(|s| s.id == id)
-                    .map(|s| s.text.clone())
-            });
-            if let Some(text) = text.filter(|t| !t.is_empty()) {
-                sink.result(text, true);
-            }
-        }
-        finish(id, error);
+        handle_recognition_error_for(id, &domain, code, cfg!(target_os = "ios"));
     }
 }
 
+/// Resolves a recognizer error for session `id`, promoting cached interim text
+/// to final when stopping completes via cancellation or trailing error.
+fn handle_recognition_error_for(id: u64, domain: &str, code: isize, ios: bool) {
+    let Some((sink, stopping, text)) = SESSION.with(|s| {
+        s.borrow()
+            .as_ref()
+            .filter(|s| s.id == id)
+            .map(|s| (s.sink.clone(), s.stopping, s.text.clone()))
+    }) else {
+        return;
+    };
+    let error = speech_error_for(domain, code, stopping, !text.is_empty(), ios);
+    if error.is_none() && !text.is_empty() {
+        sink.result(text, true);
+    }
+    finish(id, error);
+}
+
 /// What the recognizer's error `domain` / `code` means to the app.
-fn speech_error(domain: &str, code: isize, stopping: bool) -> Option<SpeechError> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn speech_error(domain: &str, code: isize, stopping: bool, heard: bool) -> Option<SpeechError> {
+    speech_error_for(domain, code, stopping, heard, cfg!(target_os = "ios"))
+}
+
+fn speech_error_for(
+    domain: &str,
+    code: isize,
+    stopping: bool,
+    heard: bool,
+    ios: bool,
+) -> Option<SpeechError> {
     match (domain, code) {
         // Nothing was said (1110), or not enough to recognize (203).
+        // If partial text was already recognized before stop(), promote it.
+        ("kAFAssistantErrorDomain", 1110 | 203) if stopping && heard => None,
         ("kAFAssistantErrorDomain", 1110 | 203) => Some(SpeechError::NoSpeech),
-        // On iOS our own abort already detached the session. A cancellation
-        // that reaches us is a failure, never a final transcript.
-        #[cfg(target_os = "macos")]
-        ("kAFAssistantErrorDomain", 216 | 209 | 301) | ("kLSRErrorDomain", 301) => None,
+        // Cancellation codes (216/209/301): macOS treats them as a normal end;
+        // on iOS they end cleanly during stop() (promoting cached interim text),
+        // while an unexpected cancellation before stop() remains a failure.
+        ("kAFAssistantErrorDomain", 216 | 209 | 301) | ("kLSRErrorDomain", 301)
+            if !ios || stopping =>
+        {
+            None
+        }
         // Siri and Dictation are off, or the user turned them off.
         ("kAFAssistantErrorDomain", 1700) | ("kLSRErrorDomain", 201) => {
             Some(SpeechError::NotAllowed)
         }
-        // The language's model is not on the device.
-        ("kLSRErrorDomain", 102) => Some(SpeechError::LanguageNotSupported),
+        // The language's offline model asset is not downloaded on the device.
+        ("kLSRErrorDomain", 102) => Some(SpeechError::ModelUnavailable),
         ("NSURLErrorDomain", _) | ("kAFAssistantErrorDomain", 1107) => Some(SpeechError::Network),
-        _ if stopping && cfg!(target_os = "macos") => None,
+        _ if stopping && (!ios || heard) => None,
         _ => Some(SpeechError::Failed),
     }
 }
@@ -497,20 +513,23 @@ fn stop(id: u64) {
 }
 
 fn stop_timeout(id: u64) {
-    #[cfg(target_os = "ios")]
-    finish(id, Some(SpeechError::Failed));
-    #[cfg(target_os = "macos")]
-    {
-        let text = SESSION.with(|s| {
-            s.borrow()
-                .as_ref()
-                .filter(|s| s.id == id)
-                .map(|s| (s.text.clone(), s.sink.clone()))
-        });
-        if let Some((text, sink)) = text {
-            if !text.is_empty() {
-                sink.result(text, true);
-            }
+    stop_timeout_for(id, cfg!(target_os = "ios"));
+}
+
+fn stop_timeout_for(id: u64, ios: bool) {
+    let text = SESSION.with(|s| {
+        s.borrow()
+            .as_ref()
+            .filter(|s| s.id == id)
+            .map(|s| (s.text.clone(), s.sink.clone()))
+    });
+    if let Some((text, sink)) = text {
+        if !text.is_empty() {
+            sink.result(text, true);
+            finish(id, None);
+        } else if ios {
+            finish(id, Some(SpeechError::Failed));
+        } else {
             finish(id, None);
         }
     }
@@ -664,78 +683,184 @@ fn usage_described() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::super::{SpeechEvent, channel};
     use super::*;
 
     #[test]
     fn errors() {
-        let error = |domain, code| speech_error(domain, code, false);
+        let error = |domain, code| speech_error(domain, code, false, false);
         assert_eq!(
             error("kAFAssistantErrorDomain", 1110),
             Some(SpeechError::NoSpeech)
         );
-        #[cfg(target_os = "macos")]
-        assert_eq!(error("kAFAssistantErrorDomain", 216), None);
-        #[cfg(target_os = "ios")]
+        assert_eq!(error("kLSRErrorDomain", 201), Some(SpeechError::NotAllowed));
+        assert_eq!(
+            error("kLSRErrorDomain", 102),
+            Some(SpeechError::ModelUnavailable)
+        );
+        assert_eq!(error("NSURLErrorDomain", -1009), Some(SpeechError::Network));
+        assert_eq!(error("SomeDomain", 1), Some(SpeechError::Failed));
+
+        // macOS semantics
+        assert_eq!(
+            speech_error_for("kAFAssistantErrorDomain", 216, false, false, false),
+            None
+        );
+        assert_eq!(speech_error_for("SomeDomain", 1, true, false, false), None);
+
+        // iOS semantics: stopping-state cancellations promote cleanly, while
+        // unexpected mid-session cancellations still report Failed.
         for (domain, code) in [
             ("kAFAssistantErrorDomain", 216),
             ("kAFAssistantErrorDomain", 209),
             ("kAFAssistantErrorDomain", 301),
             ("kLSRErrorDomain", 301),
         ] {
-            for stopping in [false, true] {
-                assert_eq!(
-                    speech_error(domain, code, stopping),
-                    Some(SpeechError::Failed)
-                );
-            }
+            assert_eq!(
+                speech_error_for(domain, code, false, true, true),
+                Some(SpeechError::Failed)
+            );
+            assert_eq!(speech_error_for(domain, code, true, true, true), None);
+            assert_eq!(speech_error_for(domain, code, true, false, true), None);
         }
-        assert_eq!(error("kLSRErrorDomain", 201), Some(SpeechError::NotAllowed));
+        // iOS NoSpeech promotes cached partial text during stop(), but reports
+        // NoSpeech when nothing was heard.
         assert_eq!(
-            error("kLSRErrorDomain", 102),
-            Some(SpeechError::LanguageNotSupported)
+            speech_error_for("kAFAssistantErrorDomain", 1110, true, true, true),
+            None
         );
-        assert_eq!(error("NSURLErrorDomain", -1009), Some(SpeechError::Network));
-        assert_eq!(error("SomeDomain", 1), Some(SpeechError::Failed));
-        #[cfg(target_os = "ios")]
         assert_eq!(
-            speech_error("SomeDomain", 1, true),
+            speech_error_for("kAFAssistantErrorDomain", 203, true, false, true),
+            Some(SpeechError::NoSpeech)
+        );
+        // Offline model missing stays ModelUnavailable even during stop().
+        assert_eq!(
+            speech_error_for("kLSRErrorDomain", 102, true, false, true),
+            Some(SpeechError::ModelUnavailable)
+        );
+        // Unknown error during stop() fails when nothing was heard, promotes when heard.
+        assert_eq!(
+            speech_error_for("SomeDomain", 1, true, false, true),
             Some(SpeechError::Failed)
         );
-        #[cfg(target_os = "macos")]
-        assert_eq!(speech_error("SomeDomain", 1, true), None);
+        assert_eq!(speech_error_for("SomeDomain", 1, true, true, true), None);
     }
 
-    #[cfg(target_os = "ios")]
     #[test]
-    fn stop_timeout_fails_only_the_matching_session_without_a_final_result() {
-        use std::task::{Context, Poll, Waker};
-
-        use super::super::{SpeechEvent, channel};
-
+    fn ios_stop_timeout_promotes_cached_interim_text_to_final() {
         let (sink, mut events) = channel();
-        sink.result("interim", false);
+        sink.result("interim transcript", false);
         SESSION.set(Some(Session {
             id: 2,
             request: SpeechRequest::default(),
             sink,
             audio: None,
             stopping: true,
+            text: "interim transcript".into(),
         }));
         let mut cx = Context::from_waker(Waker::noop());
-        stop_timeout(1);
+        // Mismatched session id leaves the active session alone.
+        stop_timeout_for(1, true);
         assert_eq!(
             events.poll_next(&mut cx),
             Poll::Ready(Some(SpeechEvent::Result {
-                text: "interim".into(),
+                text: "interim transcript".into(),
                 is_final: false,
             }))
         );
         assert_eq!(events.poll_next(&mut cx), Poll::Pending);
-        stop_timeout(2);
+
+        stop_timeout_for(2, true);
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::Result {
+                text: "interim transcript".into(),
+                is_final: true,
+            }))
+        );
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::End { error: None }))
+        );
+        assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn ios_stop_timeout_fails_when_nothing_was_heard() {
+        let (sink, mut events) = channel();
+        SESSION.set(Some(Session {
+            id: 3,
+            request: SpeechRequest::default(),
+            sink,
+            audio: None,
+            stopping: true,
+            text: String::new(),
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        stop_timeout_for(3, true);
         assert_eq!(
             events.poll_next(&mut cx),
             Poll::Ready(Some(SpeechEvent::End {
                 error: Some(SpeechError::Failed),
+            }))
+        );
+        assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn ios_stopping_cancellation_promotes_cached_interim_text() {
+        let (sink, mut events) = channel();
+        sink.result("partial zh", false);
+        SESSION.set(Some(Session {
+            id: 4,
+            request: SpeechRequest::default(),
+            sink,
+            audio: None,
+            stopping: true,
+            text: "partial zh".into(),
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::Result {
+                text: "partial zh".into(),
+                is_final: false,
+            }))
+        );
+        handle_recognition_error_for(4, "kAFAssistantErrorDomain", 216, true);
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::Result {
+                text: "partial zh".into(),
+                is_final: true,
+            }))
+        );
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::End { error: None }))
+        );
+        assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn ios_lsr_102_reports_model_unavailable() {
+        let (sink, mut events) = channel();
+        SESSION.set(Some(Session {
+            id: 5,
+            request: SpeechRequest::default(),
+            sink,
+            audio: None,
+            stopping: false,
+            text: String::new(),
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        handle_recognition_error_for(5, "kLSRErrorDomain", 102, true);
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::End {
+                error: Some(SpeechError::ModelUnavailable),
             }))
         );
         assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));

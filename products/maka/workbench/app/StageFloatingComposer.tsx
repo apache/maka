@@ -31,21 +31,19 @@ import { toast } from './toastStore';
 import {
   animateDisclosure,
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlStyle,
-  floatingElevation,
-  lineWidth,
-  motion,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontWeights,
-} from './ui';
+  Tooltip,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveFloatingElevation,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 const MAX_INPUT_HEIGHT = 88;
 
@@ -125,6 +123,43 @@ export function StageFloatingComposer(props: {
     session.submit({ text });
   };
 
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const floatingFg = (role: 'text' | 'secondary' | 'muted' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'floating' });
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const sendActive = () => running() || canSend();
+  const sendIconColor = () => {
+    const t = theme();
+    if (sendActive()) {
+      return resolveButtonRecipe(t, { emphasis: 'primary', size: 'sm', surface: 'floating' })
+        .foregroundColor;
+    }
+    const bg = t.surfaces.floating.background;
+    const subtle = resolveButtonRecipe(t, { emphasis: 'subtle', size: 'sm', surface: 'floating' });
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds.muted,
+      [
+        resolveOpaqueLayer(subtle.backgroundColor, bg),
+        resolveOpaqueLayer(subtle.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(subtle.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const elevationShadow = () => resolveFloatingElevation(theme());
+
   return (
     <View
       style={{
@@ -132,11 +167,11 @@ export function StageFloatingComposer(props: {
         flexDirection: 'column',
         width: '100%',
         maxWidth: 560,
-        borderRadius: radius(16),
-        backgroundColor: C.floating,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        boxShadow: floatingElevation(),
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 16),
+        backgroundColor: theme().surfaces.floating.background,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        ...(elevationShadow() ? { boxShadow: elevationShadow() } : {}),
         overflow: 'hidden',
       }}
     >
@@ -151,17 +186,22 @@ export function StageFloatingComposer(props: {
         }}
       >
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="floating"
           accessibilityLabel={minimized() ? tr('Expand conversation') : tr('Collapse conversation')}
-          tooltip={textTooltip(() =>
-            minimized() ? tr('Expand conversation') : tr('Collapse conversation'),
-          )}
+          tooltip={
+            <Tooltip
+              content={minimized() ? tr('Expand conversation') : tr('Collapse conversation')}
+            />
+          }
           onPress={() => {
             animateDisclosure();
             if (expanded()) expanded.set(false);
             else minimized.set(!minimized());
           }}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -170,10 +210,13 @@ export function StageFloatingComposer(props: {
             alignItems: 'center',
           }}
         >
-          <Icon name={minimized() ? 'up' : 'minus'} size={14} color={C.muted} />
+          <Icon name={minimized() ? 'up' : 'minus'} size={14} color={floatingFg('muted')} />
         </Button>
 
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="floating"
           accessibilityLabel={expanded() ? tr('Collapse conversation') : tr('Expand conversation')}
           onPress={() => {
             animateDisclosure();
@@ -186,26 +229,26 @@ export function StageFloatingComposer(props: {
             minHeight: 28,
             height: 28,
             paddingHorizontal: 8,
-            borderRadius: radius(8),
+            paddingVertical: 0,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
             gap: 8,
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
         >
           <Icon
             name={running() ? 'statusRecorded' : 'conversation'}
             size={14}
-            color={running() ? C.accentText : C.secondary}
+            color={running() ? floatingFg('accentText') : floatingFg('secondary')}
           />
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: C.text,
-                fontWeight: fontWeights.medium,
+                fontSize: FONT_SIZES.secondary,
+                lineHeight: theme().terminal ? 16 : 20,
+                color: floatingFg('text'),
+                fontWeight: FONT_WEIGHTS.medium,
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -217,21 +260,24 @@ export function StageFloatingComposer(props: {
           <View
             style={{
               rotate: expanded() ? '180deg' : '0deg',
-              ...(reduceMotion()
+              ...(reduceMotion() || theme().terminal
                 ? {}
-                : { transition: `transform ${motion.collapse}ms ${motion.ease}` }),
+                : { transition: `transform ${theme().motion.collapse}ms ${theme().motion.ease}` }),
             }}
           >
-            <Icon name="up" size={12} color={C.muted} />
+            <Icon name="up" size={12} color={floatingFg('muted')} />
           </View>
         </Button>
 
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="floating"
           accessibilityLabel={tr('Exit fullscreen')}
-          tooltip={textTooltip(() => tr('Exit fullscreen'))}
+          tooltip={<Tooltip content={tr('Exit fullscreen')} />}
           onPress={props.exitFullscreen}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -240,7 +286,7 @@ export function StageFloatingComposer(props: {
             alignItems: 'center',
           }}
         >
-          <Icon name="minimize" size={14} color={C.muted} />
+          <Icon name="minimize" size={14} color={floatingFg('muted')} />
         </Button>
       </View>
 
@@ -252,10 +298,10 @@ export function StageFloatingComposer(props: {
             minHeight: 0,
             flexShrink: 1,
             borderTopWidth: 1,
-            borderTopColor: C.lineSoft,
+            borderTopColor: theme().colors.lineSoft,
             paddingHorizontal: 8,
             paddingVertical: 4,
-            backgroundColor: C.panel,
+            backgroundColor: theme().surfaces.panel.background,
           }}
         >
           {props.transcript()}
@@ -277,7 +323,7 @@ export function StageFloatingComposer(props: {
         <View
           style={{
             borderTopWidth: 1,
-            borderTopColor: C.lineSoft,
+            borderTopColor: theme().colors.lineSoft,
             paddingHorizontal: 12,
             paddingVertical: 8,
             flexDirection: 'row',
@@ -286,18 +332,24 @@ export function StageFloatingComposer(props: {
           }}
         >
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="floating"
             accessibilityLabel={tr('Add to message')}
-            tooltip={textTooltip(() => tr('Add to message'))}
+            tooltip={<Tooltip content={tr('Add to message')} />}
             onPress={props.exitFullscreen}
             style={{
               width: 28,
               height: 28,
-              borderRadius: radius(PILL),
+              minHeight: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="plus" size={15} color={C.muted} />
+            <Icon name="plus" size={15} color={floatingFg('muted')} />
           </Button>
           <View
             role="button"
@@ -329,32 +381,33 @@ export function StageFloatingComposer(props: {
               inputHeight.set(Math.max(20, Math.min(size.height, MAX_INPUT_HEIGHT)))
             }
             style={{
-              ...bodyTextStyle,
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 20,
               flex: 1,
               minWidth: 0,
               height: inputHeight(),
-              color: C.text,
+              color: theme().surfaces.floating.foregrounds.text,
             }}
           />
           <Button
+            emphasis={sendActive() ? 'primary' : 'subtle'}
+            size="sm"
+            surface="floating"
             accessibilityLabel={running() ? tr('Stop response') : tr('Send message')}
-            disabled={!running() && !canSend()}
+            disabled={!sendActive()}
             onPress={running() ? props.stop : send}
             style={{
               width: 28,
               height: 28,
-              borderRadius: radius(PILL),
+              minHeight: 28,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
-            surface={running() || canSend() ? 'action' : 'quiet'}
           >
-            <Icon
-              name={running() ? 'stop' : 'send'}
-              size={14}
-              color={running() || canSend() ? C.onAction : C.muted}
-            />
+            <Icon name={running() ? 'stop' : 'send'} size={14} color={sendIconColor()} />
           </Button>
         </View>
       </If>

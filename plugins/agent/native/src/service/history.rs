@@ -1296,7 +1296,7 @@ pub(super) async fn observation(
                 executor = Some((selection.clone(), metrics));
                 Some(ui::RunBackend::Executor)
             }
-            BackendSpec::Historical {} => None,
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
         };
         if backend.is_some() {
             latest_run_id = Some(view.run);
@@ -2720,6 +2720,8 @@ mod readable_context_tail_tests {
                 },
                 summary_repair_of: None,
                 compaction_recovery: None,
+                required_tool_choice: false,
+                required_tool_fallback_of: None,
                 source_capture: dummy.clone(),
                 source_digest: dummy.digest.clone(),
                 effective_source_digest: dummy.digest.clone(),
@@ -2842,6 +2844,8 @@ mod readable_context_tail_tests {
                 case_sensitive: true,
                 whole_word: true,
                 include_internal: false,
+                fields: None,
+                transcript_filter: Default::default(),
             };
             let stop = CancellationToken::new();
             let initial = live.find_page(query.clone(), stop.clone()).await.unwrap();
@@ -4357,6 +4361,7 @@ mod readable_context_tail_tests {
             text: "quoted snippet".into(),
             label: Some("Baka".into()),
             source_turn_id: None,
+            source_snapshot: None,
             is_reply: false,
             source: None,
             note: None,

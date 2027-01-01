@@ -31,6 +31,12 @@
 
 @implementation MakaCatalogSearch
 
+- (void)updateSearchVisibility {
+    UIViewController *container = self.page.navigationController.parentViewController;
+    self.page.navigationItem.hidesSearchBarWhenScrolling =
+        container.modalPresentationStyle != UIModalPresentationPageSheet && self.search.searchBar.text.length == 0;
+}
+
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     // A push can remove the page's view from the window without unmounting it.
@@ -48,7 +54,7 @@
         self.placement = item.preferredSearchBarPlacement;
         item.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementStacked;
     }
-    item.hidesSearchBarWhenScrolling = self.search.searchBar.text.length == 0;
+    [self updateSearchVisibility];
     item.searchController = self.search;
 }
 
@@ -61,7 +67,7 @@
     // UIKit can report marked text before the IME commits it. Emit it without
     // writing it back; the catalog must not scroll in response to each update.
     NSString *query = controller.searchBar.text ?: @"";
-    self.page.navigationItem.hidesSearchBarWhenScrolling = query.length == 0;
+    [self updateSearchVisibility];
     if ([query isEqualToString:self.lastQuery]) return;
     self.lastQuery = query;
     if (self.changed) self.changed(query);
@@ -90,7 +96,7 @@ void maka_catalog_search_set(MakaCatalogSearch *view, NSString *name, NSString *
     if ([name isEqualToString:@"initialQuery"]) {
         view.lastQuery = value;
         bar.text = value;
-        view.page.navigationItem.hidesSearchBarWhenScrolling = value.length == 0;
+        [view updateSearchVisibility];
     } else if ([name isEqualToString:@"placeholder"]) {
         bar.placeholder = value;
         bar.searchTextField.accessibilityLabel = value;

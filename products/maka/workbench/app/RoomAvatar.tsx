@@ -18,7 +18,18 @@
  */
 
 import { Buffer } from 'buffer';
-import { cleanup, effect, Image, Picker, platform, reduceMotion, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  context,
+  effect,
+  Image,
+  Picker,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import type { AgentRoomMember } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Input } from './host';
 
@@ -30,7 +41,10 @@ import { useOptionalHost } from './host';
 import { immutableAsset } from './immutableAsset';
 import { tr } from './locale';
 import { guestMember, roomAvatarColor, roomAvatarInitial } from './roomMessage';
-import { fontWeights, motion } from './ui';
+import { FONT_WEIGHTS, MOTION_TOKENS, resolveOnSolidColor, useResolvedTheme } from '@maka-agent/ui';
+
+/** Finds the roster place a conversation belongs to, so all checks of a plan look alike. */
+export const RoomSeats = context<(id: string) => string>((id) => id);
 
 export const MAX_ROOM_AVATAR_BYTES = 5 * 1024 * 1024;
 const RESOLVED_URI_CACHE_LIMIT = 256;
@@ -101,6 +115,7 @@ export function RoomAvatar(props: {
   borderColor?: string;
 }) {
   const host = useOptionalHost();
+  const seat = RoomSeats();
   const id = () => (typeof props.id === 'function' ? props.id() : props.id);
   const name = () => (typeof props.name === 'function' ? props.name() : props.name);
   const avatarId = () => (typeof props.avatarId === 'function' ? props.avatarId() : props.avatarId);
@@ -175,9 +190,11 @@ export function RoomAvatar(props: {
     setSrc(rawUri);
   });
 
+  const theme = () => useResolvedTheme();
   const radius = props.size / 2;
   const textSize = props.fontSize ?? Math.max(8, Math.round(props.size * 0.45));
-  const textWeight = props.fontWeight ?? fontWeights.semibold;
+  const textWeight = props.fontWeight ?? FONT_WEIGHTS.semibold;
+  const avatarBg = () => roomAvatarColor(seat(id()));
 
   return (
     <View
@@ -187,7 +204,7 @@ export function RoomAvatar(props: {
         height: props.size,
         borderRadius: radius,
         overflow: 'hidden',
-        backgroundColor: roomAvatarColor(id()),
+        backgroundColor: avatarBg(),
         borderWidth: props.borderWidth ?? 0,
         borderColor: props.borderColor ?? 'transparent',
         alignItems: 'center',
@@ -200,7 +217,7 @@ export function RoomAvatar(props: {
           style={{
             fontSize: textSize,
             fontWeight: textWeight,
-            color: '#FFFFFF',
+            color: resolveOnSolidColor(avatarBg(), theme()).foreground,
           }}
         >
           {roomAvatarInitial(name())}
@@ -228,7 +245,7 @@ export function RoomAvatar(props: {
             objectFit: 'cover',
             opacity: loaded() ? 1 : 0,
             ...(platform.idiom !== 'terminal' && !reduceMotion()
-              ? { transition: `opacity ${motion.indicatorIn}ms ${motion.ease}` }
+              ? { transition: `opacity ${MOTION_TOKENS.indicatorIn}ms ${MOTION_TOKENS.ease}` }
               : {}),
           }}
         />

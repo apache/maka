@@ -21,8 +21,9 @@ import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
   createMotion,
-  inputAction,
+  keyboardFrame,
   LayoutAnimation,
+  platform,
   reduceMotion,
   Scroll,
   signal,
@@ -32,7 +33,16 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { ContextMenu, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
+import {
+  ContextMenu,
+  createNavStack,
+  Dialog,
+  Input,
+  NavPage,
+  NavStack,
+  MenuButton,
+  type MenuButtonItem,
+} from 'nsh/base';
 import { tr } from '../../locale';
 import { canRetryPendingSend, type createConversationController } from '../../state/chat';
 import { pendingSendBubble } from '../../state/steerQueue';
@@ -40,7 +50,8 @@ import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, Icon, type IconName } from '../../ui';
+import { ActionButton, Button, Icon } from '../../ui';
+import { confirmDiscard, SheetHeader } from '../../ui/SheetHeader';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
 import { sendMotionKey, sendTransition } from './sendMotion';
 
@@ -55,7 +66,13 @@ export type QueueEdit = {
 
 export const pendingDockLimits = { delivery: 152, compactDelivery: 56, queue: 220 } as const;
 
-const actions = { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } as const;
+const queueActionStyle = {
+  width: spacing.rowMinHeight,
+  height: spacing.rowMinHeight,
+  borderRadius: spacing.controlRadius,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
 const preview = { ...type.footnote, numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const dockSurface = () => ({
   backgroundColor: token('surface-elevated'),
@@ -65,14 +82,7 @@ const dockSurface = () => ({
   borderCurve: 'continuous' as const,
 });
 
-function DockAction(props: {
-  label: string;
-  icon?: IconName;
-  flipped?: boolean;
-  onPress: () => void;
-  disabled?: boolean;
-  destructive?: boolean;
-}) {
+function DockAction(props: { label: string; onPress: () => void; disabled?: boolean }) {
   return (
     <Button
       accessibilityLabel={props.label}
@@ -89,29 +99,7 @@ function DockAction(props: {
         alignItems: 'center',
       }}
     >
-      <If
-        when={props.icon}
-        else={
-          <Text
-            style={{
-              ...type.subheadlineMedium,
-              color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
-            }}
-          >
-            {props.label}
-          </Text>
-        }
-      >
-        {(icon) => (
-          <View style={{ transform: [{ rotate: props.flipped ? '180deg' : '0deg' }] }}>
-            <Icon
-              name={icon()}
-              color={token(props.destructive ? 'glass-destructive' : 'glass-accent')}
-              size={18}
-            />
-          </View>
-        )}
-      </If>
+      <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>{props.label}</Text>
     </Button>
   );
 }
@@ -201,8 +189,6 @@ function PendingBubble(props: {
   );
 }
 
-// The inline dock caps each region. In the sheet there is just one vertical
-// scroll view, so an oversized sibling cannot leave the editor offscreen.
 function DockRegion(props: {
   inSheet: boolean;
   inlineLimit: number;
@@ -237,7 +223,6 @@ export function ComposerPendingDock(props: {
   compactDelivery: boolean;
   onOpenPending(): void;
   onEdit(messageId: string): void;
-  onCloseEditor(): void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   generation?: number;
@@ -268,18 +253,7 @@ export function ComposerPendingDock(props: {
       : ctrl.pendingSends().length
         ? []
         : ctrl.steeringMessages().slice(-1);
-  const composing = signal(false);
-  const editorNotice = () => {
-    const edit = editing();
-    return (
-      ctrl.queueError() ??
-      (edit && stale(edit) ? tr('The queue changed. Your edit is kept.') : null)
-    );
-  };
   const rowPresent = ctrl.editableMessage;
-  const sameVersion = (message: QueuedMessage) =>
-    message.generation === props.generation && message.revision === ctrl.queue()?.revision;
-  const stale = (edit: QueueEdit) => !sameVersion(edit.base) || !rowPresent(edit.messageId);
   const steerItems = (key: string | undefined, text: string): MenuButtonItem[] => {
     const disabled = ctrl.queueBusy() || !!editing();
     const items: MenuButtonItem[] = [
@@ -311,29 +285,7 @@ export function ComposerPendingDock(props: {
     else if (id === `edit:${key}`) props.onEdit(messageId);
     else if (id === `delete:${key}`) void ctrl.cancelQueuedMessage(messageId);
   };
-  const reviewLatest = async () => {
-    const edit = editing();
-    if (!edit) return;
-    const latest = await ctrl.readQueuedMessage(edit.messageId);
-    if (latest) editing.update((draft) => draft && { ...draft, latest });
-  };
-  const acceptLatest = () => {
-    const edit = editing();
-    if (!edit?.latest || !sameVersion(edit.latest)) return;
-    editing.set({ ...edit, base: edit.latest, latest: undefined });
-    ctrl.clearQueueError();
-  };
-  const save = async () => {
-    const edit = editing();
-    if (!edit || composing() || stale(edit)) return;
-    if (await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text))
-      props.onCloseEditor();
-  };
   const copy = createTextCopy();
-  const copyEdit = () => {
-    const edit = editing();
-    if (edit) void copy(edit.text, tr('Copied'));
-  };
   const toggle = () => {
     hapticSelection();
     if (!reduceMotion())
@@ -347,7 +299,7 @@ export function ComposerPendingDock(props: {
         testID="composer-pending-dock"
         style={{ paddingBottom: 6, gap: 6, pointerEvents: 'box-none' }}
       >
-        <If when={deliveryCount() && !editing()}>
+        <If when={deliveryCount()}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <If when={foldedDelivery()}>
               <Button
@@ -540,16 +492,12 @@ export function ComposerPendingDock(props: {
             }}
           >
             <View
-              role={editing() ? 'header' : 'button'}
-              accessibilityLabel={
-                editing()
-                  ? tr('Edit queued message')
-                  : tr('Queued Messages ({count})', {
-                      count: ctrl.queuedMessages().length,
-                    })
-              }
-              accessibilityState={editing() ? undefined : { expanded: props.expanded }}
-              onPress={editing() ? undefined : toggle}
+              role="button"
+              accessibilityLabel={tr('Queued Messages ({count})', {
+                count: ctrl.queuedMessages().length,
+              })}
+              accessibilityState={{ expanded: props.expanded }}
+              onPress={toggle}
               activeStyle={{ backgroundColor: token('glass-action-bg') }}
               style={{
                 minHeight: 44,
@@ -562,27 +510,23 @@ export function ComposerPendingDock(props: {
             >
               <Icon name="queue" color={token('glass-muted')} size={16} />
               <Text style={{ ...type.caption, color: token('glass-foreground') }}>
-                {editing()
-                  ? tr('Edit queued message')
-                  : tr('{count} queued', { count: ctrl.queuedMessages().length })}
+                {tr('{count} queued', { count: ctrl.queuedMessages().length })}
               </Text>
-              <If when={!editing()}>
-                <Text style={{ ...preview, flex: 1, color: token('glass-muted') }}>
-                  {props.expanded ? '' : ctrl.queuedMessages()[0]?.preview}
-                </Text>
-                <View style={{ transform: [{ rotate: props.expanded ? '180deg' : '0deg' }] }}>
-                  <Icon name="chevronDown" color={token('glass-muted')} size={14} />
-                </View>
-              </If>
+              <Text style={{ ...preview, flex: 1, color: token('glass-muted') }}>
+                {props.expanded ? '' : ctrl.queuedMessages()[0]?.preview}
+              </Text>
+              <View style={{ transform: [{ rotate: props.expanded ? '180deg' : '0deg' }] }}>
+                <Icon name="chevronDown" color={token('glass-muted')} size={14} />
+              </View>
             </View>
 
-            <If when={props.expanded || editing()}>
+            <If when={props.expanded}>
               <DockRegion
                 inSheet={props.inSheet}
                 inlineLimit={175}
                 contentStyle={{ paddingHorizontal: 12, paddingBottom: 6 }}
               >
-                <If when={editorNotice()}>
+                <If when={ctrl.queueError()}>
                   {(detail) => (
                     <Text
                       style={{
@@ -595,167 +539,135 @@ export function ComposerPendingDock(props: {
                     </Text>
                   )}
                 </If>
-                <If
-                  when={editing()}
-                  else={
-                    <Each of={ctrl.queuedMessages()} key={(entry) => entry.messageId}>
-                      {(entry) => (
-                        <View
+                <Each of={ctrl.queuedMessages()} key={(entry) => entry.messageId}>
+                  {(entry) => {
+                    const messageId = entry().messageId;
+                    const label = () => entry().preview || tr('Queued turn');
+                    const disabled = () => props.generation === undefined || ctrl.queueBusy();
+                    const menuKey = () =>
+                      JSON.stringify([
+                        props.rootId,
+                        props.sessionId,
+                        props.generation,
+                        ctrl.queue()?.revision,
+                        messageId,
+                      ]);
+                    const items = (): MenuButtonItem[] => {
+                      const key = menuKey();
+                      const options: MenuButtonItem[] = [];
+                      if (ctrl.canMoveQueuedMessage(messageId, -1))
+                        options.push({
+                          id: 'up:' + key,
+                          label: tr('Move up'),
+                          icon: 'arrow.up',
+                        });
+                      if (ctrl.canMoveQueuedMessage(messageId, 1))
+                        options.push({
+                          id: 'down:' + key,
+                          label: tr('Move down'),
+                          icon: 'arrow.down',
+                        });
+                      const remove: MenuButtonItem = {
+                        id: 'remove:' + key,
+                        label: tr('Remove queued message'),
+                        icon: 'trash',
+                        destructive: true,
+                      };
+                      if (!options.length) return [remove];
+                      options.push({
+                        id: 'remove-section',
+                        label: '',
+                        inline: true,
+                        items: [remove],
+                      });
+                      return options;
+                    };
+                    const select = ({ id }: { id: string }) => {
+                      const revision = ctrl.queue()?.revision;
+                      if (
+                        disabled() ||
+                        editing() ||
+                        revision === undefined ||
+                        !rowPresent(messageId)
+                      )
+                        return;
+                      const key = menuKey();
+                      if (id === 'remove:' + key) void ctrl.cancelQueuedMessage(messageId);
+                      else if (id === 'up:' + key || id === 'down:' + key)
+                        ctrl.moveQueuedMessage({
+                          messageId,
+                          direction: id === 'up:' + key ? -1 : 1,
+                          revision,
+                        });
+                    };
+                    return (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          borderTopWidth: spacing.hairline,
+                          borderColor: token('glass-border'),
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={tr('Edit queued message') + ' · ' + label()}
+                          disabled={disabled() || props.dictating}
+                          disabledStyle={{ opacity: disabled() ? 0.45 : 1 }}
+                          onPress={() => props.onEdit(messageId)}
+                          activeStyle={{ backgroundColor: token('glass-action-bg') }}
                           style={{
-                            borderTopWidth: spacing.hairline,
-                            borderColor: token('glass-border'),
-                            paddingTop: 6,
+                            flex: 1,
+                            minWidth: 0,
+                            minHeight: spacing.rowMinHeight,
+                            paddingVertical: 4,
+                            paddingHorizontal: 6,
+                            marginLeft: -6,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                            borderRadius: spacing.controlRadius,
                           }}
                         >
-                          <Text style={{ ...preview, color: token('glass-foreground') }}>
-                            {entry().preview || tr('Queued turn')}
-                          </Text>
-                          <View style={actions}>
-                            <If
-                              when={
-                                ctrl.canMoveQueuedMessage(entry().messageId, -1) ||
-                                ctrl.canMoveQueuedMessage(entry().messageId, 1)
-                              }
-                            >
-                              <DockAction
-                                icon="chevronDown"
-                                flipped
-                                label={tr('Move {name} up', {
-                                  name: entry().preview || tr('Queued turn'),
-                                })}
-                                disabled={
-                                  props.generation === undefined ||
-                                  ctrl.queueBusy() ||
-                                  !ctrl.canMoveQueuedMessage(entry().messageId, -1)
-                                }
-                                onPress={inputAction(ctrl.moveQueuedMessage, {
-                                  messageId: entry().messageId,
-                                  direction: -1,
-                                  revision: ctrl.queue()?.revision ?? -1,
-                                })}
-                              />
-                              <DockAction
-                                icon="chevronDown"
-                                label={tr('Move {name} down', {
-                                  name: entry().preview || tr('Queued turn'),
-                                })}
-                                disabled={
-                                  props.generation === undefined ||
-                                  ctrl.queueBusy() ||
-                                  !ctrl.canMoveQueuedMessage(entry().messageId, 1)
-                                }
-                                onPress={inputAction(ctrl.moveQueuedMessage, {
-                                  messageId: entry().messageId,
-                                  direction: 1,
-                                  revision: ctrl.queue()?.revision ?? -1,
-                                })}
-                              />
-                            </If>
-                            <DockAction
-                              icon="send"
-                              label={tr('Steer now')}
-                              disabled={props.generation === undefined || ctrl.queueBusy()}
-                              onPress={() => void ctrl.promoteQueuedMessage(entry().messageId)}
-                            />
-                            <DockAction
-                              icon="compose"
-                              label={tr('Edit queued message')}
-                              disabled={
-                                props.generation === undefined ||
-                                ctrl.queueBusy() ||
-                                props.dictating
-                              }
-                              onPress={() => props.onEdit(entry().messageId)}
-                            />
-                            <DockAction
-                              icon="trash"
-                              label={tr('Remove queued message')}
-                              disabled={props.generation === undefined || ctrl.queueBusy()}
-                              destructive
-                              onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}
-                            />
-                          </View>
-                        </View>
-                      )}
-                    </Each>
-                  }
-                >
-                  {(edit) => (
-                    <View style={{ gap: 4 }}>
-                      <Input
-                        testID="queue-message-editor"
-                        autoFocus
-                        multiline
-                        accessibilityLabel={tr('Edit queued message')}
-                        value={edit().text}
-                        disabled={ctrl.queueBusy()}
-                        onCompositionChange={({ composing: active }) => composing.set(active)}
-                        onChange={({ value }) =>
-                          editing.update((current) => current && { ...current, text: value })
-                        }
-                        style={{
-                          ...type.body,
-                          minHeight: 44,
-                          maxHeight: 88,
-                          padding: 8,
-                          color: token('foreground'),
-                          backgroundColor: token('surface'),
-                          borderRadius: spacing.controlRadius,
-                        }}
-                      />
-                      <View style={actions}>
-                        <If
-                          when={stale(edit())}
-                          else={
-                            <DockAction
-                              label={tr('Save')}
-                              disabled={
-                                ctrl.queueBusy() ||
-                                composing() ||
-                                !(
-                                  trimHostWhitespace(edit().text) ||
-                                  edit().base.hasAttachments ||
-                                  edit().base.quotes.length
-                                )
-                              }
-                              onPress={() => void save()}
-                            />
-                          }
-                        >
-                          <If
-                            when={edit().latest && sameVersion(edit().latest!)}
-                            else={
-                              <If when={rowPresent(edit().messageId)}>
-                                <DockAction
-                                  label={tr('Review latest')}
-                                  disabled={ctrl.queueBusy()}
-                                  onPress={() => void reviewLatest()}
-                                />
-                              </If>
-                            }
+                          <Text
+                            style={{
+                              ...type.footnote,
+                              numberOfLines: 2,
+                              textOverflow: 'ellipsis',
+                              flex: 1,
+                              color: token('glass-foreground'),
+                            }}
                           >
-                            <DockAction label={tr('Keep my edit')} onPress={acceptLatest} />
-                          </If>
-                        </If>
-                        <DockAction
-                          label={tr('Cancel')}
-                          disabled={ctrl.queueBusy()}
-                          onPress={props.onCloseEditor}
-                        />
-                        <DockAction label={tr('Copy edit')} onPress={copyEdit} />
+                            {label()}
+                          </Text>
+                          <View style={{ opacity: props.dictating && !disabled() ? 0.45 : 1 }}>
+                            <Icon name="compose" size={16} color={token('glass-muted')} />
+                          </View>
+                        </Button>
+                        <Button
+                          accessibilityLabel={tr('Steer now') + ' · ' + label()}
+                          disabled={disabled()}
+                          onPress={() => void ctrl.promoteQueuedMessage(messageId)}
+                          style={queueActionStyle}
+                          activeStyle={{ backgroundColor: token('glass-action-bg') }}
+                        >
+                          <Icon name="send" size={18} color={token('glass-accent')} />
+                        </Button>
+                        <MenuButton
+                          title={label()}
+                          accessibilityLabel={tr('More') + ' · ' + label()}
+                          disabled={disabled()}
+                          items={items()}
+                          onSelect={select}
+                          style={queueActionStyle}
+                          class="disabled:opacity-45"
+                        >
+                          <Icon name="more" size={18} color={token('glass-muted')} />
+                        </MenuButton>
                       </View>
-                      <If when={edit().latest && sameVersion(edit().latest!)}>
-                        <Text style={{ ...type.caption, color: token('glass-muted') }}>
-                          {tr('Current queued message')}
-                        </Text>
-                        <Text style={{ ...type.footnote, color: token('glass-foreground') }}>
-                          {edit().latest?.message}
-                        </Text>
-                      </If>
-                    </View>
-                  )}
-                </If>
-                <If when={!editing() && !ctrl.queuedMessages().length && ctrl.queueError()}>
+                    );
+                  }}
+                </Each>
+                <If when={!ctrl.queuedMessages().length && ctrl.queueError()}>
                   <DockAction label={tr('Dismiss')} onPress={ctrl.clearQueueError} />
                 </If>
               </DockRegion>
@@ -764,5 +676,301 @@ export function ComposerPendingDock(props: {
         </If>
       </View>
     </If>
+  );
+}
+
+export function PendingSheet(props: {
+  ctrl: Controller;
+  generation?: number;
+  editor: ReturnType<typeof signal<QueueEdit | null>>;
+  onClose(): void;
+  children: JSX.Element;
+}) {
+  const ctrl = props.ctrl;
+  const editing = props.editor;
+  const nav = createNavStack(['pending']);
+  const composing = signal(false);
+  const copy = createTextCopy();
+  const messageId = computed(() => editing()?.messageId);
+  const present = computed(() => {
+    const id = messageId();
+    return id !== undefined && ctrl.editableMessage(id);
+  });
+  const title = () => (messageId() !== undefined ? tr('Edit queued message') : tr('Pending'));
+  const sameVersion = (message: QueuedMessage) =>
+    message.generation === props.generation && message.revision === ctrl.queue()?.revision;
+  const stale = (edit: QueueEdit) => !sameVersion(edit.base) || !present();
+  const latest = (edit: QueueEdit) =>
+    edit.latest && sameVersion(edit.latest) && present() ? edit.latest : undefined;
+  const notice = (edit: QueueEdit) =>
+    ctrl.queueError() ??
+    (props.generation !== undefined && ctrl.queue() && !present()
+      ? tr('This message is no longer queued.')
+      : stale(edit)
+        ? tr('The queue changed. Your edit is kept.')
+        : null);
+  const busy = () => messageId() !== undefined && ctrl.queueBusy();
+  const dirty = () => {
+    const edit = editing();
+    return !!edit && (composing() || edit.text !== edit.base.message);
+  };
+  const dismissible = () => !busy() && !dirty();
+  let confirming = false;
+  const cancel = async () => {
+    if (busy() || confirming) return;
+    const edit = editing();
+    if (!edit || !dirty()) return props.onClose();
+    confirming = true;
+    try {
+      if ((await confirmDiscard()) && editing()?.base === edit.base) props.onClose();
+    } finally {
+      confirming = false;
+    }
+  };
+  const reviewLatest = async () => {
+    const edit = editing();
+    if (!edit || busy() || composing() || props.generation === undefined || !present()) return;
+    const result = await ctrl.readQueuedMessage(edit.messageId);
+    if (result)
+      editing.update((current) =>
+        current?.base === edit.base ? { ...current, latest: result } : current,
+      );
+  };
+  const acceptLatest = () => {
+    const edit = editing();
+    if (!edit || busy() || composing()) return;
+    const current = latest(edit);
+    if (!current) return;
+    editing.set({ ...edit, base: current, latest: undefined });
+    ctrl.clearQueueError();
+  };
+  const canSave = (edit: QueueEdit) =>
+    !busy() &&
+    !composing() &&
+    !stale(edit) &&
+    edit.text !== edit.base.message &&
+    !!(trimHostWhitespace(edit.text) || edit.base.hasAttachments || edit.base.quotes.length);
+  const save = async () => {
+    const edit = editing();
+    if (!edit || !canSave(edit)) return;
+    if (!(await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text))) return;
+    const current = editing();
+    if (current?.base === edit.base && current.text === edit.text && !composing()) props.onClose();
+  };
+  const saveDisabled = computed(() => {
+    const edit = editing();
+    return !edit || !canSave(edit);
+  });
+  const ios = platform.os === 'ios';
+  return (
+    <Dialog
+      open
+      presentation="pageSheet"
+      detents={['large']}
+      grabber
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={title()}
+      closeOnSwipe={dismissible()}
+      closeOnBackdropPress={dismissible()}
+      closeOnEscape={dismissible()}
+      onCancel={() => {
+        if (!dismissible()) void cancel();
+      }}
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      style={{ flex: 1 }}
+    >
+      <NavStack state={nav} style={{ flex: 1 }}>
+        {() => (
+          <NavPage
+            title={title()}
+            headerVisible={ios}
+            ios={{
+              headerLeftItems:
+                messageId() !== undefined
+                  ? [
+                      {
+                        key: 'cancel',
+                        systemItem: 'cancel',
+                        label: tr('Cancel'),
+                        disabled: busy(),
+                        onPress: () => void cancel(),
+                      },
+                    ]
+                  : [],
+              headerRightItems:
+                messageId() !== undefined
+                  ? [
+                      {
+                        key: 'save',
+                        systemItem: 'save',
+                        label: tr('Save'),
+                        disabled: saveDisabled(),
+                        onPress: () => void save(),
+                      },
+                    ]
+                  : [
+                      {
+                        key: 'done',
+                        systemItem: 'done',
+                        label: tr('Done'),
+                        onPress: () => void cancel(),
+                      },
+                    ],
+            }}
+            style={{
+              flex: 1,
+              backgroundColor: token('canvas'),
+              paddingBottom: 'env(keyboard-inset-height)',
+            }}
+          >
+            <If when={!ios}>
+              <View style={{ paddingTop: 'env(safe-area-inset-top)' }}>
+                <If
+                  when={messageId() !== undefined}
+                  else={
+                    <SheetHeader
+                      title={title()}
+                      action={tr('Done')}
+                      onPress={() => void cancel()}
+                    />
+                  }
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      paddingHorizontal: spacing.pageX,
+                      paddingVertical: 6,
+                      gap: 8,
+                    }}
+                  >
+                    <ActionButton
+                      variant="quiet"
+                      compact
+                      title={tr('Cancel')}
+                      disabled={busy()}
+                      onPress={() => void cancel()}
+                    />
+                    <Text
+                      role="header"
+                      style={{
+                        ...type.headline,
+                        flex: 1,
+                        minWidth: 0,
+                        textAlign: 'center',
+                        color: token('foreground'),
+                      }}
+                    >
+                      {title()}
+                    </Text>
+                    <ActionButton
+                      compact
+                      title={tr('Save')}
+                      disabled={saveDisabled()}
+                      onPress={() => void save()}
+                    />
+                  </View>
+                </If>
+              </View>
+            </If>
+            <If
+              when={editing()}
+              else={
+                <Scroll
+                  testID="chat-pending-sheet-scroll"
+                  style={{ flex: 1 }}
+                  contentStyle={{
+                    padding: spacing.pageX,
+                    paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)',
+                  }}
+                  keyboardShouldPersistTaps="handled"
+                >
+                  {props.children}
+                </Scroll>
+              }
+            >
+              {(edit) => (
+                <View
+                  style={{
+                    flex: 1,
+                    paddingHorizontal: spacing.pageX,
+                    paddingBottom: keyboardFrame().height > 0 ? 0 : 'env(safe-area-inset-bottom)',
+                  }}
+                >
+                  <Input
+                    testID="queue-message-editor"
+                    autoFocus
+                    multiline
+                    submitBehavior="newline"
+                    accessibilityLabel={tr('Edit queued message')}
+                    value={edit().text}
+                    disabled={busy()}
+                    onCompositionChange={({ composing: active }) => composing.set(active)}
+                    onChange={({ value }) => {
+                      const current = editing();
+                      if (current && current.text !== value)
+                        editing.set({ ...current, text: value });
+                    }}
+                    style={{
+                      ...type.body,
+                      flex: 1,
+                      minHeight: 0,
+                      paddingVertical: 12,
+                      color: token('foreground'),
+                    }}
+                  />
+                  <If when={notice(edit())}>
+                    {(message) => (
+                      <Scroll
+                        style={{ maxHeight: '45%' }}
+                        keyboardShouldPersistTaps="handled"
+                        keyboardDismissMode="interactive"
+                      >
+                        <Text style={{ ...type.footnote, color: token('destructive') }}>
+                          {message()}
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            flexWrap: 'wrap',
+                            justifyContent: 'space-between',
+                          }}
+                        >
+                          <If when={stale(edit()) && props.generation !== undefined && present()}>
+                            <DockAction
+                              label={latest(edit()) ? tr('Keep my edit') : tr('Review latest')}
+                              disabled={busy() || composing()}
+                              onPress={latest(edit()) ? acceptLatest : () => void reviewLatest()}
+                            />
+                          </If>
+                          <DockAction
+                            label={tr('Copy edit')}
+                            onPress={() => void copy(edit().text, tr('Copied'))}
+                          />
+                        </View>
+                        <If when={latest(edit())}>
+                          {(current) => (
+                            <View>
+                              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                                {tr('Current queued message')}
+                              </Text>
+                              <Text style={{ ...type.footnote, color: token('foreground') }}>
+                                {current().message}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+                      </Scroll>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
+          </NavPage>
+        )}
+      </NavStack>
+    </Dialog>
   );
 }

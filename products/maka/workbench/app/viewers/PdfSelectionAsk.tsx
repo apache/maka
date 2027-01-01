@@ -21,7 +21,7 @@ import { cleanup, computed, effect, platform, signal, Text, untracked, View } fr
 import { tr } from '../locale';
 import { hasOpenModalSurface } from '../ModalDialog';
 import { buildPdfQuote } from '../stageFileQuote';
-import { ActionButton, C, captionTextStyle, textTooltip } from '../ui';
+import { Button, FONT_SIZES, Tooltip, useResolvedTheme } from '@maka-agent/ui';
 import { createSelectionEditor, type SelectionAsk, type Snapshot } from './SelectionAsk';
 import type { PdfFileView } from './PdfViewer';
 import type { PdfSelectionCommand, PdfSelection, PdfSelectionEvent } from './pdfTransport';
@@ -142,30 +142,33 @@ export function createPdfAsk(
     return passage ? ask.source + ' · ' + pageLabel(passage.page) : ask.source;
   };
   const label = () => tr('Ask about selected text in {source}', { source: source() });
-  const button = (floating: boolean) => (
-    <View tooltip={textTooltip(label)}>
-      <ActionButton
-        accessibilityLabel={floating ? label() : tr('Ask about selection') + ' · ' + source()}
-        label={floating ? tr('Ask') : tr('Ask about selection')}
-        icon={floating || available() < 150 ? 'conversation' : undefined}
-        iconOnly={!floating && available() < 150}
-        tone="primary"
-        onPressDown={() => {
-          clearTimeout(webReleaseTimer);
-          if (selected()?.seq !== latest) return clear();
-          pressed = selected();
-        }}
-        onPressUp={() => {
-          if (platform.os === 'web' && pressed) webReleaseTimer = setTimeout(invalidate, 0);
-          else {
-            pressed = null;
-            if (docked) dock();
-          }
-        }}
-        onPress={open}
-      />
-    </View>
-  );
+  const button = (floating: boolean) => {
+    const iconOnly = () => !floating && available() < 150;
+    return (
+      <View tooltip={<Tooltip content={label()} />}>
+        <Button
+          emphasis="primary"
+          size="sm"
+          accessibilityLabel={floating ? label() : tr('Ask about selection') + ' · ' + source()}
+          label={iconOnly() ? undefined : floating ? tr('Ask') : tr('Ask about selection')}
+          icon={floating || iconOnly() ? 'conversation' : undefined}
+          onPressDown={() => {
+            clearTimeout(webReleaseTimer);
+            if (selected()?.seq !== latest) return clear();
+            pressed = selected();
+          }}
+          onPressUp={() => {
+            if (platform.os === 'web' && pressed) webReleaseTimer = setTimeout(invalidate, 0);
+            else {
+              pressed = null;
+              if (docked) dock();
+            }
+          }}
+          onPress={open}
+        />
+      </View>
+    );
+  };
   const floatingPosition = computed(() => {
     const a = selected()?.anchor;
     // Native Press can still target the released button in a later engine turn.
@@ -244,7 +247,15 @@ export function createPdfAsk(
     ),
     message: () => (
       <If when={!!editor.error() && !q.editing() && !!active()}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{editor.error()}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: useResolvedTheme().terminal ? 16 : 20,
+            color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+          }}
+        >
+          {editor.error()}
+        </Text>
       </If>
     ),
     floating: () => (

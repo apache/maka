@@ -34,6 +34,8 @@
 - Never run blocking I/O or long-running CPU work on async executor threads.
 - Verify indexes, caches, and batching against real execution paths; when fixing one site, audit all peer paths.
 - Let layout speak for itself. Communicate intent through structure, hierarchy, and interaction rather than slogans, decoration, or explanatory filler.
+- Before making or reviewing any UI/UX change, read [skills/maka-design/SKILL.md](skills/maka-design/SKILL.md) first and follow the Maka Design System rules, task patterns, and verification loop.
+- Prefer reusing `@maka-agent/ui` components and semantic tokens; do not invent custom styles or duplicate components.
 - Keep comments hazard-only: never narrate code or repeat internal contracts in prose; only document non-local external hazards (OS/SQLite/AppKit quirks, workspace feature unification, `SAFETY` preconditions). Keep `node scripts/ci.mjs check comments` clean (zero `TODO`/`FIXME` markers and no broken repo path references).
 - Confine `unsafe` to the smallest possible boundary, document the safety invariant, and wrap it in a safe interface.
 

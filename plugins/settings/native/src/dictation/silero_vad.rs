@@ -712,8 +712,14 @@ pub(crate) fn inspect_ort_runtime(
 }
 
 pub(crate) fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String> {
-    // Always enforce full SHA-256 verification right before dynamically loading the shared library.
-    match inspect_ort_runtime(Some(assets), true) {
+    resolve_ort_dylib_path_with_verification(assets, true)
+}
+
+pub(crate) fn resolve_ort_dylib_path_with_verification(
+    assets: &VoiceAssetManager,
+    verify_hash: bool,
+) -> Result<PathBuf, String> {
+    match inspect_ort_runtime(Some(assets), verify_hash) {
         OrtRuntimeSource::Asset { path, .. } | OrtRuntimeSource::EnvOverride { path, .. } => {
             Ok(path)
         }

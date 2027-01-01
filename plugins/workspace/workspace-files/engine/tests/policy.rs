@@ -637,3 +637,89 @@ async fn macos_captured_from_directory_and_restricted_aliases_match_normalized_r
             .is_err()
     );
 }
+
+#[test]
+fn workspace_permissions_presets_align_network_and_filesystem_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let ws_canonical = workspace.canonicalize().unwrap();
+    let ws_policy = maka_sandbox::policy_path_from_resolved(&ws_canonical).unwrap();
+
+    let (ww_base, ww_ceiling) = maka_fs_tools::workspace::permissions::resolve(
+        maka_sandbox::Mode::WorkspaceWrite,
+        ws_policy.as_ref(),
+    )
+    .unwrap();
+    let maka_sandbox::Sandbox::Managed {
+        filesystem: ww_fs,
+        network: ww_net,
+    } = ww_base
+    else {
+        panic!("expected managed sandbox for WorkspaceWrite");
+    };
+    assert_eq!(ww_net, maka_sandbox::Network::Allowed);
+    assert_eq!(ww_ceiling.network(), &maka_sandbox::Network::Allowed);
+    let ww_compiled = ww_fs.compile().unwrap();
+    assert_eq!(
+        ww_compiled.access(&ws_policy.join("file.txt")),
+        Access::Write
+    );
+    assert_eq!(
+        ww_compiled.access(&ws_policy.join(".git/HEAD")),
+        Access::Read
+    );
+    assert_eq!(
+        ww_compiled.access(&ws_policy.join(".maka/config")),
+        Access::Read
+    );
+    assert_eq!(
+        ww_compiled.access(&ws_policy.join(".agents/AGENTS.md")),
+        Access::Read
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        ww_compiled.access(std::path::Path::new("/etc/hosts")),
+        Access::Read
+    );
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = std::path::PathBuf::from(home);
+        if let Ok(home_canonical) = home_path.canonicalize()
+            && let Ok(home_policy) = maka_sandbox::policy_path_from_resolved(&home_canonical)
+            && !home_policy.starts_with(ws_policy.as_ref())
+            && !ws_policy.starts_with(home_policy.as_ref())
+        {
+            assert_eq!(
+                ww_compiled.access(&home_policy.join(".ssh/authorized_keys")),
+                Access::Read
+            );
+        }
+    }
+
+    let (ro_base, ro_ceiling) = maka_fs_tools::workspace::permissions::resolve(
+        maka_sandbox::Mode::ReadOnly,
+        ws_policy.as_ref(),
+    )
+    .unwrap();
+    let maka_sandbox::Sandbox::Managed {
+        filesystem: ro_fs,
+        network: ro_net,
+    } = ro_base
+    else {
+        panic!("expected managed sandbox for ReadOnly");
+    };
+    assert_eq!(ro_net, maka_sandbox::Network::Denied);
+    assert_eq!(ro_ceiling.network(), &maka_sandbox::Network::Allowed);
+    assert_eq!(
+        ro_fs.compile().unwrap().access(&ws_policy.join("file.txt")),
+        Access::Read
+    );
+
+    let (full_base, full_ceiling) = maka_fs_tools::workspace::permissions::resolve(
+        maka_sandbox::Mode::DangerFullAccess,
+        ws_policy.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(full_base, maka_sandbox::Sandbox::Disabled);
+    assert_eq!(full_ceiling, maka_sandbox::Sandbox::Disabled);
+}

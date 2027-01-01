@@ -341,7 +341,27 @@ pub(super) enum PinCapture {
     None,
     Queued,
     NewRun,
+    Realtime { desktop: bool },
     Continuation,
+}
+
+impl PinCapture {
+    fn main_model(
+        self,
+        selected: Result<crate::model::Source, RunError>,
+    ) -> Result<Option<crate::model::Source>, CaptureError> {
+        match selected {
+            Ok(source) => Ok(Some(source)),
+            Err(RunError::ModelUnavailable | RunError::AuthenticationRequired)
+                if matches!(self, Self::Realtime { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(RunError::ModelUnavailable) => Err(CaptureError::ModelUnavailable),
+            Err(RunError::AuthenticationRequired) => Err(CaptureError::AuthenticationRequired),
+            Err(error) => Err(CaptureError::Other(public_error(error))),
+        }
+    }
 }
 
 impl Owner {
@@ -389,15 +409,16 @@ impl Owner {
                     .map(|route| route.backend.preference())
             };
         }
-        let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
-            BackendPreference::Model {
+            None if matches!(pins, PinCapture::Realtime { .. }) => (None, None, None),
+            None => return Err(CaptureError::ModelUnavailable),
+            Some(BackendPreference::Model {
                 host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
-            } => {
+            }) => {
                 let source = crate::model::Source::select(
                     self.configuration.clone(),
                     self.catalog.clone(),
@@ -412,15 +433,13 @@ impl Owner {
                     id.to_owned(),
                     self.revision.clone(),
                 )
-                .await
-                .map_err(|error| match error {
-                    RunError::ModelUnavailable => CaptureError::ModelUnavailable,
-                    RunError::AuthenticationRequired => CaptureError::AuthenticationRequired,
-                    error => CaptureError::Other(public_error(error)),
-                })?;
-                (Some(source.accepted), None, source.input_modalities)
+                .await;
+                match pins.main_model(source)? {
+                    Some(source) => (Some(source.accepted), None, source.input_modalities),
+                    None => (None, None, None),
+                }
             }
-            BackendPreference::Executor { selection } => {
+            Some(BackendPreference::Executor { selection }) => {
                 if self.store.checkpoint_execution().is_some() {
                     return Err("execution_grant_requires_native_model_backend".into());
                 }
@@ -437,11 +456,15 @@ impl Owner {
         let running_external_cli = executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection));
-        if !running_external_cli {
+        let mcp_sandbox_floor = if running_external_cli {
+            mcp_configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            &maka_sandbox::Sandbox::Disabled
+        } else {
             Owner::apply_native_access(&mut mcp_configuration);
-        }
+            parent.sandbox_floor()
+        };
         let mcp_floor = self
-            .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
+            .capture_sandbox(&mcp_configuration, mcp_sandbox_floor)
             .await?;
         let is_baka = self.settings.baka && self.baka.is(id);
         let read_only_discovery =
@@ -468,7 +491,13 @@ impl Owner {
         if external && !host_bridge && selected_catalog.revision.is_some() {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
-        let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        let mut allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        if matches!(pins, PinCapture::Realtime { desktop: true })
+            && session.configuration.allows_tool("Desktop")
+            && let Some(tools) = &mut allowed_tools
+        {
+            tools.push("Desktop".into());
+        }
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
@@ -479,7 +508,7 @@ impl Owner {
         let memory_admission = match pins {
             PinCapture::None => maka_agent_facts::memory::MemoryAdmission::Unknown,
             PinCapture::Queued => maka_agent_facts::memory::MemoryAdmission::Disabled,
-            PinCapture::NewRun | PinCapture::Continuation => {
+            PinCapture::NewRun | PinCapture::Realtime { .. } | PinCapture::Continuation => {
                 if baka_memory_eligible {
                     maka_agent_facts::memory::MemoryAdmission::Enabled
                 } else {
@@ -520,7 +549,8 @@ impl Owner {
                 advertise_roles,
             )
             .await?;
-        let backend_changed = if baka_memory_eligible && matches!(pins, PinCapture::NewRun) {
+        let new_run = matches!(pins, PinCapture::NewRun | PinCapture::Realtime { .. });
+        let backend_changed = if baka_memory_eligible && new_run {
             self.latest_session_run(id).await?.is_some_and(|latest| {
                 match (&latest.spec.backend, &model, &executor) {
                     (BackendSpec::Model { binding: prev, .. }, Some(curr), None) => {
@@ -542,9 +572,7 @@ impl Owner {
         } else {
             false
         };
-        let memory = if baka_memory_eligible
-            && matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
-        {
+        let memory = if baka_memory_eligible && (new_run || pins == PinCapture::Continuation) {
             let is_continuation = matches!(pins, PinCapture::Continuation);
             self.capture_baka_memory_projection(
                 id,
@@ -599,10 +627,16 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
         caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<SendResult>, String> {
+        let mut input = input;
+        for quote in &mut input.quotes {
+            quote.source_snapshot = None;
+        }
         if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
         }
-        let mut input = input;
+        if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+            input.delivery = Some(SendDelivery::Queue);
+        }
         input.stage_context = input
             .stage_context
             .and_then(maka_agent_facts::input::StageContextRef::normalize);
@@ -612,6 +646,9 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if matches!(input.on_complete, Some(OnComplete::DeliverToUser)) {
+                return Err("Room posts cannot deliver worker answers".into());
+            }
             if input.on_complete.is_some()
                 && parent
                     .identity
@@ -665,6 +702,10 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
         caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
+        // Source snapshots are Host-owned; never admit caller-provided context as such.
+        for quote in &mut input.quotes {
+            quote.source_snapshot = None;
+        }
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.display_text = display_text.filter(|text| !text.trim().is_empty());
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
@@ -708,6 +749,59 @@ impl Owner {
             statement.copies = prepared_copies;
         }
         Ok(prepared)
+    }
+
+    pub(super) async fn prepare_baka_quote_sources(
+        &self,
+        session: &str,
+        message: &mut MessageInput,
+    ) -> Result<(), String> {
+        if !self.settings.baka || !self.baka.is(session) {
+            return Ok(());
+        }
+        let Some(quotes) = message.quotes.as_deref_mut() else {
+            return Ok(());
+        };
+        let mut resolved = std::collections::HashSet::new();
+        for quote in quotes {
+            if quote
+                .source
+                .as_ref()
+                .is_some_and(|source| source.session_id != session)
+            {
+                continue;
+            }
+            let Some(sequence) = quote
+                .source_message_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("baka/"))
+                .and_then(|id| id.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            // Direct replies intentionally retain their compact excerpt.
+            if quote.is_reply || resolved.contains(&sequence) {
+                continue;
+            }
+            let Some(source) = self
+                .baka
+                .outbox_message(session, sequence)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            // Quoting already supplies an excerpt. Missing or stale addressing only
+            // skips optional enrichment; it must not reject the user's message.
+            if source.turn_id != quote.source_turn_id {
+                continue;
+            }
+            resolved.insert(sequence);
+            if !source.text.trim().is_empty() && source.text != quote.text {
+                quote.source_snapshot = Some(source.text);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn send_key(
@@ -764,6 +858,9 @@ impl Owner {
         let from_channel = is_baka && channel_origin.is_some();
         let delivery = if is_baka {
             match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
                 Some(MessageOrigin::Session { .. }) => delivery.unwrap_or(SendDelivery::Queue),
                 _ => delivery.unwrap_or(SendDelivery::Steer),
             }
@@ -874,7 +971,7 @@ impl Owner {
         };
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         let skill_tools = self.skill_tool_names(
             &id,
@@ -906,6 +1003,7 @@ impl Owner {
                 }));
             }
         };
+        self.prepare_baka_quote_sources(&id, &mut message).await?;
         if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
             let initial_interrupt_target = matches!(
                 followup,
@@ -1058,7 +1156,7 @@ impl Owner {
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         if initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;
@@ -1151,4 +1249,24 @@ impl Owner {
             statement: Box::new(statement),
         })
     }
+}
+
+#[test]
+fn realtime_can_connect_without_a_usable_main_model_but_sends_still_require_one() {
+    for error in [RunError::ModelUnavailable, RunError::AuthenticationRequired] {
+        assert!(
+            PinCapture::Realtime { desktop: false }
+                .main_model(Err(error))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        PinCapture::NewRun.main_model(Err(RunError::AuthenticationRequired)),
+        Err(CaptureError::AuthenticationRequired)
+    ));
+    assert!(matches!(
+        PinCapture::NewRun.main_model(Err(RunError::ModelUnavailable)),
+        Err(CaptureError::ModelUnavailable)
+    ));
 }

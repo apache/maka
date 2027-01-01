@@ -22,6 +22,7 @@ import {
   Clipboard,
   computed,
   effect,
+  platform,
   untracked,
   Scroll,
   signal,
@@ -29,6 +30,17 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  SegmentedControl,
+  resolveInputBorderRadius,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { Host, Output } from './host';
 import { tr } from './locale';
@@ -42,18 +54,6 @@ import {
   parseRoomInviteMaxUses,
   roomResult,
 } from './roomMessage';
-import {
-  ActionButton,
-  bodyTextStyle,
-  Button,
-  C,
-  captionTextStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
-  ViewSegment,
-  ViewSegmentGroup,
-} from './ui';
 
 type Props = {
   members(): readonly { sessionId: string }[];
@@ -69,7 +69,8 @@ export function RoomInvites(props: Props) {
   const open = signal(false);
   return (
     <>
-      <ActionButton
+      <Button
+        emphasis="default"
         icon="link"
         label={tr('Invite another computer')}
         onPress={() => open.set(true)}
@@ -82,16 +83,32 @@ export function RoomInvites(props: Props) {
 }
 
 function Choice(props: { label: string; children: JSX.Element }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ ...row, flexWrap: 'wrap' }}>
-      <Text style={{ ...bodyTextStyle, color: C.secondary, flexGrow: 1 }}>{props.label}</Text>
-      <ViewSegmentGroup accessibilityLabel={props.label}>{props.children}</ViewSegmentGroup>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.body,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: resolveReadableToneForeground(
+            theme().colors.secondary,
+            theme().surfaces.sheet.background,
+            theme(),
+          ),
+          flexGrow: 1,
+        }}
+      >
+        {props.label}
+      </Text>
+      {props.children}
     </View>
   );
 }
 
 function InviteDialog(props: Props & { close(): void }) {
-  const hours = signal(24);
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const hours = signal<'1' | '24' | '168'>('24');
   const usesPreset = signal<'1' | '10' | 'custom'>('1');
   const customUses = signal('');
   const mode = signal<'collaborate' | 'chat_only'>('collaborate');
@@ -153,7 +170,7 @@ function InviteDialog(props: Props & { close(): void }) {
     const maxUses = resolvedMaxUses();
     if (maxUses === null) return;
     void run(async () => {
-      const expiresAt = Date.now() + hours() * hour;
+      const expiresAt = Date.now() + Number(hours()) * hour;
       const result = roomResult<Output<'agent', 'createRoomInvite'>>(
         (
           await props.host.control('createRoomInvite', {
@@ -191,6 +208,17 @@ function InviteDialog(props: Props & { close(): void }) {
     () => status()?.invites.filter((i) => i.expiresAtMs > now() && i.uses < i.maxUses) ?? [],
   );
   const sharing = () => !!active() && active()!.expiresAt > now();
+  const sheetTone = (role: 'secondary' | 'danger') =>
+    resolveReadableToneForeground(theme().colors[role], theme().surfaces.sheet.background, theme());
+  const linkTone = () => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    return resolveReadableToneAcross(
+      t.colors.accentText,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
       <DialogHeader
@@ -203,47 +231,33 @@ function InviteDialog(props: Props & { close(): void }) {
           else={
             <>
               <Choice label={tr('Expires in')}>
-                <ViewSegment
-                  label={tr('1 hour')}
-                  selected={hours() === 1}
-                  onPress={() => hours.set(1)}
-                />
-                <ViewSegment
-                  label={tr('24 hours')}
-                  selected={hours() === 24}
-                  onPress={() => hours.set(24)}
-                />
-                <ViewSegment
-                  label={tr('7 days')}
-                  selected={hours() === 168}
-                  onPress={() => hours.set(168)}
+                <SegmentedControl
+                  size="sm"
+                  accessibilityLabel={tr('Expires in')}
+                  value={hours()}
+                  onChange={(next) => hours.set(next)}
+                  options={[
+                    { value: '1', label: tr('1 hour') },
+                    { value: '24', label: tr('24 hours') },
+                    { value: '168', label: tr('7 days') },
+                  ]}
                 />
               </Choice>
               <View style={{ gap: 6 }}>
                 <Choice label={tr('Uses')}>
-                  <ViewSegment
-                    label={tr('Single use')}
-                    selected={usesPreset() === '1'}
-                    onPress={() => {
-                      usesPreset.set('1');
+                  <SegmentedControl
+                    size="sm"
+                    accessibilityLabel={tr('Uses')}
+                    value={usesPreset()}
+                    onChange={(next) => {
+                      usesPreset.set(next);
                       error.set('');
                     }}
-                  />
-                  <ViewSegment
-                    label={tr('Up to 10')}
-                    selected={usesPreset() === '10'}
-                    onPress={() => {
-                      usesPreset.set('10');
-                      error.set('');
-                    }}
-                  />
-                  <ViewSegment
-                    label={tr('Custom')}
-                    selected={usesPreset() === 'custom'}
-                    onPress={() => {
-                      usesPreset.set('custom');
-                      error.set('');
-                    }}
+                    options={[
+                      { value: '1', label: tr('Single use') },
+                      { value: '10', label: tr('Up to 10') },
+                      { value: 'custom', label: tr('Custom') },
+                    ]}
                   />
                 </Choice>
                 <If when={usesPreset() === 'custom'}>
@@ -262,20 +276,32 @@ function InviteDialog(props: Props & { close(): void }) {
                         if (!busy() && resolvedMaxUses() !== null) issue();
                       }}
                       style={{
-                        ...inputTextStyle,
-                        color: C.text,
-                        placeholderColor: C.muted,
-                        backgroundColor: C.raised,
-                        borderWidth: lineWidth(),
-                        borderColor: customUsesError() ? C.danger : C.line,
-                        borderRadius: inputBorderRadius(),
+                        fontSize: isTouch() ? 16 : FONT_SIZES.body,
+                        lineHeight: theme().terminal ? 16 : isTouch() ? 22 : 20,
+                        color: theme().colors.text,
+                        placeholderColor: theme().colors.muted,
+                        backgroundColor: theme().colors.raised,
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: customUsesError()
+                          ? theme().colors.danger
+                          : theme().colors.line,
+                        borderRadius: resolveInputBorderRadius(theme()),
                         paddingHorizontal: 10,
                         paddingVertical: 7,
                       }}
-                      focusStyle={{ borderColor: customUsesError() ? C.danger : C.accent }}
+                      focusStyle={{
+                        borderColor: customUsesError()
+                          ? theme().colors.danger
+                          : theme().colors.accent,
+                      }}
                     />
                     <If when={Boolean(customUsesError())}>
-                      <Text style={{ ...captionTextStyle, color: C.danger }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: sheetTone('danger'),
+                        }}
+                      >
                         {customUsesError()}
                       </Text>
                     </If>
@@ -283,15 +309,15 @@ function InviteDialog(props: Props & { close(): void }) {
                 </If>
               </View>
               <Choice label={tr('Permissions')}>
-                <ViewSegment
-                  label={tr('Collaborate')}
-                  selected={mode() === 'collaborate'}
-                  onPress={() => mode.set('collaborate')}
-                />
-                <ViewSegment
-                  label={tr('Chat only')}
-                  selected={mode() === 'chat_only'}
-                  onPress={() => mode.set('chat_only')}
+                <SegmentedControl
+                  size="sm"
+                  accessibilityLabel={tr('Permissions')}
+                  value={mode()}
+                  onChange={(next) => mode.set(next)}
+                  options={[
+                    { value: 'collaborate', label: tr('Collaborate') },
+                    { value: 'chat_only', label: tr('Chat only') },
+                  ]}
                 />
               </Choice>
             </>
@@ -300,7 +326,7 @@ function InviteDialog(props: Props & { close(): void }) {
           <PairingCode grid={active()?.qr} />
           <Text
             style={[
-              { ...captionTextStyle, color: C.secondary },
+              { ...resolveSecondaryTextStyle(theme()), color: sheetTone('secondary') },
               { numberOfLines: 1, textOverflow: 'ellipsis', userSelect: 'text' },
             ]}
           >
@@ -309,17 +335,24 @@ function InviteDialog(props: Props & { close(): void }) {
         </If>
         <If when={status()?.directOnly}>
           <View style={{ ...row, flexWrap: 'wrap' }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary, flexGrow: 1 }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: sheetTone('secondary'),
+                flexGrow: 1,
+              }}
+            >
               {tr('Local or private networks only')}
             </Text>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Configure public relay')}
               onPress={() => {
                 props.onClose();
                 roomInviteNavigation.set({ kind: 'relay' });
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: linkTone() }}>
                 {tr('Configure public relay')}
               </Text>
             </Button>
@@ -330,20 +363,31 @@ function InviteDialog(props: Props & { close(): void }) {
             <View
               style={{
                 ...row,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
                 paddingTop: 8,
               }}
             >
-              <Text style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
+              <Text
+                style={[
+                  { ...resolveSecondaryTextStyle(theme()), color: theme().colors.text, flex: 1 },
+                  { numberOfLines: 1 },
+                ]}
+              >
                 {item().mode === 'collaborate' ? tr('Collaborate') : tr('Chat only')} ·{' '}
                 {item().inviteId.slice(0, 6)}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: sheetTone('secondary'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {item().uses}/{item().maxUses} · {remaining(item().expiresAtMs)}
               </Text>
-              <ActionButton
-                tone="quiet"
+              <Button
+                emphasis="quiet"
                 label={tr('Disable link')}
                 disabled={busy()}
                 onPress={() => void revoke(item().inviteId)}
@@ -352,15 +396,17 @@ function InviteDialog(props: Props & { close(): void }) {
           )}
         </Each>
         <If when={error()}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+          <Text style={{ ...resolveSecondaryTextStyle(theme()), color: sheetTone('danger') }}>
+            {error()}
+          </Text>
         </If>
       </Scroll>
       <DialogFooter>
         <If when={sharing()}>
-          <ActionButton tone="quiet" label={tr('Back')} onPress={() => active.set(null)} />
+          <Button emphasis="quiet" label={tr('Back')} onPress={() => active.set(null)} />
         </If>
-        <ActionButton
-          tone="primary"
+        <Button
+          emphasis="primary"
           disabled={busy() || (!sharing() && resolvedMaxUses() === null)}
           icon={sharing() ? 'copy' : 'link'}
           label={sharing() ? (copied() ? tr('Copied') : tr('Copy link')) : tr('Create link')}

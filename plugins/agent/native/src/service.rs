@@ -901,9 +901,6 @@ impl Handler for Agent {
                 loop {
                     configuration.borrow_and_update();
                     remote.borrow_and_update();
-                    if let Some(changes) = changes.as_mut() {
-                        changes.borrow_and_update();
-                    }
                     context
                         .emit(encode(
                             owner
@@ -943,15 +940,7 @@ impl Handler for Agent {
                                 }
                             }
                         }
-                        result = async {
-                            match changes.as_mut() {
-                                Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            result?;
-                            CatalogRead::Snapshot
-                        }
+                        result = changes.changed() => result.map_err(|_| "agent_model_observation_closed")?,
                     };
                 }
             }),
@@ -1228,6 +1217,41 @@ impl Handler for Agent {
             "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.baka_outbox(&decode(input)?).await?)
             }),
+            "realtimeConnections" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    crate::owner::realtime::stream::connections(&owner, decode(input)?, &context)
+                        .await?,
+                )
+            }),
+            "realtimeCall" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(crate::owner::realtime::stream::call(owner, decode(input)?, context).await?)
+            }),
+            "realtimePush" => json_rpc(&mut args, |owner, input, context| async move {
+                crate::owner::realtime::stream::push(&owner, decode(input)?, &context).await?;
+                Ok(Value::Null)
+            }),
+            "watchDesktopOverlay" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: DesktopOverlayRead = decode(input)?;
+                let mut moves = owner.desktop_moves();
+                let mut changes = owner.desktop_overlay_changes();
+                let mut state = changes.borrow_and_update().clone();
+                loop {
+                    context.emit(encode(state)?).await?;
+                    state = tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                        result = changes.changed() => {
+                            result.map_err(|_| "baka_observation_closed")?;
+                            changes.borrow_and_update().clone()
+                        }
+                        result = moves.changed() => {
+                            result.map_err(|_| "baka_observation_closed")?;
+                            let (seq, destination) = *moves.borrow_and_update();
+                            DesktopOverlayState::Moved { seq, destination }
+                        }
+                    };
+                }
+            }),
             "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: BakaOutboxRead = decode(input)?;
                 let mut changes = owner.baka_changes();
@@ -1245,6 +1269,7 @@ impl Handler for Agent {
                             .as_ref()
                             .map(|update| update.revision),
                         page.open_choices.len(),
+                        page.call_revision,
                     );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);
@@ -1496,6 +1521,16 @@ impl Handler for Agent {
             }),
             "listFiles" => json_rpc(&mut args, |owner, input, context| async move {
                 let result = encode(owner.list_files(decode(input)?, context.scope()).await?)?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
+            "listDirectory" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .list_directory(decode(input)?, context.scope())
+                        .await?,
+                )?;
                 maka_plugin_core::json::exact_numbers(&result)
                     .map_err(|_| "agent_files_output_unavailable")?;
                 Ok(result)
@@ -1849,6 +1884,9 @@ fn encode<T: Serialize>(value: T) -> Result<Value, String> {
 impl maka_host_runtime::application::NativeOwner for Agent {
     fn activated(&self) {
         self.0.activated();
+    }
+    fn try_reconfigure(&self, next: &Value) -> bool {
+        self.0.try_reconfigure(next)
     }
     fn retiring(&self) {
         self.0.retiring();

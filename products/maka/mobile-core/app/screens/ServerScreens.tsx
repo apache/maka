@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ConnectionDiagnostics } from './ConnectionDiagnostics';
 import {
   computed,
   cleanup,
@@ -55,13 +56,12 @@ import {
   hostById,
   hostStatusText,
   hostStatusKind,
-  retryDisconnectedHosts,
   manualHostConnection,
   openChatLink,
   showToast,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader, StatusDot } from '../ui';
 import { LinkPaste } from '../ui/LinkPaste';
 import { duplicateHostIds } from './settings/hostDisplay';
 
@@ -158,25 +158,20 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     first={index() === 0}
                     divider={index() < computers().length - 1}
                     title={host().hostName}
-                    subtitle={[duplicateIds().get(host().rootId), hostStatusText(rootId)]
+                    leading={<StatusDot kind={hostStatusKind(rootId)} />}
+                    subtitle={[duplicateIds().get(rootId), hostStatusText(rootId)]
                       .filter(Boolean)
                       .join(' · ')}
-                    multiline={duplicateIds().has(host().rootId)}
+                    multiline
                     value={canRetry() ? tr('Retry') : undefined}
-                    onPress={
-                      canRetry()
-                        ? () => {
-                            if (manualHostConnection(rootId)) void connectSavedHost(rootId);
-                            else retryDisconnectedHosts(rootId);
-                          }
-                        : undefined
-                    }
+                    onPress={canRetry() ? () => void connectSavedHost(rootId) : undefined}
                   />
                 );
               }}
             </Each>
           </InsetGroup>
         </If>
+        <ConnectionDiagnostics />
         <InsetGroup>
           <GroupRow
             title={joinedServer() ? tr('Use a new invitation') : tr('Join Maka Server')}
@@ -285,6 +280,7 @@ export function ServerEnrollmentScreen(props: {
                 disabled={action.disabled}
                 onPress={action.submit}
               />
+              <ConnectionDiagnostics />
               <If when={entry.invitation}>
                 <ActionButton
                   title={tr('Use a new invitation')}

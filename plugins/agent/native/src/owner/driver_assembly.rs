@@ -153,6 +153,7 @@ impl Owner {
                 }
                 (None, Some(self.run_content(view.run, descriptor).await?))
             }
+            BackendSpec::Realtime { .. } => (None, None),
             BackendSpec::Historical { .. } => {
                 return Err(RunError::InvalidInput(
                     "Static history cannot obtain a live backend".into(),
@@ -174,11 +175,14 @@ impl Owner {
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
+            let mut mcp_configuration = current.configuration.clone();
+            if is_external_backend_spec(&view.spec.backend) {
+                mcp_configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            } else {
+                Owner::apply_native_access(&mut mcp_configuration);
+            }
             let floor = self
-                .capture_sandbox(
-                    &current.configuration,
-                    &view.spec.permission_ceiling.sandbox,
-                )
+                .capture_sandbox(&mcp_configuration, &view.spec.permission_ceiling.sandbox)
                 .await
                 .map_err(|error| RestorationError {
                     stage: Some(AuthorityStage::WorkspaceScope),
@@ -243,6 +247,7 @@ impl Owner {
                 Trigger::Message { .. }
                 | Trigger::CheckpointHandoff { .. }
                 | Trigger::Continuation { .. }
+                | Trigger::Realtime
                 | Trigger::ContextCompact => BackgroundKind::Interactive,
             },
             tool_discovery: view.spec.tool_discovery,
@@ -466,9 +471,11 @@ impl Owner {
                 let (basis, selection) = self.restored_data(&view).await.map_err(|failure| { preflight_stage = failure.stage; failure.cause })?;
                 preflight_stage = Some(AuthorityStage::ToolBindings);
                 let catalog = self.run_catalog(access.clone(), basis.mcp_catalog.as_ref().ok_or_else(|| RunError::InvalidInput("current MCP capability is unavailable".into()))?, &selection)?;
-                if let (Some(memory), Some(model)) = (&basis.memory, &basis.model) {
+                if let (Some(memory), Some(model)) = (&basis.memory, &basis.model)
+                    && !memory.entries.is_empty()
+                {
                     preflight_stage = None;
-                    let tokens = self.tool_catalog.fixed_schema_tokens(model, basis.tool_discovery, catalog.definitions());
+                    let tokens = self.tool_catalog.fixed_schema_tokens(model, basis.tool_discovery, access.resources_only(), &catalog);
                     memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens).map_err(RunError::InvalidInput)?;
                 }
                 preflight_stage = Some(AuthorityStage::BackendScope);

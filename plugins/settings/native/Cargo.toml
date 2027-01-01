@@ -53,6 +53,8 @@ maka-network.workspace = true
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 tar = { version = "0.4.47", default-features = false }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+candle-core.workspace = true
+candle-nn.workspace = true
 ort.workspace = true
 futures-util.workspace = true
 schemars.workspace = true
@@ -67,8 +69,8 @@ uuid.workspace = true
 libc.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-candle-core.workspace = true
-candle-nn.workspace = true
+candle-core = { workspace = true, features = ["metal"] }
+candle-nn = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

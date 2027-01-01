@@ -23,6 +23,7 @@ import {
   computed,
   effect,
   keymap,
+  platform,
   Scroll,
   signal,
   Storage,
@@ -82,30 +83,34 @@ import { isObservationCancelled } from './text';
 import {
   AnimatedOverlay,
   Button,
-  actionFocusStyle,
-  actionHoverStyle,
-  actionPressColor,
-  durations,
-  easeOut,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  composerIconSlot,
-  controlFocusStyle,
-  floatingStyle,
-  inputTextStyle,
-  isTouchIdiom,
-  lineWidth,
-  PILL,
-  radius,
-  stateLayer,
   COMPOSER_CORNER,
-  roomComposerColumnStyle,
-  composerFieldStyle,
-  composerTrayStyle,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  actionPressColorOf,
+  darkBackground,
+  floatingSurfaceStyle,
+  layeredColor,
+  resolveActionFocusStyle,
+  resolveComposerFieldStyle,
+  resolveComposerIconSlotStyle,
+  resolveComposerTrayStyle,
+  resolveControlFocusStyle,
+  resolveOnSolidColor,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const ROOM_COMPOSER_COLUMN_STYLE = {
+  width: '100%' as const,
+  maxWidth: 960,
+  alignSelf: 'center' as const,
+  paddingHorizontal: 24,
+};
+const COMPOSER_EASE_OUT = [0.16, 1, 0.3, 1] as const;
 import { tr } from './locale';
 import {
   appendRoomPrompt,
@@ -151,6 +156,7 @@ export type RoomComposerHandle = {
   mention(id: string): void;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
+  focus(): void;
 };
 
 type MentionSection = 'all' | 'members' | 'roles' | 'rooms' | 'others';
@@ -610,6 +616,9 @@ export function RoomComposer(props: {
         editor()?.focus();
       }
       return true;
+    },
+    focus() {
+      editor()?.focus();
     },
   };
   let roleWatch: { close(): Promise<void> } | null = null;
@@ -1354,13 +1363,58 @@ export function RoomComposer(props: {
       lastPickerChoices.set(visibleChoices());
     }
   });
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const inputStyle = () => ({
+    fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : isTouchIdiom() ? 22 : 20,
+  });
+  const iconSlot = () => {
+    const slot = resolveComposerIconSlotStyle(theme(), { touch: isTouchIdiom() });
+    return {
+      ...slot,
+      minHeight: slot.height,
+      paddingHorizontal: 0,
+      paddingVertical: 0,
+    };
+  };
+  const sendPressBg = () => {
+    const t = theme();
+    return t.terminal
+      ? t.colors.pressed
+      : actionPressColorOf(t.colors.actionHover, t.colors.onAction, t.dark);
+  };
+  const sendIconColor = () => {
+    const t = theme();
+    if (!canSend()) return t.colors.muted;
+    return resolveOnSolidColor(t.colors.action, t).foreground;
+  };
+  const extraChipBg = () => theme().colors.surface;
+  const extraChipHover = () =>
+    layeredColor(extraChipBg(), theme().colors.text, 'hover', theme().dark, theme().highContrast);
+  const extraChipPress = () =>
+    layeredColor(extraChipBg(), theme().colors.text, 'press', theme().dark, theme().highContrast);
+  const extraChipAccent = () =>
+    resolveReadableToneAcross(
+      theme().colors.accentText,
+      [extraChipBg(), extraChipHover(), extraChipPress()],
+      { dark: darkBackground(extraChipBg()), highContrast: theme().highContrast },
+    );
+
   const shownChoosing = () => (pickerOpen() ? choosing() : lastPickerChoosing());
   const shownChoices = () => (pickerOpen() ? visibleChoices() : lastPickerChoices());
 
   return (
     <View
       style={{
-        ...roomComposerColumnStyle,
+        ...ROOM_COMPOSER_COLUMN_STYLE,
         gap: 6,
         paddingBottom: 13,
       }}
@@ -1382,7 +1436,7 @@ export function RoomComposer(props: {
         }}
         accessibilityLabel={tr('Mention a session')}
         style={{
-          ...floatingStyle(),
+          ...floatingSurfaceStyle(theme()),
           width: Math.min(440, Math.max(240, windowSize().width - 32)),
           maxHeight: Math.min(380, Math.max(160, windowSize().height - 120)),
           padding: 4,
@@ -1397,12 +1451,12 @@ export function RoomComposer(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
               marginBottom: 4,
             }}
           >
-            <Icon name="search" size={14} color={C.muted} />
+            <Icon name="search" size={14} color={theme().surfaces.floating.foregrounds.muted} />
             <Input
               ref={(node) => searchField.set(node)}
               onFocus={() => searchFocused.set(true)}
@@ -1417,9 +1471,9 @@ export function RoomComposer(props: {
                 if (item) void selectChoice(item);
               }}
               style={{
-                ...inputTextStyle,
-                color: C.text,
-                placeholderColor: C.muted,
+                ...inputStyle(),
+                color: theme().surfaces.floating.foregrounds.text,
+                placeholderColor: theme().surfaces.floating.foregrounds.muted,
                 flex: 1,
                 paddingVertical: 4,
               }}
@@ -1501,8 +1555,8 @@ export function RoomComposer(props: {
                     <If when={sectionHeader() !== null}>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: C.muted,
+                          ...captionStyle(),
+                          color: theme().surfaces.floating.foregrounds.muted,
                           paddingHorizontal: 10,
                           paddingTop: index() > 0 ? 6 : 4,
                         }}
@@ -1511,19 +1565,25 @@ export function RoomComposer(props: {
                       </Text>
                     </If>
                     <Button
+                      surface="floating"
+                      emphasis="quiet"
                       accessibilityLabel={entry().title}
                       accessibilityDescription={homeRoomTitle() ?? undefined}
                       onPress={() => void selectChoice(entry())}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 10,
                         paddingHorizontal: 10,
                         paddingVertical: 8,
-                        borderRadius: radius(8),
-                        backgroundColor: index() === choice() ? stateLayer('hover') : 'transparent',
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
+                        backgroundColor:
+                          index() === choice()
+                            ? theme().surfaces.floating.states.hover
+                            : 'transparent',
                       }}
-                      focusVisibleStyle={controlFocusStyle()}
+                      focusVisibleStyle={resolveControlFocusStyle(theme())}
                     >
                       <If
                         when={entry().kind === 'all'}
@@ -1538,7 +1598,7 @@ export function RoomComposer(props: {
                                     id={() => entry().id}
                                     name={() => entry().title}
                                     size={22}
-                                    fontSize={fontSizes.caption}
+                                    fontSize={FONT_SIZES.caption}
                                     sessionId={props.sessionId}
                                     avatarId={() => props.avatarId?.(entry().id)}
                                   />
@@ -1548,15 +1608,15 @@ export function RoomComposer(props: {
                                   style={{
                                     width: 22,
                                     height: 22,
-                                    borderRadius: radius(6),
-                                    backgroundColor: C.surface,
-                                    borderWidth: lineWidth(),
-                                    borderColor: C.line,
+                                    borderRadius: resolveThemeNominalRadius(theme(), 6),
+                                    backgroundColor: theme().colors.surface,
+                                    borderWidth: theme().geometry.lineWidth,
+                                    borderColor: theme().colors.line,
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                   }}
                                 >
-                                  <Icon name="symbol" size={12} color={C.secondary} />
+                                  <Icon name="symbol" size={12} color={theme().colors.secondary} />
                                 </View>
                               </If>
                             }
@@ -1565,15 +1625,15 @@ export function RoomComposer(props: {
                               style={{
                                 width: 22,
                                 height: 22,
-                                borderRadius: radius(6),
-                                backgroundColor: C.surface,
-                                borderWidth: lineWidth(),
-                                borderColor: C.line,
+                                borderRadius: resolveThemeNominalRadius(theme(), 6),
+                                backgroundColor: theme().colors.surface,
+                                borderWidth: theme().geometry.lineWidth,
+                                borderColor: theme().colors.line,
                                 alignItems: 'center',
                                 justifyContent: 'center',
                               }}
                             >
-                              <Icon name="bot" size={12} color={C.accentText} />
+                              <Icon name="bot" size={12} color={theme().colors.accentText} />
                             </View>
                           </If>
                         }
@@ -1583,23 +1643,32 @@ export function RoomComposer(props: {
                             width: 22,
                             height: 22,
                             borderRadius: 11,
-                            backgroundColor: C.accent,
+                            backgroundColor: theme().colors.accent,
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
                         >
-                          <Icon name="rooms" size={12} color={C.onAccent} />
+                          <Icon name="rooms" size={12} color={theme().colors.onAccent} />
                         </View>
                       </If>
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                          <Text
+                            style={[
+                              { ...bodyStyle(), color: theme().surfaces.floating.foregrounds.text },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
                             {entry().title}
                           </Text>
                           <If when={Boolean(roleMeta())}>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.muted, flexShrink: 1 },
+                                {
+                                  ...captionStyle(),
+                                  color: theme().surfaces.floating.foregrounds.muted,
+                                  flexShrink: 1,
+                                },
                                 { numberOfLines: 1 },
                               ]}
                             >
@@ -1609,7 +1678,13 @@ export function RoomComposer(props: {
                         </View>
                         <If when={Boolean(duplicateWorkspace())}>
                           <Text
-                            style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                            style={[
+                              {
+                                ...captionStyle(),
+                                color: theme().surfaces.floating.foregrounds.muted,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
                           >
                             {duplicateWorkspace()}
                           </Text>
@@ -1622,7 +1697,10 @@ export function RoomComposer(props: {
                             width: 7,
                             height: 7,
                             borderRadius: 4,
-                            backgroundColor: activity() === 'waiting' ? C.warning : C.accent,
+                            backgroundColor:
+                              activity() === 'waiting'
+                                ? theme().colors.warning
+                                : theme().colors.accent,
                           }}
                         />
                       </If>
@@ -1634,7 +1712,13 @@ export function RoomComposer(props: {
           </Scroll>
         </If>
         <If when={!searching() && shownChoices().length === 0}>
-          <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
+          <Text
+            style={{
+              ...captionStyle(),
+              color: theme().surfaces.floating.foregrounds.muted,
+              padding: 10,
+            }}
+          >
             {tr('No matching sessions')}
           </Text>
         </If>
@@ -1654,7 +1738,7 @@ export function RoomComposer(props: {
         }}
         accessibilityLabel={tr('Default Agent')}
         style={{
-          ...floatingStyle(),
+          ...floatingSurfaceStyle(theme()),
           width: Math.min(280, Math.max(210, windowSize().width - 32)),
           maxHeight: Math.min(320, Math.max(160, windowSize().height - 120)),
           padding: 4,
@@ -1663,8 +1747,8 @@ export function RoomComposer(props: {
       >
         <Text
           style={{
-            ...captionTextStyle,
-            color: C.muted,
+            ...captionStyle(),
+            color: theme().surfaces.floating.foregrounds.muted,
             paddingHorizontal: 10,
             paddingTop: 4,
             paddingBottom: 2,
@@ -1673,6 +1757,8 @@ export function RoomComposer(props: {
           {tr('Default Agent')}
         </Text>
         <Button
+          surface="floating"
+          emphasis="quiet"
           testID="room-default-responder-option-none"
           accessibilityLabel={tr('No default Agent')}
           disabled={settingDefaultResponder()}
@@ -1680,43 +1766,51 @@ export function RoomComposer(props: {
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            justifyContent: 'flex-start',
             gap: 10,
             paddingHorizontal: 10,
             paddingVertical: 7,
-            borderRadius: radius(8),
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
             backgroundColor:
-              activeDefaultResponder() === null ? stateLayer('selected') : 'transparent',
+              activeDefaultResponder() === null
+                ? theme().surfaces.floating.states.selected
+                : 'transparent',
           }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          activeStyle={{ backgroundColor: stateLayer('press') }}
-          focusVisibleStyle={controlFocusStyle()}
+          hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+          activeStyle={{ backgroundColor: theme().surfaces.floating.states.press }}
+          focusVisibleStyle={resolveControlFocusStyle(theme())}
         >
           <View
             style={{
               width: 22,
               height: 22,
               borderRadius: 11,
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon name="close" size={11} color={theme().colors.muted} />
           </View>
-          <Text style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
+          <Text
+            style={[
+              { ...bodyStyle(), color: theme().surfaces.floating.foregrounds.text, flex: 1 },
+              { numberOfLines: 1 },
+            ]}
+          >
             {tr('No default Agent')}
           </Text>
           <If when={activeDefaultResponder() === null}>
-            <Icon name="check" size={14} color={C.accentText} />
+            <Icon name="check" size={14} color={theme().surfaces.floating.foregrounds.accentText} />
           </If>
         </Button>
         <If when={defaultResponderCandidates().length > 0}>
           <View
             style={{
-              height: lineWidth(),
-              backgroundColor: C.lineSoft,
+              height: theme().geometry.lineWidth,
+              backgroundColor: theme().colors.lineSoft,
               marginVertical: 2,
               marginHorizontal: 6,
             }}
@@ -1738,6 +1832,8 @@ export function RoomComposer(props: {
                   [member().roleName, member().backendLabel].filter(Boolean).join(' · ');
                 return (
                   <Button
+                    surface="floating"
+                    emphasis="quiet"
                     testID={`room-default-responder-option-${id()}`}
                     accessibilityLabel={props.name(id())}
                     disabled={settingDefaultResponder()}
@@ -1745,38 +1841,56 @@ export function RoomComposer(props: {
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'flex-start',
                       gap: 10,
                       paddingHorizontal: 10,
                       paddingVertical: 7,
-                      borderRadius: radius(8),
-                      backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: selected()
+                        ? theme().surfaces.floating.states.selected
+                        : 'transparent',
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                    activeStyle={{ backgroundColor: stateLayer('press') }}
-                    focusVisibleStyle={controlFocusStyle()}
+                    hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                    activeStyle={{ backgroundColor: theme().surfaces.floating.states.press }}
+                    focusVisibleStyle={resolveControlFocusStyle(theme())}
                   >
                     <RoomAvatar
                       id={id}
                       name={() => props.name(id())}
                       size={22}
-                      fontSize={fontSizes.caption}
+                      fontSize={FONT_SIZES.caption}
                       sessionId={props.sessionId}
                       avatarId={() => member().avatarId ?? props.avatarId?.(id())}
                     />
                     <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                      <Text
+                        style={[
+                          { ...bodyStyle(), color: theme().surfaces.floating.foregrounds.text },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
                         {props.name(id())}
                       </Text>
                       <If when={Boolean(subtitle())}>
                         <Text
-                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                          style={[
+                            {
+                              ...captionStyle(),
+                              color: theme().surfaces.floating.foregrounds.muted,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
                         >
                           {subtitle()}
                         </Text>
                       </If>
                     </View>
                     <If when={selected()}>
-                      <Icon name="check" size={14} color={C.accentText} />
+                      <Icon
+                        name="check"
+                        size={14}
+                        color={theme().surfaces.floating.foregrounds.accentText}
+                      />
                     </If>
                   </Button>
                 );
@@ -1787,8 +1901,8 @@ export function RoomComposer(props: {
         <If when={defaultResponderCandidates().length === 0}>
           <Text
             style={{
-              ...captionTextStyle,
-              color: C.muted,
+              ...captionStyle(),
+              color: theme().surfaces.floating.foregrounds.muted,
               paddingHorizontal: 10,
               paddingVertical: 6,
             }}
@@ -1801,7 +1915,7 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(showShelf() ? composerTrayStyle(COMPOSER_CORNER) : {}),
+          ...(showShelf() ? resolveComposerTrayStyle(theme(), COMPOSER_CORNER) : {}),
         }}
       >
         <If when={showShelf()}>
@@ -1871,8 +1985,11 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...composerFieldStyle(editorFocused(), !showShelf()),
-            borderRadius: radius(COMPOSER_CORNER),
+            ...resolveComposerFieldStyle(theme(), {
+              focused: editorFocused(),
+              standalone: !showShelf(),
+            }),
+            borderRadius: resolveThemeNominalRadius(theme(), COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,
             paddingBottom: 10,
@@ -1887,19 +2004,25 @@ export function RoomComposer(props: {
                 gap: 8,
                 marginHorizontal: 6,
                 borderLeftWidth: 2,
-                borderLeftColor: C.accent,
+                borderLeftColor: theme().colors.accent,
                 paddingLeft: 10,
                 paddingVertical: 2,
               }}
             >
               <Text
-                style={[{ ...captionTextStyle, color: C.secondary, flex: 1 }, { numberOfLines: 2 }]}
+                style={[
+                  { ...captionStyle(), color: theme().colors.secondary, flex: 1 },
+                  { numberOfLines: 2 },
+                ]}
               >
                 {formatRoomPreviewText(
                   (props.message(replyTo()!) ?? replyQuote())?.content.text ?? '',
                 ) || tr('View replied message')}
               </Text>
               <Button
+                surface="sheet"
+                emphasis="quiet"
+                pressScale="icon"
                 accessibilityLabel={tr('Cancel reply')}
                 disabled={busy() || pending() !== null}
                 onPress={() => {
@@ -1913,12 +2036,15 @@ export function RoomComposer(props: {
                 style={{
                   width: isTouchIdiom() ? 32 : 24,
                   height: isTouchIdiom() ? 32 : 24,
-                  borderRadius: radius(6),
+                  minHeight: isTouchIdiom() ? 32 : 24,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="close" size={12} color={C.muted} />
+                <Icon name="close" size={12} color={theme().colors.muted} />
               </Button>
             </View>
           </If>
@@ -1928,6 +2054,7 @@ export function RoomComposer(props: {
               <Each of={visibleExtraMentions()} key={(id) => id}>
                 {(id) => (
                   <Button
+                    emphasis="bare"
                     accessibilityLabel={tr('Remove mention {name}', { name: props.name(id()) })}
                     disabled={busy() || pending() !== null}
                     onPress={() => removeMention(id())}
@@ -1935,14 +2062,15 @@ export function RoomComposer(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 4,
+                      minHeight: 24,
                       paddingHorizontal: 8,
                       paddingVertical: 4,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.surface,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      backgroundColor: extraChipBg(),
                     }}
-                    surface="filled"
-                    fill={C.surface}
-                    focusVisibleStyle={controlFocusStyle()}
+                    hoverStyle={{ backgroundColor: extraChipHover() }}
+                    activeStyle={{ backgroundColor: extraChipPress() }}
+                    focusVisibleStyle={resolveControlFocusStyle(theme())}
                   >
                     <RoomAvatar
                       id={id}
@@ -1952,10 +2080,10 @@ export function RoomComposer(props: {
                       sessionId={props.sessionId}
                       avatarId={() => props.avatarId?.(id())}
                     />
-                    <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                    <Text style={{ ...captionStyle(), color: extraChipAccent() }}>
                       @{props.name(id())}
                     </Text>
-                    <Icon name="close" size={12} color={C.muted} />
+                    <Icon name="close" size={12} color={theme().colors.muted} />
                   </Button>
                 )}
               </Each>
@@ -1983,7 +2111,7 @@ export function RoomComposer(props: {
                 : tr('Message this room…')
             }
             autoFocus={false}
-            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
+            style={{ minHeight: bodyStyle().lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {
               text.set(value);
               changed();
@@ -2021,6 +2149,8 @@ export function RoomComposer(props: {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
             <If when={attachments}>
               <Button
+                surface="sheet"
+                emphasis="quiet"
                 pressScale="icon"
                 accessibilityLabel={tr('Attach files…')}
                 onPress={() =>
@@ -2028,31 +2158,37 @@ export function RoomComposer(props: {
                 }
                 disabled={!ready() || busy() || pending() !== null}
                 style={{
-                  ...composerIconSlot,
-                  borderRadius: radius(PILL),
+                  ...iconSlot(),
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                 }}
-                focusVisibleStyle={controlFocusStyle()}
+                focusVisibleStyle={resolveControlFocusStyle(theme())}
               >
-                <Icon name="plus" size={15} color={C.muted} />
+                <Icon name="plus" size={15} color={theme().surfaces.sheet.foregrounds.muted} />
               </Button>
             </If>
             <Button
+              surface="sheet"
+              emphasis="quiet"
               pressScale="icon"
               accessibilityLabel={tr('Mention a session')}
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
               style={{
-                ...composerIconSlot,
-                borderRadius: radius(PILL),
-                backgroundColor: choosing() ? stateLayer('selected') : 'transparent',
+                ...iconSlot(),
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                backgroundColor: choosing()
+                  ? theme().surfaces.sheet.states.selected
+                  : 'transparent',
               }}
-              focusVisibleStyle={controlFocusStyle()}
+              focusVisibleStyle={resolveControlFocusStyle(theme())}
             >
               <Text
                 style={{
-                  fontSize: fontSizes.body,
-                  fontWeight: fontWeights.medium,
-                  color: choosing() ? C.accentText : C.muted,
+                  fontSize: FONT_SIZES.body,
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: choosing()
+                    ? theme().surfaces.sheet.foregrounds.accentText
+                    : theme().surfaces.sheet.foregrounds.muted,
                 }}
               >
                 @
@@ -2067,6 +2203,8 @@ export function RoomComposer(props: {
             >
               <View ref={(node) => defaultResponderAnchor.set(node)}>
                 <Button
+                  surface="sheet"
+                  emphasis="quiet"
                   testID="room-default-responder-button"
                   accessibilityLabel={
                     activeDefaultResponder()
@@ -2082,13 +2220,15 @@ export function RoomComposer(props: {
                     alignItems: 'center',
                     gap: 5,
                     height: isTouchIdiom() ? 34 : 26,
+                    minHeight: isTouchIdiom() ? 34 : 26,
                     maxWidth: 196,
                     paddingHorizontal: 8,
-                    borderRadius: radius(PILL),
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     backgroundColor: defaultPickerOpen()
-                      ? stateLayer('selected')
+                      ? theme().surfaces.sheet.states.selected
                       : activeDefaultResponder()
-                        ? C.surface
+                        ? theme().colors.surface
                         : 'transparent',
                     opacity: defaultResponderOverridden()
                       ? 0.52
@@ -2096,13 +2236,13 @@ export function RoomComposer(props: {
                         ? 1
                         : 0.72,
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover'), opacity: 1 }}
-                  activeStyle={{ backgroundColor: stateLayer('press'), opacity: 1 }}
-                  focusVisibleStyle={controlFocusStyle()}
+                  hoverStyle={{ backgroundColor: theme().surfaces.sheet.states.hover, opacity: 1 }}
+                  activeStyle={{ backgroundColor: theme().surfaces.sheet.states.press, opacity: 1 }}
+                  focusVisibleStyle={resolveControlFocusStyle(theme())}
                 >
                   <If
                     when={activeDefaultResponder()}
-                    else={<Icon name="bot" size={13} color={C.muted} />}
+                    else={<Icon name="bot" size={13} color={theme().colors.muted} />}
                   >
                     {(id) => (
                       <RoomAvatar
@@ -2118,8 +2258,10 @@ export function RoomComposer(props: {
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: activeDefaultResponder() ? C.text : C.muted,
+                        ...captionStyle(),
+                        color: activeDefaultResponder()
+                          ? theme().colors.text
+                          : theme().colors.muted,
                         flexShrink: 1,
                       },
                       { numberOfLines: 1 },
@@ -2131,7 +2273,7 @@ export function RoomComposer(props: {
                         })
                       : tr('Default')}
                   </Text>
-                  <Icon name="down" size={12} color={C.muted} />
+                  <Icon name="down" size={12} color={theme().colors.muted} />
                 </Button>
               </View>
             </If>
@@ -2145,8 +2287,8 @@ export function RoomComposer(props: {
                   height: isTouchIdiom() ? 34 : 26,
                   maxWidth: 196,
                   paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  backgroundColor: C.surface,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                  backgroundColor: theme().colors.surface,
                   opacity: defaultResponderOverridden() ? 0.52 : 1,
                 }}
               >
@@ -2160,7 +2302,7 @@ export function RoomComposer(props: {
                 />
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.secondary, flexShrink: 1 },
+                    { ...captionStyle(), color: theme().colors.secondary, flexShrink: 1 },
                     { numberOfLines: 1 },
                   ]}
                 >
@@ -2172,6 +2314,8 @@ export function RoomComposer(props: {
             </If>
             <If when={!guest && hasBusyTarget()}>
               <Button
+                surface="sheet"
+                emphasis="quiet"
                 accessibilityLabel={
                   delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')
                 }
@@ -2182,21 +2326,25 @@ export function RoomComposer(props: {
                   alignItems: 'center',
                   gap: 4,
                   height: isTouchIdiom() ? 34 : 26,
+                  minHeight: isTouchIdiom() ? 34 : 26,
                   paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  backgroundColor: delivery() === 'queue' ? stateLayer('selected') : 'transparent',
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                  backgroundColor:
+                    delivery() === 'queue' ? theme().surfaces.sheet.states.selected : 'transparent',
                 }}
-                focusVisibleStyle={controlFocusStyle()}
+                focusVisibleStyle={resolveControlFocusStyle(theme())}
               >
                 <Icon
                   name={delivery() === 'queue' ? 'queue' : 'activity'}
                   size={12}
-                  color={delivery() === 'queue' ? C.accentText : C.muted}
+                  color={delivery() === 'queue' ? theme().colors.accentText : theme().colors.muted}
                 />
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: delivery() === 'queue' ? C.accentText : C.muted,
+                    ...captionStyle(),
+                    color:
+                      delivery() === 'queue' ? theme().colors.accentText : theme().colors.muted,
                   }}
                 >
                   {delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')}
@@ -2205,31 +2353,32 @@ export function RoomComposer(props: {
             </If>
             <View style={{ flex: 1 }} />
             <Button
+              emphasis="bare"
+              pressScale="icon"
               accessibilityLabel={tr('Send message')}
               onPress={() => void send()}
               disabled={!canSend()}
               class={
                 motionEnabled()
-                  ? `transition-colors duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
+                  ? `transition-colors duration-150 ease-[cubic-bezier(${COMPOSER_EASE_OUT.join(',')})]`
                   : undefined
               }
               style={{
-                ...composerIconSlot,
-                borderRadius: radius(PILL),
-                backgroundColor: canSend() ? C.action : stateLayer('hover'),
+                ...iconSlot(),
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                backgroundColor: canSend()
+                  ? theme().colors.action
+                  : theme().surfaces.sheet.states.hover,
               }}
-              hoverStyle={actionHoverStyle()}
+              hoverStyle={{ backgroundColor: theme().colors.actionHover }}
               activeStyle={{
-                backgroundColor: actionPressColor(),
+                backgroundColor: sendPressBg(),
                 ...(motionEnabled() ? { transform: [{ scale: 0.92 }] } : {}),
               }}
-              focusVisibleStyle={actionFocusStyle()}
+              focusVisibleStyle={resolveActionFocusStyle(theme())}
             >
-              <If
-                when={busy()}
-                else={<Icon name="send" size={14} color={canSend() ? C.onAction : C.muted} />}
-              >
-                <LoadingIndicator color={C.muted} />
+              <If when={busy()} else={<Icon name="send" size={14} color={sendIconColor()} />}>
+                <LoadingIndicator color={theme().colors.muted} />
               </If>
             </Button>
           </View>

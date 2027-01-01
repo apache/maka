@@ -35,7 +35,12 @@ import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
 import { NotesToolCard, type NotesToolMethod } from './NotesToolCard';
 import { canAccessWorkspaceNotes } from './noteFilters.ts';
-import { createPersonalNotesStore, formatNoteUri, listWorkspaceMarkdownFiles } from './store';
+import {
+  createPersonalNotesStore,
+  formatNoteUri,
+  listWorkspaceMarkdownFiles,
+  type WorkspaceMarkdownFile,
+} from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const host = createHost(context.host);
@@ -72,7 +77,13 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
             },
           }));
           if (canAccessWorkspaceNotes(ctx.sessionId, ctx.workspaceAvailable)) {
-            const wsFiles = await listWorkspaceMarkdownFiles(host, ctx.sessionId, query);
+            let wsFiles: WorkspaceMarkdownFile[];
+            try {
+              wsFiles = await listWorkspaceMarkdownFiles(host, ctx.sessionId, query);
+            } catch (error) {
+              if (items.length > 0) return items;
+              throw error;
+            }
             for (const file of wsFiles.slice(0, 6)) {
               items.push({
                 id: `ws-md:${file.label}`,

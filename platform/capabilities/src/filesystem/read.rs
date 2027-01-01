@@ -324,6 +324,17 @@ pub struct FileRevision {
     changed: i128,
 }
 
+/// Systems stamp changes with a clock that can stand still for up to 16 ms, so a file can change
+/// again without a new stamp. Once the stamp is older than this, the next change gets another one.
+const SETTLED_AFTER_NANOS: i128 = 50_000_000;
+
+fn settled(changed: i128) -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| now.as_nanos() as i128 - changed > SETTLED_AFTER_NANOS)
+}
+
+/// Nanoseconds since the Unix epoch.
 #[cfg(unix)]
 fn change_time(_: &cap_std::fs::File, metadata: &cap_std::fs::Metadata) -> Option<i128> {
     use cap_std::fs::MetadataExt;
@@ -348,21 +359,26 @@ fn change_time(file: &cap_std::fs::File, _: &cap_std::fs::Metadata) -> Option<i1
             std::mem::size_of_val(&info) as u32,
         )
     };
-    (ok != 0 && info.ChangeTime != 0).then_some(i128::from(info.ChangeTime))
+    // ChangeTime counts 100 ns steps since 1601.
+    (ok != 0 && info.ChangeTime != 0)
+        .then(|| (i128::from(info.ChangeTime) - 116_444_736_000_000_000) * 100)
 }
 
 impl Reader<'_> {
+    /// The revision is `None` if it couldn't tell a later change apart from this one.
     pub fn file_info_with_revision(
         &self,
         input: OpenFile,
     ) -> Result<(FileInfo, Option<FileRevision>), ReadError> {
         use cap_fs_ext::MetadataExt;
         let (file, metadata) = self.open(&input.path, input.symlinks)?;
-        let revision = change_time(&file, &metadata).map(|changed| FileRevision {
-            device: metadata.dev(),
-            file: metadata.ino(),
-            changed,
-        });
+        let revision = change_time(&file, &metadata)
+            .filter(|&changed| settled(changed))
+            .map(|changed| FileRevision {
+                device: metadata.dev(),
+                file: metadata.ino(),
+                changed,
+            });
         Ok((FileInfo::capture(&metadata)?, revision))
     }
 

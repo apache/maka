@@ -426,8 +426,6 @@ export interface ComposerViewInput<Element = unknown> {
   readonly aboveTray?: Element;
   /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
   measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
-  /** External drag-and-drop highlight state for the composer card. */
-  dropHighlight?(): ComposerDropHighlight | null;
 }
 
 export interface ComposerDropBounds {
@@ -435,11 +433,6 @@ export interface ComposerDropBounds {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-}
-
-export interface ComposerDropHighlight {
-  readonly active: boolean;
-  readonly label?: string;
 }
 
 export type ComposerContextUsage = {

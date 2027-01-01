@@ -21,7 +21,8 @@ import type {
   AgentProject,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { descendsFrom, visibleAncestor } from './sessionNesting.ts';
+import { isStaleUnreadSnapshot } from './catalogStatus.ts';
+import { descendsFrom, hiddenInConversations, visibleAncestor } from './sessionNesting.ts';
 
 type Groupable = {
   id: string;
@@ -55,8 +56,6 @@ export type ConversationGroup<Project> = {
   /** Ephemeral bubbled child rows shown one level under their visible parent. */
   nested: ReadonlySet<string>;
 };
-
-const PROJECT_SESSION_LIMIT = 6;
 
 /** Pinned conversations, registered projects in catalog order, then other workspaces. */
 export function groupConversations<Project extends Listable>(
@@ -167,6 +166,7 @@ export function selectBubbledChildren<
   visible: readonly { id: string; parentSessionId: string | null }[],
   bakaSession: string | null,
   sticky: T | null,
+  nativeWorkers?: ReadonlySet<string>,
 ): T[] {
   const merged = new Map<string, T>();
   for (const session of waiting) {
@@ -176,7 +176,7 @@ export function selectBubbledChildren<
     merged.set(sticky.id, sticky.activity === 'waiting' ? { ...sticky, activity: 'idle' } : sticky);
   }
   const list = [...merged.values()];
-  if (bakaSession === null) return list;
+  if (bakaSession === null) return list.filter((row) => !hiddenInConversations(row, nativeWorkers));
   const parents = new Map<string, string | null>([
     ...visible.map((session) => [session.id, session.parentSessionId] as const),
     ...list.map((session) => [session.id, session.parentSessionId] as const),
@@ -184,6 +184,7 @@ export function selectBubbledChildren<
   return list.filter(
     (session) =>
       session.id !== bakaSession &&
+      !hiddenInConversations(session, nativeWorkers) &&
       !descendsFrom(session.id, bakaSession, parents, session.ancestorIds),
   );
 }
@@ -218,20 +219,13 @@ export function desktopSidebarGroups<Project extends Listable>(
   return options.attachBubbles ? attachBubbledChildren(base, bubbles) : base;
 }
 
-export function projectSessionLimit(group: ConversationGroup<unknown>): number {
-  return group.key.startsWith('project:') || group.key.startsWith('custom:')
-    ? PROJECT_SESSION_LIMIT
-    : group.sessions.length;
-}
-
-/** Top-level conversations in `group`; the limit counts only these. */
-export function topLevelCount(group: ConversationGroup<unknown>): number {
-  return group.sessions.length - group.nested.size;
-}
-
 type MergeableUnreadSession = {
   id: string;
+  revision?: number;
+  kind?: 'agent' | 'room';
   hasUnread?: boolean;
+  tailMessageId?: string | null;
+  lastReadMessageId?: string | null;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;
@@ -251,7 +245,8 @@ export function mergeUnreadSessions<T extends MergeableUnreadSession>(
   unread: readonly T[],
   bubbles?: readonly BubbledChild[],
 ): readonly T[] {
-  if (!unread.length) return loaded;
+  const conversations = unread.filter((session) => session.kind !== 'room');
+  if (!conversations.length) return loaded;
   const indexById = new Map<string, number>();
   loaded.forEach((session, index) => indexById.set(session.id, index));
 
@@ -260,11 +255,11 @@ export function mergeUnreadSessions<T extends MergeableUnreadSession>(
   const missingWaitingChildren: T[] = [];
   const seenMissing = new Set<string>();
 
-  for (const session of unread) {
+  for (const session of conversations) {
     const existingIndex = indexById.get(session.id);
     if (existingIndex !== undefined) {
       const existing = (updatedLoaded ?? loaded)[existingIndex]!;
-      if (session.hasUnread && !existing.hasUnread) {
+      if (session.hasUnread && !existing.hasUnread && !isStaleUnreadSnapshot(session, existing)) {
         if (!updatedLoaded) updatedLoaded = [...loaded];
         updatedLoaded[existingIndex] = session;
       }
@@ -364,37 +359,15 @@ export function mergeGroupedSessions<T extends { id: string; pinned: boolean; up
   return merged;
 }
 
-/**
- * The first `limit` top-level conversations plus any top-level conversation (or parent
- * of a nested child) in `keep`, each with those nested under it.
- */
-export function withinLimit(
-  group: ConversationGroup<unknown>,
-  sessions: readonly string[],
-  limit: number,
-  keep?: ReadonlySet<string>,
-): string[] {
-  let top = 0;
-  let open = false;
-  return sessions.filter((id, index) => {
-    if (!group.nested.has(id)) {
-      let keepFamily = Boolean(keep?.has(id));
-      if (!keepFamily && keep && keep.size > 0) {
-        for (
-          let next = index + 1;
-          next < sessions.length && group.nested.has(sessions[next]!);
-          next += 1
-        ) {
-          if (keep.has(sessions[next]!)) {
-            keepFamily = true;
-            break;
-          }
-        }
-      }
-      open = ++top <= limit || keepFamily;
-    }
-    return open;
+/** `current` in the order of `previous`, so that no row moves under the pointer. */
+export function holdOrder(previous: readonly string[], current: readonly string[]): string[] {
+  const present = new Set(current);
+  const known = new Set(previous);
+  const held = previous.filter((id) => present.has(id));
+  current.forEach((id, index) => {
+    if (!known.has(id)) held.splice(index, 0, id);
   });
+  return held;
 }
 
 /**
@@ -438,21 +411,10 @@ export function browserOrder(
   groups: readonly ConversationGroup<unknown>[],
   collapsed: ReadonlySet<string>,
   current: string | null,
-  expandedProjects?: ReadonlySet<string>,
-  keep?: ReadonlySet<string>,
 ): string[] {
-  return groups.flatMap((group) => {
-    const sessions = group.sessions;
-    const limit = collapsed.has(group.key)
-      ? 0
-      : expandedProjects && !expandedProjects.has(group.key)
-        ? projectSessionLimit(group)
-        : sessions.length;
-    const shown = new Set(
-      withinLimit(group, sessions, limit, collapsed.has(group.key) ? undefined : keep),
-    );
-    return sessions.filter((id) => shown.has(id) || id === current);
-  });
+  return groups.flatMap((group) =>
+    collapsed.has(group.key) ? group.sessions.filter((id) => id === current) : group.sessions,
+  );
 }
 
 /** Pinned conversations, then a single Recent group of unpinned conversations in Host page order. */
@@ -572,13 +534,4 @@ export function groupWorkspace(
   }
   const seed = group.sessions[0];
   return seed ? { kind: 'session', sessionId: seed } : null;
-}
-
-export function mergeBakaChildren<
-  T extends { id: string; pinned: boolean; updatedAt?: number; archived?: boolean },
->(sessions: readonly T[], children: readonly T[], nativeWorkers: ReadonlySet<string>) {
-  return mergeGroupedSessions(
-    sessions.filter((row) => !nativeWorkers.has(row.id)),
-    children.filter((row) => !row.archived && !nativeWorkers.has(row.id)),
-  );
 }

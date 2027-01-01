@@ -50,15 +50,15 @@ import { watchScheduleCount, watchSchedulePages } from './scheduleList';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, message, renderText } from './text';
 import {
-  ActionButton,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  sectionHeaderTextStyle,
-} from './ui';
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveSectionHeaderStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 type AgentScheduleScriptTestResult = ServiceMethods['agent']['testScheduleScript']['output'];
 
@@ -138,6 +138,15 @@ export function RoomScheduledPanel(props: {
   onNew(): void;
   onEdit(taskId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const panelTone = (role: 'muted' | 'danger') =>
+    resolveReadableToneForeground(theme().colors[role], theme().surfaces.panel.background, theme());
+  const cardTone = (role: 'muted' | 'secondary' | 'danger' | 'accentText') =>
+    resolveReadableToneForeground(theme().colors[role], theme().surfaces.group.background, theme());
   const localTz = localTimeZone();
   const actionError = createText();
   const busy = signal<readonly string[]>([]);
@@ -189,9 +198,11 @@ export function RoomScheduledPanel(props: {
   };
   const statusColor = (task: AgentScheduledSummary) => {
     if (task.lastError || failedOutcome(task)) {
-      return task.lastOutcome === 'blocked' && !task.lastError ? C.muted : C.danger;
+      return task.lastOutcome === 'blocked' && !task.lastError
+        ? cardTone('muted')
+        : cardTone('danger');
     }
-    return task.pendingFire ? C.accentText : C.muted;
+    return task.pendingFire ? cardTone('accentText') : cardTone('muted');
   };
 
   return (
@@ -205,32 +216,42 @@ export function RoomScheduledPanel(props: {
           paddingHorizontal: 4,
         }}
       >
-        <Text style={{ ...sectionHeaderTextStyle(), flex: 1 }}>{tr('Scheduled messages')}</Text>
-        <ActionButton label={tr('New')} icon="plus" tone="quiet" onPress={props.onNew} />
+        <Text style={{ ...resolveSectionHeaderStyle(theme()), flex: 1 }}>
+          {tr('Scheduled messages')}
+        </Text>
+        <Button label={tr('New')} icon="plus" emphasis="quiet" onPress={props.onNew} />
       </View>
 
       <If when={Boolean(actionError())}>
-        <Text style={{ ...captionTextStyle, color: C.danger, paddingHorizontal: 4 }}>
+        <Text
+          style={{
+            ...resolveSecondaryTextStyle(theme()),
+            color: panelTone('danger'),
+            paddingHorizontal: 4,
+          }}
+        >
           {actionError()}
         </Text>
       </If>
 
       <If when={props.loading() && props.tasks().length === 0}>
-        <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+        <LoadingIndicator label={tr('Loading…')} color={panelTone('muted')} />
       </If>
 
       <If when={!props.loading() && Boolean(props.error())}>
         <View style={{ gap: 6, paddingHorizontal: 4 }}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{props.error()}</Text>
-          <ActionButton label={tr('Retry')} tone="quiet" icon="refresh" onPress={props.onRetry} />
+          <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelTone('danger') }}>
+            {props.error()}
+          </Text>
+          <Button label={tr('Retry')} emphasis="quiet" icon="refresh" onPress={props.onRetry} />
         </View>
       </If>
 
       <If when={!props.loading() && !props.error() && props.tasks().length === 0}>
         <Text
           style={{
-            ...captionTextStyle,
-            color: C.muted,
+            ...resolveSecondaryTextStyle(theme()),
+            color: panelTone('muted'),
             paddingHorizontal: 6,
             paddingVertical: 12,
           }}
@@ -248,10 +269,10 @@ export function RoomScheduledPanel(props: {
               style={{
                 padding: 10,
                 gap: 4,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.surface,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.group.background,
               }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -263,9 +284,11 @@ export function RoomScheduledPanel(props: {
                 <Text
                   style={[
                     {
-                      ...bodyTextStyle,
-                      color: isFinishedStatus(task().status) ? C.secondary : C.text,
-                      fontWeight: fontWeights.medium,
+                      ...bodyStyle(),
+                      color: isFinishedStatus(task().status)
+                        ? cardTone('secondary')
+                        : theme().surfaces.group.foregrounds.text,
+                      fontWeight: FONT_WEIGHTS.medium,
                       flex: 1,
                       minWidth: 0,
                     },
@@ -275,20 +298,28 @@ export function RoomScheduledPanel(props: {
                   {task().title || tr('Scheduled message')}
                 </Text>
               </View>
-              <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 2 }]}>
+              <Text
+                style={[
+                  { ...resolveSecondaryTextStyle(theme()), color: cardTone('secondary') },
+                  { numberOfLines: 2 },
+                ]}
+              >
                 {formatScheduleCaption(task().schedule, task().timezone, localTz)}
               </Text>
               <Text
-                style={[{ ...captionTextStyle, color: statusColor(task()) }, { numberOfLines: 2 }]}
+                style={[
+                  { ...resolveSecondaryTextStyle(theme()), color: statusColor(task()) },
+                  { numberOfLines: 2 },
+                ]}
               >
                 {statusLine(task())}
               </Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, marginTop: 2 }}>
                 <If when={task().status === 'active'}>
-                  <ActionButton
+                  <Button
                     label={tr('Pause')}
                     icon="pause"
-                    tone="quiet"
+                    emphasis="quiet"
                     disabled={pending()}
                     onPress={() =>
                       void change(task().id, {
@@ -300,10 +331,10 @@ export function RoomScheduledPanel(props: {
                   />
                 </If>
                 <If when={task().status === 'paused'}>
-                  <ActionButton
+                  <Button
                     label={tr('Resume automation')}
                     icon="play"
-                    tone="quiet"
+                    emphasis="quiet"
                     disabled={pending()}
                     onPress={() =>
                       void change(task().id, {
@@ -315,10 +346,10 @@ export function RoomScheduledPanel(props: {
                   />
                 </If>
                 <If when={!isFinishedStatus(task().status)}>
-                  <ActionButton
+                  <Button
                     label={tr('Edit')}
                     icon="edit"
-                    tone="quiet"
+                    emphasis="quiet"
                     disabled={pending()}
                     onPress={() => props.onEdit(task().id)}
                   />
@@ -326,10 +357,10 @@ export function RoomScheduledPanel(props: {
                 <If
                   when={confirmDelete()?.id === task().id}
                   else={
-                    <ActionButton
+                    <Button
                       label={tr('Delete')}
                       icon="trash"
-                      tone="quiet"
+                      emphasis="quiet"
                       disabled={pending()}
                       onPress={() =>
                         confirmDelete.set({ id: task().id, revision: task().revision })
@@ -337,9 +368,10 @@ export function RoomScheduledPanel(props: {
                     />
                   }
                 >
-                  <ActionButton
+                  <Button
                     label={tr('Delete')}
                     icon="trash"
+                    emphasis="primary"
                     tone="danger"
                     disabled={pending()}
                     onPress={() => {
@@ -353,9 +385,9 @@ export function RoomScheduledPanel(props: {
                       });
                     }}
                   />
-                  <ActionButton
+                  <Button
                     label={tr('Cancel')}
-                    tone="quiet"
+                    emphasis="quiet"
                     disabled={pending()}
                     onPress={() => confirmDelete.set(null)}
                   />
@@ -380,6 +412,7 @@ export function RoomScheduleEditorModal(props: {
   onClose(): void;
   onSaved(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const localTz = localTimeZone();
   const loading = signal(false);
   const loadError = createText();
@@ -533,18 +566,37 @@ export function RoomScheduleEditorModal(props: {
       >
         <View style={{ flex: 1, minHeight: 0 }}>
           <If when={loading()}>
-            <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+            <LoadingIndicator
+              label={tr('Loading…')}
+              color={resolveReadableToneForeground(
+                theme().colors.muted,
+                theme().surfaces.sheet.background,
+                theme(),
+              )}
+            />
           </If>
           <If when={Boolean(loadError())}>
             <View style={{ gap: 8, padding: 16 }}>
-              <Text style={{ ...bodyTextStyle, color: C.danger }}>{loadError()}</Text>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.body,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  color: resolveReadableToneForeground(
+                    theme().colors.danger,
+                    theme().surfaces.sheet.background,
+                    theme(),
+                  ),
+                }}
+              >
+                {loadError()}
+              </Text>
               <View style={{ flexDirection: 'row', gap: 8 }}>
-                <ActionButton
+                <Button
                   label={tr('Retry')}
-                  tone="quiet"
+                  emphasis="quiet"
                   onPress={() => reloadKey.set(reloadKey() + 1)}
                 />
-                <ActionButton label={tr('Close')} tone="quiet" onPress={props.onClose} />
+                <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
               </View>
             </View>
           </If>
@@ -596,6 +648,7 @@ export function RoomSchedulesDialog(props: {
   onEdit(taskId: string): void;
   onClose(): void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <If when={props.open()}>
       <ModalDialog
@@ -605,7 +658,14 @@ export function RoomSchedulesDialog(props: {
         onCancel={props.onClose}
       >
         <View style={{ flex: 1, minHeight: 0, gap: 10 }}>
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.semibold }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().colors.text,
+              fontWeight: FONT_WEIGHTS.semibold,
+            }}
+          >
             {tr('Scheduled messages')}
           </Text>
           <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingRight: 4 }}>
@@ -620,7 +680,7 @@ export function RoomSchedulesDialog(props: {
             />
           </Scroll>
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-            <ActionButton label={tr('Close')} tone="quiet" onPress={props.onClose} />
+            <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
           </View>
         </View>
       </ModalDialog>

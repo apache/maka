@@ -247,6 +247,7 @@ impl<M: TextEngine> Core<M> {
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
+            window_class_readers: Default::default(),
             appearance: crate::platform::Appearance::System,
             system_dark: false,
             overlays: Vec::new(),

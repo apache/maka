@@ -17,135 +17,139 @@
  * under the License.
  */
 
-import { platform, Text, View } from 'nsh';
+import { Text, View } from 'nsh';
 import {
   DataTable,
   type DataTableColumn,
   type DataTableRange,
   type DataTableStyles,
 } from 'nsh/base';
-import { tr } from '../locale';
 import {
-  C,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  ink,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  type ResolvedTheme,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
+import { tr } from '../locale';
 import type { TableAskController } from './TableAsk';
 
-function dataTableStyles(): DataTableStyles {
-  if (platform.idiom === 'terminal') {
+export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
+  const c = theme.colors;
+  const fg = theme.surfaces.inline.foregrounds;
+  // Keep selection/hover overlays translucent on desktop so DataTable's multi-cell
+  // selectionFill layer never paints an opaque cover over non-active cell text.
+  const selectedBg = theme.states.selected;
+  if (theme.terminal) {
     return {
       root: {
         borderWidth: 1,
-        borderColor: C.line,
-        color: C.text,
+        borderColor: c.line,
+        color: fg.text,
       },
       header: {
-        color: C.secondary,
+        color: fg.secondary,
       },
       headerCellSelected: {
-        backgroundColor: stateLayer('selected'),
+        backgroundColor: selectedBg,
       },
       rowSelected: {
-        backgroundColor: stateLayer('selected'),
+        backgroundColor: selectedBg,
       },
       cellSelected: {
-        backgroundColor: stateLayer('selected'),
+        backgroundColor: selectedBg,
       },
       rowHeader: {
-        color: C.muted,
+        color: fg.muted,
       },
       rowHeaderHighlighted: {
-        color: C.text,
+        color: fg.text,
       },
       selectionFill: {
-        backgroundColor: stateLayer('selected'),
+        backgroundColor: selectedBg,
       },
     };
   }
 
+  const lw = theme.geometry.lineWidth;
   return {
     root: {
-      backgroundColor: C.card,
-      borderRadius: radius(8),
-      borderWidth: lineWidth(),
-      borderColor: C.line,
-      color: C.text,
+      backgroundColor: theme.surfaces.inline.background,
+      borderRadius: lookRadius(theme.look, 8),
+      borderWidth: lw,
+      borderColor: c.line,
+      color: fg.text,
     },
     header: {
-      backgroundColor: C.surface,
-      borderBottomWidth: lineWidth(),
-      borderColor: C.line,
-      color: C.secondary,
+      backgroundColor: theme.surfaces.group.background,
+      borderBottomWidth: lw,
+      borderColor: c.line,
+      color: theme.surfaces.group.foregrounds.secondary,
     },
     headerCell: {
       paddingHorizontal: 8,
-      fontWeight: fontWeights.medium,
+      fontWeight: FONT_WEIGHTS.medium,
     },
     headerCellSelected: {
-      backgroundColor: stateLayer('selected'),
+      backgroundColor: selectedBg,
     },
     headerCellDragging: {
       opacity: 0.6,
     },
     resizeHandle: {
-      backgroundColor: C.lineSoft,
+      backgroundColor: c.lineSoft,
     },
     moveIndicator: {
-      backgroundColor: C.accent,
+      backgroundColor: c.accent,
     },
     row: {
-      borderBottomWidth: lineWidth(),
-      borderColor: C.lineSoft,
+      borderBottomWidth: lw,
+      borderColor: c.lineSoft,
     },
     rowOdd: {
-      backgroundColor: ink(0.025),
+      backgroundColor: withAlpha(fg.text, 0.025),
     },
     rowHover: {
-      backgroundColor: stateLayer('hover'),
+      backgroundColor: theme.states.hover,
     },
     rowSelected: {
-      backgroundColor: stateLayer('selected'),
+      backgroundColor: selectedBg,
     },
     cell: {
       paddingHorizontal: 8,
     },
     cellSelected: {
       borderWidth: 1,
-      borderColor: C.accent,
+      borderColor: c.accent,
     },
     cellColumnSelected: {
-      backgroundColor: ink(0.04),
+      backgroundColor: withAlpha(fg.text, 0.04),
     },
     rowHeader: {
-      color: C.muted,
+      color: fg.muted,
       paddingHorizontal: 6,
-      borderRightWidth: lineWidth(),
-      borderColor: C.lineSoft,
+      borderRightWidth: lw,
+      borderColor: c.lineSoft,
     },
     rowHeaderCorner: {
-      backgroundColor: C.surface,
-      borderRightWidth: lineWidth(),
-      borderColor: C.lineSoft,
+      backgroundColor: theme.surfaces.group.background,
+      borderRightWidth: lw,
+      borderColor: c.lineSoft,
     },
     rowHeaderHighlighted: {
-      backgroundColor: stateLayer('selected'),
-      color: C.text,
+      backgroundColor: selectedBg,
+      color: fg.text,
     },
     selectionFill: {
-      backgroundColor: stateLayer('selected'),
+      backgroundColor: selectedBg,
     },
     selectionOutline: {
       borderWidth: 1,
-      borderColor: C.accent,
+      borderColor: c.accent,
     },
     fixedEdge: {
-      backgroundColor: C.line,
+      backgroundColor: c.line,
     },
   };
 }
@@ -160,7 +164,7 @@ export function PreviewTable(props: {
   onVisibleRowsChange(range: DataTableRange): void;
   label: string;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
   const ask = props.ask;
   return (
     <View
@@ -199,10 +203,10 @@ export function PreviewTable(props: {
                 ask.dock();
                 props.onVisibleRowsChange(range);
               }}
-              rowHeight={terminal ? undefined : 28}
-              headerHeight={terminal ? undefined : 30}
-              fontSize={fontSizes.secondary}
-              stripe={!terminal}
+              rowHeight={theme().terminal ? undefined : 28}
+              headerHeight={theme().terminal ? undefined : 30}
+              fontSize={FONT_SIZES.secondary}
+              stripe={!theme().terminal}
               rowHeader
               rowSelectable
               columnSelectable
@@ -212,11 +216,19 @@ export function PreviewTable(props: {
               movableColumns
               loopSelection={false}
               accessibilityLabel={props.label}
-              styles={dataTableStyles()}
+              styles={dataTableStyles(theme())}
               style={{ flex: 1, minHeight: 0 }}
               empty={
                 <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No data rows')}</Text>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: theme().terminal ? 16 : 20,
+                      color: theme().surfaces.inline.foregrounds.muted,
+                    }}
+                  >
+                    {tr('No data rows')}
+                  </Text>
                 </View>
               }
             />

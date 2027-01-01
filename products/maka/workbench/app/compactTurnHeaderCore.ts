@@ -76,7 +76,10 @@ export function firstVisibleBakaGroupHeader(
   isVisible: (message: BakaTranscriptMessage) => boolean,
 ): BakaReplyFirstGroupHeader | null {
   const first = messages.find(isVisible);
-  return first ? { firstVisibleSequence: first.sequence, firstVisibleAt: first.at } : null;
+  // The dispatch summary belongs to Baka. A worker keeps its own byline.
+  return first && !first.workerResult
+    ? { firstVisibleSequence: first.sequence, firstVisibleAt: first.at }
+    : null;
 }
 
 export function isTurnSummaryMergeable(input: {

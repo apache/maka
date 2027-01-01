@@ -19,6 +19,7 @@
 
 import {
   Canvas,
+  cleanup,
   colorScheme,
   computed,
   effect,
@@ -29,6 +30,15 @@ import {
   Text,
   View,
 } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  MakaUiProvider,
+  registerHostUiRuntime,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Window } from 'nsh/desktop';
 import { mainWindowTitleBar, WINDOW_MIN_SIZE } from './chrome';
 import { resolveBootPhase } from './plugins/bootTargets';
@@ -43,7 +53,8 @@ import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences, sidebarPreferences } from './sidebarPreferences';
 import { initializeInputSourcePreferences } from './inputSourcePreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
-import { Button, C, controlStyle, lineWidth, motion, quietFocusStyle, fontSizes } from './ui';
+
+import { workbenchUiRuntime } from './uiRuntime';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LoadingState } from './Loading';
@@ -51,7 +62,8 @@ import { appUpdater } from './appUpdater';
 import { nativeDesktop } from './nativeDesktop';
 
 function BrandBootState() {
-  if (platform.idiom === 'terminal') return <LoadingState />;
+  const theme = () => useResolvedTheme();
+  if (theme().terminal) return <LoadingState />;
   const size = 40;
   return (
     <View
@@ -61,7 +73,7 @@ function BrandBootState() {
         alignItems: 'center',
         justifyContent: 'center',
         animationName: reduceMotion() ? 'none' : 'pulse',
-        animationDuration: motion.pulse,
+        animationDuration: theme().motion.pulse,
         animationTimingFunction: 'ease-in-out',
         animationIterationCount: 'infinite',
         animationFrameRate: 24,
@@ -72,7 +84,7 @@ function BrandBootState() {
         style={[{ width: size, height: size }, { pointerEvents: 'none' }]}
         draw={(cx) => {
           cx.scale(size / 18, size / 18);
-          cx.strokeStyle = C.secondary;
+          cx.strokeStyle = theme().surfaces.panel.foregrounds.secondary;
           cx.lineWidth = 1.75;
           cx.lineCap = 'round';
           cx.lineJoin = 'round';
@@ -93,6 +105,7 @@ function BrandBootState() {
 }
 
 function Bootstrap() {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
   installWorkbenchLocaleCatalog();
   appUpdater.init();
   nativeDesktop();
@@ -130,11 +143,13 @@ function Bootstrap() {
   effect(() => {
     if (!bootSettled() && bootPhase() === 'ready') bootSettled.set(true);
   });
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   const showRoot = computed(
     () => plugins.rootContribution() !== null && (bootSettled() || bootPhase() === 'ready'),
   );
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}>
       <PluginInstances plugins={plugins} />
       <Each of={showRoot() ? [plugins.rootContribution()!] : []} key={(item) => item.key}>
         {(item) => renderContribution(plugins, item(), { sessionId: null })}
@@ -147,14 +162,20 @@ function Bootstrap() {
             padding: 16,
             justifyContent: 'center',
             alignItems: 'center',
-            backgroundColor: C.background,
+            backgroundColor: theme().surfaces.panel.background,
           }}
         >
           <If when={bootPhase() === 'booting'}>
             <BrandBootState />
           </If>
           <If when={bootPhase() === 'error'}>
-            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: 20,
+                color: theme().surfaces.panel.foregrounds.secondary,
+              }}
+            >
               {bootstrapUpdateError() !== null
                 ? renderText(
                     errorText(
@@ -167,12 +188,19 @@ function Bootstrap() {
           </If>
           <If when={bootPhase() === 'error' && bootstrapUpdateError() !== null}>
             <Button
+              emphasis="default"
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}
-              style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-              focusStyle={quietFocusStyle()}
+              style={{
+                ...resolveControlStyle(theme(), { touch: isTouch() }),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.line,
+              }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
+              <Text style={{ color: theme().surfaces.panel.foregrounds.accentText }}>
+                {tr('Retry')}
+              </Text>
             </Button>
           </If>
         </View>
@@ -181,16 +209,27 @@ function Bootstrap() {
     </View>
   );
 }
+
+function BootstrapWindow() {
+  const theme = () => useResolvedTheme();
+  return (
+    <Window
+      id="main"
+      title="Maka"
+      backgroundColor={theme().surfaces.canvas.background}
+      titleBar={mainWindowTitleBar()}
+      minSize={WINDOW_MIN_SIZE}
+      defaultPosition="center"
+      restoreBounds
+      closeOnPress={false}
+    >
+      <Bootstrap />
+    </Window>
+  );
+}
+
 mount(() => (
-  <Window
-    id="main"
-    title="Maka"
-    titleBar={mainWindowTitleBar()}
-    minSize={WINDOW_MIN_SIZE}
-    defaultPosition="center"
-    restoreBounds
-    closeOnPress={false}
-  >
-    <Bootstrap />
-  </Window>
+  <MakaUiProvider runtime={workbenchUiRuntime}>
+    <BootstrapWindow />
+  </MakaUiProvider>
 ));

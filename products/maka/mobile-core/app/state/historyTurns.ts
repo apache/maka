@@ -17,6 +17,14 @@
  * under the License.
  */
 
+import {
+  aggregateQuietRunStats,
+  groupBakaChatTurns,
+  type QuietRunStats,
+  type QuietTurnMetric,
+} from '../../../workbench/app/bakaQuietRuns.ts';
+import { bakaChatHidesRow } from '../../../workbench/app/bakaTranscriptCore.ts';
+import { isInternalControlOrigin } from '../../../workbench/app/history.ts';
 import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
 import type { BakaPublication } from '../screens/chats/bakaTranscript';
 import type { HistoryRow } from './chat';
@@ -39,6 +47,8 @@ export interface DisplayTurn {
     position: HistoryRowAddress;
   };
   baka?: BakaPublication;
+  quiet?: QuietRunStats;
+  wake?: { index: number; last: boolean; metric: QuietTurnMetric };
   goalObjective?: string;
 }
 
@@ -57,9 +67,17 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
   );
 }
 
+export function activityIncludesBodyRow(
+  row: Pick<HistoryRow, 'first'>,
+  bakaChat: boolean,
+): boolean {
+  return !bakaChat || row.first.role !== 'user' || !isInternalControlOrigin(row.first.origin);
+}
+
 export function groupHistoryTurns(
   rows: readonly HistoryRow[],
   replies?: ReadonlyMap<string, readonly BakaPublication[]>,
+  options?: { bakaChat?: boolean },
 ): DisplayTurn[] {
   const turns: DisplayTurn[] = [];
   let lastTurn: string | null = null;
@@ -70,7 +88,12 @@ export function groupHistoryTurns(
     if (user) {
       const origin = row.first.origin;
       const goal = origin?.kind === 'goal' ? origin : null;
-      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
+      const hiddenInBaka = Boolean(options?.bakaChat && bakaChatHidesRow(ch));
+      if (
+        !hiddenInBaka &&
+        origin?.kind !== 'work_facts_delta' &&
+        (goal || row.text || ch.quotes?.length || ch.attachments?.length)
+      ) {
         turns.push({
           kind: 'agent',
           key: row.key,
@@ -184,7 +207,7 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
   const cache = timing?.promptCache;
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
-  return { timestamp: last.timestamp, name, elapsed, usage, rate };
+  return { timestamp: row.baka ? row.baka.at : last.timestamp, name, elapsed, usage, rate };
 }
 
 const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;
@@ -201,4 +224,141 @@ export function workerReceipt(row: HistoryRow) {
     .replace(attachmentUri, '')
     .trim();
   return { sessionId: origin.sessionId, excerpt: excerpt || undefined };
+}
+
+function wakeMetric(turn: DisplayTurn, turnKey: string): QuietTurnMetric | undefined {
+  // A folded turn already covers its groups. Never count expanded detail or
+  // paired tool returns as additional calls.
+  const folded = turn.folded?.foldedWork;
+  const counts = folded ?? { thoughts: 0, tools: 0, messages: 0 };
+  if (!folded) {
+    for (const { work } of turn.groups) {
+      counts.thoughts += work!.thoughts;
+      counts.tools += work!.tools;
+      counts.messages += work!.messages;
+    }
+    const calls = new Set<string>();
+    for (const { first, key } of turn.activity) {
+      if (first.tool && (!turn.groups.length || (first.tool.call && first.role !== 'tool_result')))
+        calls.add(first.tool.toolUseId || key);
+    }
+    counts.tools += calls.size;
+  }
+  if (!counts.tools && !counts.messages) return;
+  const timing = turn.timing;
+  return {
+    turnKey,
+    counts,
+    elapsedMs: timing?.finished ? timing.finished.at - timing.startedAt : null,
+    running: !!timing && !timing.finished,
+    outcome: timing?.finished?.outcome ?? null,
+  };
+}
+
+export function groupBakaActivity(
+  turns: readonly DisplayTurn[],
+  expanded: ReadonlySet<string>,
+  previous: ReadonlySet<string>,
+): DisplayTurn[] {
+  const wakes = new Map<string, { turn: DisplayTurn; metric: QuietTurnMetric }>();
+  const slices = turns.map((turn) => {
+    const visible =
+      turn.role === 'user' ||
+      turn.baka ||
+      turn.bodies.length ||
+      turn.failures?.length ||
+      turn.first.position.kind !== 'live' ||
+      !turn.first.turnId;
+    // The first row can change when paging into a turn. A steer can also
+    // split one live turn into two independently expandable segments.
+    const id = historyTurnKey(turn.first);
+    const turnKey = id && !wakes.has(id) ? id : turn.key;
+    const metric = visible ? undefined : wakeMetric(turn, turnKey);
+    if (metric) wakes.set(turnKey, { turn, metric });
+    return {
+      turnKey,
+      // Publications have already been anchored after their work. All visible
+      // rows, including a steer within one turn, flush the preceding run.
+      leadingVisible: visible ? [turn] : [],
+      hasSummary: !!metric,
+      foldable: !!metric,
+      running: !!metric?.running,
+      bodyEntries: [],
+      trailingVisible: [],
+      hasBakaReply: false,
+    };
+  });
+  const grouped = groupBakaChatTurns({
+    turns: slices,
+    trailingWorkingPlaceholder: false,
+    previousQuietGroupKeys: previous,
+    isGroupExpanded: (key) => expanded.has(key),
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+  });
+  const rows: DisplayTurn[] = [];
+  for (const item of grouped) {
+    switch (item.kind) {
+      case 'visible':
+        rows.push(item.item);
+        break;
+      case 'summary':
+        rows.push(wakes.get(item.turnKey)!.turn);
+        break;
+      case 'quietSummary': {
+        const metrics = item.turnKeys.map((key) => wakes.get(key)!.metric);
+        rows.push({
+          kind: 'agent',
+          role: 'assistant',
+          key: item.key,
+          activityKey: item.key,
+          first: wakes.get(item.turnKeys[0])!.turn.first,
+          activity: [],
+          groups: [],
+          bodies: [],
+          quiet: aggregateQuietRunStats({ turns: metrics }),
+        });
+        break;
+      }
+      case 'quietTurn': {
+        const { turn, metric } = wakes.get(item.turnKey)!;
+        rows.push({
+          ...turn,
+          wake: { index: item.index, last: item.index + 1 === item.total, metric },
+        });
+        break;
+      }
+    }
+  }
+  return rows;
+}
+
+export function needsOpeningPage(turns: readonly DisplayTurn[], pagesRead: number) {
+  return (
+    pagesRead < 4 &&
+    !turns.some(
+      (turn) => turn.role === 'user' || turn.baka || turn.bodies.length || turn.failures?.length,
+    )
+  );
+}
+
+export function createOpeningPages() {
+  let generation: number | undefined;
+  let attempts = 0;
+  let request: AbortController | undefined;
+  return {
+    next(connection: number, turns: readonly DisplayTurn[]) {
+      if (generation !== connection) {
+        generation = connection;
+        attempts = 0;
+      }
+      if (!needsOpeningPage(turns, attempts)) return;
+      attempts++;
+      request = new AbortController();
+      return request.signal;
+    },
+    preempt() {
+      request?.abort();
+    },
+  };
 }

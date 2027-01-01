@@ -87,6 +87,7 @@ impl Owner {
                         side: maka_agent_state::session_catalog::SideQuestions::Hidden,
                         exclude_incognito: false,
                         grouped_only: false,
+                        exclude_scheduled: false,
                     },
                     MAX_SESSION_PAGE as u32,
                 )

@@ -61,7 +61,7 @@ pub(super) async fn discover(
     let credentials = if anonymous {
         Credentials::RequestHeaders(BTreeMap::new())
     } else {
-        authentication::authorize(provider.facts.auth_kind, request.credential)?
+        authentication::authorize(request.credential)?
     };
     let kind = if matches!(
         provider.facts.runtime_adapter,

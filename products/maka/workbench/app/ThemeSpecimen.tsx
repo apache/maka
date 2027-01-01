@@ -17,35 +17,185 @@
  * under the License.
  */
 
-import { platform, Text, View } from 'nsh';
+import { colorScheme, platform, Text, View } from 'nsh';
+import {
+  alphaHex,
+  contrast,
+  controlWellRadius,
+  darkBackground,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookChoice,
+  lookElevation,
+  lookRadius,
+  lookShadow,
+  PILL,
+  resolveElevationShadow,
+  resolveSansFont,
+  resolveSegmentedThumbStyle,
+  resolveTheme,
+  stateOverlayAlpha,
+  type Look,
+  type ResolvedTheme,
+  type StateOverlay,
+} from '@maka-agent/ui';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import { controlWellRadius, darkBackground, lookChoice, resolveSansFont, type Look } from './look';
-import {
-  codeTextStyle,
-  fontSizes,
-  fontWeights,
-  lookColors,
-  lookDepth,
-  lookShape,
-  PILL,
-  secondaryTextStyle,
-  stateAlphaOf,
-  type State,
-} from './ui';
+
+const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+
+function previewThemeFor(
+  look: () => Look | null,
+  dark?: () => boolean | undefined,
+): () => ResolvedTheme {
+  return () => {
+    const current = look();
+    const overrideDark = dark?.();
+    const isDark = overrideDark ?? colorScheme() !== 'light';
+    return resolveTheme({
+      look: current,
+      environment: {
+        systemColorScheme: isDark ? 'dark' : 'light',
+        os: platform.os,
+        idiom: platform.idiom,
+      },
+      accessibility: {
+        highContrast: Boolean(current && lookChoice(current, 'contrast') === 'high'),
+      },
+    });
+  };
+}
+
+function previewHelpers(theme: () => ResolvedTheme) {
+  const radius = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const lineWidth = () => theme().geometry.lineWidth;
+  const letterSpacing = () => theme().typography.letterSpacing;
+  const controlShadow = () => {
+    const t = theme();
+    if (t.terminal) return {};
+    const shadow = lookShadow(t.look, t.dark, 0.5);
+    return shadow ? { boxShadow: shadow } : {};
+  };
+  const raisedShadow = () => {
+    const t = theme();
+    if (t.terminal) return {};
+    const shadow = lookShadow(t.look, t.dark, 1);
+    return shadow ? { boxShadow: shadow } : {};
+  };
+  const sheetElevation = () => {
+    const t = theme();
+    const shadow = resolveElevationShadow(
+      1,
+      t.terminal ? null : t.look,
+      t.colors,
+      t.dark,
+      t.terminal,
+    );
+    return shadow ? { boxShadow: shadow } : {};
+  };
+  const floatingElevation = () => theme().surfaces.floating.boxShadow ?? undefined;
+  const segmentedThumbStyle = () => resolveSegmentedThumbStyle(theme());
+  const sidebarSelectedRowStyle = () => {
+    const t = theme();
+    if (t.terminal) return { backgroundColor: t.colors.raised };
+    const darkInk = darkBackground(t.colors.background);
+    const inked = (alpha: number) => `${t.colors.text}${alphaHex(alpha)}`;
+    if (
+      contrast(t.surfaces.sheet.background, t.surfaces.canvas.background) <
+      SIDEBAR_SHEET_MIN_CONTRAST
+    ) {
+      return {
+        backgroundColor: inked(stateOverlayAlpha('selected', darkInk, t.highContrast)),
+        boxShadow: `inset 0 0 0 1px ${t.highContrast ? t.colors.line : inked(darkInk ? 0.06 : 0.055)}`,
+      };
+    }
+    const ring = `inset 0 0 0 1px ${t.highContrast ? t.colors.line : inked(darkInk ? 0.09 : 0.05)}`;
+    const own = controlShadow();
+    const lit = lookElevation(t.look) === 'lifted';
+    const boxShadow =
+      'boxShadow' in own && own.boxShadow
+        ? `${ring}, ${own.boxShadow}`
+        : lit
+          ? darkInk
+            ? `inset 0 1px 0 ${t.colors.highlight}, ${ring}`
+            : t.highContrast
+              ? `${ring}, 0 1px 2px ${inked(0.06)}`
+              : ring
+          : ring;
+    return { backgroundColor: t.surfaces.sheet.background, boxShadow };
+  };
+  const codeStyle = () => ({
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const secondaryStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 21,
+  });
+  return {
+    radius,
+    lineWidth,
+    letterSpacing,
+    controlShadow,
+    raisedShadow,
+    sheetElevation,
+    floatingElevation,
+    segmentedThumbStyle,
+    sidebarSelectedRowStyle,
+    codeStyle,
+    secondaryStyle,
+  };
+}
 
 /** A piece of a conversation in a look, in the appearance in effect or the one `dark` names, for
  * where the window in small (`MiniWindow`) does not fit: a bubble, a reply, code and the field,
  * every color but the warning and every part of the shape. */
+type PreviewColors = ResolvedTheme['colors'] & {
+  chrome: string;
+  panel: string;
+  card: string;
+  sheet: string;
+  floating: string;
+};
+
+function previewColors(theme: () => ResolvedTheme): PreviewColors {
+  return new Proxy({} as PreviewColors, {
+    get: (_, key) => {
+      const t = theme();
+      switch (key) {
+        case 'chrome':
+          return t.surfaces.canvas.background;
+        case 'panel':
+          return t.surfaces.panel.background;
+        case 'card':
+          return t.surfaces.group.background;
+        case 'sheet':
+          return t.surfaces.sheet.background;
+        case 'floating':
+          return t.surfaces.floating.background;
+        default:
+          return t.colors[key as keyof ResolvedTheme['colors']];
+      }
+    },
+  });
+}
+
 export function Specimen(props: { look(): Look | null; dark?: boolean }) {
-  const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, controlShadow, raisedShadow } = lookShape(
-    props.look,
-    props.dark,
-  );
-  const { sheetElevation } = lookDepth(props.look, props.dark);
+  const theme = previewThemeFor(props.look, () => props.dark);
+  const C = previewColors(theme);
+  const {
+    radius,
+    lineWidth,
+    letterSpacing,
+    controlShadow,
+    raisedShadow,
+    sheetElevation,
+    codeStyle,
+    secondaryStyle,
+  } = previewHelpers(theme);
   const sampleTextStyle = () => ({
-    ...secondaryTextStyle,
+    ...secondaryStyle(),
     fontFamily: resolveSansFont(props.look(), platform.os, platform.idiom) ?? 'system-ui',
     letterSpacing: letterSpacing(),
   });
@@ -76,10 +226,10 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
         </Text>
       </Text>
       <View style={{ borderRadius: radius(6), padding: 8, backgroundColor: C.card, gap: 2 }}>
-        <Text style={{ ...codeTextStyle, color: C.text, backgroundColor: C.removed }}>
+        <Text style={{ ...codeStyle(), color: C.text, backgroundColor: C.removed }}>
           {'- if (items.length == 0) return;'}
         </Text>
-        <Text style={{ ...codeTextStyle, color: C.text, backgroundColor: C.added }}>
+        <Text style={{ ...codeStyle(), color: C.text, backgroundColor: C.added }}>
           {'+ if (!items.length) return [];'}
         </Text>
       </View>
@@ -109,7 +259,7 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
               ...controlShadow(),
             }}
           >
-            {line(tr('Send'), C.onAction, { fontWeight: fontWeights.medium })}
+            {line(tr('Send'), C.onAction, { fontWeight: FONT_WEIGHTS.medium })}
           </View>
         </View>
       </View>
@@ -117,28 +267,29 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
   );
 }
 
-const alphaHex = (alpha: number) =>
-  Math.round(Math.min(1, alpha) * 255)
-    .toString(16)
-    .padStart(2, '0');
-
 /** The window in small, each part drawn as the window draws it from the look's own tokens: the
  * sidebar with a selected and a hovered row, a conversation with its tool steps, code and a diff,
  * the composer with a menu open over it, then a switch and a focused button. */
 export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
-  const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, controlShadow, raisedShadow } = lookShape(
-    props.look,
-    props.dark,
-  );
-  const { sheetElevation, floatingElevation, segmentedThumbStyle, sidebarSelectedRowStyle } =
-    lookDepth(props.look, props.dark);
-  const high = () => {
-    const value = props.look();
-    return !!value && lookChoice(value, 'contrast') === 'high';
-  };
+  const theme = previewThemeFor(props.look, () => props.dark);
+  const C = previewColors(theme);
+  const {
+    radius,
+    lineWidth,
+    letterSpacing,
+    controlShadow,
+    raisedShadow,
+    sheetElevation,
+    floatingElevation,
+    segmentedThumbStyle,
+    sidebarSelectedRowStyle,
+    codeStyle,
+    secondaryStyle,
+  } = previewHelpers(theme);
+  const high = () => theme().highContrast;
   const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
-  const layer = (state: State) => ink(stateAlphaOf(state, darkBackground(C.panel), high()));
+  const layer = (state: StateOverlay) =>
+    ink(stateOverlayAlpha(state, darkBackground(C.panel), high()));
   const font = () => ({
     fontFamily: resolveSansFont(props.look(), platform.os, platform.idiom) ?? 'system-ui',
     letterSpacing: letterSpacing(),
@@ -146,7 +297,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const label = (value: string, color: string, extra: object = {}) => (
     <Text
       style={{
-        fontSize: fontSizes.small,
+        fontSize: FONT_SIZES.small,
         lineHeight: 16,
         ...font(),
         color,
@@ -190,8 +341,8 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const code = (value: string, fill?: string) => (
     <Text
       style={{
-        ...codeTextStyle,
-        fontSize: fontSizes.caption,
+        ...codeStyle(),
+        fontSize: FONT_SIZES.caption,
         lineHeight: 16,
         paddingHorizontal: 8,
         color: C.text,
@@ -243,7 +394,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             {label(tr('New conversation'), C.text)}
           </View>
           <View style={{ paddingHorizontal: 8, paddingTop: 6 }}>
-            {label(tr('Today'), C.muted, { fontSize: fontSizes.caption })}
+            {label(tr('Today'), C.muted, { fontSize: FONT_SIZES.caption })}
           </View>
           {row(tr('Can you check this function?'), sidebarSelectedRowStyle())}
           {row(tr('Weekly report'), { backgroundColor: layer('quiet') })}
@@ -278,7 +429,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
           >
             {label(tr('Can you check this function?'), C.text)}
           </View>
-          <Text style={{ ...secondaryTextStyle, ...font(), color: C.text }}>
+          <Text style={{ ...secondaryStyle(), ...font(), color: C.text }}>
             {tr('It returns early when the list is empty.')}{' '}
             <Text style={{ color: C.accentText, textDecorationLine: 'underline' }}>
               {tr('See the notes.')}
@@ -299,7 +450,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             }}
           >
             <View style={{ paddingHorizontal: 8, paddingVertical: 4 }}>
-              {label('ts', C.muted, { fontSize: fontSizes.caption })}
+              {label('ts', C.muted, { fontSize: FONT_SIZES.caption })}
             </View>
             {code('- if (items.length == 0) return;', C.removed)}
             {code('+ if (!items.length) return [];', C.added)}
@@ -429,7 +580,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             outlineColor: `${C.accent.slice(0, 7)}${high() ? 'ff' : '8c'}`,
           }}
         >
-          {label(tr('Send'), C.onAction, { fontWeight: fontWeights.medium })}
+          {label(tr('Send'), C.onAction, { fontWeight: FONT_WEIGHTS.medium })}
         </View>
       </View>
     </View>

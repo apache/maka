@@ -79,6 +79,15 @@ const ROOM_ISSUE: &str = "(EXISTS(SELECT 1 FROM agent_catalog_runs w
  FROM agent_catalog_runs f WHERE f.owner=?1 AND f.session=s.id
  AND f.admission_sequence>COALESCE(source.sequence,0) ORDER BY f.admission_sequence DESC LIMIT 1))";
 
+const ROOM_AGENTS: &str = "CASE WHEN room.session IS NOT NULL THEN
+ (SELECT COUNT(*) FROM agent_room_members m JOIN session_control ms ON ms.id=m.member_session AND ms.archived=0
+  WHERE m.owner=?1 AND m.session=room.session
+    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=ms.id AND d.remove_session=1))
+ +(SELECT COUNT(*) FROM agent_room_remote_members m WHERE m.owner=?1 AND m.session=room.session)
+ +(SELECT COUNT(*) FROM agent_room_memberships m JOIN agent_room_actors a ON a.membership_id=m.membership_id
+  WHERE m.owner=?1 AND m.room=room.session AND m.status='active' AND m.mode='collaborate')
+ END";
+
 static NEEDS_YOU: LazyLock<String> =
     LazyLock::new(|| format!("({PENDING} OR ({ROOM_ISSUE} AND ({HOME_ROOM}) IS NOT NULL))"));
 
@@ -111,9 +120,25 @@ pub(crate) fn read_member_activity(
     }
 }
 
+fn baka_chat(prefix: usize) -> String {
+    format!(
+        "EXISTS (
+        SELECT 1 FROM plugin_data
+        WHERE package_id='maka.baka' AND scope_id='profile'
+          AND key=?{prefix}||'watch/'||s.id
+          AND (value_json ->> 'mode'='direct' OR value_json ->> 'adopted'=1)
+    ) OR EXISTS (
+        SELECT 1 FROM plugin_data
+        WHERE package_id='maka.baka' AND scope_id='profile'
+          AND key=?{prefix}||'chat/'||s.id AND value_json IS NOT NULL
+    )"
+    )
+}
+
 // Hydrate exact session IDs (already filtered and ordered by Selection::keys or
 // direct lookup) via json_each(?4) -> session_control PK, preserving input order.
 static RECORDS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let chat = baka_chat(2);
     let activity = member_activity_sql(
         "agent_room_members",
         "m.member_session",
@@ -145,7 +170,7 @@ SELECT s.id,s.revision,s.created_at,
  s.archived,s.configuration,
  b.id,b.workspace_json,b.permission_epoch,b.metadata_epoch,
  COALESCE(k.revision,0),k.read_message,k.lineage,
- CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0)
+ CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)>0
  WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0)
  ELSE EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?1 AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END,
  COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT message FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT message FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)),
@@ -168,7 +193,12 @@ SELECT s.id,s.revision,s.created_at,
  {HOME_ROOM},
  CASE WHEN room.session IS NOT NULL THEN {activity}
       WHEN json_extract(s.configuration,'$.homeRoom') IS NOT NULL AND {ROOM_ISSUE} THEN 2
-      ELSE 0 END
+      ELSE 0 END,
+ CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)
+ ELSE 0 END,
+ CASE WHEN room.session IS NOT NULL THEN room.muted ELSE 0 END,
+ {ROOM_AGENTS},
+ CASE WHEN json_extract(s.configuration,'$.parentSessionId') IS NOT NULL AND ({chat}) THEN 1 END
 FROM json_each(?4) AS wanted
 CROSS JOIN session_control s ON s.id=wanted.value
 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
@@ -208,6 +238,7 @@ struct KeysSpec {
     side: SideQuestions,
     exclude_incognito: bool,
     grouped_only: bool,
+    exclude_scheduled: bool,
 }
 struct SqlParams(Vec<SqlValue>);
 impl SqlParams {
@@ -318,6 +349,7 @@ impl Selection {
                 side: filter.side.clone(),
                 exclude_incognito: filter.exclude_incognito,
                 grouped_only: filter.grouped_only,
+                exclude_scheduled: filter.exclude_scheduled,
             },
         })
     }
@@ -435,14 +467,24 @@ impl Selection {
             where_clauses
                 .push("COALESCE(json_extract(s.configuration,'$.incognito'),0)=0".to_owned());
         }
+        if s.exclude_scheduled {
+            where_clauses.push("json_extract(s.configuration,'$.scheduleId') IS NULL".to_owned());
+        }
         if include_roots_only && s.roots_only {
             if s.title.is_empty() && !matches!(s.activity, ActivityFilter::NeedsYou) {
                 where_clauses.push(format!("({HOME_ROOM}) IS NULL"));
             }
-            where_clauses.push(
-                "(json_extract(s.configuration,'$.parentSessionId') IS NULL OR s.catalog_unpinned=0 OR NOT EXISTS(                 SELECT 1 FROM session_control p                 JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1                 WHERE p.id=json_extract(s.configuration,'$.parentSessionId')                   AND p.archived=0                   AND NOT EXISTS(SELECT 1 FROM session_retirements pd WHERE pd.session_id=p.id AND pd.remove_session=1)))"
-                    .to_owned(),
-            );
+            let chat = baka_chat(prefix_lo_p);
+            where_clauses.push(format!(
+                "(json_extract(s.configuration,'$.parentSessionId') IS NULL
+                  OR s.catalog_unpinned=0
+                  OR NOT EXISTS (
+                      SELECT 1 FROM session_control p
+                      JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1
+                      WHERE p.id=json_extract(s.configuration,'$.parentSessionId') AND p.archived=0
+                        AND NOT EXISTS(SELECT 1 FROM session_retirements pd WHERE pd.session_id=p.id AND pd.remove_session=1))
+                  OR (json_extract(s.configuration,'$.scheduleId') IS NULL AND ({chat})))"
+            ));
         }
     }
     // Build a scope-specific keys CTE with fixed predicates so SQLite uses
@@ -477,7 +519,7 @@ impl Selection {
             ));
         } else if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
             from_clause.push_str(&format!(
-                "FROM (SELECT session FROM agent_catalog_runs INDEXED BY agent_catalog_runs_live_only WHERE owner=?{owner_p} AND live=1                 UNION SELECT a.session FROM agent_catalog_sessions a LEFT JOIN agent_catalog_controls ck ON ck.owner=a.owner AND ck.session=a.session WHERE a.owner=?{owner_p} AND (a.terminal_sequence>COALESCE(ck.read_through,0) OR a.last_sequence>COALESCE(ck.read_through,0))                 UNION SELECT w.session FROM agent_catalog_runs w LEFT JOIN agent_catalog_controls ck ON ck.owner=w.owner AND ck.session=w.session WHERE w.owner=?{owner_p} AND w.late_sequence>COALESCE(ck.read_through,0)                 UNION SELECT r.session FROM agent_history_snapshot_adoptions ha JOIN agent_run_specs r ON r.run=ha.run WHERE r.owner=?{owner_p}) cand CROSS JOIN session_control s ON s.id=cand.session"
+                "FROM (SELECT session FROM agent_catalog_runs INDEXED BY agent_catalog_runs_live_only WHERE owner=?{owner_p} AND live=1                 UNION SELECT a.session FROM agent_catalog_sessions a LEFT JOIN agent_catalog_controls ck ON ck.owner=a.owner AND ck.session=a.session LEFT JOIN agent_rooms room ON room.owner=a.owner AND room.session=a.session WHERE a.owner=?{owner_p} AND CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)>0 ELSE (a.terminal_sequence>COALESCE(ck.read_through,0) OR a.last_sequence>COALESCE(ck.read_through,0)) END                 UNION SELECT w.session FROM agent_catalog_runs w LEFT JOIN agent_catalog_controls ck ON ck.owner=w.owner AND ck.session=w.session WHERE w.owner=?{owner_p} AND w.late_sequence>COALESCE(ck.read_through,0)                 UNION SELECT r.session FROM agent_history_snapshot_adoptions ha JOIN agent_run_specs r ON r.run=ha.run WHERE r.owner=?{owner_p}) cand CROSS JOIN session_control s ON s.id=cand.session"
             ));
         } else if let Some(parent) = &s.parent {
             let parent_p = p.push(parent.clone());
@@ -563,7 +605,7 @@ impl Selection {
         );
         let active_or_unread_expr = if matches!(s.activity, ActivityFilter::ActiveOrUnread) {
             format!(
-                "(EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?{owner_p} AND w.session=s.id AND w.admission_sequence>COALESCE(source.sequence,0) AND (w.live=1 OR w.late_sequence>COALESCE(k.read_through,0))) OR CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0) WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0) ELSE COALESCE(source.sequence,0)>COALESCE(k.read_through,0) OR EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?{owner_p} AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END)"
+                "(EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?{owner_p} AND w.session=s.id AND w.admission_sequence>COALESCE(source.sequence,0) AND (w.live=1 OR w.late_sequence>COALESCE(k.read_through,0))) OR CASE WHEN room.session IS NOT NULL THEN COALESCE(a.unread_count,0)>0 WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0) ELSE COALESCE(source.sequence,0)>COALESCE(k.read_through,0) OR EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?{owner_p} AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END)"
             )
         } else {
             "1".to_owned()
@@ -877,13 +919,17 @@ fn hydrate_records<S: AsRef<str>>(
     if !stale.is_empty() {
         return Err(IndexedReadError::NeedsRebuild(stale));
     }
-    populate_ancestors(c, &mut records)?;
+    populate_ancestors(c, id_prefix, &mut records)?;
     Ok(records)
 }
 
 // Resolve ordered live ancestors and immediate parent title for non-root rows only.
 // Root-only pages with no pinned children return immediately with zero extra queries.
-fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), StoreError> {
+fn populate_ancestors(
+    c: &Connection,
+    prefix: &str,
+    records: &mut [Record],
+) -> Result<(), StoreError> {
     if !records.iter().any(|r| {
         r.metadata
             .configuration
@@ -894,10 +940,22 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
         return Ok(());
     }
     let mut stmt = c.prepare_cached(
-        "SELECT json_extract(s.configuration,'$.parentSessionId'), COALESCE(json_extract(s.configuration,'$.title'),'')          FROM session_control s          JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1          WHERE s.id=?1            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+        "SELECT json_extract(s.configuration,'$.parentSessionId'), COALESCE(json_extract(s.configuration,'$.title'),''),
+                s.created_at, b.value_json IS NOT NULL, b.value_json ->> 'replacedAt'
+         FROM session_control s
+         JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+         LEFT JOIN plugin_data b ON b.package_id='maka.baka' AND b.scope_id='profile' AND b.key=?2||'former/'||s.id
+         WHERE s.id=?1 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
     )?;
-    let mut cache: std::collections::HashMap<String, Option<(Option<String>, String)>> =
-        std::collections::HashMap::new();
+    #[derive(Clone)]
+    struct Ancestor {
+        parent: Option<String>,
+        title: String,
+        created_at: u64,
+        baka: bool,
+        replaced_at: Option<u64>,
+    }
+    let mut cache = std::collections::HashMap::<String, Option<Ancestor>>::new();
     for record in records.iter_mut() {
         let Some(first_parent) = record
             .metadata
@@ -910,6 +968,7 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
         };
         let mut seen = std::collections::HashSet::new();
         seen.insert(record.metadata.id.clone());
+        let mut child_created_at = record.metadata.created_at;
         let mut cursor = Some(first_parent);
         let mut ancestors = Vec::new();
         let mut parent_title = None;
@@ -920,20 +979,36 @@ fn populate_ancestors(c: &Connection, records: &mut [Record]) -> Result<(), Stor
             let entry = if let Some(cached) = cache.get(&pid) {
                 cached.clone()
             } else {
-                let row: Option<(Option<String>, String)> = stmt
-                    .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
+                let row = stmt
+                    .query_row([pid.as_str(), prefix], |r| {
+                        Ok(Ancestor {
+                            parent: r.get(0)?,
+                            title: r.get(1)?,
+                            created_at: r.get(2)?,
+                            baka: r.get(3)?,
+                            replaced_at: r.get(4)?,
+                        })
+                    })
                     .optional()?;
                 cache.insert(pid.clone(), row.clone());
                 row
             };
-            let Some((next_parent, title)) = entry else {
+            let Some(ancestor) = entry else {
                 break;
             };
+            if ancestor.baka
+                && ancestor
+                    .replaced_at
+                    .is_none_or(|end| child_created_at < end)
+            {
+                record.baka_chat.get_or_insert(false);
+            }
             if ancestors.is_empty() {
-                parent_title = Some(title);
+                parent_title = Some(ancestor.title);
             }
             ancestors.push(pid);
-            cursor = next_parent;
+            child_created_at = ancestor.created_at;
+            cursor = ancestor.parent;
         }
         record.ancestor_ids = ancestors;
         record.parent_title = parent_title;
@@ -978,9 +1053,13 @@ struct Raw {
     source_unread: bool,
     room_revision: Option<i64>,
     has_active_children: bool,
+    baka_chat: Option<bool>,
     group_id: Option<String>,
     home_room: Option<HomeRoom>,
     room_activity: RoomParticipantActivity,
+    unread_count: i64,
+    muted: bool,
+    room_agents: Option<u32>,
 }
 impl Raw {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -1024,6 +1103,10 @@ impl Raw {
             group_id: r.get(36)?,
             home_room: r.get(37)?,
             room_activity: read_member_activity(r, 38)?,
+            unread_count: r.get(39)?,
+            muted: r.get(40)?,
+            room_agents: r.get(41)?,
+            baka_chat: r.get(42)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -1114,12 +1197,21 @@ impl Raw {
             _ => return Err(invalid("catalog message index incomplete")),
         };
         let room_revision = self.room_revision.map(unsigned_integer).transpose()?;
+        let is_room = room_revision.is_some();
+        let unread_count = if is_room {
+            unsigned_integer(self.unread_count)?
+        } else {
+            0
+        };
         Ok(Record {
-            is_room: room_revision.is_some(),
+            is_room,
             home_room: self.home_room,
             room_activity: self.room_activity,
+            room_agents: self.room_agents,
             room_revision,
+            muted: self.muted,
             has_active_children: self.has_active_children,
+            baka_chat: self.baka_chat,
             ancestor_ids: Vec::new(),
             parent_title: None,
             group_id: self.group_id,
@@ -1145,7 +1237,12 @@ impl Raw {
                 pending_interaction_since: self.pending_since.map(unsigned_integer).transpose()?,
             },
             read_state: ReadState {
-                has_unread: self.unread || self.late,
+                has_unread: if is_room {
+                    unread_count > 0
+                } else {
+                    self.unread || self.late
+                },
+                unread_count,
                 last_read_message_id: self.read_message,
             },
             last_message,

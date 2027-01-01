@@ -93,6 +93,19 @@ pub struct Selection {
     pub settings: Settings,
 }
 
+impl Selection {
+    /// Whether this selection targets an external agent CLI/ACP executor, which
+    /// runs outside Maka's sandbox and must always retain full workspace access.
+    pub fn is_external(&self) -> bool {
+        self.executor == "external"
+            && self
+                .settings
+                .runtime
+                .as_deref()
+                .is_some_and(|runtime| !runtime.is_empty())
+    }
+}
+
 #[derive(
     Clone,
     Copy,
@@ -250,6 +263,10 @@ impl BackendPreference {
             Self::Model { host_root_id, .. } => host_root_id.as_deref(),
             Self::Executor { selection } => selection.host_root_id.as_deref(),
         }
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::Executor { selection } if selection.is_external())
     }
 }
 

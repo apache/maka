@@ -539,23 +539,17 @@ async fn execute(
                     through,
                     before,
                 } => {
-                    let (rendered, pinned_through) = access
-                        .render_session_resource(&session_id, through, before.as_deref(), context)
-                        .await?;
-                    if !request.is_continuation() {
-                        request
-                            .bind_resource(&ResourceAddress::Session {
-                                session_id,
-                                through: pinned_through,
-                                before,
-                            })
-                            .map_err(failed)?;
-                    }
-                    let page = request
-                        .page_with_budget(&rendered, read_page_budget())
-                        .map_err(failed)?;
-                    cancelled(cancellation)?;
-                    return serde_json::to_value(page).map(Output::Json).map_err(failed);
+                    let host = (access, context);
+                    return read_session_resource_page(
+                        session_id,
+                        through,
+                        before,
+                        request,
+                        read_page_budget(),
+                        &host,
+                        cancellation,
+                    )
+                    .await;
                 }
                 ResourceAddress::ExternalHistory(task_id) => {
                     if !request.is_continuation() {
@@ -875,10 +869,325 @@ fn workspace_file_read_page_budget(origin: &maka_agent_facts::tool_call::ToolOri
     page_budget_for(target)
 }
 
+trait SessionResourceAccess: Sync {
+    fn render<'a>(
+        &'a self,
+        session_id: &'a str,
+        through: Option<u64>,
+        before: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>,
+    >;
+    fn claim<'a>(
+        &'a self,
+        session_id: &'a str,
+        run: maka_agent_facts::durable::RunId,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), ToolError>>;
+}
+
+impl SessionResourceAccess for (&dyn NativeCallAccess, &Context) {
+    fn render<'a>(
+        &'a self,
+        session_id: &'a str,
+        through: Option<u64>,
+        before: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>,
+    > {
+        self.0
+            .render_session_resource(session_id, through, before, self.1)
+    }
+    fn claim<'a>(
+        &'a self,
+        session_id: &'a str,
+        run: maka_agent_facts::durable::RunId,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), ToolError>> {
+        self.0
+            .claim_session_read_completion(session_id, run, self.1)
+    }
+}
+
+async fn read_session_resource_page(
+    session_id: String,
+    through: Option<u64>,
+    before: Option<String>,
+    mut request: maka_agent_facts::read::ReadRequest,
+    budget: usize,
+    access: &dyn SessionResourceAccess,
+    cancellation: &CancellationToken,
+) -> Result<Output, ToolError> {
+    let rendered = access
+        .render(&session_id, through, before.as_deref())
+        .await?;
+    let is_continuation = request.is_continuation();
+    if !is_continuation {
+        if through.is_some() || before.is_some() {
+            request.mark_partial_slice();
+        }
+        request
+            .bind_resource(&maka_agent_facts::read::ResourceAddress::Session {
+                session_id: session_id.clone(),
+                through: rendered.through,
+                before: before.clone(),
+            })
+            .map_err(failed)?;
+    }
+    let page = request
+        .page_with_budget(&rendered.markdown, budget)
+        .map_err(failed)?;
+    cancelled(cancellation)?;
+    if before.is_none()
+        && (through.is_none() || is_continuation)
+        && page.reached_source_end(&request)
+        && let Some(run) = rendered.terminal_run
+    {
+        access.claim(&session_id, run).await?;
+    }
+    serde_json::to_value(page).map(Output::Json).map_err(failed)
+}
+
 fn page_budget_for(target: usize) -> usize {
     let envelope = serde_json::to_string(&FileResult::Completed { value: Value::Null })
         .expect("file result envelope")
         .len()
         - "null".len();
     target - envelope
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use maka_agent_authority::computer::RenderedSessionResource;
+    use maka_agent_facts::{
+        durable::RunId,
+        read::{ReadInput, ReadPage, ResourceAddress},
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::Mutex;
+
+    struct StubSessionAccess {
+        markdown: String,
+        through: u64,
+        terminal_run: RunId,
+        claimed: Mutex<Vec<(String, RunId)>>,
+    }
+
+    impl SessionResourceAccess for StubSessionAccess {
+        fn render<'a>(
+            &'a self,
+            _: &'a str,
+            through: Option<u64>,
+            before: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<RenderedSessionResource, ToolError>> {
+            let markdown = self.markdown.clone();
+            let pinned = through.unwrap_or(self.through);
+            let terminal_run =
+                (before.is_none() && pinned >= self.through).then_some(self.terminal_run);
+            Box::pin(async move {
+                Ok(RenderedSessionResource {
+                    markdown,
+                    through: Some(pinned),
+                    terminal_run,
+                })
+            })
+        }
+        fn claim<'a>(
+            &'a self,
+            session_id: &'a str,
+            run: RunId,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            self.claimed.lock().unwrap().push((session_id.into(), run));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn make_stub(markdown: &str, run: RunId) -> StubSessionAccess {
+        StubSessionAccess {
+            markdown: markdown.into(),
+            through: 50,
+            terminal_run: run,
+            claimed: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn run_read(access: &StubSessionAccess, input: ReadInput, budget: usize) -> ReadPage {
+        let request = input.resolve().unwrap();
+        let Some(ResourceAddress::Session {
+            session_id,
+            through,
+            before,
+        }) = ResourceAddress::parse(request.path()).unwrap()
+        else {
+            panic!("expected session resource");
+        };
+        let cancel = CancellationToken::new();
+        let Output::Json(value) = read_session_resource_page(
+            session_id, through, before, request, budget, access, &cancel,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected json page");
+        };
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_resource_read_claims_only_on_complete_tail_reads() {
+        let run = RunId::new();
+        let markdown = "# Conversation: Worker (maka://session/w1)\nWorkspace: /tmp\n\n### User\ncheck PR\n\n### Assistant\nfinal answer line 1\nfinal answer line 2\n";
+        let access = make_stub(markdown, run);
+
+        // limit: 1 finishes its slice (next == None) without reaching EOF -> must not claim.
+        let p = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: None,
+                limit: NonZeroUsize::new(1),
+            },
+            read_page_budget(),
+        )
+        .await;
+        assert!(p.next.is_none());
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // offset past EOF returns empty page (next == None) -> must not claim.
+        let p = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: Some(999_999),
+                limit: None,
+            },
+            read_page_budget(),
+        )
+        .await;
+        assert!(p.next.is_none());
+        assert_eq!(p.returned_lines, 0);
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Non-zero explicit offset skips earlier lines -> must not claim.
+        let p = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: Some(2),
+                limit: None,
+            },
+            read_page_budget(),
+        )
+        .await;
+        assert!(p.next.is_none());
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Non-zero explicit offset across multiple continuation pages -> must not claim.
+        let p1 = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: Some(2),
+                limit: None,
+            },
+            80,
+        )
+        .await;
+        let mut cursor = p1
+            .next
+            .expect("offset multi-page read should paginate under small budget");
+        let mut offset_pages = 1usize;
+        loop {
+            let page = run_read(&access, cursor, 80).await;
+            offset_pages += 1;
+            if let Some(more) = page.next {
+                cursor = more;
+            } else {
+                break;
+            }
+        }
+        assert!(offset_pages >= 2);
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Explicit historical through parameter (single-page and multi-page) -> must not claim.
+        let p = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1?through=10".into(),
+                offset: None,
+                limit: None,
+            },
+            read_page_budget(),
+        )
+        .await;
+        assert!(p.next.is_none());
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        let p1 = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1?through=50".into(),
+                offset: None,
+                limit: None,
+            },
+            80,
+        )
+        .await;
+        let mut cursor = p1
+            .next
+            .expect("explicit through read should paginate under small budget");
+        loop {
+            let page = run_read(&access, cursor, 80).await;
+            if let Some(more) = page.next {
+                cursor = more;
+            } else {
+                break;
+            }
+        }
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        // Multi-page read from head: page 1 (next.is_some) must not claim; final continuation page claims.
+        let p1 = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: None,
+                limit: None,
+            },
+            80,
+        )
+        .await;
+        let next = p1
+            .next
+            .expect("first page should truncate under small budget");
+        assert!(access.claimed.lock().unwrap().is_empty());
+
+        let mut cursor = next;
+        loop {
+            let page = run_read(&access, cursor, 80).await;
+            if let Some(more) = page.next {
+                assert!(access.claimed.lock().unwrap().is_empty());
+                cursor = more;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(*access.claimed.lock().unwrap(), vec![("w1".into(), run)]);
+
+        // Single-page complete tail read claims immediately.
+        access.claimed.lock().unwrap().clear();
+        let full = run_read(
+            &access,
+            ReadInput {
+                path: "maka://session/w1".into(),
+                offset: None,
+                limit: None,
+            },
+            read_page_budget(),
+        )
+        .await;
+        assert!(full.next.is_none());
+        assert_eq!(*access.claimed.lock().unwrap(), vec![("w1".into(), run)]);
+    }
 }

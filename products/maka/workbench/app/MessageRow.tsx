@@ -24,7 +24,7 @@ import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, untracked, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
 import { platform, reduceMotion } from 'nsh';
-import { ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { ContextMenu, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
 import { createMessageSelection, type MessageSelection } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
@@ -35,6 +35,7 @@ import { Icon } from './Icon';
 import {
   activityMessage,
   hasTextPrefix,
+  hidesActivityPreview,
   isReplyWithActions,
   messageBytes,
   messageKey,
@@ -49,6 +50,12 @@ import type {
 import type { InlineCitation } from './answerCitations';
 import { MarkdownBody } from './MarkdownBody';
 import type { SpecRetryControl } from './spec/session';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -60,33 +67,27 @@ import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
 import { bakaUserMessagePreviewLines } from '../../../../plugins/shared/userMessagePreview';
 import { useLiveMessageStyle } from './roomMotion';
 import {
-  animateDisclosure,
-  dropdownMotionProps,
-  motion,
-  chatBodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  Disclosure,
-  disclosureContentInset,
-  disclosureTitleStyle,
-  layered,
-  floatingStyle,
-  highContrast,
-  hoverRevealClass,
+  FONT_SIZES,
   IconButton,
-  isTouchIdiom,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
-  radius,
-  secondaryTextStyle,
-  textTooltip,
-  raisedShadow,
-  fontSizes,
-  menuDetailTextStyle,
-} from './ui';
+  MenuItem,
+  Tooltip,
+  animateDisclosure,
+  dropdownMotionConfig,
+  layeredColor,
+  resolveControlStyle,
+  resolveDisclosureContentInset,
+  resolveDisclosureTitleStyle,
+  resolveElevationShadow,
+  resolveFloatingSurfaceStyle,
+  resolveHoverRevealClass,
+  resolveInteractiveSurfaceTextColors,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { appearance } from './appearance';
+import { Disclosure } from './Disclosure';
 import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
@@ -118,6 +119,25 @@ import { useHost } from './host';
 import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
 
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const layeredSelected = (fill: string) => {
+  const t = useResolvedTheme();
+  return t.terminal
+    ? t.colors.raised
+    : layeredColor(fill, t.colors.text, 'selected', t.dark, t.highContrast);
+};
+const raisedShadowStyle = () => {
+  const t = useResolvedTheme();
+  const shadow = resolveElevationShadow(
+    1,
+    t.isCustomLook ? t.look : null,
+    t.colors,
+    t.dark,
+    t.terminal,
+  );
+  return shadow ? { boxShadow: shadow } : {};
+};
+
 /** What names a message the Host generated in place of its text; null for the user's own. */
 export function originLabel(origin: MessageOrigin | null | undefined): string | null {
   // One line: an objective written on several lines reads on as far as there is room.
@@ -126,6 +146,16 @@ export function originLabel(origin: MessageOrigin | null | undefined): string | 
         objective: origin.objective.replace(/\s+/g, ' ').trim(),
       })
     : null;
+}
+
+/** True when a user body row renders its own body content rather than a note/activity divider. */
+export function isStandardBodyUserRow(row: Pick<Row, 'role' | 'field' | 'origin'>): boolean {
+  return (
+    row.role === 'user' &&
+    row.field === 'body' &&
+    originLabel(row.origin) === null &&
+    !activityMessage(row.origin)
+  );
 }
 
 function sessionTitle(sessionId: string, senders?: MessageSenders): string {
@@ -199,7 +229,10 @@ function FullAgentMessage(props: {
       when={body() !== null || !!failure()}
       else={
         <If when={showLoading()}>
-          <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+          <LoadingIndicator
+            label={tr('Reading details…')}
+            color={useResolvedTheme().colors.muted}
+          />
         </If>
       }
     >
@@ -208,8 +241,10 @@ function FullAgentMessage(props: {
         else={
           <Text
             style={{
-              ...secondaryTextStyle,
-              color: failure() ? C.danger : C.text,
+              ...resolveSecondaryTextStyle(useResolvedTheme()),
+              color: failure()
+                ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').danger
+                : useResolvedTheme().surfaces.panel.foregrounds.text,
               userSelect: 'text',
             }}
             textSource={failure() ? undefined : { id: props.sourceId, offset: 0 }}
@@ -249,6 +284,8 @@ export function MessageRow(props: {
   localQuickReply?: boolean;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
   hasSources?(): boolean;
   sourcesOpen?(): boolean;
   openSources?(): void;
@@ -269,6 +306,8 @@ export function MessageRow(props: {
   ownerKey?: () => string;
   toolMaxHeight: () => number;
   toolProgress?(id: string): ToolActivity['phase'] | null;
+  /** The person is about to open or close this row in place. */
+  onOpen?(open: boolean): void;
   onToolReading?(key: string): void;
   inspectTool?(key: string): void;
   finalActions?(
@@ -310,6 +349,7 @@ export function MessageRow(props: {
   multiSelectId?: () => string;
   /** True only when a message genuinely arrives live after session hydration. */
   isLive?: () => boolean;
+  galleryOwner?: string | (() => string | undefined);
   testID?: string;
 }) {
   const host = useHost();
@@ -365,6 +405,18 @@ export function MessageRow(props: {
     return 'standard';
   });
 
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
+  const plainHighlight = () => plainSearch()?.highlight() ?? null;
+  const failureText = () => row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
+  const failureRuns = () => {
+    const active = plainHighlight();
+    if (!active || active.ranges.length === 0) return null;
+    return splitHighlightRuns(failureText(), active.ranges, active.current);
+  };
   const fallbackExpanded = signal(false);
   const fallbackSourceMode = signal(false);
   const expanded = () => (props.viewState?.expanded ?? fallbackExpanded)();
@@ -377,6 +429,8 @@ export function MessageRow(props: {
   };
   const setExpanded = (action: MessageRowToggle) => {
     if (!ownsRow(action)) return;
+    // A tool's details keep their own reading place.
+    if (row().tool == null && row().role !== 'tool_call') props.onOpen?.(action.value);
     animateDisclosure();
     (props.viewState?.expanded ?? fallbackExpanded).set(action.value);
   };
@@ -493,7 +547,7 @@ export function MessageRow(props: {
     };
     const preview = computed(() => {
       const value = row();
-      if (expanded() || value.origin?.kind === 'work_facts_delta') return '';
+      if (expanded() || hidesActivityPreview(value.origin)) return '';
       if (value.fragments && value.fragments[0]?.offset !== 0) return '';
       const match = /\S[\s\S]{0,239}/u.exec(value.text);
       const start = match?.[0];
@@ -525,6 +579,8 @@ export function MessageRow(props: {
         sessionId={props.sessionId}
         row={row}
         sourceId={sourceId()}
+        galleryOwner={props.galleryOwner}
+        bindSearch={props.bindSearch}
         compact
         fullColor
         text={text}
@@ -539,7 +595,7 @@ export function MessageRow(props: {
           tooltip={tooltip()}
           icon={scheduled() || row().origin?.kind === 'work_facts_delta' ? 'activity' : 'split'}
           open={expanded()}
-          terminalInset={controlStyle().paddingHorizontal}
+          terminalInset={resolveControlStyle(useResolvedTheme()).paddingHorizontal}
           onPress={inputAction(setExpanded, {
             sessionId: props.sessionId,
             key: rowKey(row()),
@@ -573,11 +629,13 @@ export function MessageRow(props: {
             <Text
               style={[
                 {
-                  ...captionTextStyle,
+                  ...resolveSecondaryTextStyle(useResolvedTheme()),
                   minWidth: 0,
                   maxWidth: preview() ? '48%' : undefined,
                   flexShrink: preview() ? 0 : 1,
-                  color: expanded() ? C.text : C.secondary,
+                  color: expanded()
+                    ? resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').text
+                    : resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
@@ -587,22 +645,31 @@ export function MessageRow(props: {
             <If when={preview()}>
               <Text
                 style={[
-                  { ...captionTextStyle, minWidth: 0, flexShrink: 1, color: C.muted },
+                  {
+                    ...resolveSecondaryTextStyle(useResolvedTheme()),
+                    minWidth: 0,
+                    flexShrink: 1,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted,
+                  },
                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                 ]}
               >
                 {`·  ${preview()}`}
               </Text>
             </If>
-            <If when={platform.idiom !== 'terminal'}>
-              <Icon name={expanded() ? 'down' : 'right'} size={12} color={C.muted} />
+            <If when={!useResolvedTheme().terminal}>
+              <Icon
+                name={expanded() ? 'down' : 'right'}
+                size={12}
+                color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted}
+              />
             </If>
           </View>
         </Disclosure>
         <If when={expanded()}>
           <View
             style={{
-              paddingLeft: disclosureContentInset(24),
+              paddingLeft: resolveDisclosureContentInset(useResolvedTheme(), 24),
               paddingVertical: 4,
               gap: 8,
             }}
@@ -613,8 +680,14 @@ export function MessageRow(props: {
                 <If
                   when={sender() || row().origin?.kind === 'cross_root'}
                   else={
-                    <Text style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}>
-                      <SourceText row={row} sourceId={sourceId()} />
+                    <Text
+                      style={{
+                        ...resolveSecondaryTextStyle(useResolvedTheme()),
+                        color: useResolvedTheme().colors.text,
+                        userSelect: 'text',
+                      }}
+                    >
+                      <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                     </Text>
                   }
                 >
@@ -634,6 +707,7 @@ export function MessageRow(props: {
                 sessionId={props.sessionId}
                 through={row().metadataThrough ?? through()}
                 position={row().position}
+                galleryOwner={props.galleryOwner}
                 attachments={row().attachments!}
                 preview={previewImage}
                 openAttachment={openAttachment}
@@ -729,16 +803,11 @@ export function MessageRow(props: {
       });
     const Item = (props: { label: string; disabled?: boolean; select(): void }) => (
       <MenuItem
-        accessibilityLabel={props.label}
+        label={props.label}
         disabled={props.disabled}
         onSelect={props.select}
-        style={{ ...menuRowStyle(), minWidth: 160 }}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-        disabledStyle={controlDisabledStyle}
-      >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
-      </MenuItem>
+        style={{ minWidth: 160 }}
+      />
     );
     // The passage selected as the menu opened; the selection may go as it opens.
     const copySelection = () => {
@@ -784,7 +853,10 @@ export function MessageRow(props: {
     );
     const revealed = () =>
       menu && !compact()
-        ? hoverRevealClass({ keepVisible: exporter.menuOpen() || actionMenuOpen() })
+        ? resolveHoverRevealClass(useResolvedTheme(), {
+            keepVisible: exporter.menuOpen() || actionMenuOpen(),
+            touch: isTouchIdiom(),
+          })
         : undefined;
     const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
     // The side questions whose passage TextView underlined in the reply.
@@ -810,8 +882,8 @@ export function MessageRow(props: {
         disabled={compact()}
         offset={4}
         margin={8}
-        {...dropdownMotionProps()}
-        popupStyle={floatingStyle()}
+        {...dropdownMotionConfig(useResolvedTheme())}
+        popupStyle={resolveFloatingSurfaceStyle(useResolvedTheme())}
         onOpenChange={({ open }) => selection.holdForMenu(open)}
         trigger={trigger}
       >
@@ -853,7 +925,7 @@ export function MessageRow(props: {
     });
     const userTopSpacer = () => user() && !compactChat;
     const userTopPadding = () => (!userTopSpacer() ? 0 : isBakaMainChat() ? 6 : 16);
-    const bakaBubbleFill = () => C.raised;
+    const bakaBubbleFill = () => useResolvedTheme().colors.raised;
     const message = (
       <View
         testID={props.testID}
@@ -889,13 +961,15 @@ export function MessageRow(props: {
                 <View
                   class={
                     highlighted && !reduceMotion()
-                      ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                      ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
                       : undefined
                   }
                   style={{
                     gap: compactChat ? 0 : 8,
-                    borderRadius: radius(12),
-                    backgroundColor: highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+                    borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 12),
+                    backgroundColor: highlighted?.()
+                      ? layeredSelected(useResolvedTheme().surfaces.sheet.background)
+                      : undefined,
                   }}
                 >
                   <If
@@ -915,8 +989,20 @@ export function MessageRow(props: {
                                 })
                               }
                             >
-                              <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} />
+                              <Text
+                                style={{
+                                  color: useResolvedTheme().colors.text,
+                                  ...resolveReadingTextStyle(useResolvedTheme(), {
+                                    chatLineSpacing: appearance.chatLineSpacing(),
+                                    includeLetterSpacing: false,
+                                  }),
+                                }}
+                              >
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  highlight={plainHighlight}
+                                />
                               </Text>
                             </View>
                           );
@@ -927,9 +1013,11 @@ export function MessageRow(props: {
                           retrySpec={props.retrySpec}
                           citations={citations}
                           bindToc={props.bindToc}
+                          bindSearch={props.bindSearch}
                           sessionId={props.sessionId}
                           row={row}
                           sourceId={sourceId()}
+                          galleryOwner={props.galleryOwner}
                           fillingPrefix={fillingPrefix}
                           openLink={openLink}
                           userScroll={userScroll}
@@ -960,8 +1048,20 @@ export function MessageRow(props: {
                             })
                           }
                         >
-                          <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                            <SourceText row={row} sourceId={sourceId()} />
+                          <Text
+                            style={{
+                              color: useResolvedTheme().colors.text,
+                              ...resolveReadingTextStyle(useResolvedTheme(), {
+                                chatLineSpacing: appearance.chatLineSpacing(),
+                                includeLetterSpacing: false,
+                              }),
+                            }}
+                          >
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </View>
                       );
@@ -1024,7 +1124,7 @@ export function MessageRow(props: {
                                 <>
                                   <If when={hasSources?.() && !compactChat}>
                                     <IconButton
-                                      compact
+                                      size="sm"
                                       label={tr('Sources')}
                                       icon="globe"
                                       selected={Boolean(props.sourcesOpen?.())}
@@ -1033,7 +1133,7 @@ export function MessageRow(props: {
                                   </If>
                                   <If when={iconActions() && !compactChat}>
                                     <IconButton
-                                      compact
+                                      size="sm"
                                       label={
                                         sourceMode()
                                           ? tr('Show formatted message')
@@ -1052,7 +1152,7 @@ export function MessageRow(props: {
                           <If when={!(replyActions() && finalActions !== undefined)}>
                             <If when={hasSources?.() && !(compactChat && replyActions())}>
                               <IconButton
-                                compact
+                                size="sm"
                                 label={tr('Sources')}
                                 icon="globe"
                                 selected={Boolean(props.sourcesOpen?.())}
@@ -1061,7 +1161,7 @@ export function MessageRow(props: {
                             </If>
                             <If when={iconActions() && !(compactChat && replyActions())}>
                               <IconButton
-                                compact
+                                size="sm"
                                 label={
                                   sourceMode()
                                     ? tr('Show formatted message')
@@ -1075,12 +1175,14 @@ export function MessageRow(props: {
                           </If>
                           <If when={replyFooterText()}>
                             <Text
-                              tooltip={textTooltip(() =>
-                                showReplyTimestamp() ? timestampTooltip() : undefined,
-                              )}
+                              tooltip={
+                                <Tooltip
+                                  content={showReplyTimestamp() ? timestampTooltip() : undefined}
+                                />
+                              }
                               style={{
-                                color: C.muted,
-                                fontSize: fontSizes.caption,
+                                color: useResolvedTheme().colors.muted,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 16,
                                 paddingLeft: 2,
                                 flexShrink: 1,
@@ -1143,28 +1245,71 @@ export function MessageRow(props: {
                         </If>
                       }
                     >
-                      <If when={platform.idiom === 'terminal'}>
-                        <Icon name="thinking" color={C.muted} />
+                      <If when={useResolvedTheme().terminal}>
+                        <Icon
+                          name="thinking"
+                          color={
+                            resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').muted
+                          }
+                        />
                       </If>
-                      <Text
-                        style={[
-                          { ...disclosureTitleStyle, color: C.secondary },
-                          { numberOfLines: 1, textOverflow: 'ellipsis' },
-                        ]}
-                      >
-                        {preview()}
-                      </Text>
+                      {(() => {
+                        const titleRuns = computed(() => {
+                          const titleText = preview();
+                          const active = props.highlightPreview?.(titleText, rowKey(row()));
+                          if (!active || active.ranges.length === 0) return null;
+                          return splitHighlightRuns(titleText, active.ranges, active.current);
+                        });
+                        return (
+                          <Text
+                            style={[
+                              {
+                                ...resolveDisclosureTitleStyle(useResolvedTheme()),
+                                color: resolveInteractiveSurfaceTextColors(
+                                  useResolvedTheme(),
+                                  'panel',
+                                ).secondary,
+                              },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            <If when={titleRuns() !== null} else={preview()}>
+                              <Each
+                                of={titleRuns() ?? []}
+                                key={(run) => `${run.offset}:${run.text.length}`}
+                              >
+                                {(run) => (
+                                  <Text
+                                    style={
+                                      run().kind === 'plain'
+                                        ? undefined
+                                        : {
+                                            backgroundColor: searchMatchBackground(
+                                              useResolvedTheme().dark,
+                                              run().kind === 'current',
+                                            ),
+                                          }
+                                    }
+                                  >
+                                    {run().text}
+                                  </Text>
+                                )}
+                              </Each>
+                            </If>
+                          </Text>
+                        );
+                      })()}
                     </Disclosure>
                     <If when={streamingThought() !== null}>
                       <ThinkingPeek
                         text={() => streamingThought() ?? ''}
-                        inset={disclosureContentInset(24)}
+                        inset={resolveDisclosureContentInset(useResolvedTheme(), 24)}
                       />
                     </If>
                     <If when={expanded() && detailed()}>
                       <View
                         style={{
-                          paddingLeft: disclosureContentInset(24),
+                          paddingLeft: resolveDisclosureContentInset(useResolvedTheme(), 24),
                           paddingVertical: 4,
                         }}
                       >
@@ -1174,6 +1319,7 @@ export function MessageRow(props: {
                             <MarkdownBody
                               retrySpec={props.retrySpec}
                               citations={citations}
+                              bindSearch={props.bindSearch}
                               sessionId={props.sessionId}
                               row={row}
                               sourceId={sourceId()}
@@ -1185,11 +1331,18 @@ export function MessageRow(props: {
                         >
                           <Text
                             style={[
-                              { ...secondaryTextStyle, color: C.muted },
+                              {
+                                ...resolveSecondaryTextStyle(useResolvedTheme()),
+                                color: useResolvedTheme().colors.muted,
+                              },
                               { userSelect: 'text' },
                             ]}
                           >
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         </If>
                       </View>
@@ -1270,7 +1423,7 @@ export function MessageRow(props: {
                           accessibilityElementsHidden
                           class={
                             !reduceMotion()
-                              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                              ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
                               : undefined
                           }
                           style={{
@@ -1279,9 +1432,9 @@ export function MessageRow(props: {
                             right: -4,
                             bottom: -4,
                             left: -4,
-                            borderRadius: radius(12),
+                            borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 12),
                             backgroundColor: highlighted?.()
-                              ? layered(C.surface, 'selected')
+                              ? layeredSelected(useResolvedTheme().colors.surface)
                               : 'transparent',
                             pointerEvents: 'none',
                           }}
@@ -1292,6 +1445,7 @@ export function MessageRow(props: {
                         sessionId={props.sessionId}
                         through={row().metadataThrough ?? through()}
                         position={row().position}
+                        galleryOwner={props.galleryOwner}
                         attachments={row().attachments!}
                         preview={previewImage}
                         openAttachment={openAttachment}
@@ -1308,7 +1462,7 @@ export function MessageRow(props: {
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                          ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -1322,34 +1476,40 @@ export function MessageRow(props: {
                         paddingHorizontal: 14,
                         paddingVertical: compactChat ? 7 : 8,
                         gap: 6,
-                        ...(platform.idiom === 'terminal'
+                        ...(useResolvedTheme().terminal
                           ? {
-                              borderRadius: compactChat ? radius(12) : radius(14),
+                              borderRadius: resolveThemeNominalRadius(
+                                useResolvedTheme(),
+                                compactChat ? 12 : 14,
+                              ),
                             }
                           : isBakaMainChat()
                             ? {
-                                borderRadius: radius(13),
-                                ...(highContrast()
-                                  ? { borderWidth: lineWidth(), borderColor: C.line }
+                                borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 13),
+                                ...(useResolvedTheme().highContrast
+                                  ? {
+                                      borderWidth: useResolvedTheme().geometry.lineWidth,
+                                      borderColor: useResolvedTheme().colors.line,
+                                    }
                                   : { borderWidth: 0 }),
                               }
                             : {
-                                borderRadius: radius(12),
-                                borderWidth: lineWidth(),
-                                borderColor: C.lineSoft,
-                                ...raisedShadow(),
+                                borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 12),
+                                borderWidth: useResolvedTheme().geometry.lineWidth,
+                                borderColor: useResolvedTheme().colors.lineSoft,
+                                ...raisedShadowStyle(),
                               }),
                         backgroundColor: isBakaMainChat()
                           ? highlighted?.()
-                            ? layered(bakaBubbleFill(), 'selected')
+                            ? layeredSelected(bakaBubbleFill())
                             : bakaBubbleFill()
                           : highlighted?.()
-                            ? layered(C.surface, 'selected')
+                            ? layeredSelected(useResolvedTheme().colors.surface)
                             : beside
-                              ? C.panel
-                              : platform.idiom === 'terminal'
-                                ? C.card
-                                : C.surface,
+                              ? useResolvedTheme().surfaces.panel.background
+                              : useResolvedTheme().terminal
+                                ? useResolvedTheme().surfaces.group.background
+                                : useResolvedTheme().colors.surface,
                       }}
                     >
                       <MessageQuotes
@@ -1381,19 +1541,25 @@ export function MessageRow(props: {
                             : undefined
                         }
                         menu={menu ? withMenu : undefined}
-                        onCollapse={selection.clear}
+                        onToggle={(open) => {
+                          if (!open) selection.clear();
+                          props.onOpen?.(open);
+                        }}
+                        highlightPreview={props.highlightPreview}
                       >
                         <SkillMessage
                           row={row}
                           presentation={userPresentation}
                           sourceId={sourceId()}
                           sessionId={props.sessionId}
+                          galleryOwner={props.galleryOwner}
                           virtualized={userMarkdownVirtualized() ? undefined : false}
                           openSession={props.openSession}
                           openLink={openLink}
                           userScroll={userScroll}
                           menu={menu ? withMenu : undefined}
                           selection={selection}
+                          bindSearch={props.bindSearch}
                         />
                       </UserMessageBody>
                     </View>
@@ -1429,10 +1595,10 @@ export function MessageRow(props: {
                 >
                   <If when={timestamp()}>
                     <Text
-                      tooltip={textTooltip(timestampTooltip)}
+                      tooltip={<Tooltip content={timestampTooltip()} />}
                       style={{
-                        color: C.muted,
-                        fontSize: fontSizes.caption,
+                        color: useResolvedTheme().colors.muted,
+                        fontSize: FONT_SIZES.caption,
                         lineHeight: 16,
                         paddingRight: 4,
                       }}
@@ -1539,8 +1705,8 @@ export function MessageRow(props: {
             flexDirection: 'row',
             alignItems: 'flex-start',
             gap: isSelecting() ? 8 : 0,
-            borderRadius: radius(12),
-            backgroundColor: isSelected() ? C.accent + '12' : undefined,
+            borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 12),
+            backgroundColor: isSelected() ? useResolvedTheme().colors.accent + '12' : undefined,
             paddingHorizontal: isSelecting() ? 6 : 0,
             marginHorizontal: isSelecting() ? -6 : 0,
           }}
@@ -1579,22 +1745,55 @@ export function MessageRow(props: {
                   <If when={platform.idiom !== 'terminal'}>
                     <View
                       style={{
-                        height: secondaryTextStyle.lineHeight,
+                        height: resolveSecondaryTextStyle(useResolvedTheme()).lineHeight,
                         justifyContent: 'center',
                         flexShrink: 0,
                       }}
                     >
-                      <Icon name="statusError" color={C.warning} />
+                      <Icon
+                        name="statusError"
+                        color={
+                          resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').warning
+                        }
+                      />
                     </View>
                   </If>
                   <Text
                     style={[
-                      { ...secondaryTextStyle, color: C.warning, flex: 1, minWidth: 0 },
+                      {
+                        ...resolveSecondaryTextStyle(useResolvedTheme()),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                          .warning,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { userSelect: 'text' },
                     ]}
                   >
                     {/* Host reasons start in lower case: "model HTTP request failed …". */}
-                    {row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase())}
+                    <If when={failureRuns() !== null} else={failureText()}>
+                      <Each
+                        of={failureRuns() ?? []}
+                        key={(run) => `${run.offset}:${run.text.length}`}
+                      >
+                        {(run) => (
+                          <Text
+                            style={
+                              run().kind === 'plain'
+                                ? undefined
+                                : {
+                                    backgroundColor: searchMatchBackground(
+                                      useResolvedTheme().dark,
+                                      run().kind === 'current',
+                                    ),
+                                  }
+                            }
+                          >
+                            {run().text}
+                          </Text>
+                        )}
+                      </Each>
+                    </If>
                     {(repeats?.() ?? 1) > 1
                       ? ` · ${tr('Failed {count} times', { count: repeats!() })}`
                       : ''}

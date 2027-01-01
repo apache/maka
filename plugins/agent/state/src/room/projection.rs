@@ -23,7 +23,7 @@ use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
     attachment::{AttachmentKind, AttachmentRef, StorageRef},
-    input::extract_room_session_references,
+    input::{extract_room_session_references, rewrite_room_explicit_mention_uris},
     room::is_valid_room_avatar_id,
 };
 use serde::{Deserialize, Serialize};
@@ -275,6 +275,7 @@ impl Query for Project {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
                 &owner,
+                self.store.local_root.as_deref(),
                 room,
                 member.title,
                 active_roster,
@@ -301,6 +302,7 @@ impl Query for Project {
                 RoomProjection::load_with_items(
                     db,
                     &owner,
+                    self.store.local_root.as_deref(),
                     room,
                     member.title,
                     active_roster,
@@ -318,14 +320,17 @@ impl Query for Project {
                     session: room.clone(),
                     query,
                     limit: limit.min(100) as u32,
+                    before_sequence: None,
                 }
                 .execute(db)?
+                .items
                 .into_iter()
                 .map(|hit| hit.message)
                 .collect();
                 RoomProjection::load_with_items(
                     db,
                     &owner,
+                    self.store.local_root.as_deref(),
                     room,
                     member.title,
                     active_roster,
@@ -385,8 +390,15 @@ impl Statement for Project {
                 updated.agent,
             )?;
             let members = roster(db, &owner, room)?;
-            let mut view =
-                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
+            let mut view = RoomProjection::load(
+                db,
+                &owner,
+                self.store.local_root.as_deref(),
+                room,
+                updated.title,
+                members,
+                updated.chat_only,
+            )?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -426,8 +438,15 @@ impl Statement for Project {
                     != Some(*old)
             });
             let members = roster(db, &owner, room)?;
-            let mut view =
-                RoomProjection::load(db, &owner, room, updated.title, members, updated.chat_only)?;
+            let mut view = RoomProjection::load(
+                db,
+                &owner,
+                self.store.local_root.as_deref(),
+                room,
+                updated.title,
+                members,
+                updated.chat_only,
+            )?;
             view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
@@ -523,6 +542,7 @@ impl Statement for Project {
         let mut view = RoomProjection::load_with_items(
             db,
             &owner,
+            self.store.local_root.as_deref(),
             room,
             member.title,
             members,
@@ -650,7 +670,7 @@ fn load_historical_guest_members(
                         avatar_id: member.avatar_id.filter(|v| is_valid_room_avatar_id(v)),
                     });
                 }
-            } else if member.archived
+            } else if (member.archived || member.plan.is_some())
                 && member.added_at.is_some()
                 && member.root_id.is_none()
                 && !is_guest
@@ -683,12 +703,13 @@ fn load_historical_guest_members(
              FROM agent_room_members m
              JOIN session_control s ON s.id = m.member_session
              WHERE m.owner = ?1 AND m.session = ?2 AND m.member_session = ?3
-               AND s.archived = 1
+               AND (s.archived = 1 OR ?4)
                AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)",
         )?;
         for session_id in missing_archived_hosts {
+            let seat = super::seat_of(db, owner, room, &session_id)?;
             if let Some((name, avatar_id)) = host_stmt
-                .query_row(params![owner, room, &session_id], |row| {
+                .query_row(params![owner, room, &seat, seat != session_id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })
                 .optional()?
@@ -755,6 +776,7 @@ fn load_historical_guest_members(
 
 fn project_message(
     room: &str,
+    local_root: Option<&str>,
     message: RoomMessage,
     guest_avatars: &HashMap<String, String>,
 ) -> ProjectedMessage {
@@ -812,12 +834,23 @@ fn project_message(
     if item.deleted_at.is_some() {
         return item;
     }
-    item.text = message.content.text;
     item.mentions = message
         .mentions
         .into_iter()
         .map(|id| member_id(room, &id))
         .collect();
+    item.text = if item.mentions.is_empty() {
+        message.content.text
+    } else {
+        let projected_mentions: HashSet<&str> = item.mentions.iter().map(String::as_str).collect();
+        rewrite_room_explicit_mention_uris(message.content.text, |candidate| {
+            let normalized = normalize_local_root_mention(candidate, local_root);
+            let projected = member_id(room, normalized);
+            projected_mentions
+                .contains(projected.as_str())
+                .then(|| format!("maka://session/{projected}"))
+        })
+    };
     item.attachments = message
         .content
         .attachments
@@ -917,6 +950,7 @@ impl RoomProjection {
     fn load(
         db: &Connection,
         owner: &str,
+        local_root: Option<&str>,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -932,6 +966,7 @@ impl RoomProjection {
         Self::load_with_items(
             db,
             owner,
+            local_root,
             room,
             title,
             members,
@@ -948,6 +983,7 @@ impl RoomProjection {
     fn load_with_items(
         db: &Connection,
         owner: &str,
+        local_root: Option<&str>,
         room: &str,
         title: String,
         members: Vec<RosterEntry>,
@@ -983,12 +1019,12 @@ impl RoomProjection {
         };
         let projected_items = items
             .into_iter()
-            .map(|message| project_message(room, message, &avatar_lookup))
+            .map(|message| project_message(room, local_root, message, &avatar_lookup))
             .collect();
         let projected_pinned = pinned
             .into_iter()
             .map(|message| {
-                let mut item = project_message(room, message, &avatar_lookup);
+                let mut item = project_message(room, local_root, message, &avatar_lookup);
                 if item.text.chars().count() > MAX_PINNED_PREVIEW_CHARS {
                     let truncated: String =
                         item.text.chars().take(MAX_PINNED_PREVIEW_CHARS).collect();
@@ -1066,4 +1102,113 @@ fn normalize_mentions(
         }
     }
     Ok(normalized)
+}
+
+fn normalize_local_root_mention<'a>(candidate: &'a str, local_root: Option<&str>) -> &'a str {
+    let Some(local_root) = local_root else {
+        return candidate;
+    };
+    candidate
+        .strip_prefix("maka://root/")
+        .and_then(|rest| rest.strip_prefix(local_root))
+        .and_then(|rest| rest.strip_prefix("/session/"))
+        .unwrap_or(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_message_maps_inline_mentions_including_same_root_qualified_uris() {
+        let room = "room_proj_1";
+        let local_root = "b".repeat(64);
+        let remote_root = "a".repeat(64);
+        let same_root_uri = format!("maka://root/{local_root}/session/s_local");
+        let remote_uri = format!("maka://root/{remote_root}/session/s_remote");
+        let message = RoomMessage {
+            id: "m1".into(),
+            sequence: 1,
+            at: 1,
+            author: RoomAuthor::Human,
+            content: format!(
+                "ping [@Local](maka://session/s_local) [@SameRoot]({same_root_uri}) [@Remote]({remote_uri}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local)"
+            )
+            .into(),
+            reply_to: None,
+            mentions: vec![
+                "s_local".into(),
+                remote_uri.clone(),
+                "guest_agent_g1".into(),
+                "human".into(),
+            ],
+            deliveries: Vec::new(),
+            delivery_states: Vec::new(),
+            published_evidence: Vec::new(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
+            pinned: false,
+        };
+
+        let projected = project_message(room, Some(&local_root), message, &HashMap::new());
+        let local_projected = member_id(room, "s_local");
+        let remote_projected = member_id(room, &remote_uri);
+        assert_eq!(
+            projected.mentions,
+            vec![
+                local_projected.clone(),
+                remote_projected.clone(),
+                "guest_agent_g1".to_owned(),
+                "human".to_owned(),
+            ]
+        );
+        assert_eq!(
+            projected.text,
+            format!(
+                "ping [@Local](maka://session/{local_projected}) [@SameRoot](maka://session/{local_projected}) [@Remote](maka://session/{remote_projected}) [@Guest](maka://session/guest_agent_g1) [@Owner](maka://session/human) [notes](maka://session/s_local)"
+            )
+        );
+        let inline_ids: Vec<String> = extract_room_session_references(&projected.text)
+            .into_iter()
+            .filter(|r| r.explicit_mention)
+            .map(|r| r.session_id)
+            .collect();
+        assert_eq!(
+            inline_ids,
+            vec![
+                local_projected,
+                remote_projected,
+                "guest_agent_g1".to_owned(),
+                "human".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn project_message_leaves_structured_only_and_unmentioned_text_untouched() {
+        let room = "room_proj_2";
+        let local_root = "b".repeat(64);
+        let text = "Please review this without inline links.";
+        let message = RoomMessage {
+            id: "m2".into(),
+            sequence: 2,
+            at: 2,
+            author: RoomAuthor::Human,
+            content: text.to_owned().into(),
+            reply_to: None,
+            mentions: vec!["s_local".into()],
+            deliveries: Vec::new(),
+            delivery_states: Vec::new(),
+            published_evidence: Vec::new(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
+            pinned: false,
+        };
+
+        let projected = project_message(room, Some(&local_root), message, &HashMap::new());
+        assert_eq!(projected.text, text);
+        assert_eq!(projected.mentions, vec![member_id(room, "s_local")]);
+    }
 }

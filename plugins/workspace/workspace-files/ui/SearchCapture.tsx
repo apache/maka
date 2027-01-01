@@ -18,31 +18,50 @@
  */
 
 import { Text, View } from 'nsh';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { UiToolProps } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  radius,
-  sectionHeaderTextStyle,
-} from '../../../../products/maka/workbench/app/ui';
 
 function Section(props: { label: string; text: string; warning?: boolean }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
         paddingHorizontal: 8,
         paddingVertical: 8,
-        backgroundColor: C.background,
-        borderRadius: radius(8),
+        backgroundColor: theme().colors.background,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
       }}
     >
-      <Text style={[sectionHeaderTextStyle(), { userSelect: 'none' }]}>{props.label}</Text>
       <Text
         style={[
-          { ...codeTextStyle, color: props.warning ? C.warning : C.text },
+          {
+            fontSize: FONT_SIZES.small,
+            lineHeight: 20,
+            fontWeight: FONT_WEIGHTS.medium,
+            color: theme().surfaces.panel.foregrounds.muted,
+          },
+          { userSelect: 'none' },
+        ]}
+      >
+        {props.label}
+      </Text>
+      <Text
+        style={[
+          {
+            fontFamily: 'monospace',
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: props.warning
+              ? resolveSurfaceStatusForeground(theme(), 'panel', 'warning')
+              : theme().surfaces.panel.foregrounds.text,
+          },
           { userSelect: 'text' },
         ]}
       >
@@ -77,15 +96,35 @@ export function SearchCapture(props: UiToolProps & { matches: 'files' | 'matches
     return <Section label={tr('Search pattern')} text={value.pattern} />;
   }
   const result = record(props.value);
-  if (result?.kind === 'failed' && typeof result.message === 'string')
+  if (result?.kind === 'failed' && typeof result.message === 'string') {
+    const theme = () => useResolvedTheme();
+    const danger = () => resolveSurfaceStatusForeground(theme(), 'panel', 'danger');
     return (
       <View style={{ gap: 4 }}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Tool failed')}</Text>
-        <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: danger(),
+          }}
+        >
+          {tr('Tool failed')}
+        </Text>
+        <Text
+          style={[
+            {
+              fontSize: FONT_SIZES.body,
+              lineHeight: theme().terminal ? 16 : 24,
+              color: danger(),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {result.message}
         </Text>
       </View>
     );
+  }
   const value = result?.kind === 'completed' ? record(result.value) : null;
   const matches = value?.[props.matches];
   if (

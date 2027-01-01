@@ -17,11 +17,16 @@
  * under the License.
  */
 
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Text, View } from 'nsh';
+import { cleanup, createAnimatedValue, effect, reduceMotion, Text, View } from 'nsh';
 import { Presence } from 'nsh/base';
+import {
+  darkBackground,
+  FONT_SIZES,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { tr } from './locale';
 import { Icon } from './Icon';
-import { C, captionTextStyle, lineWidth, motion } from './ui';
 
 // An image, files and a folder, fanned out as the kinds of things a drop takes.
 const fan = [
@@ -32,14 +37,14 @@ const fan = [
 
 /** Covers the composer card while files dragged from another application are over the conversation. */
 export function FileDropHint(props: { radius: number; visible?: boolean }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
   const shown = () => props.visible !== false;
   // The icons rise into place each time a drag arrives.
   const rise = createAnimatedValue(reduceMotion() ? 0 : 10);
   effect(() => {
     if (!shown()) return;
     rise.stop();
-    if (reduceMotion() || terminal) {
+    if (reduceMotion() || theme().terminal) {
       rise.set(0);
       return;
     }
@@ -47,16 +52,32 @@ export function FileDropHint(props: { radius: number; visible?: boolean }) {
     void rise.spring(0, { stiffness: 360, damping: 18 });
   });
   cleanup(() => rise.stop());
+  const background = () => {
+    const t = theme();
+    return t.dark && !t.terminal ? t.colors.pressed : t.colors.raised;
+  };
+  const accentForeground = () => {
+    const t = theme();
+    const bg = background();
+    return resolveReadableToneAcross(t.colors.accentText, [bg], {
+      dark: darkBackground(bg),
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <Presence
       when={shown()}
       class={
-        terminal
+        theme().terminal
           ? undefined
-          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
       }
-      startingClass={terminal ? undefined : 'opacity-0 scale-[0.985] translate-y-[4px]'}
-      endingClass={terminal ? undefined : `opacity-0 scale-[0.99] duration-${motion.overlayExit}`}
+      startingClass={theme().terminal ? undefined : 'opacity-0 scale-[0.985] translate-y-[4px]'}
+      endingClass={
+        theme().terminal
+          ? undefined
+          : `opacity-0 scale-[0.99] duration-${theme().motion.overlayExit}`
+      }
       style={[
         {
           position: 'absolute',
@@ -65,9 +86,9 @@ export function FileDropHint(props: { radius: number; visible?: boolean }) {
           top: 0,
           bottom: 0,
           borderRadius: props.radius,
-          borderWidth: lineWidth(),
-          borderColor: C.accent,
-          backgroundColor: C.cardRaised,
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.accent,
+          backgroundColor: background(),
           alignItems: 'center',
           justifyContent: 'center',
           gap: 8,
@@ -85,11 +106,19 @@ export function FileDropHint(props: { radius: number; visible?: boolean }) {
       >
         {fan.map((icon) => (
           <View style={{ transform: [{ translateY: icon.lift }, { rotate: icon.rotate }] }}>
-            <Icon name={icon.name} color={C.accentText} size={28} />
+            <Icon name={icon.name} color={accentForeground()} size={28} />
           </View>
         ))}
       </View>
-      <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Drop files here')}</Text>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: accentForeground(),
+        }}
+      >
+        {tr('Drop files here')}
+      </Text>
     </Presence>
   );
 }

@@ -114,9 +114,9 @@ pub(crate) async fn discover_prepared(
         request_headers: request_headers.unwrap_or_default(),
     };
     let cancellation = context.cancellation.clone();
-    let models = match definition.discover(request, context).await {
-        Ok(models) if !models.is_empty() => models,
-        _ => return encode(SetupResult::Failed),
+    let models = match classify_discovery_outcome(definition.discover(request, context).await) {
+        Ok(models) => models,
+        Err(result) => return encode(result),
     };
     if cancellation.is_cancelled() {
         return encode(SetupResult::Failed);
@@ -137,5 +137,58 @@ pub(crate) async fn discover_prepared(
             reason: OnboardingRejection::Superseded | OnboardingRejection::ConnectionNotFound,
         } => encode(SetupResult::Superseded),
         _ => encode(SetupResult::Failed),
+    }
+}
+
+fn classify_discovery_outcome(
+    outcome: Result<Vec<maka_agent_facts::configuration::ModelInfo>, provider::Error>,
+) -> Result<Vec<maka_agent_facts::configuration::ModelInfo>, SetupResult> {
+    match outcome {
+        Ok(models) if !models.is_empty() => Ok(models),
+        Ok(_) | Err(provider::Error::Http(404 | 405 | 501)) => Err(SetupResult::Empty),
+        Err(_) => Err(SetupResult::Failed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_classifies_missing_or_empty_models_as_empty_and_auth_or_network_as_failed() {
+        assert!(matches!(
+            classify_discovery_outcome(Ok(vec![])),
+            Err(SetupResult::Empty)
+        ));
+        for code in [404, 405, 501] {
+            assert!(
+                matches!(
+                    classify_discovery_outcome(Err(provider::Error::Http(code))),
+                    Err(SetupResult::Empty)
+                ),
+                "HTTP {code} should map to SetupResult::Empty"
+            );
+        }
+        for err in [
+            provider::Error::Http(401),
+            provider::Error::Http(403),
+            provider::Error::Http(500),
+            provider::Error::Transport("connection refused".into()),
+            provider::Error::AuthenticationRequired,
+        ] {
+            assert!(matches!(
+                classify_discovery_outcome(Err(err)),
+                Err(SetupResult::Failed)
+            ));
+        }
+        let Ok(non_empty) =
+            classify_discovery_outcome(Ok(vec![maka_agent_facts::configuration::ModelInfo::new(
+                "demo-model",
+            )]))
+        else {
+            panic!("expected non-empty models to pass through");
+        };
+        assert_eq!(non_empty.len(), 1);
+        assert_eq!(non_empty[0].id, "demo-model");
     }
 }
