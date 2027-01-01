@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeHostSyncError } from '../app/state/hostNotices.ts';
+import { mergeHostSyncError, retryHostNotice } from '../app/state/hostNotices.ts';
 
 test('sync and search failures share one root-scoped notice owner', () => {
   const timeout = {
@@ -28,6 +28,25 @@ test('sync and search failures share one root-scoped notice owner', () => {
   };
   assert.equal(mergeHostSyncError(timeout, timeout.error), timeout);
   assert.equal(mergeHostSyncError(timeout, 'another failure on the same root'), timeout);
+});
+
+test('retry refreshes sessions and every failed data source behind a merged notice', () => {
+  const calls: string[] = [];
+  const retry = {
+    sessions: (rootId: string) => calls.push('sessions:' + rootId),
+    joinedRooms: (rootId: string) => calls.push('joinedRooms:' + rootId),
+    search: () => calls.push('search'),
+  };
+  retryHostNotice('mac', { search: 'search failed' }, retry);
+  assert.deepEqual(calls, ['sessions:mac', 'search']);
+
+  calls.length = 0;
+  retryHostNotice('mac', { joinedRooms: 'rooms failed', search: 'search failed' }, retry);
+  assert.deepEqual(calls, ['sessions:mac', 'joinedRooms:mac', 'search']);
+
+  calls.length = 0;
+  retryHostNotice('mac', {}, retry);
+  assert.deepEqual(calls, ['sessions:mac']);
 });
 
 test('room and search failures join one notice only for their own root', () => {

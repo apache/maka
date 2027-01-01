@@ -76,7 +76,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
-import { mergeHostSyncError } from '../../state/hostNotices';
+import { mergeHostSyncError, retryHostNotice } from '../../state/hostNotices';
 import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
 import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
@@ -100,6 +100,7 @@ import {
   togglePinSession,
   filteredSessions,
   findRoomAgents,
+  refreshJoinedRooms,
   scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
@@ -1531,6 +1532,17 @@ export function ChatListScreen(props: {
       };
     },
   );
+  const noticeErrors = (rootId: string) => {
+    const searchError =
+      !unreadView() && sessionSearchQuery().trim() && matches.state() === 'ready'
+        ? matches()!.errors[rootId]
+        : undefined;
+    const room = scopedJoinedRooms().find((group) => group.rootId === rootId);
+    return {
+      joinedRooms: room && 'error' in room ? room.error : undefined,
+      search: searchError,
+    };
+  };
   const filtered = computed(() => {
     const rows = filteredSessions(inbox.rows(), (item) => {
       const group = projects.projectFor(item.session);
@@ -2652,16 +2664,18 @@ export function ChatListScreen(props: {
             hosts={scopedHosts()}
             sync={(rootId) => {
               const sync = (unreadView() ? inbox.sync : hostSessionSync)(rootId);
-              const searchError =
-                !unreadView() && sessionSearchQuery().trim() && matches.state() === 'ready'
-                  ? matches()!.errors[rootId]
-                  : undefined;
-              const room = scopedJoinedRooms().find((group) => group.rootId === rootId);
-              const roomError = room && 'error' in room ? room.error : undefined;
-              return mergeHostSyncError(sync, roomError, searchError);
+              const errors = noticeErrors(rootId);
+              return mergeHostSyncError(sync, errors.joinedRooms, errors.search);
             }}
             syncErrorTitle={tr('Could not sync chats')}
-            onRetry={unreadView() ? inbox.retry : retryHostSessions}
+            onRetry={(rootId) => {
+              if (unreadView()) return inbox.retry(rootId);
+              retryHostNotice(rootId, noticeErrors(rootId), {
+                sessions: retryHostSessions,
+                joinedRooms: refreshJoinedRooms,
+                search: () => matches.refetch(),
+              });
+            }}
             showSyncProgress={
               !pullRefreshing() &&
               (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)

@@ -27,3 +27,17 @@ export function mergeHostSyncError(
   const error = errors.find((error) => error !== undefined);
   return error === undefined ? sync : { kind: 'failed', error };
 }
+
+export function retryHostNotice(
+  rootId: string,
+  errors: { joinedRooms?: string; search?: string },
+  retry: {
+    sessions: (rootId: string) => void;
+    joinedRooms: (rootId: string) => void;
+    search: () => void;
+  },
+) {
+  retry.sessions(rootId);
+  if (errors.joinedRooms !== undefined) retry.joinedRooms(rootId);
+  if (errors.search !== undefined) retry.search();
+}
