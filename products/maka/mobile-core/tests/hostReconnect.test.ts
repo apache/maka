@@ -189,6 +189,30 @@ async function startPool(connectHost: (...args: unknown[]) => Promise<unknown>) 
   return { pool, connectCalls, refreshCalls };
 }
 
+test('a scoped refresh does not reconnect an already connected Host', async () => {
+  const { pool, connectCalls } = await startPool(() => Promise.resolve(snapshot()));
+  globalThis.__hostRetryTest.emit(
+    snapshot(
+      {
+        status: 'connected',
+        connection: {
+          rootId: 'mac',
+          hostName: 'Mac',
+          epoch: 'epoch',
+          session: 'session',
+          generation: 1,
+          endpoints: ['agent'],
+          pathSummary: null,
+          transport: 'quic',
+        },
+      },
+      3,
+    ),
+  );
+  assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(connectCalls.length, 0);
+});
+
 test('manual retry shows phases without persistent toasts, deduplicates taps and confirms a live connection', async () => {
   let finish: (value: unknown) => void = () => {};
   const { pool, connectCalls, refreshCalls } = await startPool(
