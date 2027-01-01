@@ -42,12 +42,11 @@ import { formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectSavedHost,
-  directoryStatus,
+  directoryFeedback,
   hostById,
   hostConnectionProgress,
   hostConnectionState,
   hostStatusText,
-  joinedServer,
   openAddComputerFlow,
   savedHosts,
   showToast,
@@ -488,13 +487,13 @@ export function BakaHome(props: {
   const openFailed = () => failed() && generation() !== undefined;
   const retryable = () => {
     const id = root();
-    if (!id) return joinedServer()?.sync !== 'loading';
+    if (!id) return directoryFeedback().canAddComputer;
     return openFailed() || (disconnected(props.feedback) && !progress() && !activeHostInfo(id));
   };
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
     const id = root();
-    if (!id) return directoryStatus();
+    if (!id) return directoryFeedback().status;
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
