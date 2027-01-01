@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "ACP 에이전트",
   "pkg.maka.agent.agent.description": "대화를 실행하고 작업을 처리하며 에이전트 상태를 관리합니다.",
   "pkg.maka.agent.agent.displayName": "에이전트 런타임",
+  "pkg.maka.agent.channel-access.description": "저장된 채널 계정을 테스트하고 WeChat에 로그인합니다.",
+  "pkg.maka.agent.channel-access.displayName": "채널 접근",
   "pkg.maka.agent.deployment-gateway.description": "플러그인 설정을 호스트의 플러그인 관리자에 연결합니다.",
   "pkg.maka.agent.deployment-gateway.displayName": "플러그인 관리 접근",
   "pkg.maka.agent.forms.description": "어시스턴트 작업 중 구조화된 응답을 수집합니다.",

@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const PRODUCT_METHOD_ENDPOINTS: &[&str] = &[
     "agent",
     "settings",
+    "channelAccess",
     "authentication",
     "setup",
     "terminal",

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { channelAccess } from '../channel-access/contract.js';
 import * as sdk from '../../../packages/plugin-sdk/src/index.js';
 import { one, native, localizePackage } from '../../shared/package.js';
 export default localizePackage({
@@ -29,6 +30,7 @@ export default localizePackage({
     host: {
       ...native(sdk.nativeImplementations.gateway),
       imports: {
+        channelAccess: { contract: channelAccess, cardinality: { kind: 'optional' } },
         agent: one(sdk.contracts.agent),
         hostLogs: { contract: sdk.contracts.hostLogs, cardinality: { kind: 'optional' } },
         terminal: { contract: sdk.contracts.terminal, cardinality: { kind: 'optional' } },

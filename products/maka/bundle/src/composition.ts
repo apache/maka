@@ -45,6 +45,7 @@ export const packageNames = [
   'quick-qa',
   'notes',
   'stage-browser',
+  'channel-access',
   'channel-discord',
   'channel-wechat',
   'channel-telegram',
@@ -285,6 +286,17 @@ function settingsComposition(configuration: CompositionConfiguration) {
         locale: configuration.locale,
       }),
       'stage-browser': node('stage-browser'),
+      'channel-access': node(
+        'channel-access',
+        {},
+        {
+          feishu: [local('channel-feishu', 'feishu')],
+          slack: [local('channel-slack', 'slack')],
+          dingtalk: [local('channel-dingtalk', 'dingtalk')],
+          discord: [local('channel-discord', 'discord')],
+          telegram: [local('channel-telegram', 'telegram')],
+        },
+      ),
       'channel-discord': node(
         'channel-discord',
         {},
@@ -341,6 +353,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
         'gateway',
         {},
         {
+          channelAccess: [local('channel-access', 'access')],
           hostLogs: [local('host-logs', 'HostLogs')],
           settings: [local('settings', 'Settings')],
           authentication: [local('settings-authentication', 'Authentication')],
@@ -355,6 +368,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
     grant: { methods, recovery },
   });
   const endpoints: Record<string, Endpoint> = {
+    channelAccess: expose('gateway', 'channelAccess', ['testSaved'], false),
     management: expose(
       'host-deployment-gateway',
       'management',
@@ -409,6 +423,7 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     ],
     receipts: [{ kind: 'instance' as const, path: ['receipts'], export: 'Receipts' }],
   };
+  delete bindings.channelAccess;
   source.host.instances['conversations-ui']!.bindings = bindings;
   source.host.instances['settings-ui']!.bindings = selectUiBindings(bindings, settingsUiImports);
   source.host.instances['workspace-files-ui']!.bindings = selectUiBindings(

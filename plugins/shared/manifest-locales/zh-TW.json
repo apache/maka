@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "ACP Agent",
   "pkg.maka.agent.agent.description": "執行對話、處理任務並管理 Agent 狀態。",
   "pkg.maka.agent.agent.displayName": "Agent 執行",
+  "pkg.maka.agent.channel-access.description": "測試已儲存的頻道帳號並登入微信。",
+  "pkg.maka.agent.channel-access.displayName": "頻道存取",
   "pkg.maka.agent.deployment-gateway.description": "將外掛設定連線至主機的外掛管理員。",
   "pkg.maka.agent.deployment-gateway.displayName": "外掛管理連線",
   "pkg.maka.agent.forms.description": "在 Agent 任務中收集結構化回答。",

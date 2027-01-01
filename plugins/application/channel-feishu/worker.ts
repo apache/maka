@@ -1244,7 +1244,10 @@ export class FeishuRuntimeCoordinator {
         return { ok: false, errorCode: 'missing_app_secret', message: 'App Secret is required' };
       }
       const accounts = await this.runtime.listWorkerAccounts(FEISHU_CHANNEL_KIND);
-      const existing = accounts.find((acc) => acc.id === accountId);
+      const existing = accounts.find(
+        (acc) =>
+          acc.id === accountId && (input.generation == null || acc.generation === input.generation),
+      );
       if (!existing) {
         return {
           ok: false,

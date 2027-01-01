@@ -3,6 +3,8 @@
   "pkg.maka.agent.acp-executor.displayName": "ACP Agent",
   "pkg.maka.agent.agent.description": "运行对话、执行任务和管理 Agent 状态。",
   "pkg.maka.agent.agent.displayName": "Agent 运行",
+  "pkg.maka.agent.channel-access.description": "测试已保存的渠道账号并登录微信。",
+  "pkg.maka.agent.channel-access.displayName": "渠道访问",
   "pkg.maka.agent.deployment-gateway.description": "将插件设置连接到主机的插件管理器。",
   "pkg.maka.agent.deployment-gateway.displayName": "插件管理连接",
   "pkg.maka.agent.forms.description": "在 Agent 任务中收集结构化回答。",
