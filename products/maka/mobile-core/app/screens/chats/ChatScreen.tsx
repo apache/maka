@@ -611,6 +611,10 @@ function CitationGroups<T extends { key: string }>(props: {
   );
 }
 
+function standaloneActivity(turn: DisplayTurn) {
+  return turn.role === 'assistant' && !turn.baka && !turn.bodies.length && !turn.failures?.length;
+}
+
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: {
@@ -745,8 +749,17 @@ function CollapsibleActivity(props: {
   };
   const label = () => (elapsedText() ? `${summaryText()} · ${elapsedText()}` : summaryText());
 
+  const collapsedBaka = () => platform.os === 'ios' && props.history?.bakaTurn && !expanded();
+  const displaySummary = () => {
+    const quiet = props.history?.bakaTurn?.quiet;
+    if (!quiet || !collapsedBaka()) return summaryText();
+    const { updates, totalMs } = quiet;
+    const text = tr('Background work') + ' · ' + tr('turn.updates_count', { count: updates });
+    return totalMs !== null && totalMs >= 1000 ? text + ' · ' + formatDuration(totalMs) : text;
+  };
   const activityInset = () => {
     const turn = props.history?.bakaTurn;
+    if (collapsedBaka()) return 0;
     if (turn?.quiet && expanded()) return 0;
     if (turn?.wake && !turn.wake.last && !expanded()) return 0;
     return 8;
@@ -762,6 +775,7 @@ function CollapsibleActivity(props: {
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
+            maxWidth: props.history?.bakaTurn ? '100%' : undefined,
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
             marginBottom:
               lightweight() && !expanded() && (props.live?.action || props.live?.detail)
@@ -786,10 +800,13 @@ function CollapsibleActivity(props: {
                 style={{
                   ...type.footnote,
                   color: token('muted-foreground'),
-                  flexShrink: props.history?.bakaTurn ? 1 : undefined,
+                  ...(props.history?.bakaTurn ? { flexShrink: 1, minWidth: 0 } : {}),
+                  ...(collapsedBaka()
+                    ? { numberOfLines: 2, textOverflow: 'ellipsis' as const }
+                    : {}),
                 }}
               >
-                {summaryText()}
+                {displaySummary()}
               </Text>
             }
           >
@@ -3439,7 +3456,8 @@ export function ChatScreen(
     onSelectMessages?: () => void;
   }) => {
     let row: ViewRef;
-    const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
+    const compactReply = () =>
+      platform.os === 'ios' && !ctrl.isRoom() && (!isBaka() || standaloneActivity(props.turn));
     const publishOutline = (value: ReplyOutline) => {
       const target = { ...value, key: props.turn.key, row };
       outline.set(target);
@@ -6038,8 +6056,17 @@ export function ChatScreen(
               const current = row();
               return current.kind === 'room' ? null : current;
             };
-            const rowGap = () =>
-              isBaka() && turns()[index() + 1]?.wake ? 2 : transcriptGap - listGap();
+            const rowGap = () => {
+              if (!isBaka()) return 0;
+              const next = turns()[index() + 1];
+              if (next?.wake) return 2;
+              const current = turnRow();
+              if (platform.os === 'ios' && current && next) {
+                if (standaloneActivity(current)) return next.baka ? 0 : 6;
+                if (standaloneActivity(next)) return 4;
+              }
+              return transcriptGap;
+            };
             return (
               <View
                 testID={'chat-row:' + index() + ':' + row().key}
