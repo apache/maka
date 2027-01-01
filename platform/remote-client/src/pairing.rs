@@ -23,7 +23,7 @@ use crate::{
     link::Link,
 };
 use maka_remote_pairing::{RelayEndpoint, SignedPairingTicket, parse_peer_id};
-use maka_remote_transport::{PeerEndpoint, Relay};
+use maka_remote_transport::{PeerEndpoint, Relay, RelayUrl};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -32,10 +32,22 @@ use std::{
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Route {
-    url: String,
+    url: RelayUrl,
     quic_port: Option<u16>,
     pin: Option<[u8; 32]>,
     bearer_digest: Option<[u8; 32]>,
+}
+
+impl Route {
+    fn new(relay: &Relay) -> Result<Self, RemoteClientError> {
+        let route = relay.endpoint().validate()?;
+        Ok(Self {
+            url: relay.dial_url().clone(),
+            quic_port: route.quic_port,
+            pin: route.cert_sha256,
+            bearer_digest: relay.relay_secret().map(|secret| *secret.root_digest()),
+        })
+    }
 }
 
 type Slot = tokio::sync::Mutex<Weak<PeerEndpoint>>;
@@ -75,13 +87,7 @@ impl PairingDevice {
         // iroh deactivates the previous registration for the same EndpointId.
         // Multi-relay dials temporarily remove rejected routes and require exclusive ownership.
         let [relay] = relays else { return bind.await };
-        let route = relay.endpoint().validate()?;
-        let key = Route {
-            url: route.url.into(),
-            quic_port: route.quic_port,
-            pin: route.cert_sha256,
-            bearer_digest: relay.relay_secret().map(|secret| *secret.root_digest()),
-        };
+        let key = Route::new(relay)?;
         let slot = {
             let mut endpoints = self.endpoints.lock().unwrap();
             endpoints.retain(|_, slot| {
@@ -331,4 +337,20 @@ async fn bind(
         ));
     }
     device.endpoint(&relays).await
+}
+
+#[test]
+fn relay_route_key_follows_dial_path_without_merging_credentials() {
+    let key = |path: &str, bearer: &str| {
+        let endpoint = RelayEndpoint {
+            url: format!("https://127.0.0.1:8443/{path}"),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        Route::new(&Relay::new(&endpoint, None, Some(bearer.into())).unwrap()).unwrap()
+    };
+    let route = key("maka", "test-relay-bearer");
+    assert!(route == key("maka/", "test-relay-bearer"));
+    assert!(route != key("other/", "test-relay-bearer"));
+    assert!(route != key("maka/", "other-relay-bearer"));
 }
