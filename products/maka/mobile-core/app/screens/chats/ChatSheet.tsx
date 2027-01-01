@@ -39,7 +39,6 @@ export function ChatSheet(props: {
   title: string;
   scrollId: string;
   onClose: () => void;
-  editing?: boolean;
   ownHeader?: boolean;
   children: JSX.Element;
 }) {
@@ -52,9 +51,7 @@ export function ChatSheet(props: {
     <Sheet
       open
       accessibilityLabel={props.title}
-      closeOnSwipe={!props.editing}
-      closeOnBackdropPress={!props.editing}
-      closeOnEscape={!props.editing}
+      closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
@@ -68,7 +65,7 @@ export function ChatSheet(props: {
         maxHeight: availableHeight(),
       }}
     >
-      <If when={!props.ownHeader && !props.editing}>
+      <If when={!props.ownHeader}>
         <View style={{ alignItems: 'flex-end', flexShrink: 0 }}>
           <ActionButton
             title={tr('Done')}
