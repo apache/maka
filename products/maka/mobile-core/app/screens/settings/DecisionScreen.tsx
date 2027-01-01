@@ -47,7 +47,7 @@ export function DecisionScreen(props: SettingsPageProps) {
 
   const saved = signal<DecisionsSnapshot | null>(null);
   const draft = signal<DecisionsSettings | null>(null);
-  const key = work.secret();
+  const key = work.secret('decisions_api');
   const timeout = signal('');
   const value = () => draft()!;
   const apply = (snapshot: DecisionsSnapshot) => {
@@ -99,20 +99,20 @@ export function DecisionScreen(props: SettingsPageProps) {
   const replace = () =>
     void work.run(async () => {
       const current = saved()!;
-      const secret = key().trim();
-      key.set('');
-      if (
-        settingsDirty() ||
-        !secret ||
-        !(await confirmSettingAction(
-          tr('Save API key'),
-          tr('Save'),
-          false,
-          current.settings.url,
-        )) ||
-        !work.canWrite()
-      )
+      if (settingsDirty() || !key().trim()) return;
+      const confirmed = await confirmSettingAction(
+        tr('Save API key'),
+        tr('Save'),
+        false,
+        current.settings.url,
+      );
+      if (!work.canWrite()) return;
+      if (!confirmed) {
+        key.set('');
         return;
+      }
+      const secret = key().trim();
+      if (!secret) return;
       const next = updatedDecision(
         await rpc.mutate(
           'workspaceDecisionsApi',
