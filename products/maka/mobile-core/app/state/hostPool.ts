@@ -236,11 +236,19 @@ export function isHostConnected(rootId: string): boolean {
   return hostConnectionState(rootId).status === 'connected';
 }
 
-export function hostReconnectNotice(rootId: string): { error?: string } | null {
+export function hostReconnectNotice(
+  rootId: string,
+): { error?: string; phase?: 'directory' | 'host' } | null {
   const host = hostConnectionState(rootId);
   const retry = reconnects().get(rootId);
-  if (host.status === 'connected' || ('autoReconnect' in host && host.autoReconnect === false))
-    return null;
+  if (host.status === 'connected') return null;
+  if (retry?.kind === 'manual' && retry.operation === 'connect') {
+    return {
+      phase: host.status === 'connecting' || !hostById(rootId)?.mirrored ? 'host' : 'directory',
+      error: host.status === 'error' ? host.error : undefined,
+    };
+  }
+  if ('autoReconnect' in host && host.autoReconnect === false) return null;
   if (retry?.kind !== 'dialing' && !(retry?.kind === 'scheduled' && reconnectAvailable()))
     return null;
   return {
@@ -288,12 +296,14 @@ export function hostConnectionErrorDetail(error: string, failure?: string | null
     case 'unknown':
       return tr('Could not connect.');
     default:
-      return error;
+      return failure != null ? tr('Could not connect.') : error;
   }
 }
 
 export function hostStatusText(rootId: string): string {
-  if (hostReconnectNotice(rootId)) return tr('Reconnecting…');
+  const reconnect = hostReconnectNotice(rootId);
+  if (reconnect?.phase === 'directory') return tr('Contacting Maka Server…');
+  if (reconnect) return tr('Reconnecting…');
   const state = hostConnectionState(rootId);
   switch (state.status) {
     case 'connected':
@@ -301,7 +311,9 @@ export function hostStatusText(rootId: string): string {
     case 'connecting':
       return tr('Connecting…');
     case 'error':
-      return tr('Connection error');
+      return state.serverConnectFailure
+        ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+        : tr('Connection error');
     default:
       return tr('Offline');
   }
@@ -662,7 +674,7 @@ type ReconnectState =
   | { kind: 'waiting'; plan: RetryPlan }
   | ScheduledRetry
   | DialingRetry
-  | { kind: 'manual' };
+  | { kind: 'manual'; operation: 'connect' | 'manage' };
 const reconnects = signal(new Map<string, ReconnectState>());
 
 function setReconnect(rootId: string, state?: ReconnectState) {
@@ -787,31 +799,55 @@ function refreshDirectory() {
 
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
   const hosts = savedHosts();
+  let retrying = false;
   let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
   for (const { rootId, mirrored, ephemeral } of hosts) {
-    if (ephemeral || (scopeRootId !== null && scopeRootId !== rootId)) continue;
+    if (ephemeral || (scopeRootId !== null && rootId !== scopeRootId)) continue;
     const state = hostConnectionState(rootId);
     if (state.status !== 'offline' && state.status !== 'error') continue;
+    if (state.autoReconnect === false) continue;
+    retrying = true;
     if (mirrored) refreshMirrors = true;
-    else if (state.autoReconnect !== false) retrySavedHostNow(rootId);
+    else retrySavedHostNow(rootId);
   }
   if (refreshMirrors) refreshDirectory();
+  return retrying || refreshMirrors;
 }
 
 async function manualHostAction(
   rootId: string,
   action: () => Promise<HostStateSnapshot>,
-  feedback: () => void,
+  feedback: () => boolean,
+  operation: 'connect' | 'manage' = 'manage',
 ): Promise<boolean> {
-  if (reconnects().get(rootId)?.kind === 'manual') return false;
-  setReconnect(rootId, { kind: 'manual' });
+  const current = reconnects().get(rootId);
+  if (current?.kind === 'manual') return false;
+  if (operation === 'connect' && !network().online) {
+    hapticNotification('error');
+    showToast(tr('You’re offline. Connect to a network and try again.'));
+    return false;
+  }
+  setReconnect(rootId, { kind: 'manual', operation });
   try {
     applySnapshot(await action());
-    feedback();
-    return true;
+    return feedback();
   } catch (cause) {
     hapticNotification('error');
-    showToast(cause instanceof Error ? cause.message : String(cause));
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    if (operation === 'connect') {
+      const name = hostById(rootId)?.hostName ?? rootId;
+      const phase = hostReconnectNotice(rootId)?.phase;
+      showToast(
+        !network().online
+          ? tr('You’re offline. Connect to a network and try again.')
+          : tr('Could not reconnect to {name}. {reason}', {
+              name,
+              reason: phase === 'directory' ? `Maka Server: ${reason}` : reason,
+            }),
+      );
+    } else {
+      showToast(reason);
+    }
     return false;
   } finally {
     setReconnect(rootId);
@@ -827,19 +863,47 @@ export function connectSavedHost(
   return manualHostAction(
     rootId,
     () => connectHost(rootId, relayUrl?.trim() || undefined, relayToken?.trim() || undefined),
-    () => hapticNotification('success'),
+    () => {
+      const name = hostById(rootId)?.hostName ?? rootId;
+      const state = hostConnectionState(rootId);
+      if (state.status === 'connected') {
+        hapticNotification('success');
+        showToast(tr('Connected to {name}', { name }));
+        return true;
+      }
+      const reason =
+        state.status === 'error'
+          ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+          : state.status === 'offline'
+            ? tr('Computer is offline')
+            : tr('Could not connect.');
+      hapticNotification('error');
+      showToast(tr('Could not reconnect to {name}. {reason}', { name, reason }));
+      return false;
+    },
+    'connect',
   );
 }
 
 export function disconnectSavedHost(rootId: string): Promise<boolean> {
-  return manualHostAction(rootId, () => disconnectHost(rootId), hapticSelection);
+  return manualHostAction(
+    rootId,
+    () => disconnectHost(rootId),
+    () => {
+      hapticSelection();
+      return true;
+    },
+  );
 }
 
 export function removeSavedHost(rootId: string): Promise<boolean> {
   return manualHostAction(
     rootId,
     () => removeHost(rootId),
-    () => hapticNotification('warning'),
+    () => {
+      hapticNotification('warning');
+      return true;
+    },
   );
 }
 

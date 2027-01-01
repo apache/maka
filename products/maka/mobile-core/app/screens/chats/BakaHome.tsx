@@ -46,9 +46,7 @@ import {
   hostConnectionProgress,
   hostConnectionState,
   hostStatusText,
-  manualHostConnection,
   openAddComputerFlow,
-  retryDisconnectedHosts,
   savedHosts,
   showToast,
 } from '../../state/hostPool';
@@ -127,6 +125,12 @@ function connectionLabel(value: Feedback) {
   if (value === 'offline') return tr('Currently offline');
 }
 
+function connectionStatus(rootId: string, value: Feedback) {
+  return hostConnectionProgress(rootId) || hostConnectionState(rootId).status === 'error'
+    ? hostStatusText(rootId)
+    : connectionLabel(value);
+}
+
 function pulse(active: () => boolean, low: number, duration: number) {
   const opacity = createAnimatedValue(1);
   effect(() => {
@@ -169,7 +173,7 @@ export function BakaTitle(props: {
     return 'online';
   };
   const busyConnection = () => connecting(props.feedback);
-  const label = () => connectionLabel(props.feedback);
+  const label = () => connectionStatus(props.rootId, props.feedback);
   const opacity = pulse(busyConnection, 0.35, motion.connectionPulse);
   const scale = createAnimatedValue(1);
   effect(() => {
@@ -317,8 +321,13 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <View style={{ height: 14, maxWidth: '100%' }}>
-              <Text adjustsFontSizeToFit minimumFontScale={0.78} style={subtitle()}>
+            <View style={{ minHeight: 14, maxWidth: '100%' }}>
+              <Text
+                maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+                style={subtitle()}
+              >
                 {label() ?? props.status ?? ''}
               </Text>
             </View>
@@ -402,7 +411,7 @@ export function BakaTitle(props: {
                     minimumFontScale={0.78}
                     style={{ ...subtitle(), flexShrink: 1 }}
                   >
-                    {connectionLabel(phase) ?? name()}
+                    {(phase === props.feedback ? label() : connectionLabel(phase)) ?? name()}
                   </Text>
                 </View>
               ),
@@ -460,7 +469,6 @@ export function BakaHome(props: {
     const id = root();
     if (!id) return openAddComputerFlow();
     if (generation() !== undefined) retry.update((n) => n + 1);
-    else if (hostById(id)?.mirrored && !manualHostConnection(id)) retryDisconnectedHosts(id);
     else void connectSavedHost(id);
   };
   const unavailable = () => !!activeHostInfo(root() ?? '') && generation() === undefined;
@@ -482,11 +490,12 @@ export function BakaHome(props: {
     (disconnected(props.feedback) && !progress() && !activeHostInfo(root()!));
   const showActions = () => retryable() || (!!alternative() && unavailable());
   const status = () => {
-    if (!root()) return;
+    const id = root();
+    if (!id) return;
     if (unavailable())
       return tr('This computer is connected, and Agent conversations are not enabled on it.');
     if (openFailed()) return tr('Could not open the conversation.');
-    return connectionLabel(props.feedback) ?? (opening() ? tr('Loading…') : undefined);
+    return connectionStatus(id, props.feedback) ?? (opening() ? tr('Loading…') : undefined);
   };
   return (
     <NavPage

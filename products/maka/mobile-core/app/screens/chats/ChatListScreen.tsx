@@ -2663,7 +2663,10 @@ export function ChatListScreen(props: {
                 <BannerNotice
                   title={host().hostName}
                   detail={hostStatusText(host().rootId)}
-                  actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
+                  actionLabel={
+                    hostConnectionProgress(host().rootId) ? tr('Reconnecting…') : tr('Connect')
+                  }
+                  actionDisabled={!!hostConnectionProgress(host().rootId)}
                   onAction={() => void connectSavedHost(host().rootId)}
                 />
               )}
@@ -2870,7 +2873,16 @@ export function ChatListScreen(props: {
                     ? tr('{name} is offline', { name: scopedHosts()[0].hostName })
                     : tr('Computer is offline')
                 }
-                actionTitle={scopedHosts().length === 1 ? tr('Retry') : undefined}
+                actionTitle={
+                  scopedHosts().length === 1
+                    ? hostConnectionProgress(scopedHosts()[0].rootId)
+                      ? tr('Reconnecting…')
+                      : tr('Retry')
+                    : undefined
+                }
+                actionDisabled={
+                  scopedHosts().length === 1 && !!hostConnectionProgress(scopedHosts()[0].rootId)
+                }
                 onAction={() => void connectSavedHost(scopedHosts()[0].rootId)}
               />
               <If when={scopedHosts().length > 1}>
@@ -2879,7 +2891,12 @@ export function ChatListScreen(props: {
                     {(host, index) => (
                       <GroupRow
                         title={host().hostName}
-                        value={tr('Connect')}
+                        value={
+                          hostConnectionProgress(host().rootId)
+                            ? tr('Reconnecting…')
+                            : tr('Connect')
+                        }
+                        disabled={!!hostConnectionProgress(host().rootId)}
                         divider={index() + 1 < scopedHosts().length}
                         onPress={() => void connectSavedHost(host().rootId)}
                       />
