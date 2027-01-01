@@ -794,6 +794,7 @@ impl RootView {
             pixel_ratio: scale as f32,
             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
             os: nsh_engine::Os::Ios,
+            clipboard_write_result: true,
             liquid_glass: crate::visual::has_glass(),
             os_version: os_version(self.mtm()),
             idiom: match UIDevice::currentDevice(self.mtm()).userInterfaceIdiom() {

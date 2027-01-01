@@ -2587,6 +2587,8 @@ export interface TextViewClasses {
 
 /** An action of the code blocks of a `TextView` (`codeBlockActions`). */
 export interface TextViewCodeAction {
+  /** The mounted block in `renderCodeBlockAction`, also reported by `onCodeBlockAction`. */
+  blockKey?: number | null;
   /** Which it is: `"copy"` (built in: copies the code, then shows a check for a moment), or an id of the app's. */
   id: string;
   /** What screen readers say for it (default: its id). */
@@ -2595,6 +2597,8 @@ export interface TextViewCodeAction {
 
 /** A press on a code block's action (`onCodeBlockAction`). */
 export interface TextViewCodeActionEvent {
+  /** The mounted block, also passed to `renderCodeBlockAction`. */
+  blockKey: number;
   /** The action's id. */
   id: string;
   /** The code block. */

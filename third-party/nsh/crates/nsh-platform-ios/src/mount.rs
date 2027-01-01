@@ -2784,6 +2784,23 @@ impl Mounter {
         false
     }
 
+    fn write_clipboard(&self, text: &str, html: Option<&str>) {
+        let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+        // SAFETY: UIKit's change count is read on main without reading pasteboard contents.
+        let before = unsafe { board.changeCount() };
+        match html {
+            Some(html) => crate::system::set_clipboard_html(text, html),
+            None => crate::system::set_clipboard(text),
+        }
+        // SAFETY: same retained pasteboard on main, immediately after the synchronous setter.
+        let written = unsafe { board.changeCount() } != before;
+        self.control.dispatch_event(
+            nsh_core::ROOT_ID,
+            EventKind::ClipboardWrite,
+            EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+        );
+    }
+
     fn command(&mut self, id: NodeId, command: Command) {
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
@@ -3113,11 +3130,10 @@ impl Mounter {
             (Command::Tokens(tokens), _) => self.alert_tint = crate::system::alert_tint(&tokens),
             (Command::TextLocale(locale), _) => self.target.set_text_locale(locale),
             (Command::ImageInfo { id, uri }, _) => self.images.info(id, &uri),
-            (Command::SetClipboard(text), _) => crate::system::set_clipboard(&text),
-            (Command::SetClipboardItem(item), _) => match &item.html {
-                Some(html) => crate::system::set_clipboard_html(&item.text, html),
-                None => crate::system::set_clipboard(&item.text),
-            },
+            (Command::SetClipboard(text), _) => self.write_clipboard(&text, None),
+            (Command::SetClipboardItem(item), _) => {
+                self.write_clipboard(&item.text, item.html.as_deref())
+            }
             (Command::OpenUrl { id, url }, _) => crate::system::open_url(id, &url, &self.control),
             (Command::OpenAppSettings { id }, _) => {
                 crate::system::open_app_settings(id, &self.control)
