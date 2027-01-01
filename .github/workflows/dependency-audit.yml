@@ -74,7 +74,7 @@ jobs:
           node-version: latest
       - name: Update stable Rust for dependency resolution
         run: rustup update stable --no-self-update
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-binstall
       - name: Install latest Rust tools
