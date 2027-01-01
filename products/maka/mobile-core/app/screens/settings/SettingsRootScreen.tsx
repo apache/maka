@@ -80,7 +80,6 @@ import {
   currentLanguageDisplayName,
   onSelectLanguageId,
 } from '../onboarding/LanguageMenuTrigger';
-import { HOST_SETTING_DOMAINS, type HostSettingDomain } from './hostSettingDomains';
 
 function appearanceLabel(pref: AppearancePreference): string {
   switch (pref) {
@@ -99,19 +98,6 @@ function dictationLanguageLabel(pref: DictationLanguagePreference): string {
   if (pref === 'auto') return tr('Automatic');
   return DICTATION_LANGUAGE_OPTIONS.find((option) => option.id === pref)?.label ?? tr('Automatic');
 }
-
-const DOMAIN_ORDER = [
-  { domain: 'models', badgeToken: 'primary' },
-  { domain: 'general', badgeToken: 'offline' },
-  { domain: 'roles', badgeToken: 'indigo' },
-  { domain: 'memory', badgeToken: 'purple' },
-  { domain: 'channels', badgeToken: 'teal' },
-  { domain: 'plugins', badgeToken: 'purple' },
-  { domain: 'mcp', badgeToken: 'teal' },
-  { domain: 'skills', badgeToken: 'success' },
-  { domain: 'web_search', badgeToken: 'primary' },
-  { domain: 'network', badgeToken: 'warning' },
-] as const;
 
 export function SettingsRootScreen(props: {
   bottomPadding: number;
@@ -161,21 +147,20 @@ export function SettingsRootScreen(props: {
     }
   });
   const duplicateIds = computed(() => duplicateHostIds(savedHosts()));
-  const hostSubtitle = (rootId: string): string => {
-    const info = activeHostInfo(rootId);
-    const model = defaultModels()[rootId];
-    if (info && model) return tr('Connected') + ' · ' + model;
-    if (info && savedHosts().length > 1)
-      return tr('Connected') + ' · ' + pathLabel(hostPath(info.rootId), info.transport);
-    return hostStatusText(rootId);
-  };
-
   const hostDescription = (host: SavedHostItem) => {
-    const id = duplicateIds().get(host.rootId);
-    const sources = hostSourceLabels(host).map((label) => tr(label));
-    const status = [host.platform, hostSubtitle(host.rootId)].filter(Boolean).join(' · ');
-    if (!id && sources.length < 2) return [...sources, status].join(' · ');
-    return [id, ...sources].filter(Boolean).join(' · ') + '\n' + status;
+    const info = activeHostInfo(host.rootId);
+    const detail = info
+      ? (defaultModels()[host.rootId] ?? pathLabel(hostPath(host.rootId), info.transport))
+      : undefined;
+    return [
+      duplicateIds().get(host.rootId),
+      hostStatusText(host.rootId),
+      ...hostSourceLabels(host).map((label) => tr(label)),
+      host.platform,
+      detail,
+    ]
+      .filter(Boolean)
+      .join(' · ');
   };
 
   const appearanceMenuItems = (): MenuButtonItem[] => {
@@ -208,7 +193,7 @@ export function SettingsRootScreen(props: {
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={platform.os === 'ios' ? tr('Me') : tr('Settings')}
+      title={tr('Settings')}
       headerLargeTitle
       headerTransparent={platform.os !== 'android'}
       headerBackgroundOnScroll={platform.os !== 'android'}
@@ -225,14 +210,11 @@ export function SettingsRootScreen(props: {
             paddingBottom: props.bottomPadding,
           }}
         >
-          <If when={languagePreferenceError()}>
-            <BannerNotice tone="destructive" title={languagePreferenceError()!} />
-          </If>
-
           <InsetGroup header={tr('Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
+                  multiline
                   leading={
                     <IconBadge
                       name="laptop"
@@ -243,9 +225,6 @@ export function SettingsRootScreen(props: {
                   }
                   title={host().hostName}
                   subtitle={hostDescription(host())}
-                  multiline={
-                    duplicateIds().has(host().rootId) || (host().mirrored && host().paired)
-                  }
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider
@@ -254,21 +233,8 @@ export function SettingsRootScreen(props: {
                 />
               )}
             </Each>
-            <If when={joinedServer()}>
-              {(server) => (
-                <GroupRow
-                  leading={
-                    <IconBadge name="globe" background={token('indigo')} size={28} iconSize={16} />
-                  }
-                  title={tr('Maka Server')}
-                  subtitle={directoryStatus() ?? server().origin}
-                  chevron
-                  divider
-                  onPress={props.onOpenServer}
-                />
-              )}
-            </If>
             <GroupRow
+              multiline
               leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
               title={tr('Add Computer…')}
               tone="primary"
@@ -276,26 +242,37 @@ export function SettingsRootScreen(props: {
             />
           </InsetGroup>
 
+          <InsetGroup header={tr('Cloud & sync')}>
+            <GroupRow
+              multiline
+              leading={
+                <IconBadge name="globe" background={token('indigo')} size={28} iconSize={16} />
+              }
+              title={tr('Maka Server')}
+              subtitle={
+                joinedServer()
+                  ? (directoryStatus() ?? joinedServer()?.origin)
+                  : tr('Join Maka Server')
+              }
+              chevron
+              onPress={props.onOpenServer}
+            />
+          </InsetGroup>
+
+          <If when={languagePreferenceError()}>
+            <BannerNotice tone="destructive" title={languagePreferenceError()!} />
+          </If>
+
           <InsetGroup header={platform.os === 'ios' ? tr('This iPhone') : tr('This Device')}>
-            <If when={platform.os === 'ios'}>
-              <GroupRow
-                leading={
-                  <IconBadge name="network" background={token('teal')} size={28} iconSize={16} />
-                }
-                title={tr('Diagnostics')}
-                chevron
-                divider
-                onPress={props.onOpenLog}
-              />
-            </If>
             <MenuButton
-              accessibilityLabel={tr('Language')}
+              accessibilityLabel={[tr('Language'), currentLanguageDisplayName()].join(' · ')}
               title={tr('Language')}
               disabled={languagePreferenceBusy()}
               items={buildLanguageMenuItems()}
               onSelect={({ id }) => onSelectLanguageId(id)}
             >
               <GroupRow
+                multiline
                 leading={
                   <IconBadge name="globe" background={token('primary')} size={28} iconSize={16} />
                 }
@@ -307,31 +284,9 @@ export function SettingsRootScreen(props: {
             </MenuButton>
 
             <MenuButton
-              accessibilityLabel={tr('Dictation Language')}
-              title={tr('Dictation Language')}
-              items={dictationLanguageMenuItems()}
-              onSelect={({ id }) => {
-                if (isDictationLanguagePreference(id, SUPPORTED_LOCALES)) {
-                  const previous = dictationLanguagePreference();
-                  void saveDictationLanguagePreference(id).then(() => {
-                    hapticSelection(previous, id);
-                  });
-                }
-              }}
-            >
-              <GroupRow
-                leading={
-                  <IconBadge name="mic" background={token('warning')} size={28} iconSize={16} />
-                }
-                title={tr('Dictation Language')}
-                value={dictationLanguageLabel(dictationLanguagePreference())}
-                chevron
-                divider
-              />
-            </MenuButton>
-
-            <MenuButton
-              accessibilityLabel={tr('Appearance')}
+              accessibilityLabel={[tr('Appearance'), appearanceLabel(appearancePreference())].join(
+                ' · ',
+              )}
               title={tr('Appearance')}
               items={appearanceMenuItems()}
               onSelect={({ id }) => {
@@ -341,6 +296,7 @@ export function SettingsRootScreen(props: {
               }}
             >
               <GroupRow
+                multiline
                 leading={
                   <IconBadge
                     name="appearance"
@@ -356,7 +312,36 @@ export function SettingsRootScreen(props: {
               />
             </MenuButton>
 
+            <MenuButton
+              accessibilityLabel={[
+                tr('Dictation Language'),
+                dictationLanguageLabel(dictationLanguagePreference()),
+              ].join(' · ')}
+              title={tr('Dictation Language')}
+              items={dictationLanguageMenuItems()}
+              onSelect={({ id }) => {
+                if (isDictationLanguagePreference(id, SUPPORTED_LOCALES)) {
+                  const previous = dictationLanguagePreference();
+                  void saveDictationLanguagePreference(id).then(() => {
+                    hapticSelection(previous, id);
+                  });
+                }
+              }}
+            >
+              <GroupRow
+                multiline
+                leading={
+                  <IconBadge name="mic" background={token('warning')} size={28} iconSize={16} />
+                }
+                title={tr('Dictation Language')}
+                value={dictationLanguageLabel(dictationLanguagePreference())}
+                chevron
+                divider
+              />
+            </MenuButton>
+
             <GroupRow
+              multiline
               leading={
                 <IconBadge name="inbox" background={token('primary')} size={28} iconSize={16} />
               }
@@ -367,6 +352,7 @@ export function SettingsRootScreen(props: {
             />
 
             <GroupRow
+              multiline
               leading={
                 <IconBadge name="haptics" background={token('teal')} size={28} iconSize={16} />
               }
@@ -381,50 +367,21 @@ export function SettingsRootScreen(props: {
               }
             />
           </InsetGroup>
+          <If when={platform.os === 'ios'}>
+            <InsetGroup header={tr('Diagnostics')}>
+              <GroupRow
+                multiline
+                leading={
+                  <IconBadge name="network" background={token('teal')} size={28} iconSize={16} />
+                }
+                title={tr('Connection logs')}
+                chevron
+                onPress={props.onOpenLog}
+              />
+            </InsetGroup>
+          </If>
         </Scroll>
       </View>
     </NavPage>
-  );
-}
-
-export function HostSettingsRows(props: {
-  rootId: string;
-  onOpen: (domain: HostSettingDomain, rootId: string) => void;
-}) {
-  const available = computed(() => {
-    const endpoints = activeHostInfo(props.rootId)?.endpoints;
-    return DOMAIN_ORDER.filter(({ domain }) => {
-      if (!endpoints?.includes(HOST_SETTING_DOMAINS[domain].endpoint)) return false;
-      if (domain === 'general' || domain === 'memory') return endpoints.includes('agent');
-      if (domain === 'channels') return endpoints.includes('management');
-      return true;
-    });
-  });
-  return (
-    <If when={available().length}>
-      <InsetGroup header={tr('Computer Settings')}>
-        <Each of={available()} key={(entry) => entry.domain}>
-          {(entry, index) => {
-            const meta = () => HOST_SETTING_DOMAINS[entry().domain];
-            return (
-              <GroupRow
-                leading={
-                  <IconBadge
-                    name={meta().icon}
-                    background={token(entry().badgeToken)}
-                    size={28}
-                    iconSize={15}
-                  />
-                }
-                title={meta().title()}
-                chevron
-                divider={index() < available().length - 1}
-                onPress={() => props.onOpen(entry().domain, props.rootId)}
-              />
-            );
-          }}
-        </Each>
-      </InsetGroup>
-    </If>
   );
 }

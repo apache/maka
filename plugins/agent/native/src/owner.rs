@@ -706,8 +706,7 @@ impl Owner {
         if settings.baka {
             additional.extend(baka.tools());
         }
-        additional.push(image_generation::declaration());
-        additional.push(video_view::declaration());
+        let request_projected = [image_generation::declaration(), video_view::declaration()];
         additional.extend(mcp::tools::declarations());
         additional.extend(settings_tools::declarations());
         additional.extend(quick_tools_tools::declarations());
@@ -726,26 +725,26 @@ impl Owner {
         internal_bindings.append(&mut mcp.bindings);
         let internal_tools: Vec<_> = additional
             .iter()
-            .chain(mcp_registrations.iter())
+            .chain(&request_projected)
+            .chain(&mcp_registrations)
             .map(|tool| tool.definition.clone())
             .collect();
         let always_visible: Vec<_> = baka::TOOLS
             .into_iter()
             .chain([image_generation::NAME, video_view::NAME])
             .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .chain(
-                goal::tools::NAMES
-                    .iter()
-                    .copied()
-                    .filter(|_| settings.goals),
-            )
             .collect();
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {
             let _ = managed;
-            let mut catalog =
-                crate::tools::catalog(services, &settings.tools, additional, &always_visible)?;
+            let mut catalog = crate::tools::catalog(
+                services,
+                &settings.tools,
+                additional,
+                request_projected,
+                &always_visible,
+            )?;
             catalog.tools = catalog
                 .tools
                 .with_additional(mcp_registrations)

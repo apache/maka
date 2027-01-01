@@ -23,6 +23,7 @@ import {
   Text,
   createAnimatedValue,
   reduceMotion,
+  screenReaderEnabled,
   signal,
   token,
   View,
@@ -36,38 +37,43 @@ import { motion, type } from '../../theme/tokens';
 import { Icon } from '../../ui';
 import { createReplySwipe, replyDistance } from './replySwipe';
 
-export function SwipeReply(props: {
-  disabled?: boolean;
-  at?: number | null;
-  canReply: boolean;
-  onReply(): void;
-  children: JSX.Element;
-}) {
+export function SwipeReply(
+  props: {
+    disabled?: boolean;
+    at?: number | null;
+    children: JSX.Element;
+  } & ({ canReply: boolean; onReply(): void } | { canReply?: false; onReply?: never }),
+) {
   const x = createAnimatedValue(0);
-  const enabled = () => !props.disabled && (props.at != null || props.canReply);
+  const enabled = () => !props.disabled && (props.at != null || !!props.canReply);
   const swipe = createReplySwipe(
-    () => enabled() && props.canReply,
+    () => enabled() && !!props.canReply,
     () => hapticImpact('light'),
     () => x.getValue(),
   );
-  const offset = x.interpolate({
+  const replyOffset = x.interpolate({
     inputRange: [-replyDistance * 3, -replyDistance, 0],
-    outputRange: [-108, -replyDistance, 0],
+    outputRange: [-104, -replyDistance, 0],
   });
-  const opacity = x.interpolate({ inputRange: [-52, -18], outputRange: [1, 0] });
+  const timeOffset = x.interpolate({ inputRange: [-72, 0], outputRange: [-72, 0] });
+  const opacity = x.interpolate({ inputRange: [-64, -18], outputRange: [1, 0] });
   const arrow = x.interpolate({
     inputRange: [-replyDistance, -replyDistance + 16],
-    outputRange: [1, 0],
+    outputRange: [1, 0.45],
   });
   const arrowScale = x.interpolate({
     inputRange: [-replyDistance - 12, -replyDistance, -replyDistance + 16],
-    outputRange: [1, 1.08, 0.8],
+    outputRange: [1, 1.08, 0.82],
   });
   const reveal = x.interpolate({
     inputRange: [-replyDistance, 0],
     outputRange: [0, replyDistance],
   });
   const top = signal<number>();
+  const compact = signal(false);
+  const height = () => (props.canReply && !compact() ? 48 : 20);
+  const compactTime = x.interpolate({ inputRange: [-replyDistance, -64], outputRange: [0, 1] });
+  const compactArrow = x.interpolate({ inputRange: [-replyDistance, -64], outputRange: [1, 0] });
   const time = () => {
     const at = props.at;
     return at == null ? '' : formatMessageTime(at, at, { locale: currentLocale() });
@@ -96,13 +102,13 @@ export function SwipeReply(props: {
               swipe.start();
               void area.measure().then((frame) => {
                 if (!frame) return;
-                const height = props.canReply ? 40 : 20;
+                compact.set(frame.bounds.size.height < 48);
                 top.set(
                   Math.max(
                     0,
                     Math.min(
-                      frame.bounds.size.height - height,
-                      origin.y - frame.pagePosition.y - height / 2,
+                      frame.bounds.size.height - height(),
+                      origin.y - frame.pagePosition.y - height() / 2,
                     ),
                   ),
                 );
@@ -117,7 +123,7 @@ export function SwipeReply(props: {
               const reply = swipe.end(value!.x!, cancelled);
               if (reduceMotion()) x.set(0);
               else void x.spring(0, { ...motion.spring, velocity: Math.max(0, velocity.x) });
-              if (reply) props.onReply();
+              if (reply && props.canReply) props.onReply();
             }
           : undefined
       }
@@ -138,10 +144,10 @@ export function SwipeReply(props: {
           <View
             style={{
               position: 'absolute',
-              right: 6,
+              right: 8,
               top: top(),
-              width: 72,
-              height: props.canReply ? 40 : 20,
+              width: props.canReply ? 72 : 64,
+              height: height(),
               maxHeight: '100%',
               alignItems: 'center',
               justifyContent: 'center',
@@ -157,6 +163,8 @@ export function SwipeReply(props: {
                   maxFontSizeMultiplier={1.25}
                   style={{
                     ...type.caption,
+                    fontVariant: ['tabular-nums'],
+                    opacity: props.canReply && compact() ? compactTime : 1,
                     width: '100%',
                     numberOfLines: 1,
                     textAlign: 'center',
@@ -168,14 +176,35 @@ export function SwipeReply(props: {
               )}
             </If>
             <If when={props.canReply}>
-              <View style={{ opacity: arrow, scale: reduceMotion() ? 1 : arrowScale }}>
-                <Icon name="reply" size={20} color={token('glass-accent')} />
+              <View
+                style={{
+                  position: compact() ? 'absolute' : 'relative',
+                  width: compact() ? 20 : 28,
+                  height: compact() ? 20 : 28,
+                  borderRadius: 14,
+                  backgroundColor: token('primary-tint'),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: compact() && time() ? compactArrow : arrow,
+                  scale: reduceMotion() ? 1 : arrowScale,
+                }}
+              >
+                <Icon name="reply" size={compact() ? 16 : 20} color={token('glass-accent')} />
               </View>
             </If>
           </View>
         </View>
       </If>
-      <View style={{ translate: [offset, 0] }}>{props.children}</View>
+      <View style={{ translate: [props.canReply ? replyOffset : timeOffset, 0] }}>
+        {props.children}
+      </View>
+      <If when={screenReaderEnabled() && time()}>
+        {(label) => (
+          <Text style={{ ...type.caption, color: token('muted-foreground'), textAlign: 'right' }}>
+            {label()}
+          </Text>
+        )}
+      </If>
     </View>
   );
 }
