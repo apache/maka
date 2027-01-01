@@ -32,17 +32,25 @@ export function networkChange(
   basis: SettingsNetworkSnapshot,
   draft: { proxy: NetworkProxy; port: string; bypass: string; password: string },
   mode: 'collapsed' | 'expanded',
-): NetworkChange | MessageKey {
+): NetworkChange | MessageKey | null {
   if (mode === 'collapsed') {
     const authEnabled = basis.proxy.authEnabled && draft.proxy.authEnabled;
+    if (!basis.proxy.enabled && authEnabled === basis.proxy.authEnabled) return null;
     return {
       networkProxy: { ...basis.proxy, enabled: false, authEnabled },
       credential: authEnabled ? 'keep' : 'delete',
     };
   }
   const { proxy, port, bypass, password } = draft;
-  const host = proxy.host.trim();
   const value = Number(port);
+  if (
+    !password &&
+    value === basis.proxy.port &&
+    bypass === basis.proxy.bypassList.join('\n') &&
+    JSON.stringify(proxy) === JSON.stringify(basis.proxy)
+  )
+    return null;
+  const host = proxy.host.trim();
   if (
     (proxy.enabled && (!host || value < 1)) ||
     (port !== '' && (!/^\d+$/.test(port) || value > 65535))

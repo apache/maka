@@ -98,3 +98,27 @@ test('disabling preserves the stored target and secret unless authentication was
     credential: 'delete',
   });
 });
+
+test('collapsing an already disabled proxy has no pending write and preserves the draft for reopening', () => {
+  const original = snapshot(true);
+  original.proxy.enabled = false;
+  const draft = {
+    proxy: { ...original.proxy, host: 'draft.example' },
+    port: '9000',
+    bypass: 'draft.example',
+    password: 'replacement',
+  };
+  assert.equal(networkChange(original, draft, 'collapsed'), null);
+  draft.proxy.enabled = true;
+  assert.deepEqual(networkChange(original, draft, 'expanded'), {
+    networkProxy: { ...draft.proxy, port: 9000, bypassList: ['draft.example'] },
+    credential: 'replace',
+    secret: 'replacement',
+  });
+  draft.proxy.enabled = false;
+  draft.proxy.authEnabled = false;
+  assert.deepEqual(networkChange(original, draft, 'collapsed'), {
+    networkProxy: { ...original.proxy, authEnabled: false },
+    credential: 'delete',
+  });
+});

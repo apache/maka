@@ -74,21 +74,33 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
   });
   const proxy = () => draft()!;
   const edit = (changes: Partial<NetworkProxy>) => draft.set({ ...proxy(), ...changes });
-  const dirty = () =>
-    !!basis() &&
-    (JSON.stringify(proxy()) !== JSON.stringify(basis()!.proxy) ||
-      Number(port()) !== basis()!.proxy.port ||
-      bypass() !== basis()!.proxy.bypassList.join('\n') ||
-      !!password());
   const showFields = () => platform.os !== 'ios' || proxy().enabled;
-  const save = () => {
-    const original = basis()!;
-    const change = networkChange(
+  const pendingChange = () => {
+    const original = basis();
+    if (!original || !draft()) return null;
+    return networkChange(
       original,
       { proxy: proxy(), port: port(), bypass: bypass(), password: password() },
       showFields() ? 'expanded' : 'collapsed',
     );
-    if (typeof change === 'string') return work.error.set(tr(change));
+  };
+  let validationFailed = false;
+  const toggleProxy = (enabled: boolean) => {
+    edit({ enabled });
+    if (!showFields() && validationFailed) {
+      validationFailed = false;
+      work.error.set('');
+    }
+  };
+  const save = () => {
+    const change = pendingChange();
+    if (change === null) return;
+    if (typeof change === 'string') {
+      validationFailed = true;
+      return work.error.set(tr(change));
+    }
+    validationFailed = false;
+    const original = basis()!;
     void work.run(
       async () => {
         const result = await rpc.mutate(
@@ -133,7 +145,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
       work={work}
       ready={!!draft()}
       reload={reload}
-      dirty={dirty()}
+      dirty={pendingChange() !== null}
       save={save}
     >
       <InsetGroup footer={!showFields() ? passwordWarning() : undefined}>
@@ -142,7 +154,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           checked={proxy().enabled}
           disabled={work.busy()}
           divider={showFields()}
-          change={(enabled) => edit({ enabled })}
+          change={toggleProxy}
         />
         <If when={showFields()}>
           <SettingChoice
