@@ -37,7 +37,7 @@ libc.workspace = true
 serde.workspace = true
 schemars.workspace = true
 uuid.workspace = true
-rusqlite = { workspace = true, features = ["functions", "blob", "hooks"] }
+rusqlite = { workspace = true, features = ["functions", "blob", "hooks", "fallible_uint"] }
 async-channel = "2.5.0"
 base64 = "0.23.1"
 url = "2"
