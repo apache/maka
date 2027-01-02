@@ -460,6 +460,16 @@ export function nextRunBackendOnExecution<TBackend>(input: {
   return null;
 }
 
+export function shouldObserveForRunBackend(input: {
+  runId: string;
+  runBackend: unknown;
+  pendingObserve: boolean;
+  settledNoBackendRunId: string | null;
+}): boolean {
+  if (input.runBackend !== null || input.pendingObserve) return false;
+  return input.settledNoBackendRunId !== input.runId;
+}
+
 export type HistoryFollowProgress = {
   readonly previousThrough: number | null;
   readonly nextThrough: number | null;

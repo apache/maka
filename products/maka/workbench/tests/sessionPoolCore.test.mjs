@@ -26,6 +26,7 @@ import {
   createWatchStreamProgressTracker,
   nextRunBackendOnExecution,
   nextRunBackendOnOpened,
+  shouldObserveForRunBackend,
   nextTranscriptRetryAfterHistoryFollow,
   nextTranscriptRetryAfterWatchPage,
   transcriptErrorMessage,
@@ -776,4 +777,69 @@ test('runBackend helpers use authoritative opened backend or same-run cache with
     }),
     null,
   );
+});
+
+test('shouldObserveForRunBackend settles realtime/no-backend runs without execution<->observe loops', () => {
+  // Simulate a live realtime voice call where agent.execution reports an active run
+  // while agent.observe intentionally returns run: null at the same watermark.
+  let runId = null;
+  let runBackend = null;
+  let settledNoBackendRunId = null;
+  let observeCalls = 0;
+  let executionCalls = 0;
+
+  const runObserve = (replyRun) => {
+    observeCalls += 1;
+    if (replyRun) {
+      settledNoBackendRunId = null;
+      runId = replyRun.runId;
+      runBackend = replyRun.backend;
+    } else if (runId !== null) {
+      settledNoBackendRunId = runId;
+    }
+    // observe() increments executionRevision, triggering a follow-up execution read.
+    runExecution(runId, replyRun);
+  };
+
+  const runExecution = (execRunId, observeReply) => {
+    executionCalls += 1;
+    assert.ok(executionCalls <= 6, 'execution<->observe loop exceeded bounded requests');
+    const nextBackend = nextRunBackendOnExecution({
+      currentRunId: runId,
+      currentRunBackend: runBackend,
+      executionRunId: execRunId,
+    });
+    runId = execRunId;
+    runBackend = nextBackend;
+    if (
+      shouldObserveForRunBackend({
+        runId: execRunId,
+        runBackend: nextBackend,
+        pendingObserve: false,
+        settledNoBackendRunId,
+      })
+    ) {
+      runObserve(observeReply);
+    }
+  };
+
+  // Realtime run: at most 1 fallback observe() before settling, even if execution refreshes again.
+  runExecution('realtime-run-1', null);
+  assert.equal(observeCalls, 1);
+  assert.equal(executionCalls, 2);
+  assert.equal(settledNoBackendRunId, 'realtime-run-1');
+
+  // Further execution updates on the same realtime run do not trigger observe() again.
+  runExecution('realtime-run-1', null);
+  assert.equal(observeCalls, 1);
+  assert.equal(executionCalls, 3);
+
+  // A subsequent model run still triggers observe() once and populates runBackend.
+  observeCalls = 0;
+  executionCalls = 0;
+  runExecution('model-run-2', { runId: 'model-run-2', backend: 'model' });
+  assert.equal(observeCalls, 1);
+  assert.equal(executionCalls, 2);
+  assert.equal(runBackend, 'model');
+  assert.equal(settledNoBackendRunId, null);
 });

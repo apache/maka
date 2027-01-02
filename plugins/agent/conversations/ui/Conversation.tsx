@@ -642,6 +642,7 @@ import {
   createWatchStreamProgressTracker,
   nextRunBackendOnExecution,
   nextRunBackendOnOpened,
+  shouldObserveForRunBackend,
   transcriptErrorMessage,
   type SessionHistoryCache,
   type TranscriptRecoveryRun,
@@ -4622,6 +4623,7 @@ export function Conversation(props: ConversationProps) {
       });
   };
   let pendingObserve: Promise<void> | null = null;
+  let settledNoBackendRunId: string | null = null;
   const observe = async () => {
     let settle!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -4665,14 +4667,20 @@ export function Conversation(props: ConversationProps) {
         metrics.set(observed.metrics ?? null);
         latestRunId.set(observed.latestRunId ?? observed.run?.runId ?? null);
         if (observed.run) {
+          settledNoBackendRunId = null;
           run.set(observed.run.state);
           runId.set(observed.run.runId);
           runBackend.set(observed.run.backend);
           runTurn.set(observed.run.turnId);
-        } else if (runId() === null) {
-          // Exact execution reads below distinguish terminal history from a Run
-          // whose current activation is simply absent.
-          run.set(rows().length === 0 && !observed.latestRunId ? 'idle' : 'loading');
+        } else {
+          const activeRunId = runId();
+          if (activeRunId !== null) {
+            settledNoBackendRunId = activeRunId;
+          } else {
+            // Exact execution reads below distinguish terminal history from a Run
+            // whose current activation is simply absent.
+            run.set(rows().length === 0 && !observed.latestRunId ? 'idle' : 'loading');
+          }
         }
         compacting.set(observed.compacting);
         messagePrediction.source(
@@ -4952,6 +4960,7 @@ export function Conversation(props: ConversationProps) {
             lastCompletedTurn.set(completedTurn);
             run.set('loading');
             latestRunId.set(event.runId);
+            if (settledNoBackendRunId === event.runId) settledNoBackendRunId = null;
             runId.set(null);
             runBackend.set(null);
             compacting.set(null);
@@ -6687,6 +6696,7 @@ export function Conversation(props: ConversationProps) {
       run.set(value.state.kind === 'failed' ? 'failed' : 'idle');
       if (runId() === value.runId) {
         lastCompletedTurn.set(value.state.kind === 'completed' ? value.turnId : null);
+        if (settledNoBackendRunId === value.runId) settledNoBackendRunId = null;
         runId.set(null);
         runBackend.set(null);
         runTurn.set(null);
@@ -6702,7 +6712,16 @@ export function Conversation(props: ConversationProps) {
       latestRunId.set(value.runId);
       runId.set(value.runId);
       runBackend.set(nextBackend);
-      if (nextBackend === null && pendingObserve === null) void observe().catch(report);
+      if (
+        shouldObserveForRunBackend({
+          runId: value.runId,
+          runBackend: nextBackend,
+          pendingObserve: pendingObserve !== null,
+          settledNoBackendRunId,
+        })
+      ) {
+        void observe().catch(report);
+      }
       runTurn.set(value.turnId);
       switch (value.state.kind) {
         case 'admitted':
