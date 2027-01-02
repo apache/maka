@@ -118,7 +118,7 @@ export function findLiteralRanges(text: string, query: string): FindTextRange[] 
   const needle = foldSimpleUnicodeCase(query);
   const haystack = foldSimpleUnicodeCase(text);
   if (haystack.length !== text.length) {
-    return findCaseInsensitiveFallback(text, haystack, needle);
+    return findCaseInsensitiveFallback(text, haystack, [needle]);
   }
   const ranges: FindTextRange[] = [];
   let at = haystack.indexOf(needle, 0);
@@ -141,23 +141,45 @@ export function findTermRanges(text: string, terms: readonly string[]): FindText
   if (normalized.length === 0) return [];
   if (normalized.length === 1) return findLiteralRanges(text, normalized[0]!);
 
-  const candidates: FindTextRange[] = [];
-  for (const term of normalized) {
-    for (const range of findLiteralRanges(text, term)) {
-      candidates.push(range);
-    }
-  }
-  if (candidates.length <= 1) return candidates;
-  candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+  const haystack = foldSimpleUnicodeCase(text);
+  const needles = normalized.map(foldSimpleUnicodeCase);
+  return haystack.length === text.length
+    ? findDisjointRanges(haystack, needles)
+    : findCaseInsensitiveFallback(text, haystack, needles);
+}
 
-  const merged: FindTextRange[] = [];
+// Advance each term past the last accepted match, not past its own rejected hits.
+function findDisjointRanges(
+  haystack: string,
+  needles: string[],
+  starts?: number[],
+  ends?: number[],
+): FindTextRange[] {
+  const ranges: FindTextRange[] = [];
+  const pending = needles.map((needle) => ({ needle, at: haystack.indexOf(needle) }));
   let cursor = 0;
-  for (const candidate of candidates) {
-    if (candidate.start < cursor) continue;
-    merged.push(candidate);
-    cursor = candidate.end;
+  while (cursor < haystack.length) {
+    let best: FindTextRange | undefined;
+    let next = cursor;
+    for (const candidate of pending) {
+      if (candidate.at < 0) continue;
+      if (candidate.at < cursor) candidate.at = haystack.indexOf(candidate.needle, cursor);
+      if (candidate.at < 0) continue;
+      const limit = candidate.at + candidate.needle.length;
+      const start = starts?.[candidate.at] ?? candidate.at;
+      const end = ends?.[limit - 1] ?? limit;
+      if (!best || start < best.start || (start === best.start && end > best.end)) {
+        best = { start, end };
+        next = limit;
+      }
+    }
+    if (!best) break;
+    ranges.push(best);
+    cursor = next;
+    // A match can end partway through an expanded character such as İ.
+    while (starts && cursor < starts.length && starts[cursor]! < best.end) cursor++;
   }
-  return merged;
+  return ranges;
 }
 
 /**
@@ -192,9 +214,8 @@ export function findQueryRanges(
 function findCaseInsensitiveFallback(
   text: string,
   haystack: string,
-  lowerNeedle: string,
+  needles: string[],
 ): FindTextRange[] {
-  if (!lowerNeedle) return [];
   let perCodePointLower = '';
   const unitStartToOriginal: number[] = [];
   const unitEndToOriginal: number[] = [];
@@ -213,20 +234,7 @@ function findCaseInsensitiveFallback(
   const searchTarget =
     haystack.length === unitStartToOriginal.length ? haystack : perCodePointLower;
 
-  const ranges: FindTextRange[] = [];
-  let lastOriginalEnd = 0;
-  let at = searchTarget.indexOf(lowerNeedle, 0);
-  while (at >= 0) {
-    const endAt = at + lowerNeedle.length;
-    const start = unitStartToOriginal[at]!;
-    const end = unitEndToOriginal[endAt - 1] ?? text.length;
-    if (end > start && start >= lastOriginalEnd) {
-      ranges.push({ start, end });
-      lastOriginalEnd = end;
-    }
-    at = searchTarget.indexOf(lowerNeedle, endAt);
-  }
-  return ranges;
+  return findDisjointRanges(searchTarget, needles, unitStartToOriginal, unitEndToOriginal);
 }
 
 export function splitHighlightRuns(

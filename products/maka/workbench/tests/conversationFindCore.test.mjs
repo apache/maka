@@ -98,6 +98,20 @@ test('findTermRanges and findQueryRanges handle multi-term recall queries', () =
     ['foobar', 'foo'],
   );
 
+  // The first "00" loses to "10"; the next "00" is still available.
+  for (const [text, query, expected] of [
+    ['1000', '10 00', ['10', '00']],
+    ['ABABAB', 'BAB ABA', ['ABA', 'BAB']],
+    ['小哈哈哈', '小哈 哈哈', ['小哈', '哈哈']],
+    ['İ1000', '10 00', ['10', '00']],
+  ]) {
+    const ranges = findQueryRanges(text, query, 'terms');
+    assert.deepEqual(
+      ranges.map(({ start, end }) => text.slice(start, end)),
+      expected,
+    );
+  }
+
   // In terms mode, prefer literal phrase when present; fall back to individual terms otherwise.
   const phraseText = 'hello world and hello';
   assert.deepEqual(
