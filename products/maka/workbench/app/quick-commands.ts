@@ -132,6 +132,7 @@ const isChoice = (value: unknown): value is CommandChoice => {
   return (
     typeof choice === 'object' &&
     choice !== null &&
+    !Array.isArray(choice) &&
     (choice.shortcut === undefined || typeof choice.shortcut === 'string') &&
     (choice.alias === undefined || typeof choice.alias === 'string')
   );
@@ -149,15 +150,28 @@ const LEGACY_ENTRY_KEYS: readonly (readonly [legacy: string, current: string])[]
   ['quick-library-ui/notes/notes', 'quick-notes-ui/tool/notes'],
 ];
 
-/** Stored choices; damaged data is an error, not an empty set that would drop them on save. */
-export function parseChoices(stored: string | null): CommandChoices {
+/** Editors can retain unreadable entries verbatim. Whole-map replacements must fail closed. */
+export function parseChoices(
+  stored: string | null,
+  damaged?: Map<string, unknown>,
+): CommandChoices {
   if (stored === null) return {};
   const value: unknown = JSON.parse(stored);
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     throw new Error('The quick tool shortcuts are damaged.');
-  for (const choice of Object.values(value))
-    if (!isChoice(choice)) throw new Error('The quick tool shortcuts are damaged.');
+  for (const [key, choice] of Object.entries(value)) {
+    if (isChoice(choice)) continue;
+    if (!damaged) throw new Error('The quick tool shortcuts are damaged.');
+    damaged.set(key, choice);
+    Reflect.deleteProperty(value, key);
+  }
   return value as CommandChoices;
+}
+
+export function loadChoices(stored: string | null, damaged: Map<string, unknown>) {
+  const parsed = parseChoices(stored, damaged);
+  // A legacy key could otherwise migrate over an unreadable destination.
+  return damaged.size ? { value: parsed, migrated: false } : migrateChoices(parsed);
 }
 
 export function migrateChoices(choices: CommandChoices): {

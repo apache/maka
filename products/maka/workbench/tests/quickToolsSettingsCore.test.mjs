@@ -199,6 +199,102 @@ test('Quick Tools rollback preserves a newer value and reports incomplete recove
   assert.equal(storage.map.get(toolsEnabled), 'false');
 });
 
+test('a damaged command blocks replacement without blocking unrelated preferences', async () => {
+  const { commands, clipboardHistoryLimit } = QUICK_TOOLS_STORAGE_KEYS;
+  const stored = JSON.stringify({
+    'clipboard-history-ui/tool/clipboard': { alias: 'cb' },
+    damaged: { alias: 123 },
+  });
+  const storage = memoryStorage({ [commands]: stored });
+  const next = {
+    ...DEFAULT_QUICK_TOOLS_PREFERENCES,
+    commands: { 'quick-notes-ui/tool/notes': { alias: 'cc' } },
+    clipboardHistoryLimit: 100,
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      next,
+      new Set(['commands.quick-notes-ui/tool/notes.alias', 'clipboardHistoryLimit']),
+    ),
+    /damaged/,
+  );
+  assert.equal(storage.map.get(commands), stored);
+  assert.equal(storage.map.has(clipboardHistoryLimit), false);
+  await writeQuickToolsPreferences(storage, next, new Set(['clipboardHistoryLimit']));
+  assert.equal(storage.map.get(clipboardHistoryLimit), '100');
+  assert.equal(storage.map.get(commands), stored);
+});
+
+test('a damaged command batch never reconciles away valid shortcuts', async () => {
+  const { toolsEnabled, commands } = QUICK_TOOLS_STORAGE_KEYS;
+  const key = 'clipboard-history-ui/tool/clipboard';
+  const valid = { [key]: { shortcut: 'cmd+shift+v' } };
+  const raw = JSON.stringify({ ...valid, damaged: { alias: 123 } });
+  const storage = memoryStorage({ [toolsEnabled]: 'true', [commands]: raw });
+  const adapter = fakeShortcuts();
+  const coordinator = createShortcutCoordinator(adapter);
+  const before = await readQuickToolsPreferences(storage, 'macos');
+  await coordinator.sync(buildTargets({ ...before, commands: valid }));
+  let calls = 0;
+  let revision = 1;
+  const request = {
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 1,
+    expectedBefore: before,
+    reconcileShortcuts(next, fields) {
+      calls++;
+      return coordinator.applyTransactional(buildTargets(next), undefined, fields);
+    },
+  };
+  await assert.rejects(
+    applyQuickToolsSettingsLocally({
+      ...request,
+      changes: [
+        {
+          field: 'commands.quick-notes-ui/tool/notes.shortcut',
+          before: null,
+          after: 'cmd+shift+k',
+        },
+      ],
+    }),
+    /damaged/,
+  );
+  assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+space', 'cmd+shift+v']);
+  assert.equal(calls, 0);
+  assert.deepEqual(before.commands, valid);
+  assert.equal(storage.map.get(commands), raw);
+  assert.equal(revision, 1);
+
+  storage.setItem = async () => {
+    throw new Error('write refused');
+  };
+  await assert.rejects(
+    applyQuickToolsSettingsLocally({
+      ...request,
+      changes: [{ field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+k' }],
+    }),
+    /write refused/,
+  );
+  assert.equal(calls, 2);
+  assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+space', 'cmd+shift+v']);
+  assert.equal(revision, 1);
+
+  storage.map.set(commands, '{');
+  await assert.rejects(
+    applyQuickToolsSettingsLocally({
+      ...request,
+      changes: [{ field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+k' }],
+    }),
+    /damaged/,
+  );
+  assert.equal(calls, 2);
+  assert.equal(storage.map.get(commands), '{');
+});
+
 test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {
   const storage = memoryStorage({
     [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
