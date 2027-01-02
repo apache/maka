@@ -4817,6 +4817,7 @@ export type AgentCompletionRegistration = 'registered';
 export type AgentDeliveryFact =
   | {
       kind: 'opened';
+      backend?: AgentRunBackend | null;
     }
   | {
       kind: 'executor_started';
@@ -4919,15 +4920,15 @@ export type AgentDeliveryFact =
       failed: boolean;
     };
 /**
+ * Execution kind frozen at admission, independent of the next-turn preference.
+ */
+export type AgentRunBackend = 'model' | 'executor';
+/**
  * Recorded Host settlement for presentation; returned is not business success.
  * Foreign/provider results do not establish this Host evidence.
  */
 export type ToolSettlement = 'returned' | 'failed' | 'unknown' | 'rejected';
 export type AgentContentKind = 'text' | 'thinking';
-/**
- * Execution kind frozen at admission, independent of the next-turn preference.
- */
-export type AgentRunBackend = 'model' | 'executor';
 export type AgentRunState = 'admitted' | 'running' | 'waiting_for_user';
 /**
  * Live recovery state while an active run is retrying after an interruption.

@@ -87,7 +87,7 @@ export function ComposerDetails(props: {
     | 'dismissSend'
   >;
   statuses?(): readonly ComposerShelfStatus[];
-  onVisibleChange?(visible: boolean): void;
+  onVisibleAccessor?(visible: (() => boolean) | null): void;
 }) {
   const theme = () => useResolvedTheme();
   const shared = useUiShared();
@@ -524,12 +524,9 @@ export function ComposerDetails(props: {
   );
   const statuses = () => props.statuses?.() ?? [];
   const visible = computed(() => available().length > 0 || statuses().length > 0);
-  effect(() => {
-    const isVisible = visible();
-    untracked(() => props.onVisibleChange?.(isVisible));
-  });
+  untracked(() => props.onVisibleAccessor?.(visible));
   cleanup(() => {
-    untracked(() => props.onVisibleChange?.(false));
+    untracked(() => props.onVisibleAccessor?.(null));
   });
   return (
     <If when={visible()}>

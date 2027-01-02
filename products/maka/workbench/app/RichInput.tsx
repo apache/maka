@@ -27,6 +27,7 @@ import { Icon } from './Icon';
 import { FONT_SIZES, useResolvedTheme, withAlpha } from '@maka-agent/ui';
 
 const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const COMPOSER_INPUT_STYLE = { flexGrow: 1, flexShrink: 1, minHeight: 0 } as const;
 
 type Selection = { start: number; end: number };
 type Props = {
@@ -85,6 +86,38 @@ export function RichInput(props: Props) {
   const inputStyle = () => ({
     fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
     lineHeight: theme().terminal ? 16 : isTouchIdiom() ? 22 : 20,
+  });
+  let cachedStylesKey = '';
+  let cachedStyles: {
+    root: { fontSize: number; lineHeight: number; color: string };
+    content: { padding: number; paddingRight: number };
+    caret: { backgroundColor: string };
+    placeholder: { color: string };
+    nodes: {
+      paragraph: { fontSize: number; lineHeight: number };
+      skill: { verticalAlign: 'text-bottom' };
+      session: { verticalAlign: 'text-bottom' };
+    };
+  } | null = null;
+  const composerStyles = computed(() => {
+    const base = inputStyle();
+    const colors = theme().colors;
+    const paddingRight = props.contentPaddingRight ?? 0;
+    const key = `${base.fontSize}|${base.lineHeight}|${colors.text}|${colors.muted}|${paddingRight}`;
+    if (cachedStyles !== null && cachedStylesKey === key) return cachedStyles;
+    cachedStylesKey = key;
+    cachedStyles = {
+      root: { ...base, color: colors.text },
+      content: { padding: 0, paddingRight },
+      caret: { backgroundColor: colors.text },
+      placeholder: { color: colors.muted },
+      nodes: {
+        paragraph: base,
+        skill: { verticalAlign: 'text-bottom' },
+        session: { verticalAlign: 'text-bottom' },
+      },
+    };
+    return cachedStyles;
   });
   const height = signal(inputStyle().lineHeight);
   let alive = true;
@@ -337,18 +370,8 @@ export function RichInput(props: Props) {
           );
         }}
         captureKeys={captureKeys()}
-        styles={{
-          root: { ...inputStyle(), color: theme().colors.text },
-          content: { padding: 0, paddingRight: props.contentPaddingRight ?? 0 },
-          caret: { backgroundColor: theme().colors.text },
-          placeholder: { color: theme().colors.muted },
-          nodes: {
-            paragraph: inputStyle(),
-            skill: { verticalAlign: 'text-bottom' },
-            session: { verticalAlign: 'text-bottom' },
-          },
-        }}
-        style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
+        styles={composerStyles()}
+        style={COMPOSER_INPUT_STYLE}
         onContentSizeChange={({ contentSize }) => {
           if (contentSize.height > 0) height.set(contentSize.height);
           caretMoved();

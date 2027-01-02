@@ -1227,7 +1227,10 @@ pub struct Delivery {
 )]
 #[schemars(rename = "AgentDeliveryFact")]
 pub enum DeliveryFact {
-    Opened,
+    Opened {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<RunBackend>,
+    },
     ExecutorStarted,
     /// The original native assistant message starts here, not at executor admission.
     ExecutorMessageStarted {
