@@ -54,6 +54,7 @@ import { initializeSidebarPreferences, sidebarPreferences } from './sidebarPrefe
 import { initializeInputSourcePreferences } from './inputSourcePreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
 
+import { registerWorkbenchHoldDictation } from './holdDictation';
 import { workbenchUiRuntime } from './uiRuntime';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
@@ -106,6 +107,7 @@ function BrandBootState() {
 
 function Bootstrap() {
   cleanup(registerHostUiRuntime(workbenchUiRuntime));
+  cleanup(registerWorkbenchHoldDictation());
   installWorkbenchLocaleCatalog();
   appUpdater.init();
   nativeDesktop();

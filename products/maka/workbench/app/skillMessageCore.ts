@@ -17,19 +17,4 @@
  * under the License.
  */
 
-import { hasTextPrefix, type Row } from './history.ts';
-import { hasComposerToken, skillTextGroups } from './skillTokenText.ts';
-
-export const MULTILINE_OR_IMAGE_MARKDOWN_RE = /[\r\n]|!\[/;
-export const LINE_START_MARKDOWN_RE = /^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])/;
-export const INLINE_MARKDOWN_RE = /[#*_~`\[\]<>\\&@$]|https?:|maka:\/\/room-invite\/|www\./i;
-
-export function userMessagePresentation(row: Row) {
-  const prefix = hasTextPrefix(row);
-  if (prefix && MULTILINE_OR_IMAGE_MARKDOWN_RE.test(row.text)) return { kind: 'markdown' as const };
-  const groups = skillTextGroups(row.fragments ?? [{ offset: 0, text: row.text }]);
-  if (groups.some(hasComposerToken)) return { kind: 'tokens' as const, groups };
-  if (prefix && (LINE_START_MARKDOWN_RE.test(row.text) || INLINE_MARKDOWN_RE.test(row.text)))
-    return { kind: 'markdown' as const };
-  return { kind: 'plain' as const };
-}
+export * from '../../../../plugins/shared/ui/skillMessageCore.ts';

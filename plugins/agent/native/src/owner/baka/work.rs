@@ -341,7 +341,7 @@ impl Owner {
             let (started, finished, member_created_at, member) = if let Some(remote) = &watch.remote
             {
                 (
-                    true,
+                    remote.snapshot.run.is_some(),
                     remote.snapshot.terminal.as_ref().and(remote.snapshot.run),
                     (watch.created_at != 0).then_some(watch.created_at),
                     remote.snapshot.member.clone(),

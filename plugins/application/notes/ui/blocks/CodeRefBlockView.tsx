@@ -19,9 +19,8 @@
 
 import { cleanup, effect, signal, Text, View } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
-import type { Host } from '../../../../../products/maka/workbench/app/host';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import type { Host } from '../../../../shared/ui/host';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -29,6 +28,7 @@ import {
   Tooltip,
   lookRadius,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 
 export interface CodeRefCallbacks {
@@ -142,7 +142,7 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
           when={filePath().length > 0}
           else={
             <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="code" size={14} color={theme().surfaces.group.foregrounds.muted} />
+              <UiIcon name="code" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={pathDraft()}
                 onChange={({ value }) => pathDraft.set(value)}
@@ -197,7 +197,7 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
+                <UiIcon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
           }
@@ -215,7 +215,11 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 backgroundColor: theme().surfaces.inline.background,
               }}
             >
-              <Icon name="code" size={13} color={theme().surfaces.inline.foregrounds.accentText} />
+              <UiIcon
+                name="code"
+                size={13}
+                color={theme().surfaces.inline.foregrounds.accentText}
+              />
               <Button
                 emphasis="bare"
                 surface="group"
@@ -273,7 +277,7 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name="ask"
                     size={13}
                     color={theme().surfaces.inline.foregrounds.accentText}
@@ -297,7 +301,7 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={13} color={theme().surfaces.inline.foregrounds.muted} />
+                <UiIcon name="trash" size={13} color={theme().surfaces.inline.foregrounds.muted} />
               </Button>
             </View>
             <View style={{ padding: 10 }}>

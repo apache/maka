@@ -42,6 +42,11 @@ import {
 } from './holdDictationCore';
 import { hasActiveInlineDictation, localizeDictationError } from './InlineDictation';
 import { LoadingIndicator } from './Loading';
+import {
+  holdDictationWindowContext,
+  registerFallbackHoldDictationBridge,
+  registerHostHoldDictationBridge,
+} from '../../../../plugins/shared/ui/holdDictationBridge.ts';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
@@ -60,9 +65,7 @@ import {
   useResolvedTheme,
 } from '@maka-agent/ui';
 
-export { hasActiveHoldDictation };
-
-export const holdDictationWindowContext = context<string>('main');
+export { hasActiveHoldDictation, holdDictationWindowContext };
 
 export function isHoldDictationListeningEnabled(): boolean {
   return (
@@ -476,6 +479,18 @@ export function bindHoldDictationTarget(target: HoldDictationTarget, enabled?: (
     },
   };
 }
+
+export function registerWorkbenchHoldDictation(): () => void {
+  return registerHostHoldDictationBridge({
+    isHoldDictationListeningEnabled,
+    bindHoldDictationTarget,
+  });
+}
+
+registerFallbackHoldDictationBridge({
+  isHoldDictationListeningEnabled,
+  bindHoldDictationTarget,
+});
 
 export function DictationContent(): JSX.Element {
   const theme = () => useResolvedTheme();

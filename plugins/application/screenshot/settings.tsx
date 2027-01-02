@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
-} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
+} from '../../shared/quickToolsSettingsBus';
 import {
   SettingsBody,
   SettingsButton,
@@ -31,9 +31,9 @@ import {
   SettingsSection,
   SettingsSegmented,
   SettingsSwitch,
-} from '../../../products/maka/workbench/app/SettingsPage';
-import { tr } from '../../../products/maka/workbench/app/locale';
-import { errorText, renderText } from '../../../products/maka/workbench/app/text';
+} from '../../shared/ui/SettingsKit';
+import { tr } from '../../shared/ui/locale';
+import { errorText, renderText } from '../../shared/ui/text';
 import {
   Button,
   contrast,

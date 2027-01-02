@@ -36,13 +36,13 @@ import {
 import {
   dictationPreferences as preferences,
   supportsDictation,
-} from '../../../products/maka/workbench/app/dictationPreferences';
-import { createHost, uiHost } from '../../../products/maka/workbench/app/host';
-import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+} from '../../shared/ui/dictationPreferences';
+import { createHost, uiHost } from '../../shared/ui/host';
+import { SettingsSkeleton } from '../../shared/ui/Loading';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
+import { SettingsBody, SettingsProblem } from '../../shared/ui/SettingsKit';
 import { createModelSettings } from '../../../products/maka/workbench/app/settings';
-import { createSettingsOperations } from '../../../products/maka/workbench/app/settingsOperations';
+import { createSettingsOperations } from '../../shared/ui/settingsOperations';
 
 function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
   input.attach({

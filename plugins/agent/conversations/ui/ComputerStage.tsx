@@ -31,7 +31,6 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
   FONT_SIZES,
@@ -45,8 +44,9 @@ import {
   resolveThemeNominalRadius,
   useResolvedTheme,
   withAlpha,
+  UiIcon,
 } from '@maka-agent/ui';
-import { errorMessage } from '../../../../products/maka/workbench/app/text';
+import { errorMessage } from '../../../shared/ui/text';
 import type {
   ComputerCorner,
   ComputerStageController,
@@ -72,7 +72,7 @@ import {
   tuckTabPosition,
   type StageSize,
 } from './computerStageGeometry';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 
 type Size = StageSize;
 export type ComputerStageAttention = 'waiting' | 'error';
@@ -615,7 +615,7 @@ export function ComputerStage(props: {
                   }
                 />
               </If>
-              <Icon
+              <UiIcon
                 name={tuckEdge() === 'left' ? 'right' : 'back'}
                 size={15}
                 color={tuckAppearance().arrowColor}
@@ -808,7 +808,7 @@ export function ComputerStage(props: {
                     style={iconButton()}
                     focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="refresh" size={14} color={floatingTone('secondary')} />
+                    <UiIcon name="refresh" size={14} color={floatingTone('secondary')} />
                   </Button>
                 </If>
                 <If when={presented() !== null}>
@@ -837,7 +837,7 @@ export function ComputerStage(props: {
                       style={iconButton()}
                       focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon
+                      <UiIcon
                         name="pin"
                         size={14}
                         color={
@@ -854,7 +854,7 @@ export function ComputerStage(props: {
                         style={iconButton()}
                         focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="play" size={14} color={floatingTone('secondary')} />
+                        <UiIcon name="play" size={14} color={floatingTone('secondary')} />
                       </Button>
                     </If>
                   </If>
@@ -868,7 +868,7 @@ export function ComputerStage(props: {
                   style={iconButton()}
                   focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon
+                  <UiIcon
                     name={left() ? 'sidebarCollapse' : 'panelRightClose'}
                     size={14}
                     color={floatingTone('secondary')}

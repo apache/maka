@@ -1,0 +1,460 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { useUiOverlays } from '@maka-agent/ui';
+
+import { cleanup, computed, effect, signal, type Signal } from 'nsh';
+import type { ConversationPreviewHandle } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import { defaultBakaAppearance, type BakaAppearance, type BakaVisualState } from './bakaAppearance';
+import type { BakaAvatarState } from '../../../products/maka/workbench/app/bakaAvatarState';
+import type { Host, Input, Output } from './host';
+import { sessionKey, type RootInfo, type ScopedSessionRef } from './scopedRoots';
+import { tr } from './locale';
+import {
+  defaultCollapsedBoardWorkBuckets,
+  indexWorkMembers,
+  observeBakaStream,
+  toggleWorkBucket,
+  workItemsOn,
+  workRef,
+  type WorkBucket,
+  type WorkItem,
+} from './bakaWorkbenchCore';
+import {
+  archiveFailure,
+  performSessionAction,
+  sessionActionTarget,
+  showArchiveUndo,
+  unwrapControlReceipt,
+  type SessionActionTarget,
+} from './sessionLifecycle';
+import { settingsValue } from '../settingsReply';
+import { errorText, renderText, UiError } from './text';
+
+export type { WorkItem };
+export type BakaDestination = 'tasks' | 'discovery' | 'stage' | 'details';
+
+export function createBakaPanel(
+  stage: () => Pick<ConversationPreviewHandle, 'stageShown' | 'hide' | 'setFullscreen'> | undefined,
+  docked: () => boolean,
+) {
+  const state = signal<{ open: boolean; page: BakaDestination }>({ open: false, page: 'tasks' });
+  const current = () => (state().open ? state().page : null);
+  let leave: ((proceed?: () => void) => boolean) | undefined;
+  const navigate = (proceed: () => void) => {
+    if (current() === 'discovery' && leave) leave(proceed);
+    else proceed();
+  };
+  const select = (page: BakaDestination) => {
+    if (current() === page) return;
+    navigate(() => {
+      if (current() === 'stage') stage()?.setFullscreen?.(false);
+      state.set({ open: true, page });
+    });
+  };
+  const dismiss = () => {
+    if (!state().open) return;
+    state.set({ ...state(), open: false });
+    const preview = stage();
+    if (preview?.stageShown?.()) preview.hide?.();
+  };
+  const close = () => navigate(dismiss);
+  return {
+    current,
+    floating: () => state().open && !docked(),
+    page: () => state().page,
+    select,
+    close,
+    dismiss,
+    navigate,
+    toggle: () => (state().open ? close() : select(state().page)),
+    canLeave: () => current() !== 'discovery' || !leave || leave(),
+    guard(check?: typeof leave) {
+      leave = check;
+    },
+  };
+}
+
+export type BakaWorkbench = {
+  desktopCapsule(): boolean;
+  panel: ReturnType<typeof createBakaPanel>;
+  active(): boolean;
+  enabled(rootId?: string): boolean;
+  items(): readonly WorkItem[];
+  attentionCount(): number;
+  selected(): ScopedSessionRef | null;
+  managerRootId(): string;
+  appearance(rootId?: string): BakaAppearance;
+  visualState(rootId?: string): BakaVisualState;
+  pendingCount(rootId?: string): number;
+  saveAppearance(rootId: string, value: BakaAppearance): Promise<void>;
+  openBakaOn(rootId: string): Promise<boolean>;
+  computers(): readonly { rootId: string; name: string; online: boolean }[];
+  isBakaSelected(): boolean;
+  online(rootId: string): boolean;
+  computerName(rootId: string): string;
+  sessionId(): string | null;
+  avatar(): BakaAvatarState;
+  openBoard(): void;
+  archive(item: WorkItem): void;
+  openBaka(): void;
+  newTask(): void;
+  draftRootId(): string | null;
+  canManageTasks(): boolean;
+  canNewTask(): boolean;
+  openMember(ref: ScopedSessionRef): Promise<boolean>;
+  itemFor(ref: ScopedSessionRef): WorkItem | undefined;
+  bindDirect(manager: string, ref: ScopedSessionRef): Promise<void>;
+  setMode(item: WorkItem, mode: WorkItem['mode']): void;
+  openTarget(item: WorkItem): ScopedSessionRef | null;
+  openItem(item: WorkItem): void;
+  besideTarget(item: WorkItem): ScopedSessionRef | null;
+  openBeside(ref: ScopedSessionRef): void;
+  nativeWorkers(rootId: string): ReadonlySet<string> | undefined;
+  sidebarOpenBuckets(): ReadonlySet<WorkBucket>;
+  toggleSidebarBucket(bucket: WorkBucket): void;
+  boardCollapsedBuckets(): ReadonlySet<WorkBucket>;
+  toggleBoardBucket(bucket: WorkBucket): void;
+  mute(item: WorkItem): void;
+  detach(item: WorkItem): void;
+  adopt(ref: ScopedSessionRef): void;
+  managed(ref: ScopedSessionRef): boolean;
+  openAutomations(): void;
+};
+
+type WorkSnapshot = Output<'agent', 'bakaWorkItems'>;
+type Change = Input<'agent', 'changeBakaWorkItem'>;
+
+// SessionSurface builds its keyboard catalog at plugin activation, outside the navigation view.
+type IndexedSnapshot = WorkSnapshot & ReturnType<typeof indexWorkMembers>;
+const key = Symbol.for('maka.workbench.bakaWorkItems');
+const shared = globalThis as { [key]?: Signal<ReadonlyMap<string, IndexedSnapshot>> };
+const snapshots = (shared[key] ??= signal<ReadonlyMap<string, IndexedSnapshot>>(new Map()));
+const nativeWorkers = computed(() => {
+  const byRoot = new Map<string, ReadonlySet<string>>();
+  for (const snapshot of snapshots().values()) {
+    for (const [root, ids] of snapshot.native) {
+      const existing = byRoot.get(root);
+      byRoot.set(root, existing ? new Set([...existing, ...ids]) : ids);
+    }
+  }
+  return byRoot;
+});
+const emptyWorkers: ReadonlySet<string> = new Set();
+export function workForRoot(root: string) {
+  const snapshot = snapshots().get(root);
+  const native = nativeWorkers().get(root);
+  if (!snapshot && !native) return;
+  return { sessionId: snapshot?.sessionId, native: native ?? emptyWorkers };
+}
+
+function boardItem(item: WorkItem): WorkItem | undefined {
+  if (!item.members.some((member) => member.archived)) return item;
+  const members = item.members.filter((member) => !member.archived);
+  if (members.length) return { ...item, members };
+  return item.bucket === 'done' || item.statusOverride || item.openChoices.length
+    ? item
+    : undefined;
+}
+
+function boardItems(snapshot: WorkSnapshot): WorkItem[] {
+  const items: WorkItem[] = [];
+  for (const item of snapshot.items) {
+    const visible = boardItem(item);
+    if (visible) items.push(visible);
+  }
+  return items;
+}
+
+export function createBakaWorkCatalog(options: {
+  roots(): readonly RootInfo[];
+  localRootId: string;
+  ready(): boolean;
+  managerRootId(): string;
+  computerFilter(): string | null;
+  resolveHost(rootId: string): Promise<Host>;
+  ensureBakaSession(rootId: string): Promise<string | null>;
+  flushSessionDraft(ref: ScopedSessionRef): Promise<boolean>;
+  sessionChanged(ref: ScopedSessionRef): Promise<void>;
+}) {
+  const overlays = useUiOverlays();
+  type Appearance = Pick<Output<'settings', 'assistantPreferences'>, 'revision' | 'bakaAppearance'>;
+  const appearances = signal(new Map<string, Appearance>());
+  const sources = new Map<string, { admission: string; stop(): void }>();
+  const publish = (root: string, snapshot: WorkSnapshot | null) => {
+    const nextItems = snapshot ? boardItems(snapshot) : null;
+    snapshots.update((old) => {
+      const next = new Map(old);
+      if (snapshot && nextItems) {
+        next.set(root, { ...snapshot, items: nextItems, ...indexWorkMembers(snapshot) });
+      } else {
+        next.delete(root);
+      }
+      return next;
+    });
+  };
+  const capabilities = signal(new Map<string, 'disabled' | 'chat' | 'work'>());
+  const report = (error: unknown) =>
+    overlays.toast({
+      tone: 'danger',
+      message: renderText(errorText(error, 'Could not load Baka tasks.')),
+    });
+  const start = (root: string, admission: string) => {
+    let closed = false;
+    let stopAppearance: (() => void) | undefined;
+    const stop = observeBakaStream(
+      async () => {
+        const host = await options.resolveHost(root);
+        if (closed) return null;
+        const { enabled } = await host.query('agent', 'bakaOutbox', { limit: 0 });
+        if (closed) return null;
+        const supported = enabled && (await host.hasMethod('agent', 'watchBakaWorkItems'));
+        if (closed) return null;
+        capabilities.update((old) =>
+          new Map(old).set(root, supported ? 'work' : enabled ? 'chat' : 'disabled'),
+        );
+        if (!enabled) return null;
+        if (!stopAppearance) {
+          stopAppearance = observeBakaStream(
+            () => host.subscribe('settings', 'watchAssistantPreferences', {}),
+            (value) => {
+              if (value) {
+                const { revision, bakaAppearance } = value;
+                appearances.update((old) => new Map(old).set(root, { revision, bakaAppearance }));
+              }
+            },
+            report,
+          );
+        }
+        return supported ? host.subscribe('agent', 'watchBakaWorkItems', {}) : null;
+      },
+      (snapshot) => publish(root, snapshot),
+      (error) => {
+        if (closed) return;
+        if (!capabilities().has(root))
+          capabilities.update((old) => new Map(old).set(root, 'disabled'));
+        report(error);
+      },
+    );
+    sources.set(root, {
+      admission,
+      stop() {
+        closed = true;
+        stop();
+        stopAppearance?.();
+        appearances.update((old) => {
+          const next = new Map(old);
+          next.delete(root);
+          return next;
+        });
+        capabilities.update((old) => {
+          const next = new Map(old);
+          next.delete(root);
+          return next;
+        });
+        publish(root, null);
+      },
+    });
+  };
+  effect(() => {
+    const wanted = new Map<string, string>();
+    if (options.ready()) {
+      wanted.set(options.localRootId, options.localRootId);
+      for (const root of options.roots()) {
+        if (root.kind !== 'local' && root.connected && root.endpoints.includes('agent'))
+          wanted.set(root.rootId, root.admission ?? root.rootId);
+      }
+    }
+    for (const [root, source] of sources) {
+      if (wanted.get(root) !== source.admission) {
+        source.stop();
+        sources.delete(root);
+      }
+    }
+    for (const [root, admission] of wanted) if (!sources.has(root)) start(root, admission);
+  });
+  cleanup(() => {
+    for (const source of sources.values()) source.stop();
+  });
+  const snapshot = computed(() => snapshots().get(options.managerRootId()));
+  const items = computed(() =>
+    workItemsOn(snapshot()?.items ?? [], options.computerFilter(), options.managerRootId()),
+  );
+  const computers = computed(() => new Map(options.roots().map((root) => [root.rootId, root])));
+  const online = (id: string) => {
+    const root = computers().get(id);
+    return (
+      id === options.localRootId || Boolean(root?.connected && root.endpoints.includes('agent'))
+    );
+  };
+  const computerName = (id: string) =>
+    computers().get(id)?.name ??
+    (id === options.localRootId ? tr('This computer') : tr('Unknown computer'));
+  const change = async (root: string, input: Change) => {
+    if (capabilities().get(root) !== 'work') throw new UiError('The computer is unavailable.');
+    const host = await options.resolveHost(root);
+    if (input.kind === 'adopt' && !snapshots().get(root)?.sessionId) {
+      const current = await host.query('agent', 'bakaWorkItems', {});
+      if (!current.sessionId && !(await options.ensureBakaSession(root)))
+        throw new UiError('Could not open the conversation.');
+    }
+    settingsValue((await host.mutation('agent', 'changeBakaWorkItem', input)).reply);
+  };
+  const reportChange = (error: unknown) =>
+    overlays.toast({
+      tone: 'danger',
+      message: renderText(errorText(error, 'Could not update Baka tasks.')),
+    });
+  const mutate = (input: Change) => {
+    void change(options.managerRootId(), input).catch(reportChange);
+  };
+  const sidebarOpenBuckets = signal<ReadonlySet<WorkBucket>>(new Set());
+  const boardCollapsedBuckets = signal<ReadonlySet<WorkBucket>>(defaultCollapsedBoardWorkBuckets());
+  type Archived = SessionActionTarget & { rootId: string };
+  const archive = async (item: WorkItem) => {
+    const archived: Archived[] = [];
+    const failures: string[] = [];
+    const update = async (
+      host: Host,
+      action: { kind: 'archive' | 'restore'; session: Archived },
+    ) => {
+      const result = await performSessionAction(
+        async (method, input) =>
+          unwrapControlReceipt(method, (await host.control(method, input)).reply),
+        action,
+      );
+      if (result.kind !== 'updated')
+        throw new UiError('Host returned an unexpected conversation action result.');
+      const { rootId } = action.session;
+      if (action.kind === 'archive')
+        archived.push({ ...sessionActionTarget(result.session), rootId });
+      await options
+        .sessionChanged({ rootId, sessionId: result.session.id, kind: 'agent' })
+        .catch(reportChange);
+    };
+    await Promise.all(
+      item.members.map(async (member) => {
+        if (member.archived) return;
+        const { rootId, sessionId, title } = member;
+        try {
+          if (!online(rootId)) throw new UiError('This computer is offline.');
+          const host = await options.resolveHost(rootId);
+          const { session } = await host.query('agent', 'observe', { sessionId });
+          if (session.archived) return;
+          if (!(await options.flushSessionDraft(workRef(member))))
+            throw new UiError(
+              'The draft is not ready to save. Return to the conversation to check its status.',
+            );
+          await update(host, {
+            kind: 'archive',
+            session: { ...sessionActionTarget(session), rootId },
+          });
+        } catch (error) {
+          failures.push(
+            archiveFailure(
+              tr('{title} on {computer}', {
+                title,
+                computer: computerName(rootId),
+              }),
+              error,
+            ),
+          );
+        }
+      }),
+    );
+    showArchiveUndo(
+      archived,
+      async (action) => update(await options.resolveHost(action.session.rootId), action),
+      failures,
+      overlays,
+    );
+  };
+  return {
+    snapshot,
+    managerRootId: options.managerRootId,
+    appearance: (root = options.managerRootId()) =>
+      appearances().get(root)?.bakaAppearance ?? defaultBakaAppearance,
+    async saveAppearance(root: string, value: BakaAppearance) {
+      const current = appearances().get(root);
+      if (!current || !online(root)) throw new UiError('The computer is unavailable.');
+      const host = await options.resolveHost(root);
+      const { reply } = await host.mutation('settings', 'updateAssistantPreferences', {
+        expectedRevision: current.revision,
+        mutation: { kind: 'baka_appearance', bakaAppearance: value },
+      });
+      const result = settingsValue(reply) as Output<'settings', 'updateAssistantPreferences'>;
+      if (result.kind === 'revision_conflict')
+        throw new UiError(
+          'Preferences changed elsewhere. Cancel this edit and refresh before saving again.',
+        );
+      if (result.kind === 'rejected')
+        throw new UiError('The Host rejected these preferences. Check the values before saving.');
+    },
+    computers: () =>
+      options
+        .roots()
+        .filter((root) => capabilities().get(root.rootId) !== 'disabled')
+        .map(({ rootId }) => ({ rootId, name: computerName(rootId), online: online(rootId) })),
+    itemsFor: (root: string) => snapshots().get(root)?.items ?? [],
+    pendingCount: (root = options.managerRootId()) =>
+      snapshots()
+        .get(root)
+        ?.items.filter((item) => item.bucket === 'needs_you').length ?? 0,
+    items,
+    online,
+    computerName,
+    attentionCount: computed(() => items().filter((item) => item.bucket === 'needs_you').length),
+    available(root = options.managerRootId()) {
+      const capability = capabilities().get(root);
+      return capability === undefined ? undefined : capability !== 'disabled';
+    },
+    canManageTasks: () => capabilities().get(options.managerRootId()) === 'work',
+    managed: (ref: ScopedSessionRef) =>
+      ref.kind === 'agent' && (snapshot()?.managed.has(sessionKey(ref)) ?? false),
+    nativeWorkers: (root: string) => workForRoot(root)?.native,
+    adopt: ({ sessionId, rootId }: ScopedSessionRef) =>
+      mutate({ kind: 'adopt', sessionId, rootId }),
+    itemFor(ref: ScopedSessionRef) {
+      const item = snapshot()?.managed.get(sessionKey(ref));
+      return item && boardItem(item);
+    },
+    async bindDirect(manager: string, { rootId, sessionId }: ScopedSessionRef) {
+      if (manager !== options.managerRootId() || !online(manager) || !online(rootId))
+        throw new UiError('The computer is unavailable.');
+      await change(manager, {
+        kind: 'adopt',
+        rootId,
+        sessionId,
+        mode: 'direct',
+      });
+    },
+    setMode: (item: WorkItem, mode: WorkItem['mode']) =>
+      mutate({ kind: 'set_mode', id: item.id, mode }),
+    sidebarOpenBuckets: () => sidebarOpenBuckets(),
+    toggleSidebarBucket: (bucket: WorkBucket) =>
+      sidebarOpenBuckets.set(toggleWorkBucket(sidebarOpenBuckets(), bucket)),
+    boardCollapsedBuckets: () => boardCollapsedBuckets(),
+    toggleBoardBucket: (bucket: WorkBucket) =>
+      boardCollapsedBuckets.set(toggleWorkBucket(boardCollapsedBuckets(), bucket)),
+    archive: (item: WorkItem) => void archive(item).catch(reportChange),
+    mute: (item: WorkItem) =>
+      mutate({ kind: 'mute_needs_you', id: item.id, muted: !item.mutedNeedsYou }),
+    detach: (item: WorkItem) => mutate({ kind: 'detach_item', id: item.id }),
+  };
+}

@@ -17,28 +17,4 @@
  * under the License.
  */
 
-/** How far a page was scrolled, kept while the page itself is not drawn. */
-export type ReadingPlace = {
-  /** Where the page starts: undefined at the top. */
-  start(): { x: number; y: number } | undefined;
-  keep(offset: { x: number; y: number }): void;
-};
-
-const kept = new WeakMap<object, Map<string, { x: number; y: number }>>();
-
-/** The place of one `part` of `owner`; it is forgotten together with its owner. */
-export function readingPlace(owner: object, part: string): ReadingPlace {
-  let left = false;
-  return {
-    start: () => kept.get(owner)?.get(part),
-    keep({ x, y }) {
-      // A page still loading is too short to scroll and reports its top.
-      left ||= x > 0 || y > 0;
-      if (!left) return;
-      let places = kept.get(owner);
-      if (!places) kept.set(owner, (places = new Map()));
-      if (x > 0 || y > 0) places.set(part, { x, y });
-      else places.delete(part);
-    },
-  };
-}
+export * from '../../../../plugins/shared/readingPlace.ts';

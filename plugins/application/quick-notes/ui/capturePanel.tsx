@@ -18,13 +18,11 @@
  */
 
 import { cleanup, keymap, Scroll, signal, Text, untracked, View, type Signal } from 'nsh';
-import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
-import type { Host, Output } from '../../../../products/maka/workbench/app/host';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import { getToastStore } from '../../../../products/maka/workbench/app/toastStore';
-import { WorkbenchInput as Input } from '../../../../products/maka/workbench/app/WorkbenchInput';
+import { InlineCallout } from '../../../shared/ui/FeedbackKit';
+import type { Host, Output } from '../../../shared/ui/host';
+import { tr } from '../../../shared/ui/locale';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
+import { WorkbenchInput as Input } from '../../../shared/ui/WorkbenchInput';
 import {
   Button,
   compositeOver,
@@ -35,6 +33,8 @@ import {
   resolveDisabledStyle,
   resolveReadableToneAcross,
   useResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import {
   buildCapturedNotePayload,
@@ -62,6 +62,7 @@ export interface QuickNoteCapturePanelProps {
 }
 
 export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
+  const overlays = useUiOverlays();
   if (untracked(props.savingAction) === null) {
     const seeded = resolveInitialCaptureDraft(untracked(props.draft), props.initialTitle);
     if (seeded !== untracked(props.draft)) {
@@ -144,7 +145,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           // Launcher may already be closed by openMainStageUri (alive === false):
           // surface a main-window toast unconditionally, plus inline error if still mounted.
           const msg = tr('Note saved, but it could not be opened.');
-          getToastStore().show({ tone: 'warning', message: msg });
+          overlays.toast({ tone: 'warning', message: msg });
           if (alive) errorMessage.set(msg);
         }
       } else {
@@ -155,7 +156,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
       if (alive) {
         errorMessage.set(msg);
       } else {
-        getToastStore().show({ tone: 'danger', message: msg });
+        overlays.toast({ tone: 'danger', message: msg });
       }
     } finally {
       // Single-flight plugin-scoped save state must always reset even if the panel unmounted in flight.
@@ -248,7 +249,7 @@ export function QuickNoteCapturePanel(props: QuickNoteCapturePanelProps) {
           }}
           style={theme().terminal ? { width: 32, minHeight: 16, height: 16 } : undefined}
         />
-        <Icon name="note" size={15} color={theme().surfaces.sheet.foregrounds.accentText} />
+        <UiIcon name="note" size={15} color={theme().surfaces.sheet.foregrounds.accentText} />
         <Text
           style={{
             ...secondaryStyle(),

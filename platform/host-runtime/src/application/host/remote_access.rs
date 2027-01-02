@@ -32,7 +32,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -536,6 +536,7 @@ pub(super) struct Runtime {
     directory_refresh: Notify,
     directory_generation: AtomicU64,
     room_relays_watch: watch::Sender<u64>,
+    inbound_peer_connected: broadcast::Sender<String>,
     server_roster: Mutex<Option<ServerRoster>>,
     state: Arc<Mutex<RuntimeState>>,
 }
@@ -543,11 +544,13 @@ pub(super) struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         let (room_relays_watch, _) = watch::channel(0);
+        let (inbound_peer_connected, _) = broadcast::channel(32);
         Self {
             supervisor: OnceLock::new(),
             directory_refresh: Notify::new(),
             directory_generation: AtomicU64::new(0),
             room_relays_watch,
+            inbound_peer_connected,
             server_roster: Mutex::new(None),
             state: Arc::default(),
         }
@@ -1059,6 +1062,17 @@ impl Host {
 
     pub fn subscribe_room_relays(&self) -> watch::Receiver<u64> {
         self.remote_access.room_relays_watch.subscribe()
+    }
+
+    pub fn notify_inbound_peer_connected(&self, peer_id: &PeerId) {
+        let _ = self
+            .remote_access
+            .inbound_peer_connected
+            .send(peer_id.as_str().to_owned());
+    }
+
+    pub fn subscribe_inbound_peers(&self) -> broadcast::Receiver<String> {
+        self.remote_access.inbound_peer_connected.subscribe()
     }
 
     pub fn manual_room_relays(&self) -> Vec<RelayEndpoint> {

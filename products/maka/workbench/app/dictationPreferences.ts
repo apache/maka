@@ -17,35 +17,4 @@
  * under the License.
  */
 
-import { host } from 'maka/host';
-import { platform, signal, Storage } from 'nsh';
-import type { SettingsPreferencesUpdated } from '../../../../packages/plugin-sdk/src/index.js';
-import {
-  createDictationPreferences,
-  supportsDictationOnPlatform,
-  type DiscreteCommitOutcome,
-  type TextSaveOutcome,
-} from './dictationSettingsCore';
-import { tr } from './locale';
-import { settingsValue } from './settingsOperations';
-
-export type { DiscreteCommitOutcome, TextSaveOutcome };
-
-export const supportsDictation = () => supportsDictationOnPlatform(platform.os, platform.idiom);
-
-const symbol = Symbol.for('maka.dictation.preferences');
-
-const createProductionPreferences = () =>
-  createDictationPreferences({
-    host,
-    storage: Storage,
-    signal,
-    tr,
-    extractMutationValue: (reply) => settingsValue(reply) as SettingsPreferencesUpdated,
-  });
-
-const globals = globalThis as Record<
-  symbol,
-  ReturnType<typeof createProductionPreferences> | undefined
->;
-export const dictationPreferences = (globals[symbol] ??= createProductionPreferences());
+export * from '../../../../plugins/shared/ui/dictationPreferences.ts';

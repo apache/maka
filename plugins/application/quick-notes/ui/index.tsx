@@ -32,10 +32,10 @@ import {
   type QuickPreview,
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
-import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { createHost, type Host, type Output } from '../../../shared/ui/host';
+import { messageTime } from '../../../shared/ui/localDayClock';
+import { localizedKeywords, tr } from '../../../shared/ui/locale';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
   type CaptureDraftState,

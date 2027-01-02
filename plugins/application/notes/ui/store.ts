@@ -33,9 +33,9 @@ export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
 type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 export type NotesBacklinksOutput = ServiceMethods['notes']['backlinks']['output'];
-import type { Host } from '../../../../products/maka/workbench/app/host';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import type { Host } from '../../../shared/ui/host';
+import { tr } from '../../../shared/ui/locale';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   extractDocumentTitle,
   extractFrontmatterStatus,

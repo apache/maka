@@ -183,6 +183,10 @@ fn native(
             id: "openai.web_search".into(),
             args: serde_json::json!({"searchContextSize":"medium"}),
         },
+        ProviderToolProtocol::OpenaiCompatibleResponses => ProviderTool {
+            id: "openai.web_search".into(),
+            args: serde_json::json!({}),
+        },
         ProviderToolProtocol::DeepseekResponses => ProviderTool {
             id: match model.model.as_str() {
                 "deepseek-v4-pro" => "deepseek.web_search",
@@ -218,4 +222,63 @@ pub fn select(
         .and_then(native)
         .map(Selection::Provider)
         .or_else(|| capture.custom_available.then_some(Selection::Custom))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        configuration::{InputModalities, ModelCapabilities},
+        tools::{ModelToolContext, ProviderToolProtocol},
+    };
+    use maka_web_api::{
+        contract::{Basis, Capture},
+        settings::Source,
+    };
+
+    fn model_context(protocol: ProviderToolProtocol, web_search: Option<bool>) -> ModelToolContext {
+        ModelToolContext {
+            model: "grok-4".into(),
+            connection_id: None,
+            provider_tools: Some(protocol),
+            capabilities: ModelCapabilities {
+                web_search,
+                ..ModelCapabilities::default()
+            },
+            input_modalities: InputModalities::default(),
+        }
+    }
+
+    #[test]
+    fn canonical_openai_responses_includes_search_context_size() {
+        let tool = native(&model_context(
+            ProviderToolProtocol::OpenaiResponses,
+            Some(true),
+        ))
+        .expect("canonical OpenAI should produce native web_search");
+        assert_eq!(tool.id, "openai.web_search");
+        assert_eq!(
+            tool.args,
+            serde_json::json!({"searchContextSize": "medium"})
+        );
+    }
+
+    #[test]
+    fn openai_compatible_responses_omits_search_context_size() {
+        let model = model_context(ProviderToolProtocol::OpenaiCompatibleResponses, Some(true));
+        let capture = Capture {
+            available: true,
+            source: Source::Model,
+            custom_available: false,
+            basis: Basis {
+                revision: None,
+                credential_revision: None,
+            },
+        };
+        let Some(Selection::Provider(tool)) = select(&capture, Some(&model)) else {
+            panic!("non-OpenAI Responses should still select native web_search");
+        };
+        assert_eq!(tool.id, "openai.web_search");
+        assert_eq!(tool.args, serde_json::json!({}));
+    }
 }

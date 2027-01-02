@@ -143,7 +143,12 @@ impl ProviderConfig {
                 remote.provider_tools
             } else {
                 match self.kind {
-                    ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
+                    ProviderKind::OpenaiResponses if is_openai_endpoint(&self.base_url) => {
+                        Some(ProviderToolProtocol::OpenaiResponses)
+                    }
+                    ProviderKind::OpenaiResponses => {
+                        Some(ProviderToolProtocol::OpenaiCompatibleResponses)
+                    }
                     ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
                         Some(ProviderToolProtocol::DeepseekResponses)
                     }
@@ -153,6 +158,12 @@ impl ProviderConfig {
             },
         }
     }
+}
+
+fn is_openai_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https" && matches!(url.host_str(), Some("api.openai.com" | "chatgpt.com"))
+    })
 }
 
 fn is_deepseek_endpoint(base_url: &str) -> bool {
@@ -923,3 +934,21 @@ pub use adapters::wire::{
     ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink,
     WireWrite,
 };
+
+#[cfg(test)]
+mod tool_context_tests {
+    use super::*;
+    use maka_agent_facts::tools::ProviderToolProtocol;
+
+    #[test]
+    fn openai_endpoint_matching_scopes_openai_responses_protocol() {
+        assert!(is_openai_endpoint("https://api.openai.com/v1"));
+        assert!(is_openai_endpoint("https://chatgpt.com/backend-api/codex"));
+        assert!(!is_openai_endpoint("https://api.x.ai/v1"));
+        assert!(!is_openai_endpoint("https://relay.example.com/v1"));
+        assert!(!is_openai_endpoint("http://api.openai.com/v1"));
+        assert!(!is_openai_endpoint("https://api.openai.com.evil.test/v1"));
+        assert!(ProviderToolProtocol::OpenaiCompatibleResponses.accepts("openai.web_search"));
+        assert!(!ProviderToolProtocol::OpenaiCompatibleResponses.accepts("anthropic.web_search"));
+    }
+}

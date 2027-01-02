@@ -26,7 +26,7 @@ import {
   useResolvedTheme,
 } from '@maka-agent/ui';
 import type { UiToolProps } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 
 function Section(props: { label: string; text: string; warning?: boolean }) {
   const theme = () => useResolvedTheme();

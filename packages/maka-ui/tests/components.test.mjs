@@ -729,9 +729,7 @@ test('PR 6 R1 Blocking 1-3: Button custom children skip wrapper View, undefined 
 
   // Blocking 2: SettingsButton & screenshot CardButton rely on recipe fill instead of conditional hoverStyle/activeStyle=undefined.
   const settingsPageSource = readFileSync(
-    fileURLToPath(
-      new URL('../../../products/maka/workbench/app/SettingsPage.tsx', import.meta.url),
-    ),
+    fileURLToPath(new URL('../../../plugins/shared/ui/SettingsKit.tsx', import.meta.url)),
     'utf8',
   );
   const settingsBtnBlock = settingsPageSource.slice(
