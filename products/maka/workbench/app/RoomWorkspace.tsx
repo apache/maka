@@ -73,7 +73,10 @@ import type {
   QuoteRef,
   StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  RoomAgentPicker,
+  RoomDirectory,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
 import {
   clearSessionReadingPosition,
@@ -485,10 +488,10 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
       if (!alive) return;
       rememberMeta(resolved);
     },
-    async searchSessions(query: string) {
+    async searchSessions(query: string, picker?: RoomAgentPicker) {
       const [rooms, conversations] = await Promise.all([
         searchSessions(host, 'room', query),
-        searchRoomAgents((input) => host.query('agent', 'list', input), query),
+        searchRoomAgents((input) => host.query('agent', 'list', input), query, picker),
       ]);
       const found = [...rooms, ...conversations].filter((session) => !session.incognito);
       remember(found);
@@ -2231,7 +2234,7 @@ export function RoomTimeline(props: {
   name(id: string): string;
   resolveNames(ids: string[]): Promise<void>;
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
-  searchSessions(query: string): Promise<AgentSession[]>;
+  searchSessions(query: string, picker?: RoomAgentPicker): Promise<AgentSession[]>;
   openAgent(id: string): void;
   toggleAgent?(id: string): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
