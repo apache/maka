@@ -787,6 +787,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0129_detached_baka_chats.sql"),
     )
     .with_data(migrate_v129::migrate),
+    maka_event_log::migration::Migration::sql(
+        130,
+        "session starred replies",
+        include_str!("../migrations/0130_starred_replies.sql"),
+    ),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

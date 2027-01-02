@@ -264,12 +264,7 @@ export function FinalActions(props: {
       <View style={{ maxWidth: '100%' }}>
         <CompactReplyFooter
           copy={copy()}
-          extra={
-            <>
-              {props.trailingIcons}
-              {exportAction()}
-            </>
-          }
+          extra={exportAction()}
           at={props.row().timestamp}
           metrics={() => replyMetrics(props.row())}
         />

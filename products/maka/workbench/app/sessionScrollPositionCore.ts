@@ -82,7 +82,7 @@ function sameStringArray(left: readonly string[], right: readonly string[]): boo
   return true;
 }
 
-export function parseHistoryRowAddress(raw: unknown): HistoryRowAddress | null {
+function parseHistoryRowAddress(raw: unknown): HistoryRowAddress | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   switch (record.kind) {

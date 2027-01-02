@@ -801,17 +801,16 @@ export function MessageRow(props: {
     const importantTarget = computed(() => {
       const replies = props.importantReplies;
       if (!replies || !replyActions()) return null;
-      const turnKey = historyTurnKey(row());
-      return turnKey ? { replies, turnKey, position: row().position! } : null;
+      return historyTurnKey(row()) ? { replies, position: row().position! } : null;
     });
     const important = computed(() => {
       const target = importantTarget();
-      return target !== null && target.replies.has(target.turnKey, target.position);
+      return target !== null && target.replies.has(target.position);
     });
     const setImportant = (action: MessageRowToggle) => {
       const target = importantTarget();
       if (target && ownsRow(action) && important() !== action.value)
-        target.replies.toggle(target.turnKey, target.position);
+        void target.replies.set(target.position, action.value);
     };
     const toggleSource = () =>
       inputAction(setSourceMode, {
@@ -869,10 +868,11 @@ export function MessageRow(props: {
           }
         : undefined,
     );
+    const actionGap = platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2;
     const revealed = () =>
       menu && !compact()
         ? resolveHoverRevealClass(useResolvedTheme(), {
-            keepVisible: exporter.menuOpen() || actionMenuOpen() || important(),
+            keepVisible: exporter.menuOpen() || actionMenuOpen(),
             touch: isTouchIdiom(),
           })
         : undefined;
@@ -1094,15 +1094,13 @@ export function MessageRow(props: {
                     else={
                       <If when={actionRow()}>
                         <View
-                          class={revealed()}
                           style={{
                             flexDirection: 'row',
-                            flexWrap: 'wrap',
                             width: '100%',
                             minWidth: 0,
                             justifyContent: 'flex-start',
                             alignItems: 'center',
-                            gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
+                            gap: actionGap,
                             // The first glyph starts where the message does.
                             marginLeft:
                               platform.idiom === 'terminal'
@@ -1114,119 +1112,142 @@ export function MessageRow(props: {
                                   : 0,
                           }}
                         >
-                          <If when={replyActions()}>
-                            <If
-                              when={finalActions}
-                              else={
-                                <>
-                                  <MessageCopy
-                                    compact
-                                    row={row}
-                                    ownerKey={() => rowKey(row())}
-                                    sessionId={props.sessionId}
-                                    through={through}
-                                    menu={menu}
-                                  />
-                                  <If when={showExportButton()}>
-                                    <MessageExportButton compact exporter={exporter} />
-                                  </If>
-                                </>
-                              }
-                            >
-                              {finalActions?.(
-                                row,
-                                () => rowKey(row()),
-                                menu,
-                                selection,
-                                exporter,
-                                <>
-                                  <If when={hasSources?.() && !compactChat}>
-                                    <IconButton
-                                      size="sm"
-                                      label={tr('Sources')}
-                                      icon="globe"
-                                      selected={Boolean(props.sourcesOpen?.())}
-                                      onPress={() => props.openSources?.()}
-                                    />
-                                  </If>
-                                  <If when={iconActions() && !compactChat}>
-                                    <IconButton
-                                      size="sm"
-                                      label={
-                                        sourceMode()
-                                          ? tr('Show formatted message')
-                                          : tr('Show message source')
-                                      }
-                                      icon={sourceMode() ? 'file' : 'code'}
-                                      selected={sourceMode()}
-                                      onPress={toggleSource()}
-                                    />
-                                  </If>
-                                  <If when={importantTarget()}>
-                                    <IconButton
-                                      size="sm"
-                                      icon="star"
-                                      label={
-                                        important()
-                                          ? tr('Unmark as important')
-                                          : tr('Mark as important')
-                                      }
-                                      selected={important()}
-                                      disabled={!props.importantReplies?.ready()}
-                                      onPress={inputAction(setImportant, {
-                                        sessionId: props.sessionId,
-                                        key: currentRowKey(),
-                                        value: !important(),
-                                      })}
-                                    />
-                                  </If>
-                                </>,
-                                (open) => actionMenuOpen.set(open),
-                              )}
-                            </If>
-                          </If>
-                          <If when={!(replyActions() && finalActions !== undefined)}>
-                            <If when={hasSources?.() && !(compactChat && replyActions())}>
+                          <If when={importantTarget()}>
+                            <View class={important() ? undefined : revealed()}>
                               <IconButton
                                 size="sm"
-                                label={tr('Sources')}
-                                icon="globe"
-                                selected={Boolean(props.sourcesOpen?.())}
-                                onPress={() => props.openSources?.()}
-                              />
-                            </If>
-                            <If when={iconActions() && !(compactChat && replyActions())}>
-                              <IconButton
-                                size="sm"
+                                icon="star"
                                 label={
-                                  sourceMode()
-                                    ? tr('Show formatted message')
-                                    : tr('Show message source')
+                                  important() ? tr('Unmark as important') : tr('Mark as important')
                                 }
-                                icon={sourceMode() ? 'file' : 'code'}
-                                selected={sourceMode()}
-                                onPress={toggleSource()}
+                                iconElement={
+                                  important() ? (
+                                    <Icon
+                                      name="star"
+                                      filled
+                                      size={14}
+                                      color={
+                                        useResolvedTheme().surfaces.panel.foregrounds.accentText
+                                      }
+                                    />
+                                  ) : undefined
+                                }
+                                disabled={!props.importantReplies?.ready()}
+                                onPress={inputAction(setImportant, {
+                                  sessionId: props.sessionId,
+                                  key: currentRowKey(),
+                                  value: !important(),
+                                })}
                               />
+                            </View>
+                          </If>
+                          <View
+                            class={revealed()}
+                            style={{
+                              flexDirection: 'row',
+                              flexWrap: 'wrap',
+                              minWidth: 0,
+                              flex: 1,
+                              alignItems: 'center',
+                              gap: actionGap,
+                            }}
+                          >
+                            <If when={replyActions()}>
+                              <If
+                                when={finalActions}
+                                else={
+                                  <>
+                                    <MessageCopy
+                                      compact
+                                      row={row}
+                                      ownerKey={() => rowKey(row())}
+                                      sessionId={props.sessionId}
+                                      through={through}
+                                      menu={menu}
+                                    />
+                                    <If when={showExportButton()}>
+                                      <MessageExportButton compact exporter={exporter} />
+                                    </If>
+                                  </>
+                                }
+                              >
+                                {finalActions?.(
+                                  row,
+                                  () => rowKey(row()),
+                                  menu,
+                                  selection,
+                                  exporter,
+                                  <>
+                                    <If when={hasSources?.() && !compactChat}>
+                                      <IconButton
+                                        size="sm"
+                                        label={tr('Sources')}
+                                        icon="globe"
+                                        selected={Boolean(props.sourcesOpen?.())}
+                                        onPress={() => props.openSources?.()}
+                                      />
+                                    </If>
+                                    <If when={iconActions() && !compactChat}>
+                                      <IconButton
+                                        size="sm"
+                                        label={
+                                          sourceMode()
+                                            ? tr('Show formatted message')
+                                            : tr('Show message source')
+                                        }
+                                        icon={sourceMode() ? 'file' : 'code'}
+                                        selected={sourceMode()}
+                                        onPress={toggleSource()}
+                                      />
+                                    </If>
+                                  </>,
+                                  (open) => actionMenuOpen.set(open),
+                                )}
+                              </If>
                             </If>
-                          </If>
-                          <If when={replyFooterText()}>
-                            <Text
-                              tooltip={
-                                <Tooltip
-                                  content={showReplyTimestamp() ? timestampTooltip() : undefined}
+                            <If when={!(replyActions() && finalActions !== undefined)}>
+                              <If when={hasSources?.() && !(compactChat && replyActions())}>
+                                <IconButton
+                                  size="sm"
+                                  label={tr('Sources')}
+                                  icon="globe"
+                                  selected={Boolean(props.sourcesOpen?.())}
+                                  onPress={() => props.openSources?.()}
                                 />
-                              }
-                              style={{
-                                color: useResolvedTheme().colors.muted,
-                                fontSize: FONT_SIZES.caption,
-                                lineHeight: 16,
-                                paddingLeft: 2,
-                                flexShrink: 1,
-                              }}
-                            >
-                              {replyFooterText()}
-                            </Text>
-                          </If>
+                              </If>
+                              <If when={iconActions() && !(compactChat && replyActions())}>
+                                <IconButton
+                                  size="sm"
+                                  label={
+                                    sourceMode()
+                                      ? tr('Show formatted message')
+                                      : tr('Show message source')
+                                  }
+                                  icon={sourceMode() ? 'file' : 'code'}
+                                  selected={sourceMode()}
+                                  onPress={toggleSource()}
+                                />
+                              </If>
+                            </If>
+                            <If when={replyFooterText()}>
+                              <Text
+                                tooltip={
+                                  <Tooltip
+                                    content={showReplyTimestamp() ? timestampTooltip() : undefined}
+                                  />
+                                }
+                                style={{
+                                  color: useResolvedTheme().colors.muted,
+                                  fontSize: FONT_SIZES.caption,
+                                  lineHeight: 16,
+                                  paddingLeft: 2,
+                                  flexShrink: 1,
+                                }}
+                              >
+                                {replyFooterText()}
+                              </Text>
+                            </If>
+                          </View>
                         </View>
                       </If>
                     }

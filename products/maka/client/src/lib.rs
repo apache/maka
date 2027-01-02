@@ -80,6 +80,7 @@ const CONTROL_METHODS: &[&str] = &[
     "setSystemPrompt",
     "markRead",
     "markBakaRead",
+    "setReplyStarred",
     "respondBakaChoice",
     "dismissBakaChoice",
     "roomManage",

@@ -41,6 +41,7 @@ mod projection;
 mod request_context;
 mod session_source;
 mod source;
+pub(super) mod stars;
 mod stream;
 
 pub(super) use request_context::read as request_context;

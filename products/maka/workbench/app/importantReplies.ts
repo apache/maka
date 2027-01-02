@@ -17,36 +17,17 @@
  * under the License.
  */
 
-import { cleanup, signal, Storage } from 'nsh';
-import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameHistoryRow } from './history';
+import { computed, effect, signal } from 'nsh';
+import type {
+  AgentStarredReplies,
+  AgentStarredReply,
+  HistoryRowAddress,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { historyRowKey, historyTurnKey, type Subscription } from './history';
+import type { Host } from './host';
 import { tr } from './locale';
-import { parseHistoryRowAddress } from './sessionScrollPositionCore';
 import { errorMessage } from './text';
 import { toast } from './toastStore';
-
-type Marks = Map<string, HistoryRowAddress[]>;
-
-const storageKey = (rootId: string, sessionId: string) =>
-  'maka.workbench.importantReplies.v1.' + JSON.stringify([rootId, sessionId]);
-
-function decode(raw: string | null): Marks {
-  const marks: Marks = new Map();
-  if (raw === null) return marks;
-  const entries: unknown = JSON.parse(raw);
-  if (!Array.isArray(entries)) throw new Error('Invalid important replies');
-  for (const entry of entries) {
-    if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !Array.isArray(entry[1]))
-      throw new Error('Invalid important turn');
-    const positions = entry[1].map((value: unknown) => {
-      const position = parseHistoryRowAddress(value);
-      if (!position) throw new Error('Invalid important reply position');
-      return position;
-    });
-    if (positions.length) marks.set(entry[0], positions);
-  }
-  return marks;
-}
 
 function report(reason: unknown) {
   toast.show({
@@ -57,82 +38,86 @@ function report(reason: unknown) {
   });
 }
 
-function openMarks(key: string) {
-  const marks = signal<Marks | null>(null);
-  let revision = 0;
-  const load = () => {
-    const request = ++revision;
-    void Storage.getItem(key)
-      .then((raw) => {
-        if (request === revision) marks.set(decode(raw));
-      })
-      .catch(report);
-  };
-  load();
-  const stop = Storage.on('change', (change) => {
-    if (change.key == null || change.key === key) load();
-  });
-  const toggle = (turnKey: string, position: HistoryRowAddress) => {
-    const current = marks();
-    if (!current) return;
-    const next = new Map(current);
-    const positions = current.get(turnKey) ?? [];
-    const remaining = positions.filter((item) => !sameHistoryRow(item, position));
-    if (remaining.length === positions.length) remaining.push(position);
-    if (remaining.length) next.set(turnKey, remaining);
-    else next.delete(turnKey);
-    revision++;
-    marks.set(next);
-    const write = next.size
-      ? Storage.setItem(key, JSON.stringify([...next]))
-      : Storage.removeItem(key);
-    void write.catch((reason) => {
-      if (marks() === next) load();
-      report(reason);
-    });
-  };
-  return {
-    users: 0,
-    stop,
-    marks,
-    toggle,
-    clear() {
-      revision++;
-      marks.set(null);
-    },
-  };
-}
-
-const sessions = new Map<string, ReturnType<typeof openMarks>>();
-
-export function useImportantReplies(rootId: string, sessionId: string) {
-  const key = storageKey(rootId, sessionId);
-  const state = sessions.get(key) ?? openMarks(key);
-  sessions.set(key, state);
-  state.users++;
-  cleanup(() => {
-    if (--state.users === 0) {
-      state.stop();
-      sessions.delete(key);
+export function useImportantReplies(
+  host: Host,
+  sessionId: string,
+  enabled: () => boolean,
+  write: (position: HistoryRowAddress, starred: boolean) => Promise<void>,
+) {
+  const page = signal<AgentStarredReplies | null>(null);
+  const pending = signal(false);
+  const index = computed(() => {
+    const latest = new Map<string, AgentStarredReply>();
+    const rows = new Set<string>();
+    for (const reply of page()?.replies ?? []) {
+      const key = historyTurnKey(reply);
+      if (!key) throw new Error('A starred reply has no source turn identity.');
+      latest.set(key, reply);
+      rows.add(historyRowKey(reply.position));
     }
+    return { latest, rows };
   });
+  effect(() => {
+    if (!enabled()) {
+      page.set(null);
+      return;
+    }
+    let alive = true;
+    let stream: Subscription | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const watch = async () => {
+      const opened = await host.subscribe('agent', 'watchStarredReplies', { sessionId });
+      if (!alive) return opened.close();
+      stream = opened;
+      try {
+        while (alive) {
+          const next: AgentStarredReplies | null = await opened.next();
+          if (!alive) return;
+          if (next === null) throw new Error('Starred reply subscription closed');
+          page.set(next);
+        }
+      } finally {
+        if (stream === opened) {
+          stream = undefined;
+          await opened.close();
+        }
+      }
+    };
+    const connect = () => {
+      void watch().catch((reason) => {
+        if (!alive) return;
+        report(reason);
+        retry = setTimeout(connect, 2000);
+      });
+    };
+    connect();
+    return () => {
+      alive = false;
+      clearTimeout(retry);
+      if (stream) {
+        void stream.close().catch(report);
+        stream = undefined;
+      }
+    };
+  });
+  const set = async (position: HistoryRowAddress, starred: boolean) => {
+    if (pending()) return;
+    pending.set(true);
+    try {
+      await write(position, starred);
+    } catch (reason) {
+      report(reason);
+    } finally {
+      pending.set(false);
+    }
+  };
   return {
-    ready: () => state.marks() !== null,
-    any: () => Boolean(state.marks()?.size),
-    latest: (turnKey: string) => state.marks()?.get(turnKey)?.at(-1),
-    has: (turnKey: string, position: HistoryRowAddress) =>
-      state
-        .marks()
-        ?.get(turnKey)
-        ?.some((item) => sameHistoryRow(item, position)) ?? false,
-    toggle: state.toggle,
+    ready: () => page() !== null && !pending(),
+    latestByTurn: () => index().latest,
+    latest: (key: string) => index().latest.get(key)?.position,
+    has: (position: HistoryRowAddress) => index().rows.has(historyRowKey(position)),
+    set,
   };
 }
 
 export type ImportantReplies = ReturnType<typeof useImportantReplies>;
-
-export function clearImportantReplies(rootId: string, sessionId: string) {
-  const key = storageKey(rootId, sessionId);
-  sessions.get(key)?.clear();
-  void Storage.removeItem(key).catch(report);
-}

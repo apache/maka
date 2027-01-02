@@ -1457,6 +1457,65 @@ async fn desktop_continues_a_failed_run_without_duplicating_the_user_message() {
     fixture.finish().await;
 }
 
+async fn desktop_starred_replies_follow_the_session_without_moving_the_toolbar() {
+    let mut fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(960),
+            nsh_terminal::DevicePixels(640),
+        ),
+        nsh_core::platform::Appearance::Light,
+    )
+    .await;
+    desktop.new_draft().await;
+    desktop
+        .type_text("How do I review a pull request locally?")
+        .await;
+    desktop.submit().await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("Use `gh pr checkout 9345` to check out the branch. Run the focused tests, then review the diff against the base branch.").await;
+    desktop.finish_turn(reply).await;
+    let original = desktop.control("Mark as important").await;
+    desktop.hover_at(original.center());
+    desktop.artifact("short-unstarred");
+    desktop.press_at(original.center());
+    let jump = "Jump to important reply: How do I review a pull request locally?";
+    desktop.control(jump).await;
+    let starred = desktop.control("Unmark as important").await;
+    assert_eq!(original.center(), starred.center());
+    desktop.artifact("short-starred");
+    let session = desktop
+        .sessions()
+        .await
+        .into_iter()
+        .find(|s| s["id"] != fixture.session)
+        .unwrap();
+    let other = fixture.client().await;
+    let input = json!({"sessionId":session["id"]});
+    let stars = other
+        .query("agent", "starredReplies", input.clone())
+        .await
+        .unwrap();
+    let [saved] = stars["replies"].as_array().unwrap().as_slice() else {
+        panic!("expected one starred reply: {stars}");
+    };
+    let set = |starred: bool| json!({"sessionId":session["id"], "position":saved["position"], "starred":starred});
+    assert_eq!(mutate(&other, "setReplyStarred", set(true)).await, true);
+    assert_eq!(
+        other.query("agent", "starredReplies", input).await.unwrap(),
+        stars
+    );
+    assert_eq!(mutate(&other, "setReplyStarred", set(false)).await, true);
+    let cleared = desktop.control("Mark as important").await;
+    assert_eq!(cleared.center(), original.center());
+    assert!(desktop.controls(jump).is_empty());
+    other.close().await.unwrap();
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() {
     let mut fixture = Fixture::open().await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
@@ -6203,6 +6262,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_retry_sends_after_transient_draft_save_failure",
     "desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot",
     "desktop_continues_a_failed_run_without_duplicating_the_user_message",
+    "desktop_starred_replies_follow_the_session_without_moving_the_toolbar",
     "desktop_history_anchors_keep_the_reader_off_live_output_until_latest",
     #[cfg(target_os = "macos")]
     "desktop_resumes_live_activity_when_scrolling_back_to_latest",
@@ -6298,6 +6358,8 @@ pub(crate) fn run(name: &str) {
         "desktop_continues_a_failed_run_without_duplicating_the_user_message" => {
             runtime.block_on(desktop_continues_a_failed_run_without_duplicating_the_user_message())
         }
+        "desktop_starred_replies_follow_the_session_without_moving_the_toolbar" => runtime
+            .block_on(desktop_starred_replies_follow_the_session_without_moving_the_toolbar()),
         "desktop_history_anchors_keep_the_reader_off_live_output_until_latest" => {
             runtime.block_on(desktop_history_anchors_keep_the_reader_off_live_output_until_latest())
         }

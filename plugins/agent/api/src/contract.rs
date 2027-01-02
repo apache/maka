@@ -1808,6 +1808,36 @@ pub struct HistoryLandmarksRead {
     pub through: u64,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSetReplyStarred")]
+pub struct SetReplyStarred {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    pub position: RowPosition,
+    pub starred: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentStarredReply")]
+pub struct StarredReply {
+    pub position: RowPosition,
+    pub order: HistoryOrder,
+    pub turn_id: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
+    pub imported_turn: Option<maka_agent_facts::history_snapshot::ImportedTurnOrdinal>,
+    #[schemars(length(max = 96))]
+    pub label: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentStarredReplies")]
+pub struct StarredReplies {
+    pub replies: Vec<StarredReply>,
+}
+
 /// Sampled canonical display positions, not a complete Turn outline or an
 /// execution grant.
 #[derive(Serialize, JsonSchema)]
@@ -3031,6 +3061,18 @@ pub fn contract() -> Contract {
                 (
                     "historyLandmarks".into(),
                     method::<HistoryLandmarksRead, HistoryLandmarks>(MethodMode::Query),
+                ),
+                (
+                    "starredReplies".into(),
+                    method::<SessionRead, StarredReplies>(MethodMode::Query),
+                ),
+                (
+                    "watchStarredReplies".into(),
+                    method::<SessionRead, StarredReplies>(MethodMode::Subscription),
+                ),
+                (
+                    "setReplyStarred".into(),
+                    method::<SetReplyStarred, bool>(MethodMode::Mutation),
                 ),
                 (
                     "historyPrompt".into(),

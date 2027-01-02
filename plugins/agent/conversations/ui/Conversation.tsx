@@ -886,7 +886,8 @@ export function Conversation(props: ConversationProps) {
   const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
-  const importantReplies = useImportantReplies(host.rootId, sessionId);
+  const historyWidth = signal(0);
+  const hasRailRoom = () => platform.idiom === 'terminal' || historyWidth() >= 400;
   const historyRows = signal(new HistoryRows(), { equals: false });
   const rows = () => historyRows().ordered;
   const loadedOpening = (turnId: string | undefined) => {
@@ -1224,6 +1225,12 @@ export function Conversation(props: ConversationProps) {
   };
   // Memoize by value so watchBakaOutbox readThrough ticks do not restart inspector effects.
   const stableBakaView = computed(() => bakaView());
+  const canStar = computed(
+    () => !props.compact && hasRailRoom() && stableBakaView() === 'ordinary',
+  );
+  const importantReplies = useImportantReplies(host, sessionId, canStar, (position, starred) =>
+    props.control('setReplyStarred', { sessionId, position, starred }),
+  );
   const stableBakaTurns = computed(() => baka.turns());
   const bakaMain = () =>
     bakaView() === 'baka' &&
@@ -3133,6 +3140,7 @@ export function Conversation(props: ConversationProps) {
     const bakaTurns = view === 'baka' ? baka.turns() : undefined;
     return buildTurnNavigationItems({
       landmarks: landmarks(),
+      starred: importantReplies.latestByTurn(),
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
       reading: reading(),
@@ -5941,7 +5949,8 @@ export function Conversation(props: ConversationProps) {
       },
     });
   };
-  const starredTurnTarget = () => (reading() === 'chat' ? 'reply' : 'turn');
+  const starredTurnTarget = () =>
+    reading() === 'chat' && bakaView() === 'ordinary' ? 'reply' : 'turn';
   const navigateTurn = async (
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
@@ -5965,6 +5974,8 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const target: HistoryNavigation = { kind: 'turn', item };
+    const previousDestination = historyDestination;
+    const star = reply ?? (item.anchor.kind === 'starred' ? item.anchor.position : undefined);
     const position = reply
       ? { kind: 'row' as const, position: reply, field: 'body' as const }
       : navigationHistoryPosition(item);
@@ -5983,10 +5994,12 @@ export function Conversation(props: ConversationProps) {
       if (
         !(await resetHistory(
           position,
-          latestKnown,
+          star?.kind === 'live' ? Math.max(latestKnown, star.sequence) : latestKnown,
           (page) => {
-            if (!page.chunks.some((chunk) => historyTurnKey(chunk) === item.turnKey))
+            if (!page.chunks.some((chunk) => historyTurnKey(chunk) === item.turnKey)) {
+              if (star) throw new Error('agent_history_source_missing');
               throw new UiError('This turn is no longer available.');
+            }
           },
           isNavActive,
         ))
@@ -6017,6 +6030,11 @@ export function Conversation(props: ConversationProps) {
         if (key !== null) showAnchor(key, true);
         else scrollToTurn(item.turnKey);
       }
+    } catch (reason) {
+      if (!star || !isMissingHistoryAnchorError(reason)) throw reason;
+      if (!alive || navigation() !== target) return;
+      historyDestination = previousDestination;
+      await importantReplies.set(star, false);
     } finally {
       if (navigation() === target) navigation.set(null);
     }
@@ -11658,7 +11676,6 @@ export function Conversation(props: ConversationProps) {
       });
   });
 
-  const historyWidth = signal(0);
   const historyAbove = signal(false);
   // Show "Latest" only when the reader paused following or content sits genuinely
   // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
@@ -11671,15 +11688,15 @@ export function Conversation(props: ConversationProps) {
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
     !awayFromLatest() && innerReader() !== null && innerReader() === readerAtEnd();
-  const hasRailRoom = () => historyWidth() >= 400;
   const railShown = () =>
     ready() &&
-    (platform.idiom === 'terminal' || hasRailRoom()) &&
+    hasRailRoom() &&
     navigationItems().length >=
-      (importantReplies.any() ? 1 : platform.idiom === 'terminal' ? 2 : 4);
-  // The desktop rail's width, kept on both sides so the reading column stays centered.
-  // Only while the rail shows: until then the column lines up with the composer's.
-  const railInset = () => (platform.idiom !== 'terminal' && railShown() ? railWidth() + 8 : 0);
+      (importantReplies.latestByTurn().size ? 1 : platform.idiom === 'terminal' ? 2 : 4);
+  const railInset = () =>
+    platform.idiom !== 'terminal' && (railShown() || (canStar() && !exportSelectionActive()))
+      ? railWidth() + 8
+      : 0;
   // Landmark text is immutable at its history fence. Share in-flight lookups
   // when a reader revisits a mark while moving along the rail.
   const promptPreviews = new Map<string, Promise<string>>();
@@ -11694,6 +11711,7 @@ export function Conversation(props: ConversationProps) {
       reply={(item) => {
         if (bakaView() === 'baka') return bakaNavigationCardReply(item, baka.forTurn(item.turnKey));
         if (bakaView() !== 'ordinary') return undefined;
+        if (item.anchor.kind === 'starred') return undefined;
         const reply = importantReplies.latest(item.turnKey);
         if (reply) return loadedReply(reply)?.text;
         const turn = projectedTurn(item.turnKey);
@@ -12539,7 +12557,7 @@ export function Conversation(props: ConversationProps) {
                     openSources={() => openAnswerSources(currentRowEntry().key)}
                     citations={() => currentRowEntry().citations}
                     highlighted={() => highlightedAnchor() === currentRowEntry().key}
-                    importantReplies={importantReplies}
+                    importantReplies={canStar() ? importantReplies : undefined}
                     repeats={() => {
                       const item = displayEntry(rowId());
                       return item?.kind === 'row' ? (item.repeats ?? 1) : 1;
