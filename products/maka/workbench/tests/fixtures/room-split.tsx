@@ -26,7 +26,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { activate } from '../../../../../plugins/agent/conversations/ui/index';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 function Fixture() {
   installWorkbenchLocaleCatalog();

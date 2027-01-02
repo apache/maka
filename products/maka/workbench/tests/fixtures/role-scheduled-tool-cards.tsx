@@ -29,7 +29,7 @@ import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { viewRuntimeContext } from '../../app/plugins/viewContext';
 import { ToolCard } from '../../app/ToolCard';
-import { C } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 const sessionId = 'session-role-scheduled-cards';
 const pos = (sequence: number) => ({
@@ -684,7 +684,13 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <viewRuntimeContext.Provider value={plugins}>
-        <Scroll style={{ width: '100%', height: '100%', backgroundColor: C.bg }}>
+        <Scroll
+          style={{
+            width: '100%',
+            height: '100%',
+            backgroundColor: useResolvedTheme().colors.background,
+          }}
+        >
           <View style={{ padding: 20, gap: 12, width: '100%' }}>
             {cards.map((card) => (
               <ToolCard

@@ -73,6 +73,7 @@ import {
   FONT_WEIGHTS,
   PILL,
   SearchClearButton,
+  useDelayedLoading,
   SegmentedControl,
   dropdownMotionConfig,
   resolveFloatingSurfaceStyle,
@@ -201,6 +202,10 @@ export function RecallSearch(props: {
   );
   const within = () => scope() === 'within';
   const state = signal<SearchState>({ kind: 'empty' });
+  const showSearchLoading = useDelayedLoading(() => state().kind === 'loading');
+  const showInitialLoading = useDelayedLoading(
+    () => state().kind === 'loading' && rows().length === 0,
+  );
   const selected = signal(0);
   const opening = signal(false);
   const openError = createText();
@@ -441,7 +446,7 @@ export function RecallSearch(props: {
   const move = (delta: number) => {
     const count = itemCount();
     if (!alive || opening() || count === 0) return;
-    if (state().kind !== 'ready') return;
+    if (state().kind !== 'ready' || showInitialLoading()) return;
     const next = Math.max(0, Math.min(count - 1, index() + delta));
     selected.set(next);
     resultsList?.scrollToIndex({
@@ -496,6 +501,7 @@ export function RecallSearch(props: {
       void read(current.request);
       return;
     }
+    if (showInitialLoading()) return;
     const row = rows()[index()];
     if (row?.kind === 'result') void choose(row);
   };
@@ -771,9 +777,19 @@ export function RecallSearch(props: {
             fontSize: touch ? 16 : FONT_SIZES.body,
           }}
         />
-        <If when={state().kind === 'loading'}>
-          <LoadingIndicator size={14} color={theme().colors.muted} />
-        </If>
+        <View
+          style={{
+            width: 14,
+            height: 14,
+            flexShrink: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <If when={showSearchLoading()}>
+            <LoadingIndicator size={14} color={theme().colors.muted} />
+          </If>
+        </View>
         <SearchClearButton
           compact
           visible={query().length > 0 && !opening()}
@@ -829,22 +845,370 @@ export function RecallSearch(props: {
       <View
         style={{ height: theme().geometry.lineWidth, backgroundColor: theme().colors.lineSoft }}
       />
-      <If when={state().kind === 'empty'}>
-        <View
-          style={{
-            paddingVertical: terminal ? 12 : 28,
-            paddingHorizontal: 24,
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 8,
-          }}
-        >
-          <Text style={{ ...captionTextStyle(), color: theme().colors.secondary }}>
-            {tr('Type words to search conversation history.')}
-          </Text>
-        </View>
-      </If>
-      <If when={state().kind === 'loading' && rows().length === 0}>
+      <If
+        when={showInitialLoading()}
+        else={
+          <>
+            <If when={state().kind === 'empty'}>
+              <View
+                style={{
+                  paddingVertical: terminal ? 12 : 28,
+                  paddingHorizontal: 24,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                }}
+              >
+                <Text style={{ ...captionTextStyle(), color: theme().colors.secondary }}>
+                  {tr('Type words to search conversation history.')}
+                </Text>
+              </View>
+            </If>
+            <If
+              when={state().kind === 'failed'}
+              else={
+                <If when={state().kind === 'ready' || rows().length > 0}>
+                  <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
+                    <List
+                      each={rows()}
+                      onLoadMore={loadMore}
+                      estimatedItemSize={56}
+                      ref={(node) => {
+                        resultsList = node;
+                      }}
+                      style={{
+                        height: listHeight(),
+                        flexShrink: 1,
+                        minHeight: 0,
+                        opacity: state().kind === 'ready' ? 1 : 0.5,
+                      }}
+                      empty={
+                        <If when={state().kind === 'ready'}>
+                          <View
+                            style={{
+                              paddingVertical: 24,
+                              paddingHorizontal: 16,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Text style={{ ...captionTextStyle(), color: theme().colors.muted }}>
+                              {within()
+                                ? tr('No matching messages.')
+                                : query().trim()
+                                  ? tr('No matches.')
+                                  : tr('Nothing here yet')}
+                            </Text>
+                          </View>
+                        </If>
+                      }
+                    >
+                      {(item) => {
+                        const gapRow = () => {
+                          const current = item();
+                          return current.kind === 'gap' ? current : null;
+                        };
+                        const resultRow = () => {
+                          const current = item();
+                          return current.kind === 'gap' ? null : current;
+                        };
+                        return (
+                          <If
+                            when={gapRow()}
+                            else={
+                              <If when={resultRow()}>
+                                {(row) => {
+                                  const result = () => row().result;
+                                  const subject = () => searchSubject(result());
+                                  const kind = () => {
+                                    const current = subject();
+                                    return 'members' in current ? 'task' : current.kind;
+                                  };
+                                  const preview = computed(() => {
+                                    const current = result();
+                                    return current.kind === 'passage'
+                                      ? excerptRuns(current.passage)
+                                      : [];
+                                  });
+                                  const title = () =>
+                                    subject().title ||
+                                    (kind() === 'agent'
+                                      ? tr('Untitled conversation')
+                                      : tr('Untitled'));
+                                  const folder = () => {
+                                    const current = result();
+                                    if (current.kind === 'task') {
+                                      const computer = work!.computerName(current.ref.rootId);
+                                      return offline(current)
+                                        ? tr('{computer} is offline', { computer })
+                                        : computer;
+                                    }
+                                    const session =
+                                      current.kind === 'passage'
+                                        ? current.passage.session
+                                        : current.session;
+                                    return workspaceFolderName(session.workspace.path);
+                                  };
+                                  const age = () =>
+                                    isValidRelativeTimestamp(subject().updatedAt)
+                                      ? formatSidebarRelativeTime(
+                                          subject().updatedAt,
+                                          now,
+                                          tr('now'),
+                                        )
+                                      : '';
+                                  const active = () => {
+                                    const current = subject();
+                                    return (
+                                      row().recent &&
+                                      ('members' in current
+                                        ? current.bucket === 'in_progress' ||
+                                          current.bucket === 'needs_you'
+                                        : current.activity === 'working' ||
+                                          current.activity === 'waiting')
+                                    );
+                                  };
+                                  const archived = () => {
+                                    const current = subject();
+                                    return !('members' in current) && Boolean(current.archived);
+                                  };
+                                  const homeRoomTitle = () => {
+                                    const current = subject();
+                                    return 'members' in current ? null : current.homeRoomTitle;
+                                  };
+                                  const isSelected = () => index() === row().index;
+                                  return (
+                                    <Button
+                                      accessibilityLabel={
+                                        result().kind === 'passage'
+                                          ? tr('Open matching passage in {title}', {
+                                              title: title(),
+                                            })
+                                          : kind() === 'agent'
+                                            ? tr('Open conversation {title}', {
+                                                title: title(),
+                                              })
+                                            : tr('Open {name}', { name: title() })
+                                      }
+                                      onPress={inputAction(choose, {
+                                        id: row().id,
+                                        index: row().index,
+                                      })}
+                                      disabled={
+                                        opening() || state().kind !== 'ready' || offline(result())
+                                      }
+                                      selected={isSelected()}
+                                      emphasis="quiet"
+                                      surface="floating"
+                                      style={{
+                                        minHeight: rowHeight(row()),
+                                        height: rowHeight(row()),
+                                        minWidth: 0,
+                                        flexDirection: 'column',
+                                        alignItems: 'stretch',
+                                        justifyContent: 'center',
+                                        paddingHorizontal: 10,
+                                        paddingVertical: 6,
+                                        gap: 2,
+                                        borderRadius: theme().terminal
+                                          ? 0
+                                          : resolveThemeNominalRadius(theme(), 10),
+                                        backgroundColor: isSelected()
+                                          ? theme().surfaces.floating.states.selected
+                                          : 'transparent',
+                                      }}
+                                      hoverStyle={{
+                                        backgroundColor: theme().surfaces.floating.states.hover,
+                                      }}
+                                      activeStyle={{
+                                        backgroundColor: theme().surfaces.floating.states.press,
+                                      }}
+                                    >
+                                      <If when={!row().within}>
+                                        <View
+                                          style={[
+                                            {
+                                              flexDirection: 'row',
+                                              gap: 8,
+                                              alignItems: 'center',
+                                            },
+                                            { pointerEvents: 'none' },
+                                          ]}
+                                        >
+                                          <Icon
+                                            name={
+                                              kind() === 'task'
+                                                ? 'inspector'
+                                                : kind() === 'room'
+                                                  ? 'rooms'
+                                                  : 'conversation'
+                                            }
+                                            size={14}
+                                            color={
+                                              active()
+                                                ? floatingText().accent
+                                                : isSelected()
+                                                  ? floatingText().text
+                                                  : floatingText().muted
+                                            }
+                                          />
+                                          <Text
+                                            style={[
+                                              {
+                                                fontSize: FONT_SIZES.secondary,
+                                                lineHeight: 18,
+                                                flex: 1,
+                                                minWidth: 0,
+                                                color: floatingText().text,
+                                                fontWeight: FONT_WEIGHTS.medium,
+                                              },
+                                              {
+                                                numberOfLines: 1,
+                                                textOverflow: 'ellipsis',
+                                              },
+                                            ]}
+                                          >
+                                            {title()}
+                                          </Text>
+                                          <If when={archived()}>
+                                            <View
+                                              style={{
+                                                paddingHorizontal: 6,
+                                                paddingVertical: 1,
+                                                borderRadius: resolveThemeNominalRadius(
+                                                  theme(),
+                                                  PILL,
+                                                ),
+                                                backgroundColor: theme().surfaces.group.background,
+                                                borderWidth: theme().geometry.lineWidth,
+                                                borderColor: theme().colors.lineSoft,
+                                              }}
+                                            >
+                                              <Text
+                                                style={{
+                                                  fontSize: FONT_SIZES.caption,
+                                                  lineHeight: 14,
+                                                  color: floatingText().muted,
+                                                }}
+                                              >
+                                                {tr('Archived')}
+                                              </Text>
+                                            </View>
+                                          </If>
+                                          <RoomHomeLabel title={homeRoomTitle} />
+                                          <If when={Boolean(folder()) && !homeRoomTitle()}>
+                                            <Text
+                                              style={[
+                                                {
+                                                  fontSize: FONT_SIZES.small,
+                                                  lineHeight: 16,
+                                                  color: floatingText().muted,
+                                                  maxWidth: 120,
+                                                  flexShrink: 0,
+                                                },
+                                                {
+                                                  numberOfLines: 1,
+                                                  textOverflow: 'ellipsis',
+                                                },
+                                              ]}
+                                            >
+                                              {folder()}
+                                            </Text>
+                                          </If>
+                                          <If when={row().recent && Boolean(age())}>
+                                            <Text
+                                              style={{
+                                                fontSize: FONT_SIZES.small,
+                                                lineHeight: 16,
+                                                color: floatingText().muted,
+                                                minWidth: 28,
+                                                textAlign: 'right',
+                                                flexShrink: 0,
+                                              }}
+                                            >
+                                              {age()}
+                                            </Text>
+                                          </If>
+                                        </View>
+                                      </If>
+                                      <If when={result().kind === 'passage'}>
+                                        <Text
+                                          style={[
+                                            {
+                                              fontSize: FONT_SIZES.small,
+                                              lineHeight: 17,
+                                              color: floatingText().secondary,
+                                              paddingLeft: row().within ? 0 : 22,
+                                            },
+                                            {
+                                              pointerEvents: 'none',
+                                              numberOfLines: 2,
+                                              textOverflow: 'ellipsis',
+                                            },
+                                          ]}
+                                        >
+                                          <Each of={preview()} key="index">
+                                            {(run) => (
+                                              <Text
+                                                style={
+                                                  run().matched
+                                                    ? {
+                                                        backgroundColor: withAlpha(
+                                                          theme().colors.accent,
+                                                          0.2,
+                                                        ),
+                                                        color: highlightText().text,
+                                                        fontWeight: FONT_WEIGHTS.medium,
+                                                      }
+                                                    : {}
+                                                }
+                                              >
+                                                {run().text}
+                                              </Text>
+                                            )}
+                                          </Each>
+                                        </Text>
+                                      </If>
+                                    </Button>
+                                  );
+                                }}
+                              </If>
+                            }
+                          >
+                            {(gap) => (
+                              <View
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 8,
+                                }}
+                              >
+                                <Text
+                                  style={{ ...captionTextStyle(), color: theme().colors.warning }}
+                                >
+                                  {gap().reason}
+                                </Text>
+                              </View>
+                            )}
+                          </If>
+                        );
+                      }}
+                    </List>
+                  </View>
+                </If>
+              }
+            >
+              <View style={{ padding: 16 }}>
+                <RegionEmptyError
+                  tone="danger"
+                  icon="search"
+                  title={failure() ? renderText(failure()!.error) : ''}
+                  retry={inputAction(retry, failure()?.request.id)}
+                />
+              </View>
+            </If>
+          </>
+        }
+      >
         <View
           style={{
             height: terminal ? 36 : 88,
@@ -853,335 +1217,6 @@ export function RecallSearch(props: {
           }}
         >
           <LoadingIndicator size={16} color={theme().colors.muted} />
-        </View>
-      </If>
-      <If
-        when={state().kind === 'failed'}
-        else={
-          <If when={state().kind === 'ready' || rows().length > 0}>
-            <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>
-              <List
-                each={rows()}
-                onLoadMore={loadMore}
-                estimatedItemSize={56}
-                ref={(node) => {
-                  resultsList = node;
-                }}
-                style={{
-                  height: listHeight(),
-                  flexShrink: 1,
-                  minHeight: 0,
-                  opacity: state().kind === 'ready' ? 1 : 0.5,
-                }}
-                empty={
-                  <If when={state().kind === 'ready'}>
-                    <View
-                      style={{
-                        paddingVertical: 24,
-                        paddingHorizontal: 16,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text style={{ ...captionTextStyle(), color: theme().colors.muted }}>
-                        {within()
-                          ? tr('No matching messages.')
-                          : query().trim()
-                            ? tr('No matches.')
-                            : tr('Nothing here yet')}
-                      </Text>
-                    </View>
-                  </If>
-                }
-              >
-                {(item) => {
-                  const gapRow = () => {
-                    const current = item();
-                    return current.kind === 'gap' ? current : null;
-                  };
-                  const resultRow = () => {
-                    const current = item();
-                    return current.kind === 'gap' ? null : current;
-                  };
-                  return (
-                    <If
-                      when={gapRow()}
-                      else={
-                        <If when={resultRow()}>
-                          {(row) => {
-                            const result = () => row().result;
-                            const subject = () => searchSubject(result());
-                            const kind = () => {
-                              const current = subject();
-                              return 'members' in current ? 'task' : current.kind;
-                            };
-                            const preview = computed(() => {
-                              const current = result();
-                              return current.kind === 'passage' ? excerptRuns(current.passage) : [];
-                            });
-                            const title = () =>
-                              subject().title ||
-                              (kind() === 'agent' ? tr('Untitled conversation') : tr('Untitled'));
-                            const folder = () => {
-                              const current = result();
-                              if (current.kind === 'task') {
-                                const computer = work!.computerName(current.ref.rootId);
-                                return offline(current)
-                                  ? tr('{computer} is offline', { computer })
-                                  : computer;
-                              }
-                              const session =
-                                current.kind === 'passage'
-                                  ? current.passage.session
-                                  : current.session;
-                              return workspaceFolderName(session.workspace.path);
-                            };
-                            const age = () =>
-                              isValidRelativeTimestamp(subject().updatedAt)
-                                ? formatSidebarRelativeTime(subject().updatedAt, now, tr('now'))
-                                : '';
-                            const active = () => {
-                              const current = subject();
-                              return (
-                                row().recent &&
-                                ('members' in current
-                                  ? current.bucket === 'in_progress' ||
-                                    current.bucket === 'needs_you'
-                                  : current.activity === 'working' ||
-                                    current.activity === 'waiting')
-                              );
-                            };
-                            const archived = () => {
-                              const current = subject();
-                              return !('members' in current) && Boolean(current.archived);
-                            };
-                            const homeRoomTitle = () => {
-                              const current = subject();
-                              return 'members' in current ? null : current.homeRoomTitle;
-                            };
-                            const isSelected = () => index() === row().index;
-                            return (
-                              <Button
-                                accessibilityLabel={
-                                  result().kind === 'passage'
-                                    ? tr('Open matching passage in {title}', {
-                                        title: title(),
-                                      })
-                                    : kind() === 'agent'
-                                      ? tr('Open conversation {title}', {
-                                          title: title(),
-                                        })
-                                      : tr('Open {name}', { name: title() })
-                                }
-                                onPress={inputAction(choose, {
-                                  id: row().id,
-                                  index: row().index,
-                                })}
-                                disabled={
-                                  opening() || state().kind !== 'ready' || offline(result())
-                                }
-                                selected={isSelected()}
-                                emphasis="quiet"
-                                surface="floating"
-                                style={{
-                                  minHeight: rowHeight(row()),
-                                  height: rowHeight(row()),
-                                  minWidth: 0,
-                                  flexDirection: 'column',
-                                  alignItems: 'stretch',
-                                  justifyContent: 'center',
-                                  paddingHorizontal: 10,
-                                  paddingVertical: 6,
-                                  gap: 2,
-                                  borderRadius: theme().terminal
-                                    ? 0
-                                    : resolveThemeNominalRadius(theme(), 10),
-                                  backgroundColor: isSelected()
-                                    ? theme().surfaces.floating.states.selected
-                                    : 'transparent',
-                                }}
-                                hoverStyle={{
-                                  backgroundColor: theme().surfaces.floating.states.hover,
-                                }}
-                                activeStyle={{
-                                  backgroundColor: theme().surfaces.floating.states.press,
-                                }}
-                              >
-                                <If when={!row().within}>
-                                  <View
-                                    style={[
-                                      {
-                                        flexDirection: 'row',
-                                        gap: 8,
-                                        alignItems: 'center',
-                                      },
-                                      { pointerEvents: 'none' },
-                                    ]}
-                                  >
-                                    <Icon
-                                      name={
-                                        kind() === 'task'
-                                          ? 'inspector'
-                                          : kind() === 'room'
-                                            ? 'rooms'
-                                            : 'conversation'
-                                      }
-                                      size={14}
-                                      color={
-                                        active()
-                                          ? floatingText().accent
-                                          : isSelected()
-                                            ? floatingText().text
-                                            : floatingText().muted
-                                      }
-                                    />
-                                    <Text
-                                      style={[
-                                        {
-                                          fontSize: FONT_SIZES.secondary,
-                                          lineHeight: 18,
-                                          flex: 1,
-                                          minWidth: 0,
-                                          color: floatingText().text,
-                                          fontWeight: FONT_WEIGHTS.medium,
-                                        },
-                                        {
-                                          numberOfLines: 1,
-                                          textOverflow: 'ellipsis',
-                                        },
-                                      ]}
-                                    >
-                                      {title()}
-                                    </Text>
-                                    <If when={archived()}>
-                                      <View
-                                        style={{
-                                          paddingHorizontal: 6,
-                                          paddingVertical: 1,
-                                          borderRadius: resolveThemeNominalRadius(theme(), PILL),
-                                          backgroundColor: theme().surfaces.group.background,
-                                          borderWidth: theme().geometry.lineWidth,
-                                          borderColor: theme().colors.lineSoft,
-                                        }}
-                                      >
-                                        <Text
-                                          style={{
-                                            fontSize: FONT_SIZES.caption,
-                                            lineHeight: 14,
-                                            color: floatingText().muted,
-                                          }}
-                                        >
-                                          {tr('Archived')}
-                                        </Text>
-                                      </View>
-                                    </If>
-                                    <RoomHomeLabel title={homeRoomTitle} />
-                                    <If when={Boolean(folder()) && !homeRoomTitle()}>
-                                      <Text
-                                        style={[
-                                          {
-                                            fontSize: FONT_SIZES.small,
-                                            lineHeight: 16,
-                                            color: floatingText().muted,
-                                            maxWidth: 120,
-                                            flexShrink: 0,
-                                          },
-                                          {
-                                            numberOfLines: 1,
-                                            textOverflow: 'ellipsis',
-                                          },
-                                        ]}
-                                      >
-                                        {folder()}
-                                      </Text>
-                                    </If>
-                                    <If when={row().recent && Boolean(age())}>
-                                      <Text
-                                        style={{
-                                          fontSize: FONT_SIZES.small,
-                                          lineHeight: 16,
-                                          color: floatingText().muted,
-                                          minWidth: 28,
-                                          textAlign: 'right',
-                                          flexShrink: 0,
-                                        }}
-                                      >
-                                        {age()}
-                                      </Text>
-                                    </If>
-                                  </View>
-                                </If>
-                                <If when={result().kind === 'passage'}>
-                                  <Text
-                                    style={[
-                                      {
-                                        fontSize: FONT_SIZES.small,
-                                        lineHeight: 17,
-                                        color: floatingText().secondary,
-                                        paddingLeft: row().within ? 0 : 22,
-                                      },
-                                      {
-                                        pointerEvents: 'none',
-                                        numberOfLines: 2,
-                                        textOverflow: 'ellipsis',
-                                      },
-                                    ]}
-                                  >
-                                    <Each of={preview()} key="index">
-                                      {(run) => (
-                                        <Text
-                                          style={
-                                            run().matched
-                                              ? {
-                                                  backgroundColor: withAlpha(
-                                                    theme().colors.accent,
-                                                    0.2,
-                                                  ),
-                                                  color: highlightText().text,
-                                                  fontWeight: FONT_WEIGHTS.medium,
-                                                }
-                                              : {}
-                                          }
-                                        >
-                                          {run().text}
-                                        </Text>
-                                      )}
-                                    </Each>
-                                  </Text>
-                                </If>
-                              </Button>
-                            );
-                          }}
-                        </If>
-                      }
-                    >
-                      {(gap) => (
-                        <View
-                          style={{
-                            paddingHorizontal: 10,
-                            paddingVertical: 8,
-                          }}
-                        >
-                          <Text style={{ ...captionTextStyle(), color: theme().colors.warning }}>
-                            {gap().reason}
-                          </Text>
-                        </View>
-                      )}
-                    </If>
-                  );
-                }}
-              </List>
-            </View>
-          </If>
-        }
-      >
-        <View style={{ padding: 16 }}>
-          <RegionEmptyError
-            tone="danger"
-            icon="search"
-            title={failure() ? renderText(failure()!.error) : ''}
-            retry={inputAction(retry, failure()?.request.id)}
-          />
         </View>
       </If>
       <If when={Boolean(openError()) || partial() || opening()}>

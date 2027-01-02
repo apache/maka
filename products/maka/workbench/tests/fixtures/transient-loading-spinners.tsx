@@ -31,7 +31,7 @@ import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { createPlugins } from '../../app/plugins/registry';
 import { PluginInstances } from '../../app/plugins/RuntimeView';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 type Deferred = { promise: Promise<void>; resolve(): void };
 const deferred = (): Deferred => {

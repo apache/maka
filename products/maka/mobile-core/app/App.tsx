@@ -1840,6 +1840,7 @@ function MainTabShell() {
                       ...type.caption,
                       fontWeight: '700',
                       color: token('glass-accent'),
+                      fontVariant: ['tabular-nums'],
                     }}
                   >
                     {item().badge}

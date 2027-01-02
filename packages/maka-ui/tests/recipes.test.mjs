@@ -40,6 +40,7 @@ import {
   proportionalLineHeight,
   relativeLuminance,
   resolveCornerRadius,
+  resolveElevationShadow,
   resolveTheme,
   resolveWellSurfaceLevel,
 } from '@maka-agent/ui/tokens';
@@ -96,8 +97,7 @@ import {
   resolveDisclosureTitleStyle,
   resolveInsetPanelShadow,
   resolveReadingMotion,
-  resolveToolbarControlStyle,
-  resolveViewSegmentRecipe,
+  createDelayedLoadingController,
   resolveButtonRecipe,
   resolveCalloutRecipe,
   resolveOpaqueLayer,
@@ -107,7 +107,9 @@ import {
   resolveSurfaceStyle,
   resolveSwitchRecipe,
   resolveTextFieldRecipe,
+  resolveToolbarControlStyle,
   resolveTooltipDelay,
+  resolveViewSegmentRecipe,
 } from '../src/components/recipes.ts';
 import {
   resolveAsyncProgressRecipe,
@@ -1088,4 +1090,121 @@ test('GalleryIcons registers valid centered refresh, loader, palette paths and a
       `Missing GalleryIcons registration for "${iconName}"`,
     );
   }
+});
+
+test('modal and floating surfaces apply adaptive top highlight on lifted looks and suppress it in highContrast and bauhaus', () => {
+  const darkLifted = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const darkHc = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const bauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+
+  assert.equal(darkLifted.surfaces.modal.topHighlight, 'inset 0 1px 0 #ffffff18');
+  assert.ok(darkLifted.surfaces.modal.boxShadow?.startsWith('inset 0 1px 0 #ffffff18,'));
+  assert.equal(darkLifted.surfaces.floating.topHighlight, 'inset 0 1px 0 #ffffff18');
+
+  assert.equal(darkHc.surfaces.modal.topHighlight, null);
+  assert.equal(darkHc.surfaces.floating.topHighlight, null);
+  assert.ok(!darkHc.surfaces.modal.boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!darkHc.surfaces.floating.boxShadow?.includes('inset 0 1px 0'));
+  assert.equal(resolveFloatingSurfaceStyle(darkHc).borderColor, darkHc.surfaces.floating.border);
+
+  // Every direct elevation-shadow recipe must also suppress top highlight under highContrast.
+  assert.ok(
+    !resolveElevationShadow(
+      1,
+      darkHc.look,
+      darkHc.colors,
+      darkHc.dark,
+      false,
+      darkHc.highContrast,
+    )?.includes('inset 0 1px 0'),
+  );
+  for (const tone of ['neutral', 'danger']) {
+    for (const emphasis of ['primary', 'default']) {
+      const btn = resolveButtonRecipe(darkHc, { emphasis, tone });
+      assert.ok(
+        !btn.boxShadow?.includes('inset 0 1px 0'),
+        `Button (${emphasis}/${tone}) leaked top highlight in highContrast: ${btn.boxShadow}`,
+      );
+    }
+  }
+  assert.ok(
+    !resolveSurfaceStyle(darkHc, { level: 'sheet', lifted: true }).boxShadow?.includes(
+      'inset 0 1px 0',
+    ),
+  );
+  assert.ok(
+    !resolveComposerFieldStyle(darkHc, { standalone: true }).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(
+    !resolveComposerFieldStyle(darkHc, { standalone: false }).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(
+    !resolveComposerTrayStyle(darkHc, COMPOSER_CORNER, true).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(!resolveSheetStyle(darkHc, 12, true).boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!resolveRaisedControlStyle(darkHc).boxShadow?.includes('inset 0 1px 0'));
+
+  const darkBauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  assert.ok(resolveInsetPanelShadow(darkLifted).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(darkHc).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(darkBauhaus).includes('inset 0 1px 0'));
+  assert.ok(!resolveSidebarSelectedRowStyle(darkHc).boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!resolveSidebarSelectedRowStyle(darkBauhaus).boxShadow?.includes('inset 0 1px 0'));
+
+  assert.equal(bauhaus.surfaces.modal.topHighlight, null);
+  assert.equal(bauhaus.surfaces.floating.topHighlight, null);
+  assert.equal(resolveFloatingSurfaceStyle(bauhaus).borderColor, bauhaus.surfaces.floating.border);
+});
+
+test('delayed loading controller suppresses 200ms short loads and holds 320ms loads for full 500ms minHold', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const events = [];
+  let visible = false;
+  const ctrl = createDelayedLoadingController({
+    delay: 300,
+    minHold: 500,
+    onChange: (next) => {
+      visible = next;
+      events.push({ visible: next, at: Date.now() - 1000 });
+    },
+  });
+
+  // 1. Short 200ms request must never flash a spinner.
+  ctrl.setLoading(true);
+  t.mock.timers.tick(200);
+  assert.equal(visible, false);
+  ctrl.setLoading(false);
+  t.mock.timers.tick(600);
+  assert.equal(visible, false);
+  assert.deepEqual(events, []);
+
+  // 2. 320ms request turns visible at 300ms and stays visible for full 500ms minHold (until 800ms).
+  const start = Date.now();
+  ctrl.setLoading(true);
+  t.mock.timers.tick(299);
+  assert.equal(visible, false);
+  t.mock.timers.tick(1);
+  assert.equal(visible, true);
+  t.mock.timers.tick(20);
+  ctrl.setLoading(false);
+  assert.equal(visible, true);
+  t.mock.timers.tick(479);
+  assert.equal(visible, true);
+  t.mock.timers.tick(1);
+  assert.equal(visible, false);
+  assert.equal(Date.now() - start, 800);
+  ctrl.dispose();
 });
