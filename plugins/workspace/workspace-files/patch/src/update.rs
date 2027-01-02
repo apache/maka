@@ -37,7 +37,11 @@ pub(crate) fn compute_replacements(
             // Preserve the legacy split representation's handling of a final
             // empty line. `SourceFile` only exposes real source lines, so its
             // insertion point is always after the final line.
-            let insertion_idx = original_lines.len();
+            let insertion_idx = if chunk.change_context.is_some() && !chunk.is_end_of_file {
+                line_index
+            } else {
+                original_lines.len()
+            };
             replacements.push((insertion_idx, 0, chunk.new_lines.clone()));
             continue;
         }
