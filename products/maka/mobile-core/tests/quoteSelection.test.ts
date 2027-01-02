@@ -25,6 +25,7 @@ import {
   passageRange,
   passageSources,
   quoteTurnIndex,
+  quoteReturnKey,
   foldedReplySegment,
   lastAnchoredRow,
   replyQuoteRows,
@@ -33,6 +34,7 @@ import {
   sideDraftAnchor,
 } from '../app/screens/chats/quoteSelection.ts';
 import { groupHistoryTurns } from '../app/state/historyTurns.ts';
+import { localKey, visibleHistory } from '../app/state/offlineHistory.ts';
 import { bakaRows } from '../app/screens/chats/bakaTranscript.ts';
 import { earlierPages, joinHistory } from '../app/state/earlierPages.ts';
 import type { AgentHistoryChunk } from '../app/bridge';
@@ -236,6 +238,51 @@ test('publication source survives reconnect and prepend without selecting anothe
     assert.equal(resolve({ ...quote, sourceSessionId: 'other' }, 'main'), undefined);
     assert.equal(resolve({ ...quote, sourceTurnId: 'other' }, 'main'), undefined);
     assert.equal(resolve({ ...quote, truncated: true }, 'main'), undefined);
+  }
+});
+
+test('quote jumps use list coordinates and never target a cached preview', () => {
+  const cached = { kind: 'local' as const, key: 'publication/20', message: { text: 'same' } };
+  const source = answer('original', 3);
+  const publications = bakaRows(7, [{ sequence: 20, at: 4, turnId: 'turn', text: 'same' }]);
+  const live = groupHistoryTurns([source], publications);
+  const matches = sentQuoteSource(
+    { sourceMessageId: 'original', text: 'same', truncated: false },
+    'main',
+  )!;
+  for (const prefix of [[], [cached]]) {
+    const rows = [...prefix, ...live];
+    assert.equal(rows[quoteTurnIndex(rows, matches)]?.key, source.key);
+    assert.equal(rows[quoteTurnIndex(rows, () => true, 'baka/20')]?.key, 'baka/7/20');
+  }
+  assert.equal(quoteTurnIndex([cached], matches), -1);
+  assert.equal(
+    quoteTurnIndex([cached], () => true, 'baka/20'),
+    -1,
+  );
+});
+
+test('returning to a cached publication follows its sequence across paging and reconnect', () => {
+  const messages = [20, 21].map((sequence) => ({
+    sequence,
+    at: sequence,
+    turnId: 'turn',
+    text: 'same',
+  }));
+  const live = (generation: number) =>
+    groupHistoryTurns([answer('original', 3)], bakaRows(generation, messages));
+  const cached = visibleHistory(live(7)).map((message) => ({
+    kind: 'local' as const,
+    key: localKey(message.order),
+    message,
+  }));
+  const origin = quoteReturnKey(cached.at(-1)!);
+  for (const generation of [7, 8]) {
+    const rows = live(generation);
+    assert.deepEqual(
+      rows.filter((row) => quoteReturnKey(row) === origin).map((row) => row.key),
+      ['baka/' + generation + '/21'],
+    );
   }
 });
 

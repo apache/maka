@@ -290,6 +290,7 @@ import {
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   quoteTurnIndex,
+  quoteReturnKey,
   passageSources,
   exceedsQuoteLimit,
   foldedReplySegment,
@@ -5144,12 +5145,17 @@ export function ChatScreen(
       let publication: string | undefined;
       if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
-        findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
+        findSource = () =>
+          displayRows().findLastIndex(
+            (row) => row.kind === 'agent' && row.key === target.workerKey,
+          );
       } else if ('requestId' in target) {
         matches = (row) =>
           row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
         findSource = () =>
-          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
+          displayRows().findLastIndex(
+            (row) => row.kind === 'agent' && row.role === 'user' && matches(row.first),
+          );
       } else {
         const quote: SentQuote =
           'quote' in target
@@ -5184,7 +5190,7 @@ export function ChatScreen(
           if (!source) return unavailable();
           matches = (row) => source(row) && before(row);
         }
-        findSource = () => quoteTurnIndex(turns(), matches, publication);
+        findSource = () => quoteTurnIndex(displayRows(), matches, publication);
       }
       closeSearch();
       clearHighlight();
@@ -5201,16 +5207,22 @@ export function ChatScreen(
       quoteJump.set(pending);
       openingPages.preempt();
       try {
-        const rows = turns();
+        const rows = displayRows();
         const position = keepOrigin ? await list.measureScrollPosition() : null;
         if (!current()) return;
         const origin = position && rows[position.index];
-        if (keepOrigin && (!position || !origin || origin.key !== turns()[position.index]?.key))
+        if (
+          keepOrigin &&
+          (!position || !origin || origin.key !== displayRows()[position.index]?.key)
+        )
           return unavailable();
 
         // Older pages can extend the first turn above its existing text.
         const headHeight =
-          origin && position?.index === 0 && hasMoreBefore() && headSize?.key === origin.key
+          origin &&
+          origin.key === turns()[0]?.key &&
+          hasMoreBefore() &&
+          headSize?.key === origin.key
             ? headSize.height
             : undefined;
         const reached = (row: AgentHistoryChunk) => {
@@ -5244,7 +5256,7 @@ export function ChatScreen(
         }
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
-        highlighted.set(turns()[index].key);
+        highlighted.set(displayRows()[index].key);
         if (platform.os === 'ios') {
           if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
           else if ('quote' in target) {
@@ -5259,7 +5271,7 @@ export function ChatScreen(
         const fromEnd = headHeight !== undefined;
         quoteJump.set({
           kind: 'position',
-          key: origin.key,
+          key: quoteReturnKey(origin),
           fromEnd,
           offset: fromEnd ? position.offset - headHeight : position.offset,
         });
@@ -5274,7 +5286,7 @@ export function ChatScreen(
       const jump = quoteJump();
       cancelJump();
       if (!jump || jump.kind === 'seeking') return;
-      const index = turns().findIndex((turn) => turn.key === jump.key);
+      const index = displayRows().findIndex((row) => quoteReturnKey(row) === jump.key);
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
       followLatest.set(!ctrl.loadingEarlier());

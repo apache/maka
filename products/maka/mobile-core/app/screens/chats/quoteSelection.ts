@@ -19,7 +19,8 @@
 
 import { trimHostWhitespace } from '../../hostText.ts';
 import type { AgentHistoryChunk, AgentHistoryPage, HistoryPosition } from '../../bridge';
-import type { DisplayTurn } from '../../state/historyTurns';
+import type { DisplayTurn, RoomTranscriptRow } from '../../state/historyTurns';
+import type { CachedMessage } from '../../state/offlineHistory';
 import type { DraftQuote, HistoryRow, SideAnchor } from '../../state/chat';
 import {
   assertHistoryAdvance,
@@ -59,14 +60,26 @@ export function passageRange(plain: string, text: string) {
   return { start, end: start + text.length };
 }
 
+export function quoteReturnKey(
+  row: DisplayTurn | RoomTranscriptRow | { kind: 'local'; key: string; message: CachedMessage },
+) {
+  if (row.kind === 'agent' && row.baka) return row.baka.part;
+  if (row.kind === 'local' && row.message.order[2]) return 'baka/' + (row.message.order[2] - 1);
+  return row.key;
+}
+
 export function quoteTurnIndex(
-  turns: readonly DisplayTurn[],
+  rows: readonly (DisplayTurn | { kind: 'local' | 'room' })[],
   matches: (row: AgentHistoryChunk) => boolean,
   publication?: string,
 ) {
   if (publication)
-    return turns.findIndex((turn) => turn.baka?.part === publication && matches(turn.first));
-  return turns.findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+    return rows.findIndex(
+      (row) => row.kind === 'agent' && row.baka?.part === publication && matches(row.first),
+    );
+  return rows.findLastIndex(
+    (row) => row.kind === 'agent' && row.bodies.some(({ first }) => matches(first)),
+  );
 }
 
 export function passageSources(turns: readonly DisplayTurn[], hasMoreBefore: boolean) {
