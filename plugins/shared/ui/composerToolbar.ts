@@ -129,7 +129,8 @@ function createComposerToolbarOwner() {
     if (saving) return;
     saving = Promise.resolve().then(async () => {
       try {
-        if (loading) await loading;
+        await owner.initialize();
+        if (!initialized) return;
         while (queued) {
           queued = false;
           const payload = JSON.stringify({
@@ -142,7 +143,7 @@ function createComposerToolbarOwner() {
           try {
             await Storage.setItem(STORAGE_KEY, payload);
           } catch {
-            continue;
+            console.error('Saving composer toolbar preferences failed');
           }
         }
       } finally {
@@ -157,7 +158,7 @@ function createComposerToolbarOwner() {
     persist();
   };
 
-  return {
+  const owner = {
     supported,
     layout: () => layout(),
     contextUsage: () => contextUsage(),
@@ -199,13 +200,23 @@ function createComposerToolbarOwner() {
     whenIdle: () => saving ?? Promise.resolve(),
     initialize(): Promise<void> {
       if (!supported) return Promise.resolve();
-      if (initialized) return loading ?? Promise.resolve();
-      initialized = true;
+      if (loading) return loading;
+      if (initialized) return Promise.resolve();
       loading = Storage.getItem(STORAGE_KEY)
         .then((raw) => {
-          if (!raw) return;
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
-          if (!parsed || typeof parsed !== 'object') return;
+          let parsed: Record<string, unknown> = {};
+          if (raw !== null) {
+            try {
+              parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Invalid composer toolbar preferences');
+              }
+            } catch {
+              // A readable invalid preference can be replaced on edit, unlike a failed read.
+              console.error('Invalid composer toolbar preferences');
+              parsed = {};
+            }
+          }
           if (!dirty.has('layout') && 'layout' in parsed) {
             layout.set(normalizeComposerToolbarLayout(parsed.layout));
           }
@@ -225,14 +236,17 @@ function createComposerToolbarOwner() {
           if (!dirty.has('bakaWorkerPills') && 'bakaWorkerPills' in parsed) {
             bakaWorkerPills.set(normalizeBakaWorkerPillsMode(parsed.bakaWorkerPills));
           }
+          initialized = true;
+          if (queued) persist();
         })
-        .catch(() => undefined)
+        .catch(() => console.error('Loading composer toolbar preferences failed'))
         .finally(() => {
           loading = null;
         });
       return loading;
     },
   };
+  return owner;
 }
 
 // Independent UI bundles share the window owner, including its in-flight reads and writes.
