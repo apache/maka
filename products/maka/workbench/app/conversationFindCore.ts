@@ -101,16 +101,13 @@ export function searchPartKey(entryKey: string, segmentKey: string): string {
  */
 /**
  * Aligns JS lowercasing with Rust `regex` Unicode simple case folding for
- * 1:1 code-point equivalents (final sigma ς -> σ, long s ſ -> s, micro sign µ -> μ)
- * without altering UTF-16 code-unit lengths.
+ * these one-to-one symbol variants without changing UTF-16 offsets. Restrict
+ * the round trip to this set: arbitrary uppercasing can expand characters.
  */
 function foldSimpleUnicodeCase(value: string): string {
   const lowered = value.toLowerCase();
-  if (!/[\u03c2\u017f\u00b5]/.test(lowered)) return lowered;
-  return lowered
-    .replace(/\u03c2/g, '\u03c3')
-    .replace(/\u017f/g, 's')
-    .replace(/\u00b5/g, '\u03bc');
+  if (!/[ςſµϐϑϕϖϰϱϵ]/.test(lowered)) return lowered;
+  return lowered.replace(/[ςſµϐϑϕϖϰϱϵ]/g, (symbol) => symbol.toUpperCase().toLowerCase());
 }
 
 export function findLiteralRanges(text: string, query: string): FindTextRange[] {

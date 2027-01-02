@@ -2373,13 +2373,7 @@ impl Query for SearchQuery {
         } else {
             // SQLite's built-in lower() folds ASCII only; read the already-extracted FTS
             // body column via agent_room_search_docs to avoid per-row json_extract on body_json.
-            let fold = |s: &str| {
-                s.to_lowercase()
-                    .replace('ς', "σ")
-                    .replace('ſ', "s")
-                    .replace('µ', "μ")
-            };
-            let needle_folded = fold(needle);
+            let needle_folded = crate::recall::fold_find_text(needle);
             let mut scan_stmt = c.prepare_cached(
                 "SELECT m.sequence, s.body
                  FROM agent_room_messages m
@@ -2393,7 +2387,7 @@ impl Query for SearchQuery {
             let mut matched_sequences = Vec::with_capacity(fetch_limit as usize);
             while let Some(row) = rows.next()? {
                 let text = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-                if fold(text).contains(&needle_folded) {
+                if crate::recall::fold_find_text(text).contains(&needle_folded) {
                     matched_sequences.push(row.get::<_, i64>(0)?);
                     if matched_sequences.len() >= fetch_limit as usize {
                         break;
@@ -3851,11 +3845,15 @@ fn enrich_messages(
 
 fn fold_snippet_char(ch: char, out: &mut String) {
     for lower in ch.to_lowercase() {
-        match lower {
-            'ς' => out.push('σ'),
-            'ſ' => out.push('s'),
-            'µ' => out.push('μ'),
-            other => out.push(other),
+        if lower.is_ascii() {
+            out.push(lower);
+        } else if let Some((_, letter)) = crate::recall::FIND_SYMBOLS
+            .iter()
+            .find(|(symbol, _)| *symbol == lower)
+        {
+            out.push_str(letter);
+        } else {
+            out.push(lower);
         }
     }
 }

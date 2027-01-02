@@ -820,21 +820,6 @@ fn skill_token_visible_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn fold_simple_unicode_case(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        for lower in ch.to_lowercase() {
-            match lower {
-                'ς' => out.push('σ'),
-                'ſ' => out.push('s'),
-                'µ' => out.push('μ'),
-                other => out.push(other),
-            }
-        }
-    }
-    out
-}
-
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -862,8 +847,8 @@ fn text_matches_query(haystack: &str, filter: SearchQueryFilter<'_>) -> bool {
                 !filter.whole_word || has_word_boundaries(haystack, start, start + matched.len())
             });
     }
-    let folded_haystack = fold_simple_unicode_case(haystack);
-    let folded_query = fold_simple_unicode_case(filter.query);
+    let folded_haystack = maka_agent_state::recall::fold_find_text(haystack);
+    let folded_query = maka_agent_state::recall::fold_find_text(filter.query);
     if folded_query.is_empty() {
         return true;
     }
@@ -3280,21 +3265,23 @@ mod tests {
                 whole_word: false,
             }),
         ));
-        let timing = "µs [@Design Doc](maka://session/sess_42)";
-        for case_sensitive in [false, true] {
-            assert_eq!(
-                row_body_matches_visible_chat_query(
-                    &empty_wire_chunk,
-                    timing,
-                    true,
-                    Some(SearchQueryFilter {
-                        query: "μs",
-                        case_sensitive,
-                        whole_word: false,
-                    }),
-                ),
-                !case_sensitive
-            );
+        let timing = "µs ϕ [@Design Doc](maka://session/sess_42)";
+        for query in ["μs", "φ"] {
+            for case_sensitive in [false, true] {
+                assert_eq!(
+                    row_body_matches_visible_chat_query(
+                        &empty_wire_chunk,
+                        timing,
+                        true,
+                        Some(SearchQueryFilter {
+                            query,
+                            case_sensitive,
+                            whole_word: false,
+                        }),
+                    ),
+                    !case_sensitive
+                );
+            }
         }
         let multiline_text = format!("Line 1\nCheck [@Design Doc](maka://session/sess_99)");
         assert!(!row_body_matches_visible_chat_query(
