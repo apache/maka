@@ -52,6 +52,9 @@ impl Permissions {
     pub fn contains(&self, granted: &Self) -> Result<bool, Error> {
         self.validate()?;
         granted.validate()?;
+        if self == granted {
+            return Ok(true);
+        }
         if !self.network.contains(&granted.network) {
             return Ok(false);
         }
@@ -148,6 +151,25 @@ impl Decision {
 mod tests {
     use super::*;
     use filesystem::{Access, Rule};
+
+    #[test]
+    fn equal_permissions_still_require_two_valid_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid = Permissions {
+            filesystem: vec![Rule::exact(temp.path().join("file"), Access::Read)],
+            network: Network::Denied,
+        };
+        let mut grant = valid.clone();
+        assert!(valid.contains(&grant).unwrap());
+        grant.network = Network::Allowed;
+        assert!(!valid.contains(&grant).unwrap());
+        grant.network = Network::Denied;
+        // Path equality ignores interior dot segments, but policy validation rejects them.
+        grant.filesystem[0].path = temp.path().join(".").join("file");
+        assert_eq!(valid, grant);
+        assert!(valid.contains(&grant).is_err());
+        assert!(grant.contains(&valid).is_err());
+    }
 
     #[test]
     fn partial_approval_cannot_widen_nested_or_exact_authority() {
