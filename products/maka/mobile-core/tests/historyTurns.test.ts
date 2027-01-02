@@ -28,6 +28,7 @@ import {
 import {
   activityIncludesBodyRow,
   groupHistoryTurns,
+  usesBakaLayout,
   groupBakaActivity,
   workerReceipt,
   detailsKey,
@@ -179,6 +180,17 @@ function wake(id: string, tools: number, seconds = 8) {
   });
   return item;
 }
+
+test('iOS Baka Home keeps the reading position when the live head drops and returns', () => {
+  const rows = [wake('a', 2), wake('b', 1), wake('c', 2), row('prompt', 'question', 'user')];
+  for (const liveBaka of [true, false, true]) {
+    const bakaChat = usesBakaLayout({ os: 'ios', home: true, liveBaka });
+    const turns = groupHistoryTurns(rows, undefined, { bakaChat });
+    const visible = bakaChat ? groupBakaActivity(turns, new Set(), new Set()) : turns;
+    assert.equal(visible[0].quiet?.updates, 3);
+    assert.equal(visible[1].key, 'prompt');
+  }
+});
 
 test('Baka groups a quiet run once across prepend, live append and expansion', () => {
   const rows = [wake('a', 3), wake('b', 1, 6), wake('c', 3, 9), wake('d', 1, 7), wake('e', 3)];

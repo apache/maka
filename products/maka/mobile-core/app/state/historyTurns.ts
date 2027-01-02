@@ -74,6 +74,10 @@ export function activityIncludesBodyRow(
   return !bakaChat || row.first.role !== 'user' || !isInternalControlOrigin(row.first.origin);
 }
 
+export function usesBakaLayout(input: { os: string; home: boolean; liveBaka: boolean }) {
+  return (input.os === 'ios' && input.home) || input.liveBaka;
+}
+
 export function groupHistoryTurns(
   rows: readonly HistoryRow[],
   replies?: ReadonlyMap<string, readonly BakaPublication[]>,

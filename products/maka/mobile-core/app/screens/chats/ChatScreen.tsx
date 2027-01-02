@@ -255,6 +255,7 @@ import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageS
 import {
   activityIncludesBodyRow,
   groupHistoryTurns,
+  usesBakaLayout,
   groupBakaActivity,
   workerReceipt,
   detailsKey,
@@ -1496,8 +1497,11 @@ export function ChatScreen(
     return page && bakaRows(page.generation, page.outbox.messages);
   });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
+  const bakaLayout = computed(() =>
+    usesBakaLayout({ os: platform.os, home: !!props.bakaHome, liveBaka: isBaka() }),
+  );
   const historyTurns = computed(() =>
-    groupHistoryTurns(historyRows(), replies(), { bakaChat: isBaka() }),
+    groupHistoryTurns(historyRows(), replies(), { bakaChat: bakaLayout() }),
   );
   const ownerAtOpen = props.item.localId ?? offlineHost(hostById(rootId))?.id;
   const localId = computed(() => {
@@ -1635,7 +1639,7 @@ export function ChatScreen(
   });
   let previousQuietKeys = new Set<string>();
   const turns = computed(() => {
-    if (!isBaka()) return historyTurns();
+    if (!bakaLayout()) return historyTurns();
     const rows = groupBakaActivity(historyTurns(), expandedTurns(), previousQuietKeys);
     previousQuietKeys = new Set(rows.filter((row) => row.quiet).map((row) => row.key));
     return rows;
@@ -3657,7 +3661,7 @@ export function ChatScreen(
   }) => {
     let row: ViewRef;
     const compactReply = () =>
-      platform.os === 'ios' && !ctrl.isRoom() && (!isBaka() || standaloneActivity(props.turn));
+      platform.os === 'ios' && !ctrl.isRoom() && (!bakaLayout() || standaloneActivity(props.turn));
     const publishOutline = (value: ReplyOutline) => {
       const target = { ...value, key: props.turn.key, row };
       outline.set(target);
@@ -3676,7 +3680,7 @@ export function ChatScreen(
         : { middle: [], tail: props.turn.bodies },
     );
     const activity = computed(() =>
-      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail, isBaka()),
+      orderedActivity(props.turn, detail()?.value, bodies().middle, bodies().tail, bakaLayout()),
     );
     const citations = computed(() =>
       platform.os === 'ios'
@@ -3686,7 +3690,7 @@ export function ChatScreen(
                 ? activity().flatMap((entry) =>
                     entry.kind === 'body' &&
                     !workerReceipt(entry.row) &&
-                    (!isBaka() || entry.row.first.role === 'assistant')
+                    (!bakaLayout() || entry.row.first.role === 'assistant')
                       ? [entry.row]
                       : [],
                   )
@@ -3750,7 +3754,7 @@ export function ChatScreen(
                 }
                 history={{
                   summary: historyActivitySummary(props.turn),
-                  bakaTurn: isBaka() ? props.turn : undefined,
+                  bakaTurn: bakaLayout() ? props.turn : undefined,
                   expanded: expanded(),
                   detail: detail(),
                   onToggle: () => toggleActivity(props.turn.activityKey),
@@ -4758,7 +4762,7 @@ export function ChatScreen(
     const transcriptGap = 16;
     // Keep each wake virtualized. Only the space before a wake belongs to
     // the group; the header and ordinary messages retain the transcript gap.
-    const listGap = () => (isBaka() && turns().length > 0 ? 0 : transcriptGap);
+    const listGap = () => (bakaLayout() && turns().length > 0 ? 0 : transcriptGap);
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
@@ -5377,7 +5381,11 @@ export function ChatScreen(
           icon: 'text.viewfinder',
           disabled: !composerAvailable() || !canScanText(),
         });
-      if (!props.bakaHome && canReconnect() && primaryAction().kind !== 'reconnect')
+      if (
+        (platform.os === 'ios' || !props.bakaHome) &&
+        canReconnect() &&
+        primaryAction().kind !== 'reconnect'
+      )
         items.unshift({ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' });
       if (hasChatSettings())
         items.push({
@@ -5988,7 +5996,8 @@ export function ChatScreen(
           }}
           onScrollDragStart={({ offset }) => {
             endStroke();
-            if (ctrl.isRoom()) openedTranscript = true;
+            if (ctrl.isRoom() || (platform.os === 'ios' && displayRows().length))
+              openedTranscript = true;
             if (props.active() && showContext()) reading.start();
             sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
@@ -6305,7 +6314,7 @@ export function ChatScreen(
               return current.kind === 'local' ? current.message : undefined;
             };
             const rowGap = () => {
-              if (!isBaka()) return 0;
+              if (listGap()) return 0;
               const following = displayRows()[index() + 1];
               const next = following?.kind === 'agent' ? following : undefined;
               if (next?.wake) return 2;
@@ -6881,6 +6890,7 @@ export function ChatScreen(
         <BottomDock>
           <Presence
             when={
+              platform.os !== 'ios' &&
               !!props.bakaHome &&
               !hostOnline() &&
               !!hostById(rootId) &&
