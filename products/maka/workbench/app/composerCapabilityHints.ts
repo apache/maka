@@ -113,29 +113,31 @@ function stableHash(input: string): number {
 }
 
 function parseRetiredIds(raw: string | null): { ids: string[]; migrated: boolean } {
-  if (!raw) return { ids: [], migrated: false };
+  if (raw === null) return { ids: [], migrated: false };
+  let parsed: { dismissed?: unknown } | null;
   try {
-    const parsed = JSON.parse(raw) as { dismissed?: unknown };
-    if (!Array.isArray(parsed?.dismissed)) return { ids: [], migrated: false };
-    const seen = new Set<string>();
-    let migrated = false;
-    for (const entry of parsed.dismissed) {
-      if (typeof entry !== 'string') continue;
-      if (Object.hasOwn(LEGACY_HINT_IDS, entry)) {
-        seen.add(LEGACY_HINT_IDS[entry]!);
-        migrated = true;
-      } else if (VALID_HINT_IDS.has(entry)) {
-        seen.add(entry);
-      }
-    }
-    return { ids: [...seen], migrated };
+    parsed = JSON.parse(raw);
   } catch {
     return { ids: [], migrated: false };
   }
+  if (!Array.isArray(parsed?.dismissed)) return { ids: [], migrated: false };
+  const seen = new Set<string>();
+  let migrated = false;
+  for (const entry of parsed.dismissed) {
+    if (typeof entry !== 'string') continue;
+    if (Object.hasOwn(LEGACY_HINT_IDS, entry)) {
+      seen.add(LEGACY_HINT_IDS[entry]!);
+      migrated = true;
+    } else if (VALID_HINT_IDS.has(entry)) {
+      seen.add(entry);
+    }
+  }
+  return { ids: [...seen], migrated };
 }
 
 export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
   const retiredIds = new Set<string>();
+  const pending = new Set<string>();
   const listeners = new Set<() => void>();
   let loaded = storage === undefined;
   let loadTask: Promise<void> | null = null;
@@ -143,6 +145,14 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
 
   const notify = () => {
     for (const listener of listeners) listener();
+  };
+
+  const save = async (ids: string[]) => {
+    if (!storage) return;
+    const submitted = [...pending];
+    const dismissed = [...new Set([...ids, ...submitted])];
+    await storage.setItem(COMPOSER_HINTS_STORAGE_KEY, JSON.stringify({ dismissed }));
+    for (const id of submitted) pending.delete(id);
   };
 
   const ensureLoaded = (): Promise<void> => {
@@ -153,10 +163,9 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
       .then(async (raw) => {
         const { ids, migrated } = parseRetiredIds(raw);
         for (const id of ids) retiredIds.add(id);
-        if (migrated) {
-          const payload = JSON.stringify({ dismissed: [...retiredIds] });
-          await storage.setItem(COMPOSER_HINTS_STORAGE_KEY, payload).catch((reason) => {
-            console.warn('Composer capability hints migration write failed:', reason);
+        if (migrated || pending.size) {
+          await save(ids).catch((reason) => {
+            console.warn('Composer capability hints storage write failed:', reason);
           });
         }
       })
@@ -170,13 +179,15 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
     return loadTask;
   };
 
-  const persist = () => {
+  const persist = (id: string) => {
     if (!storage) return;
+    pending.add(id);
     writeChain = writeChain
       .then(async () => {
         await ensureLoaded();
-        const payload = JSON.stringify({ dismissed: [...retiredIds] });
-        await storage.setItem(COMPOSER_HINTS_STORAGE_KEY, payload);
+        if (!pending.size) return;
+        const { ids } = parseRetiredIds(await storage.getItem(COMPOSER_HINTS_STORAGE_KEY));
+        await save(ids);
       })
       .catch((reason) => {
         console.warn('Composer capability hints storage write failed:', reason);
@@ -207,7 +218,7 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
       const id = capabilityHintIdFromSource(sourceTurnId);
       if (!id || retiredIds.has(id)) return;
       retiredIds.add(id);
-      persist();
+      persist(id);
       notify();
     },
     subscribe(listener: () => void): () => void {
