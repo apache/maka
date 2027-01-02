@@ -698,9 +698,10 @@ function NotesList(props: {
           <If when={showEmpty() && !activeQuery() && !folder()}>
             <EmptyState
               icon="file"
-              title={tr('No notes')}
-              subtitle={
-                hostName() ? tr('No notes yet on {hostName}.', { hostName: hostName() }) : undefined
+              title={
+                hostName()
+                  ? tr('No notes yet on {hostName}.', { hostName: hostName() })
+                  : tr('No notes')
               }
               actionTitle={tr('New note')}
               onAction={props.onNewNote}
@@ -1614,7 +1615,7 @@ function NoteReader(props: {
       <If when={note.state() === 'errored'}>
         <EmptyState
           icon="file"
-          title={tr('Could not load notes.')}
+          title={tr('Could not load this note.')}
           actionTitle={tr('Retry')}
           onAction={note.refetch}
         />
@@ -1673,7 +1674,7 @@ function NoteReader(props: {
                   <If when={longOutline.state() === 'errored'}>
                     <EmptyState
                       icon="file"
-                      title={tr('Could not load notes.')}
+                      title={tr('Could not load the outline.')}
                       actionTitle={tr('Retry')}
                       onAction={longOutline.refetch}
                     />
@@ -1730,7 +1731,7 @@ function NoteReader(props: {
                         <If when={sectionContent.state() === 'errored'}>
                           <EmptyState
                             icon="file"
-                            title={tr('Could not load notes.')}
+                            title={tr('Could not load this section.')}
                             actionTitle={tr('Retry')}
                             onAction={sectionContent.refetch}
                           />
@@ -1863,7 +1864,13 @@ function OutlineSheet(props: {
       }}
       style={{ flex: 1, backgroundColor: token('grouped-bg') }}
     >
-      <View style={{ flex: 1, paddingBottom: insets().bottom }}>
+      <View
+        style={{
+          flex: 1,
+          paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+          paddingBottom: insets().bottom,
+        }}
+      >
         <SheetHeader title={tr('Outline')} action={tr('Close')} onPress={props.close} />
         <Scroll
           style={{ flex: 1 }}
@@ -1953,7 +1960,13 @@ function BacklinksSheet(props: {
       }}
       style={{ flex: 1, backgroundColor: token('grouped-bg') }}
     >
-      <View style={{ flex: 1, paddingBottom: insets().bottom }}>
+      <View
+        style={{
+          flex: 1,
+          paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+          paddingBottom: insets().bottom,
+        }}
+      >
         <SheetHeader title={tr('Backlinks')} action={tr('Close')} onPress={props.close} />
         <Scroll
           style={{ flex: 1 }}
@@ -1964,8 +1977,8 @@ function BacklinksSheet(props: {
           </If>
           <If when={data.state() === 'errored'}>
             <EmptyState
-              icon="file"
-              title={tr('Could not load notes.')}
+              icon="link"
+              title={tr('Could not load backlinks.')}
               actionTitle={tr('Retry')}
               onAction={data.refetch}
             />
@@ -2102,6 +2115,7 @@ function NoteEditorPage(props: {
   const draft = () => getNoteDraft(props.draftKey);
   const dirty = () => isNoteDraftDirty(draft());
   const online = () => props.connection() !== null;
+  const doneDisabled = () => saving() || (!online() && (dirty() || composing()));
   const hostName = () => hostById(props.rootId)?.hostName ?? '';
 
   const updateBody = (body: string) => {
@@ -2238,16 +2252,20 @@ function NoteEditorPage(props: {
     }
     dialogOpen.set(true);
     const { action } = await AlertDialog.show({
-      title: tr('Save changes?'),
+      title: online() ? tr('Save changes?') : tr('{name} is offline', { name: hostName() }),
       description: tr('Your changes have not been saved to {hostName}.', { hostName: hostName() }),
       actions: [
-        { id: 'save', label: tr('Save') },
+        online() ? { id: 'save', label: tr('Save') } : { id: 'copy', label: tr('Copy draft') },
         { id: 'discard', label: tr('Discard changes'), role: 'destructive' },
         { id: 'cancel', label: tr('Keep editing'), role: 'cancel' },
       ],
     }).finally(() => dialogOpen.set(false));
     if (action === 'discard') props.onClose();
     else if (action === 'save') await save();
+    else if (action === 'copy') {
+      const current = draft();
+      if (current) await copyDraft(current);
+    }
   };
 
   effect(() => {
@@ -2271,8 +2289,9 @@ function NoteEditorPage(props: {
         headerRightItems: [
           {
             key: 'note-done',
+            systemItem: 'done',
             label: tr('Done'),
-            disabled: saving() || !online(),
+            disabled: doneDisabled(),
             onPress: () => void save(),
           },
         ],
@@ -2284,7 +2303,7 @@ function NoteEditorPage(props: {
             compact
             minHeight={44}
             title={tr('Done')}
-            disabled={saving() || !online()}
+            disabled={doneDisabled()}
             onPress={() => void save()}
           />
         ) : undefined
@@ -2300,7 +2319,7 @@ function NoteEditorPage(props: {
               compact
               minHeight={44}
               title={tr('Done')}
-              disabled={saving() || !online()}
+              disabled={doneDisabled()}
               onPress={() => void save()}
             />
           }
