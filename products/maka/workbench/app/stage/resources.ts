@@ -33,6 +33,8 @@ import type {
   ResourceUpdate,
   StageActiveContext,
   StageOpenOptions,
+  StageDiffSourceRef,
+  StageFileSourceRef,
   StagePromptFile,
   StageRoute,
   StageTabMeta,
@@ -52,9 +54,16 @@ import type {
 import {
   createCurrentDiff,
   currentDiffTargetKey,
+  workspacePathFromUtf8,
   type CurrentDiffModel,
   type CurrentDiffTarget,
 } from '../currentDiffState';
+import {
+  basenameOfPath,
+  normalizeSourceRefPath,
+  toZeroBasedDiffAnchor,
+  toZeroBasedFileAnchor,
+} from '../spec/sourceRefCore';
 import { createCurrentFile, type CurrentFileModel, type FileCodeNavigation } from '../CurrentFile';
 import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
@@ -868,6 +877,59 @@ export function createResources(
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
     }
+  };
+
+  const openFileSourceRef = (target: StageFileSourceRef): boolean => {
+    const sid = target.sessionId ?? session() ?? options.sessions()[0] ?? null;
+    if (!sid || !admits(sid)) return false;
+    const normalized = normalizeSourceRefPath(target.path, options.directory(sid));
+    if (!normalized) return false;
+    const anchor = toZeroBasedFileAnchor(target);
+    if (normalized.kind === 'workspace') {
+      const wsPath = workspacePathFromUtf8(normalized.relative);
+      const title = host.pathLabel(wsPath) || normalized.relative;
+      openFile(
+        {
+          sessionId: sid,
+          path: wsPath,
+          parent: parentPathOf(wsPath),
+          title,
+          ...(anchor ? { anchor } : {}),
+        },
+        undefined,
+        sid,
+      );
+      return true;
+    }
+    openFile(
+      {
+        sessionId: sid,
+        path: { absolute: normalized.absolute },
+        parent: null,
+        title: basenameOfPath(normalized.absolute),
+        ...(anchor ? { anchor } : {}),
+      },
+      undefined,
+      sid,
+    );
+    return true;
+  };
+
+  const openDiffSourceRef = (target: StageDiffSourceRef): boolean => {
+    const sid = target.sessionId ?? session() ?? options.sessions()[0] ?? null;
+    if (!sid || !admits(sid)) return false;
+    const normalized = normalizeSourceRefPath(target.path, options.directory(sid));
+    if (!normalized || normalized.kind !== 'workspace') return false;
+    const wsPath = workspacePathFromUtf8(normalized.relative);
+    const title = host.pathLabel(wsPath) || normalized.relative;
+    const anchor = toZeroBasedDiffAnchor(target);
+    openDiff({
+      sessionId: sid,
+      path: wsPath,
+      title,
+      ...(anchor ? { anchor } : {}),
+    });
+    return true;
   };
 
   const headerOpener = (sessionId: string) => {
@@ -1892,6 +1954,8 @@ export function createResources(
     openFile,
     openFileRaw,
     openDiff,
+    openFileSourceRef,
+    openDiffSourceRef,
     openImage,
     openAttachment,
     openMedia,

@@ -26,6 +26,13 @@ import {
 } from '../../../workbench/app/spec/runtime';
 import { SpecSession } from '../../../workbench/app/spec/session';
 import type { SpecComponentName } from '../../../workbench/app/spec/names';
+import {
+  renderBeforeAfter,
+  renderExecutionSteps,
+  renderFlowDiagram,
+  renderSequenceTrace,
+  renderWaterfallSpans,
+} from '../../../workbench/app/spec/engineering.tsx';
 import { ChatMarkdown, Markdown } from '../CodeBlockModal';
 import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
@@ -179,6 +186,11 @@ export function SpecView(props: {
         }}
       />
     ),
+    FlowDiagram: renderFlowDiagram,
+    SequenceTrace: renderSequenceTrace,
+    BeforeAfter: renderBeforeAfter,
+    WaterfallSpans: renderWaterfallSpans,
+    ExecutionSteps: renderExecutionSteps,
   } satisfies Record<SpecComponentName, SpecComponentRegistry[string]>;
   return (
     <View style={{ width: '100%', minWidth: 0, gap: 6 }}>
@@ -188,6 +200,9 @@ export function SpecView(props: {
           spec={() => spec()!}
           registry={registry}
           presentation={presentation}
+          openLink={async (target) => {
+            props.onLink(target);
+          }}
         />
       </If>
       <If when={error()}>

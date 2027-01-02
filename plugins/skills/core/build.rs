@@ -26,6 +26,7 @@ use std::{
 
 const GENERATIVE_UI_RESOURCES: &[&str] = &[
     "references/charts-and-overlays.md",
+    "references/engineering-primitives.md",
     "references/forms-and-actions.md",
     "references/layout-and-data.md",
 ];

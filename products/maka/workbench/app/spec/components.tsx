@@ -18,8 +18,11 @@
  */
 
 import {
+  Canvas,
   cleanup,
   context,
+  createAnimatedValue,
+  effect,
   platform,
   Scroll,
   signal,
@@ -37,18 +40,25 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlock
 import { LinkContextMenu, MessageTextView } from '../LinkContextMenu';
 import { tr } from '../locale';
 import { MarkdownImageView } from '../MarkdownImage';
-import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import { SettingsSwitchControl } from '../SettingsPage';
 import {
   Button,
+  DisclosureChevron,
   FONT_SIZES,
   FONT_WEIGHTS,
+  ModalDialog,
+  ModalFooter,
+  ModalHeader,
   PILL,
+  Pill,
   Tooltip,
   actionPressColorOf,
+  capsuleRadius,
+  concentricRadius,
   dropdownMotionConfig,
   floatingSurfaceStyle,
   layeredColor,
+  proportionalLineHeight,
   resolveActionFocusStyle,
   resolveChartSeriesColors,
   resolveControlFocusStyle,
@@ -58,33 +68,57 @@ import {
   resolveInputBorderRadius,
   resolveMenuDetailTextStyle,
   resolveMenuRowStyle,
-  resolveRaisedControlStyle,
   resolveSecondaryTextStyle,
+  resolveSegmentedRecipe,
+  resolveSegmentedThumbShadow,
   resolveSheetStyle,
+  resolveThemeCornerRadius,
   resolveThemeNominalRadius,
   useResolvedTheme,
   withAlpha,
+  type PillTone,
   type ResolvedTheme,
 } from '@maka-agent/ui';
 const theme = () => useResolvedTheme();
 const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+import {
+  SINGLE_LINE_ELLIPSIS,
+  SPEC_SPRING,
+  SourceRefChip,
+  SpecReveal,
+  SpecSurfaceScope,
+  TABULAR_NUMS,
+  continuousCorner,
+  resolveSpecContainerStyle,
+  resolveSpecSurface,
+  resolveSpecTone,
+  specTransition,
+  useSpecSurfaceDepth,
+} from './surface.tsx';
+
 const bodyStyleOf = (t: ResolvedTheme) => ({
-  fontSize: FONT_SIZES.body,
-  lineHeight: t.terminal ? 16 : 20,
+  fontSize: t.typography.fontSizes.body,
+  lineHeight: proportionalLineHeight(t.typography.fontSizes.body, t.terminal),
 });
 const captionStyleOf = (t: ResolvedTheme) => ({
-  fontSize: FONT_SIZES.secondary,
-  lineHeight: t.terminal ? 16 : 20,
+  fontSize: t.typography.fontSizes.secondary,
+  lineHeight: proportionalLineHeight(t.typography.fontSizes.secondary, t.terminal),
 });
 const inputStyleOf = (t: ResolvedTheme) => ({
-  fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
-  lineHeight: t.terminal ? 16 : isTouchIdiom() ? 22 : 20,
+  fontSize: isTouchIdiom() ? 16 : t.typography.fontSizes.body,
+  lineHeight: proportionalLineHeight(isTouchIdiom() ? 16 : t.typography.fontSizes.body, t.terminal),
 });
 const codeStyleOf = (t: ResolvedTheme) => ({
   fontFamily: 'monospace' as const,
-  fontSize: FONT_SIZES.small,
-  lineHeight: t.terminal ? 16 : 20,
+  fontSize: t.typography.fontSizes.small,
+  lineHeight: proportionalLineHeight(t.typography.fontSizes.small, t.terminal),
 });
+
+function looksNumericCell(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /^[+-]?[$€£¥]?\d[\d,.]*(\s*(%|ms|s|us|µs|ns|KB|MB|GB|TB|k|M|B|x|×))?$/i.test(trimmed);
+}
 const actionPressBg = (t: ResolvedTheme) =>
   t.terminal
     ? t.colors.pressed
@@ -100,6 +134,13 @@ import {
   renderSparkline,
   type ChartTheme,
 } from './charts.tsx';
+import {
+  renderBeforeAfter,
+  renderExecutionSteps,
+  renderFlowDiagram,
+  renderSequenceTrace,
+  renderWaterfallSpans,
+} from './engineering.tsx';
 import {
   useBoundField,
   useSpecRuntime,
@@ -161,16 +202,31 @@ const chartTheme: ChartTheme = {
   tr,
 };
 
-/** A container in a spec: a sheet on the desktop, a lined card in a theme().terminal. */
-const specSheet = (corner: number) =>
-  theme().terminal
-    ? {
-        backgroundColor: theme().surfaces.group.background,
-        borderWidth: theme().geometry.lineWidth,
-        borderColor: theme().colors.line,
-        borderRadius: 0,
-      }
-    : resolveSheetStyle(theme(), { radius: corner });
+/** Depth-aware container: single-bordered lifted sheet at root, soft tinted concentric surface when nested. */
+function specContainer(
+  corner: number,
+  options: {
+    readonly inset?: number;
+    readonly hairlineWhenNested?: boolean;
+    readonly lifted?: boolean;
+  } = {},
+) {
+  const surface = useSpecSurfaceDepth();
+  return resolveSpecContainerStyle(theme(), surface, {
+    radius: corner,
+    inset: options.inset,
+    lifted: options.lifted,
+  });
+}
+
+const specSheet = (
+  corner: number,
+  options?: {
+    readonly inset?: number;
+    readonly hairlineWhenNested?: boolean;
+    readonly lifted?: boolean;
+  },
+) => specContainer(corner, options).style;
 /** Hover and keyboard focus on a control with a fill of its own: the layer over that fill. */
 const filledHoverStyle = (fill: string) => ({
   backgroundColor: layeredColor(
@@ -212,15 +268,15 @@ function resolveGap(raw: unknown, fallback = 12): number {
   }
 }
 
-function resolvePadding(raw: unknown, fallback = 14): number {
+function resolvePadding(raw: unknown, fallback = 16): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, raw);
   switch (raw) {
     case 'none':
       return 0;
     case 'sm':
-      return theme().terminal ? 6 : 10;
+      return theme().terminal ? 6 : 12;
     case 'md':
-      return theme().terminal ? 8 : 14;
+      return theme().terminal ? 8 : 16;
     case 'lg':
       return theme().terminal ? 12 : 20;
     default:
@@ -284,7 +340,8 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
     if (typeof p().subtitle === 'string' && p().subtitle) return p().subtitle as string;
     return '';
   };
-  const pad = () => resolvePadding(p().padding);
+  const pad = () => resolvePadding(p().padding, 16);
+  const container = () => specContainer(16, { inset: 4, lifted: true });
 
   return (
     <View
@@ -293,24 +350,44 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
         minWidth: 0,
         padding: pad(),
         gap: 12,
-        ...specSheet(12),
+        ...container().style,
         overflow: 'hidden',
       }}
     >
-      <If when={title() || description() || ctx.hasSlot('header')}>
+      <If when={Boolean(title() || description() || ctx.hasSlot('header') || ctx.sourceRef())}>
         <View style={{ gap: 4 }}>
-          <If when={title()}>
-            <Text
+          <If when={Boolean(title() || ctx.sourceRef())}>
+            <View
               style={{
-                ...bodyStyleOf(theme()),
-                fontWeight: FONT_WEIGHTS.medium,
-                color: theme().colors.text,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
               }}
             >
-              {title()}
-            </Text>
+              <If when={Boolean(title())}>
+                <Text
+                  style={{
+                    ...bodyStyleOf(theme()),
+                    fontWeight: FONT_WEIGHTS.semibold,
+                    color: theme().colors.text,
+                    flex: 1,
+                    minWidth: 0,
+                    ...SINGLE_LINE_ELLIPSIS,
+                  }}
+                >
+                  {title()}
+                </Text>
+              </If>
+              <SourceRefChip
+                sourceRef={ctx.sourceRef}
+                canOpen={() => ctx.canOpenSourceRef()}
+                onOpen={(ref) => void ctx.openSourceRef(ref)}
+                compact
+              />
+            </View>
           </If>
-          <If when={description()}>
+          <If when={Boolean(description())}>
             <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
               {description()}
             </Text>
@@ -318,12 +395,23 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
           <If when={ctx.hasSlot('header')}>{ctx.renderSlot('header')}</If>
         </View>
       </If>
-      {ctx.children()}
-      <If when={ctx.hasSlot('footer')}>
-        <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: theme().colors.lineSoft }}>
-          {ctx.renderSlot('footer')}
-        </View>
-      </If>
+      <SpecSurfaceScope
+        inset={Math.min(8, Math.max(4, Math.round(pad() / 2)))}
+        radius={container().radius}
+      >
+        {ctx.children()}
+        <If when={ctx.hasSlot('footer')}>
+          <View
+            style={{
+              paddingTop: 12,
+              borderTopWidth: 1,
+              borderTopColor: theme().colors.lineSoft,
+            }}
+          >
+            {ctx.renderSlot('footer')}
+          </View>
+        </If>
+      </SpecSurfaceScope>
     </View>
   );
 }
@@ -379,16 +467,33 @@ function renderStack(ctx: SpecElementRenderContext): JSX.Element {
 
 function renderGrid(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
+  const measuredWidth = signal(0);
+  const gap = () => resolveGap(p().gap, 12);
   const cols = () => {
     const raw = typeof p().columns === 'number' ? Math.round(p().columns as number) : 2;
-    const clamped = Math.max(1, Math.min(6, raw));
-    if (theme().terminal && windowSize().width < 720) return 1;
-    return clamped;
+    const requested = Math.max(1, Math.min(6, raw));
+    const width = measuredWidth() > 0 ? measuredWidth() : windowSize().width;
+    if (theme().terminal) {
+      if (width < 680) return 1;
+      if (width < 960) return Math.min(requested, 2);
+      return requested;
+    }
+    const minColWidth =
+      typeof p().minColumnWidth === 'number' && Number.isFinite(p().minColumnWidth)
+        ? Math.max(110, Math.round(p().minColumnWidth as number))
+        : platform.idiom === 'phone'
+          ? 148
+          : 176;
+    const fitting = Math.max(1, Math.floor((width + gap()) / (minColWidth + gap())));
+    return Math.max(1, Math.min(requested, fitting));
   };
-  const gap = () => resolveGap(p().gap, 12);
 
   return (
     <View
+      onLayout={({ bounds }) => {
+        const w = Math.round(bounds.size.width);
+        if (w > 0 && Math.abs(w - measuredWidth()) >= 4) measuredWidth.set(w);
+      }}
       style={{
         width: '100%',
         minWidth: 0,
@@ -423,10 +528,12 @@ function renderBox(ctx: SpecElementRenderContext): JSX.Element {
             | 'space-between'
             | 'space-around') ?? 'flex-start',
         flexGrow: typeof p().grow === 'number' ? (p().grow as number) : undefined,
-        ...(p().bordered ? specSheet(8) : {}),
+        ...(p().bordered ? specSheet(10, { inset: 4 }) : {}),
       }}
     >
-      {ctx.children()}
+      <If when={Boolean(p().bordered)} else={ctx.children()}>
+        <SpecSurfaceScope inset={4}>{ctx.children()}</SpecSurfaceScope>
+      </If>
     </View>
   );
 }
@@ -504,7 +611,7 @@ function renderHeading(ctx: SpecElementRenderContext): JSX.Element {
       role="header"
       style={{
         fontSize: size(),
-        lineHeight: theme().terminal ? 16 : size() + 6,
+        lineHeight: proportionalLineHeight(size(), theme().terminal),
         fontWeight: FONT_WEIGHTS.semibold,
         color: theme().colors.text,
       }}
@@ -650,73 +757,22 @@ function renderCodeBlock(ctx: SpecElementRenderContext): JSX.Element {
 
 function renderBadge(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
-  const tone = () => {
+  const pillTone = (): PillTone => {
     switch (p().variant) {
       case 'success':
-        return {
-          fg: theme().colors.success,
-          bg: theme().colors.added,
-          border: theme().colors.success,
-        };
+        return 'success';
       case 'warning':
-        return {
-          fg: theme().colors.warning,
-          bg: theme().colors.raised,
-          border: theme().colors.warning,
-        };
+        return 'warning';
       case 'danger':
       case 'destructive':
-        return {
-          fg: theme().colors.danger,
-          bg: theme().colors.removed,
-          border: theme().colors.danger,
-        };
+        return 'danger';
       case 'info':
-        return {
-          fg: theme().colors.accentText,
-          bg: theme().colors.raised,
-          border: theme().colors.accent,
-        };
-      case 'outline':
-        return { fg: theme().colors.secondary, bg: 'transparent', border: theme().colors.line };
-      case 'secondary':
-        return {
-          fg: theme().colors.secondary,
-          bg: theme().colors.raised,
-          border: theme().colors.line,
-        };
+        return 'accent';
       default:
-        return {
-          fg: theme().colors.accentText,
-          bg: theme().colors.raised,
-          border: theme().colors.line,
-        };
+        return 'neutral';
     }
   };
-
-  return (
-    <View
-      style={{
-        alignSelf: 'flex-start',
-        paddingHorizontal: 8,
-        paddingVertical: 2,
-        borderRadius: theme().terminal ? 0 : 999,
-        backgroundColor: tone().bg,
-        borderWidth: theme().geometry.lineWidth,
-        borderColor: tone().border,
-      }}
-    >
-      <Text
-        style={{
-          ...resolveMenuDetailTextStyle(theme()),
-          fontWeight: FONT_WEIGHTS.medium,
-          color: tone().fg,
-        }}
-      >
-        {String(p().text ?? '')}
-      </Text>
-    </View>
-  );
+  return <Pill tone={pillTone()} label={String(p().text ?? '')} surface="sheet" />;
 }
 
 function renderStatusLine(ctx: SpecElementRenderContext): JSX.Element {
@@ -895,33 +951,43 @@ function renderCallout(ctx: SpecElementRenderContext): JSX.Element {
 
 function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
-  const trendColor = () => {
+  const surface = useSpecSurfaceDepth();
+  const tile = () =>
+    resolveSpecSurface(theme(), surface, surface.depth === 0 ? 'card' : 'tile', { inset: 4 });
+  const trendStatus = () => {
     switch (p().trend) {
       case 'up':
-        return theme().colors.success;
+        return 'success';
       case 'down':
-        return theme().colors.danger;
+        return 'danger';
       default:
-        return theme().colors.muted;
+        return 'neutral';
     }
   };
+  const tone = () => resolveSpecTone(trendStatus(), theme(), tile().backgroundHex);
   const spark = () =>
     Array.isArray(p().sparkline)
       ? (p().sparkline as unknown[]).map(Number).filter(Number.isFinite)
       : [];
+  const sharp = () => theme().terminal || resolveThemeCornerRadius(theme(), { kind: 'sheet' }) <= 0;
 
   return (
     <View
       style={{
-        padding: theme().terminal ? 8 : 12,
-        gap: 6,
-        ...specSheet(10),
+        padding: theme().terminal ? 8 : 16,
+        gap: 8,
+        ...tile().style,
         minWidth: 0,
+        ...specTransition(theme(), 'border-color, box-shadow', theme().motion.hoverIn),
       }}
+      hoverStyle={
+        theme().terminal || theme().highContrast
+          ? undefined
+          : {
+              borderColor: withAlpha(theme().colors.line, theme().dark ? 0.82 : 0.96),
+            }
+      }
     >
-      <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
-        {String(p().label ?? '')}
-      </Text>
       <View
         style={{
           flexDirection: 'row',
@@ -930,38 +996,97 @@ function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
           gap: 8,
         }}
       >
-        <View style={{ gap: 2, minWidth: 0, flex: 1 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.caption,
+            lineHeight: proportionalLineHeight(
+              theme().typography.fontSizes.caption,
+              theme().terminal,
+            ),
+            fontWeight: FONT_WEIGHTS.medium,
+            color: theme().colors.muted,
+            flex: 1,
+            minWidth: 0,
+            ...SINGLE_LINE_ELLIPSIS,
+          }}
+        >
+          {String(p().label ?? '')}
+        </Text>
+        <SourceRefChip
+          sourceRef={ctx.sourceRef}
+          canOpen={() => ctx.canOpenSourceRef()}
+          onOpen={(ref) => void ctx.openSourceRef(ref)}
+          compact
+        />
+      </View>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'flex-end',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <View style={{ gap: 4, minWidth: 0, flex: 1 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <Text
               style={{
-                fontSize: theme().terminal ? 14 : FONT_SIZES.heading,
-                lineHeight: theme().terminal ? 16 : 28,
+                fontSize: theme().terminal ? 14 : 26,
+                lineHeight: theme().terminal ? 18 : 30,
+                letterSpacing: theme().terminal ? 0 : -0.6,
                 fontWeight: FONT_WEIGHTS.bold,
                 color: theme().colors.text,
+                ...TABULAR_NUMS,
               }}
             >
               {String(p().value ?? '')}
             </Text>
             <If when={typeof p().change === 'string' && p().change}>
-              <Text
+              <View
                 style={{
-                  ...captionStyleOf(theme()),
-                  fontWeight: FONT_WEIGHTS.medium,
-                  color: trendColor(),
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  backgroundColor: tone().fill,
+                  borderWidth: 1,
+                  borderColor: tone().border,
+                  ...continuousCorner(theme(), sharp() ? 0 : capsuleRadius(20)),
                 }}
               >
-                {String(p().change)}
-              </Text>
+                <Text
+                  style={{
+                    fontSize: theme().typography.fontSizes.caption,
+                    lineHeight: proportionalLineHeight(
+                      theme().typography.fontSizes.caption,
+                      theme().terminal,
+                    ),
+                    fontWeight: FONT_WEIGHTS.semibold,
+                    color: tone().ink,
+                    ...TABULAR_NUMS,
+                  }}
+                >
+                  {String(p().change)}
+                </Text>
+              </View>
             </If>
           </View>
           <If when={typeof p().caption === 'string' && p().caption}>
-            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+            <Text
+              style={{
+                fontSize: theme().typography.fontSizes.caption,
+                lineHeight: proportionalLineHeight(
+                  theme().typography.fontSizes.caption,
+                  theme().terminal,
+                ),
+                color: theme().colors.muted,
+                ...SINGLE_LINE_ELLIPSIS,
+              }}
+            >
               {String(p().caption)}
             </Text>
           </If>
         </View>
         <If when={spark().length > 1}>
-          <MiniSparkline theme={chartTheme} values={spark} color={trendColor} />
+          <MiniSparkline theme={chartTheme} values={spark} color={() => tone().solid} />
         </If>
       </View>
     </View>
@@ -1077,29 +1202,45 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
     return [...base].sort((a, b) => compareTableCells(a[idx] ?? '', b[idx] ?? '', asc));
   };
 
+  const surface = useSpecSurfaceDepth();
+  const tableBox = () =>
+    resolveSpecSurface(theme(), surface, surface.depth === 0 ? 'card' : 'well', { inset: 4 });
+  const cellInk = (val: string): string => {
+    const trimmed = val.trim();
+    if (/^-[0-9]/.test(trimmed) && /(%|ms|s|px|MB|KB|pass)/i.test(trimmed)) {
+      return resolveSpecTone('success', theme(), tableBox().backgroundHex).ink;
+    }
+    if (/^\+[0-9]/.test(trimmed) && /(%|ms|s|px|MB|KB|pass)/i.test(trimmed)) {
+      return resolveSpecTone('danger', theme(), tableBox().backgroundHex).ink;
+    }
+    return theme().colors.text;
+  };
+
   return (
-    <View style={{ width: '100%', gap: 6 }}>
+    <View style={{ width: '100%', gap: 8 }}>
       <View
         style={{
           width: '100%',
-          ...specSheet(10),
+          ...tableBox().style,
           overflow: 'hidden',
         }}
       >
         <View
           style={{
             flexDirection: 'row',
-            backgroundColor: theme().colors.raised,
+            backgroundColor: 'transparent',
             borderBottomWidth: 1,
-            borderBottomColor: theme().colors.lineSoft,
+            borderBottomColor: theme().colors.line,
           }}
         >
           <Each of={columns()} key={(c) => `${c.key}:${c.header}`}>
             {(col, idx) => {
               const colSortable = () => isColumnSortable(col());
               const cellStyle = () => ({
-                ...(col().width ? { width: col().width, flexShrink: 0 } : { flex: 1, minWidth: 0 }),
-                paddingHorizontal: theme().terminal ? 6 : 12,
+                ...(col().width
+                  ? { width: col().width, flexShrink: 0 }
+                  : { flex: idx() === 0 ? 1.65 : 1, minWidth: 0 }),
+                paddingHorizontal: theme().terminal ? 8 : 12,
                 paddingVertical: theme().terminal ? 4 : 8,
                 flexDirection: 'row' as const,
                 alignItems: 'center' as const,
@@ -1118,9 +1259,13 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                     <View style={cellStyle()}>
                       <Text
                         style={{
-                          ...captionStyleOf(theme()),
+                          fontSize: theme().typography.fontSizes.caption,
+                          lineHeight: proportionalLineHeight(
+                            theme().typography.fontSizes.caption,
+                            theme().terminal,
+                          ),
                           fontWeight: FONT_WEIGHTS.medium,
-                          color: theme().colors.text,
+                          color: theme().colors.muted,
                         }}
                       >
                         {col().header}
@@ -1145,16 +1290,23 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                   >
                     <Text
                       style={{
-                        ...captionStyleOf(theme()),
+                        fontSize: theme().typography.fontSizes.caption,
+                        lineHeight: proportionalLineHeight(
+                          theme().typography.fontSizes.caption,
+                          theme().terminal,
+                        ),
                         fontWeight: FONT_WEIGHTS.medium,
-                        color: theme().colors.text,
+                        color: sortCol() === idx() ? theme().colors.text : theme().colors.muted,
                       }}
                     >
                       {col().header}
                     </Text>
                     <If when={sortCol() === idx()}>
                       <Text
-                        style={{ ...captionStyleOf(theme()), color: theme().colors.accentText }}
+                        style={{
+                          fontSize: theme().typography.fontSizes.caption,
+                          color: theme().colors.accentText,
+                        }}
                       >
                         {sortAsc() ? '↑' : '↓'}
                       </Text>
@@ -1171,40 +1323,71 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
               style={{
                 flexDirection: 'row',
                 borderTopWidth: rIdx() > 0 ? 1 : 0,
-                borderTopColor: theme().colors.lineSoft,
+                borderTopColor: withAlpha(theme().colors.line, theme().dark ? 0.42 : 0.55),
                 backgroundColor:
-                  p().striped && rIdx() % 2 === 1 ? theme().colors.surface : undefined,
+                  p().striped && rIdx() % 2 === 1
+                    ? withAlpha(theme().colors.text, theme().dark ? 0.025 : 0.02)
+                    : 'transparent',
+                ...specTransition(theme(), 'background-color', theme().motion.hoverIn),
               }}
+              hoverStyle={
+                theme().terminal
+                  ? undefined
+                  : {
+                      backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.045 : 0.03),
+                    }
+              }
             >
               <Each of={columns()} key={(c) => c.key}>
-                {(col, cIdx) => (
-                  <View
-                    style={{
-                      ...(col().width
-                        ? { width: col().width, flexShrink: 0 }
-                        : { flex: 1, minWidth: 0 }),
-                      paddingHorizontal: theme().terminal ? 6 : 12,
-                      paddingVertical: theme().terminal ? 4 : 8,
-                    }}
-                  >
-                    <Text
+                {(col, cIdx) => {
+                  const textVal = () => row()[cIdx()] ?? '';
+                  const numeric = () => col().align === 'right' || looksNumericCell(textVal());
+                  return (
+                    <View
                       style={{
-                        ...resolveSecondaryTextStyle(theme()),
-                        color: theme().colors.text,
-                        textAlign: col().align ?? 'left',
+                        ...(col().width
+                          ? { width: col().width, flexShrink: 0 }
+                          : { flex: cIdx() === 0 ? 1.65 : 1, minWidth: 0 }),
+                        paddingHorizontal: theme().terminal ? 8 : 12,
+                        paddingVertical: theme().terminal ? 4 : 8,
                       }}
                     >
-                      {row()[cIdx()] ?? ''}
-                    </Text>
-                  </View>
-                )}
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: cellInk(textVal()),
+                          fontWeight:
+                            cIdx() === 0
+                              ? FONT_WEIGHTS.medium
+                              : cellInk(textVal()) !== theme().colors.text
+                                ? FONT_WEIGHTS.semibold
+                                : FONT_WEIGHTS.regular,
+                          textAlign: col().align ?? 'left',
+                          ...SINGLE_LINE_ELLIPSIS,
+                          ...(numeric() ? TABULAR_NUMS : {}),
+                        }}
+                      >
+                        {textVal()}
+                      </Text>
+                    </View>
+                  );
+                }}
               </Each>
             </View>
           )}
         </Each>
       </View>
       <If when={typeof p().caption === 'string' && p().caption}>
-        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.caption,
+            lineHeight: proportionalLineHeight(
+              theme().typography.fontSizes.caption,
+              theme().terminal,
+            ),
+            color: theme().colors.muted,
+          }}
+        >
           {String(p().caption)}
         </Text>
       </If>
@@ -1423,7 +1606,11 @@ function ProgressRow(props: {
           </Text>
           <If when={props.showValue()}>
             <Text
-              style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}
+              style={{
+                ...captionStyleOf(theme()),
+                color: theme().colors.muted,
+                ...TABULAR_NUMS,
+              }}
             >{`${pct()}%`}</Text>
           </If>
         </View>
@@ -1434,24 +1621,42 @@ function ProgressRow(props: {
           <Text style={{ ...codeStyleOf(theme()), color: props.color() }}>{terminalBar()}</Text>
         }
       >
-        <View
-          style={{
-            width: '100%',
-            height: 8,
-            borderRadius: 4,
-            backgroundColor: theme().colors.raised,
-            overflow: 'hidden',
-          }}
-        >
-          <View
-            style={{
-              width: `${pct()}%`,
-              height: '100%',
-              borderRadius: resolveThemeNominalRadius(theme(), 4),
-              backgroundColor: props.color(),
-            }}
-          />
-        </View>
+        {(() => {
+          const fillScale = createAnimatedValue(Math.max(0.001, pct() / 100));
+          effect(() => {
+            const target = Math.max(0.001, Math.min(1, pct() / 100));
+            if (theme().reducedMotion) {
+              fillScale.set(target);
+            } else {
+              void fillScale.spring(target, SPEC_SPRING);
+            }
+          });
+          cleanup(() => fillScale.stop());
+          const sharp = () => resolveThemeCornerRadius(theme(), { kind: 'sheet' }) <= 0;
+          const barRadius = () => (sharp() ? 0 : capsuleRadius(8));
+          return (
+            <View
+              style={{
+                width: '100%',
+                height: 8,
+                ...continuousCorner(theme(), barRadius()),
+                backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.1 : 0.08),
+                overflow: 'hidden',
+              }}
+            >
+              <View
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  transformOrigin: 'left center',
+                  transform: [{ scaleX: fillScale }],
+                  ...continuousCorner(theme(), barRadius()),
+                  backgroundColor: props.color(),
+                }}
+              />
+            </View>
+          );
+        })()}
       </If>
     </View>
   );
@@ -1528,79 +1733,202 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
 
   const inlineContent = () => tabs().find((t) => t.value === active())?.content;
 
+  const tabBounds = signal<ReadonlyMap<string, { x: number; width: number }>>(new Map());
+  const scrollWidth = signal(0);
+  const trackWidth = signal(0);
+  const activeRect = () => tabBounds().get(active()) ?? null;
+  const thumbX = createAnimatedValue(0);
+  const thumbW = createAnimatedValue(0);
+  let hasInitialThumb = false;
+
+  effect(() => {
+    const rect = activeRect();
+    if (!rect || rect.width <= 0) return;
+    if (!hasInitialThumb || theme().terminal || theme().reducedMotion) {
+      hasInitialThumb = true;
+      thumbX.set(rect.x);
+      thumbW.set(rect.width);
+      return;
+    }
+    void thumbX.spring(rect.x, SPEC_SPRING);
+    void thumbW.spring(rect.width, SPEC_SPRING);
+  });
+  cleanup(() => {
+    thumbX.stop();
+    thumbW.stop();
+  });
+
+  const segmented = () => resolveSegmentedRecipe(theme());
+  const trackRadius = () => {
+    const r = resolveThemeCornerRadius(theme(), { kind: 'control' });
+    return theme().terminal || r <= 0 ? 0 : Math.min(12, r + 2);
+  };
+  const thumbRadius = () => concentricRadius(trackRadius(), 4);
+  const overflows = () => scrollWidth() > 0 && trackWidth() > scrollWidth() + 4;
+
   return (
     <ActiveTabCtx.Provider value={active}>
-      <View style={{ width: '100%', gap: 10 }}>
+      <View style={{ width: '100%', minWidth: 0, gap: 12 }}>
         <View
+          onLayout={({ bounds }) => scrollWidth.set(Math.round(bounds.size.width))}
           style={{
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            gap: 4,
-            padding: 3,
-            ...(theme().terminal
-              ? {
-                  backgroundColor: theme().colors.surface,
-                  borderRadius: 0,
-                  borderWidth: theme().geometry.lineWidth,
-                  borderColor: theme().colors.line,
-                }
-              : {
-                  backgroundColor: withAlpha(theme().colors.text, 0.055),
-                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
-                }),
+            maxWidth: '100%',
             alignSelf: 'flex-start',
+            ...(overflows() && !theme().terminal
+              ? {
+                  maskImage: 'linear-gradient(90deg, black 0%, black 90%, transparent 100%)',
+                }
+              : {}),
           }}
         >
-          <Each of={tabs()} key={(t) => t.value}>
-            {(tab) => {
-              const selected = () => active() === tab().value;
-              return (
-                <Button
-                  role="tab"
-                  accessibilityLabel={tab().label}
-                  selected={selected()}
-                  onPress={() => {
-                    own.set(tab().value);
-                    bound.write(tab().value);
-                    ctx.emit('change');
+          <Scroll horizontal style={{ maxWidth: '100%' }}>
+            <View
+              onLayout={({ bounds }) => trackWidth.set(Math.round(bounds.size.width))}
+              style={{
+                position: 'relative',
+                flexDirection: 'row',
+                flexWrap: 'nowrap',
+                alignItems: 'center',
+                gap: 4,
+                padding: 4,
+                backgroundColor: segmented().wellBackgroundColor,
+                borderWidth: 1,
+                borderColor:
+                  segmented().wellBorderColor ??
+                  withAlpha(theme().colors.line, theme().dark ? 0.24 : 0.28),
+                ...(!theme().terminal && !theme().highContrast
+                  ? {
+                      boxShadow: theme().dark
+                        ? 'inset 0 1px 2px rgba(0,0,0,0.3)'
+                        : 'inset 0 1px 2px rgba(15,23,42,0.05)',
+                    }
+                  : {}),
+                ...continuousCorner(theme(), trackRadius()),
+                alignSelf: 'flex-start',
+              }}
+            >
+              <If when={!theme().terminal && activeRect() !== null}>
+                <Canvas
+                  accessibilityElementsHidden
+                  style={[
+                    {
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                    },
+                    { pointerEvents: 'none' },
+                  ]}
+                  draw={(cx, { height }) => {
+                    const t = theme();
+                    const seg = segmented();
+                    const r = thumbRadius();
+                    const pad = 4;
+                    const h = Math.max(4, height - pad * 2);
+                    cx.fillStyle = seg.selectedBackgroundColor;
+                    cx.beginPath();
+                    cx.roundRect(thumbX, pad, thumbW, h, r);
+                    cx.fill();
+                    cx.strokeStyle = t.highContrast
+                      ? t.colors.text
+                      : withAlpha(t.colors.line, t.dark ? 0.65 : 0.72);
+                    cx.lineWidth = t.highContrast ? 1.5 : 1;
+                    cx.stroke();
+                    if (!t.highContrast && r > 0) {
+                      cx.strokeStyle = t.dark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.9)';
+                      cx.lineWidth = 1;
+                      cx.beginPath();
+                      cx.moveTo(thumbX.add(r), pad + 0.5);
+                      cx.lineTo(thumbX.add(thumbW).sub(r), pad + 0.5);
+                      cx.stroke();
+                    }
                   }}
-                  style={{
-                    minHeight: 28,
-                    height: 28,
-                    paddingHorizontal: 10,
-                    paddingVertical: 0,
-                    borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), PILL),
-                    justifyContent: 'center',
-                    backgroundColor: selected() ? theme().colors.raised : 'transparent',
-                    ...(selected() && !theme().terminal ? resolveRaisedControlStyle(theme()) : {}),
-                  }}
-                  emphasis={selected() ? 'bare' : 'quiet'}
-                  focusStyle={resolveFocusRingStyle(theme())}
-                >
-                  <Text
-                    style={{
-                      ...captionStyleOf(theme()),
-                      color: selected() ? theme().colors.text : theme().colors.secondary,
-                      fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
-                    }}
-                  >
-                    {tab().label}
-                  </Text>
-                </Button>
-              );
-            }}
-          </Each>
+                />
+              </If>
+              <Each of={tabs()} key={(t) => t.value}>
+                {(tab) => {
+                  const selected = () => active() === tab().value;
+                  return (
+                    <Button
+                      role="tab"
+                      accessibilityLabel={tab().label}
+                      selected={selected()}
+                      onLayout={({ bounds }) => {
+                        const key = tab().value;
+                        const x = Math.round(bounds.origin.x);
+                        const width = Math.round(bounds.size.width);
+                        const prev = tabBounds().get(key);
+                        if (
+                          !prev ||
+                          Math.abs(prev.x - x) >= 1 ||
+                          Math.abs(prev.width - width) >= 1
+                        ) {
+                          const next = new Map(tabBounds());
+                          next.set(key, { x, width });
+                          tabBounds.set(next);
+                        }
+                      }}
+                      onPress={() => {
+                        own.set(tab().value);
+                        bound.write(tab().value);
+                        ctx.emit('change');
+                      }}
+                      style={{
+                        minHeight: isTouchIdiom() ? 36 : 28,
+                        height: isTouchIdiom() ? 36 : 28,
+                        paddingHorizontal: 12,
+                        paddingVertical: 0,
+                        flexShrink: 0,
+                        borderWidth: 1,
+                        borderColor: 'transparent',
+                        ...continuousCorner(theme(), thumbRadius()),
+                        justifyContent: 'center',
+                        backgroundColor:
+                          theme().terminal && selected()
+                            ? segmented().selectedBackgroundColor
+                            : 'transparent',
+                      }}
+                      hoverStyle={
+                        selected()
+                          ? undefined
+                          : { backgroundColor: segmented().hoverBackgroundColor }
+                      }
+                      activeStyle={{ backgroundColor: segmented().hoverBackgroundColor }}
+                      emphasis="bare"
+                      focusStyle={resolveFocusRingStyle(theme())}
+                    >
+                      <Text
+                        style={{
+                          ...captionStyleOf(theme()),
+                          color: selected()
+                            ? segmented().selectedForegroundColor
+                            : segmented().unselectedForegroundColor,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          ...SINGLE_LINE_ELLIPSIS,
+                        }}
+                      >
+                        {tab().label}
+                      </Text>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+          </Scroll>
         </View>
-        <If when={inlineContent()}>
-          <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
-            {inlineContent()}
-          </Text>
+        <If when={Boolean(inlineContent())}>
+          <SpecReveal index={0}>
+            <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.text }}>
+              {inlineContent()}
+            </Text>
+          </SpecReveal>
         </If>
         <Each
           of={active() !== 'default' && ctx.hasSlot(active()) ? [active()] : []}
           key={(slotName) => slotName}
         >
-          {(slotName) => ctx.renderSlot(slotName())}
+          {(slotName) => <SpecReveal index={0}>{ctx.renderSlot(slotName())}</SpecReveal>}
         </Each>
         {ctx.children()}
       </View>
@@ -1617,7 +1945,11 @@ function renderTabContent(ctx: SpecElementRenderContext): JSX.Element {
     }
     return !activeTab || activeTab() === String(ctx.props().value ?? '');
   };
-  return <If when={visible()}>{ctx.children()}</If>;
+  return (
+    <If when={visible()}>
+      <SpecReveal index={0}>{ctx.children()}</SpecReveal>
+    </If>
+  );
 }
 
 function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
@@ -1637,11 +1969,15 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
       }));
   };
 
+  const surface = useSpecSurfaceDepth();
+  const box = () =>
+    resolveSpecSurface(theme(), surface, surface.depth === 0 ? 'card' : 'well', { inset: 4 });
+
   return (
     <View
       style={{
         width: '100%',
-        ...specSheet(10),
+        ...box().style,
         overflow: 'hidden',
       }}
     >
@@ -1650,7 +1986,10 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
           const isOpen = () => openSet().has(idx());
           return (
             <View
-              style={{ borderTopWidth: idx() > 0 ? 1 : 0, borderTopColor: theme().colors.lineSoft }}
+              style={{
+                borderTopWidth: idx() > 0 ? 1 : 0,
+                borderTopColor: withAlpha(theme().colors.line, theme().dark ? 0.45 : 0.55),
+              }}
             >
               <Button
                 emphasis="quiet"
@@ -1668,8 +2007,8 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                 }}
                 style={{
                   width: '100%',
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  paddingVertical: 12,
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'space-between',
@@ -1683,14 +2022,16 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                     fontWeight: FONT_WEIGHTS.medium,
                     color: theme().colors.text,
                     flex: 1,
+                    minWidth: 0,
+                    ...SINGLE_LINE_ELLIPSIS,
                   }}
                 >
                   {item().title}
                 </Text>
-                <Icon name={isOpen() ? 'down' : 'right'} color={theme().colors.muted} />
+                <DisclosureChevron open={isOpen()} size={14} surface="group" />
               </Button>
               <If when={isOpen()}>
-                <View style={{ paddingHorizontal: 12, paddingBottom: 12 }}>
+                <SpecReveal index={0} style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
                   <Text
                     style={{
                       ...resolveSecondaryTextStyle(theme()),
@@ -1699,7 +2040,7 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                   >
                     {item().content}
                   </Text>
-                </View>
+                </SpecReveal>
               </If>
             </View>
           );
@@ -1715,11 +2056,16 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
   const own = signal(Boolean(p().defaultOpen));
   const open = () => (typeof p().open === 'boolean' ? (p().open as boolean) : own());
 
+  const surface = useSpecSurfaceDepth();
+  const container = () =>
+    resolveSpecSurface(theme(), surface, surface.depth === 0 ? 'card' : 'well', { inset: 4 });
+
   return (
     <View
       style={{
         width: '100%',
-        ...specSheet(10),
+        ...container().style,
+        overflow: 'hidden',
       }}
     >
       <Button
@@ -1734,8 +2080,8 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
         }}
         style={{
           width: '100%',
-          paddingHorizontal: 12,
-          paddingVertical: 10,
+          paddingHorizontal: 16,
+          paddingVertical: 12,
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -1749,14 +2095,20 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
             fontWeight: FONT_WEIGHTS.medium,
             color: theme().colors.text,
             flex: 1,
+            minWidth: 0,
+            ...SINGLE_LINE_ELLIPSIS,
           }}
         >
           {String(p().title ?? '')}
         </Text>
-        <Icon name={open() ? 'down' : 'right'} color={theme().colors.muted} />
+        <DisclosureChevron open={open()} size={14} surface="group" />
       </Button>
       <If when={open()}>
-        <View style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 8 }}>{ctx.children()}</View>
+        <SpecReveal index={0} style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>
+          <SpecSurfaceScope inset={4} radius={container().radius}>
+            {ctx.children()}
+          </SpecSurfaceScope>
+        </SpecReveal>
       </If>
     </View>
   );
@@ -1776,31 +2128,17 @@ function renderOverlaySheet(ctx: SpecElementRenderContext, size: 'form' | 'edito
   };
 
   return (
-    <ModalDialog open={isOpen()} size={size} onCancel={close}>
-      <DialogHeader
+    <ModalDialog open={isOpen()} size={size === 'editor' ? 'lg' : 'md'} onCancel={close}>
+      <ModalHeader
         title={String(p().title ?? '')}
-        detail={typeof p().description === 'string' ? (p().description as string) : undefined}
+        description={typeof p().description === 'string' ? (p().description as string) : undefined}
       />
       <Scroll style={{ maxHeight: 420 }}>
         <View style={{ gap: 12 }}>{ctx.children()}</View>
       </Scroll>
-      <DialogFooter>
-        <Button
-          emphasis="quiet"
-          accessibilityLabel={tr('Close')}
-          onPress={close}
-          style={{
-            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
-            borderWidth: theme().geometry.lineWidth,
-            borderColor: theme().colors.line,
-          }}
-          focusStyle={resolveControlFocusStyle(theme())}
-        >
-          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
-            {tr('Close')}
-          </Text>
-        </Button>
-      </DialogFooter>
+      <ModalFooter>
+        <Button size="sm" emphasis="default" label={tr('Close')} onPress={close} />
+      </ModalFooter>
     </ModalDialog>
   );
 }
@@ -2070,19 +2408,73 @@ function renderAvatar(ctx: SpecElementRenderContext): JSX.Element {
 function renderSkeleton(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
   const count = () => Math.max(1, Math.min(8, Number(p().lines ?? 2) || 2));
-  const h = () => (typeof p().height === 'number' ? (p().height as number) : 14);
+  const h = () => (typeof p().height === 'number' ? (p().height as number) : 12);
+  const animated = () => !theme().terminal && !theme().reducedMotion;
+  const barWidth = signal(0);
+  const sweep = createAnimatedValue(0);
+
+  effect(() => {
+    const span = barWidth();
+    if (!animated() || span <= 0) {
+      sweep.stop();
+      return;
+    }
+    sweep.set(-span);
+    void sweep.keyframes([-span, span * 2], {
+      duration: 1500,
+      easing: 'linear',
+      iterations: 'infinite',
+    });
+    cleanup(() => sweep.stop());
+  });
+
+  const lineWidth = (index: number, total: number) => {
+    if (total <= 1) return '100%' as const;
+    if (index === total - 1) return '64%' as const;
+    return index % 2 === 1 ? ('92%' as const) : ('100%' as const);
+  };
+  const sharp = () => theme().terminal || resolveThemeCornerRadius(theme(), { kind: 'sheet' }) <= 0;
+
   return (
-    <View style={{ width: '100%', gap: 8 }}>
+    <View
+      style={{ width: '100%', gap: 8 }}
+      onLayout={({ bounds }) => {
+        const w = Math.round(bounds.size.width);
+        if (w > 0 && Math.abs(w - barWidth()) >= 8) barWidth.set(w);
+      }}
+    >
       <Each of={Array.from({ length: count() }, (_, i) => i)} key={(i) => String(i)}>
         {(i) => (
           <View
             style={{
-              width: i() === count() - 1 && count() > 1 ? '68%' : '100%',
+              width: lineWidth(i(), count()),
               height: h(),
-              borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 6),
-              backgroundColor: theme().colors.raised,
+              ...continuousCorner(theme(), sharp() ? 0 : capsuleRadius(h())),
+              backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.09 : 0.065),
+              overflow: 'hidden',
+              position: 'relative',
             }}
-          />
+          >
+            <If when={animated() && barWidth() > 0}>
+              <View
+                accessibilityElementsHidden
+                style={[
+                  {
+                    position: 'absolute',
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                    width: Math.max(80, Math.round(barWidth() * 0.45)),
+                    backgroundImage: theme().dark
+                      ? 'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.09) 50%, rgba(255,255,255,0) 100%)'
+                      : 'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.65) 50%, rgba(255,255,255,0) 100%)',
+                    transform: [{ translateX: sweep }],
+                  },
+                  { pointerEvents: 'none' },
+                ]}
+              />
+            </If>
+          </View>
         )}
       </Each>
     </View>
@@ -2094,10 +2486,58 @@ function renderSpinner(ctx: SpecElementRenderContext): JSX.Element {
     typeof ctx.props().label === 'string' && ctx.props().label
       ? (ctx.props().label as string)
       : tr('Loading…');
+  const animated = () => !theme().terminal && !theme().reducedMotion;
+  const angle = createAnimatedValue(0);
+
+  effect(() => {
+    if (!animated()) {
+      angle.stop();
+      angle.set(0);
+      return;
+    }
+    angle.set(0);
+    void angle.keyframes([0, Math.PI * 2], {
+      duration: theme().motion.spin,
+      easing: 'linear',
+      iterations: 'infinite',
+    });
+    cleanup(() => angle.stop());
+  });
+
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-      <Icon name="loader" color={theme().colors.accentText} />
-      <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>{label()}</Text>
+      <If when={!theme().terminal} else={<Icon name="loader" color={theme().colors.accentText} />}>
+        <Canvas
+          accessibilityElementsHidden
+          style={{ width: 16, height: 16, flexShrink: 0 }}
+          draw={(cx) => {
+            const t = theme();
+            const tone = resolveSpecTone('accent', t);
+            cx.translate(8, 8);
+            cx.rotate(angle);
+            cx.lineWidth = 2;
+            cx.lineCap = 'round';
+            cx.strokeStyle = withAlpha(tone.solid, t.dark ? 0.22 : 0.18);
+            cx.beginPath();
+            cx.arc(0, 0, 5.5, 0, Math.PI * 2);
+            cx.stroke();
+            cx.strokeStyle = tone.solid;
+            cx.beginPath();
+            cx.arc(0, 0, 5.5, -Math.PI / 2, Math.PI * 0.4);
+            cx.stroke();
+          }}
+        />
+      </If>
+      <Text
+        style={{
+          ...captionStyleOf(theme()),
+          color: theme().colors.muted,
+          ...TABULAR_NUMS,
+          ...SINGLE_LINE_ELLIPSIS,
+        }}
+      >
+        {label()}
+      </Text>
     </View>
   );
 }
@@ -3461,4 +3901,9 @@ export const specComponentRegistry: SpecComponentRegistry = {
   Pagination: renderPagination,
   ConfirmInput: renderConfirmInput,
   Link: renderLink,
+  FlowDiagram: renderFlowDiagram,
+  SequenceTrace: renderSequenceTrace,
+  BeforeAfter: renderBeforeAfter,
+  WaterfallSpans: renderWaterfallSpans,
+  ExecutionSteps: renderExecutionSteps,
 };

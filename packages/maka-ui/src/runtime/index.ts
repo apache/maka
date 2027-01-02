@@ -19,3 +19,4 @@
 
 export * from './contract.ts';
 export * from './context.tsx';
+export * from './specSource.tsx';
