@@ -36,13 +36,18 @@ export function createScopes(app: ApplicationHost) {
   const roots = signal<string[] | null>(null);
   const failure = signal<unknown>(null);
   const personal = signal<string[]>([]);
+  let savedRaw: string | null = null;
+  let savedRoots: string[] = [];
+  const pending: ((paths: string[]) => string[])[] = [];
   Promise.all([Storage.getItem(KEY), app.fileSearchFolders()])
     .then(([raw, folders]) => {
       personal.set(folders);
       const saved: unknown = raw === null ? folders : JSON.parse(raw);
       if (!Array.isArray(saved) || !saved.every((p) => typeof p === 'string'))
         throw Error('Invalid file search folders');
-      roots.set([...new Set<string>(saved)]);
+      savedRaw = raw;
+      savedRoots = [...new Set<string>(saved)];
+      roots.set(savedRoots);
     })
     .catch((reason) => failure.set(reason));
   let saving = Promise.resolve();
@@ -53,11 +58,36 @@ export function createScopes(app: ApplicationHost) {
     toggle(path: string) {
       const current = roots();
       if (!current) return;
-      const next = current.includes(path) ? current.filter((p) => p !== path) : [...current, path];
-      roots.set(next);
-      saving = saving
-        .then(() => Storage.setItem(KEY, JSON.stringify(next)))
-        .catch((reason) => failure.set(reason));
+      const include = !current.includes(path);
+      const apply = (paths: string[]) => {
+        if (!include) return paths.filter((entry) => entry !== path);
+        return paths.includes(path) ? paths : [...paths, path];
+      };
+      pending.push(apply);
+      roots.set(apply(current));
+      saving = saving.then(async () => {
+        const next = apply(savedRoots);
+        const value = JSON.stringify(next);
+        pending.shift();
+        try {
+          await Storage.setItem(KEY, value);
+          savedRaw = value;
+          savedRoots = next;
+          failure.set(null);
+        } catch (reason) {
+          roots.set(pending.reduce((paths, change) => change(paths), savedRoots));
+          failure.set(reason);
+          // NSH may update memory before the flush fails. Do not undo a newer value.
+          try {
+            if (savedRaw !== value && (await Storage.getItem(KEY)) === value) {
+              if (savedRaw === null) await Storage.removeItem(KEY);
+              else await Storage.setItem(KEY, savedRaw);
+            }
+          } catch (rollback) {
+            failure.set(new AggregateError([reason, rollback], 'Folder save and rollback failed'));
+          }
+        }
+      });
     },
   };
 }
@@ -86,6 +116,9 @@ export function ScopeSettings(props: {
   const { settings } = props;
   const result = signal<Awaited<ReturnType<ApplicationHost['scopedFileSearch']>> | null>(null);
   const choosing = signal(false);
+  const searchFailure = signal<unknown>(null);
+  const chooserFailure = signal<unknown>(null);
+  const problem = () => settings.failure() ?? searchFailure() ?? chooserFailure();
   effect(() => {
     const roots = settings.roots();
     if (!roots) return;
@@ -94,9 +127,12 @@ export function ScopeSettings(props: {
     async function refresh() {
       try {
         const next = await props.app.scopedFileSearch('', roots!);
-        if (active) result.set(next);
+        if (active) {
+          result.set(next);
+          searchFailure.set(null);
+        }
       } catch (reason) {
-        if (active) settings.failure.set(reason);
+        if (active) searchFailure.set(reason);
       }
       if (active) timer = setTimeout(refresh, 2000);
     }
@@ -110,9 +146,10 @@ export function ScopeSettings(props: {
     choosing.set(true);
     try {
       const path: string | null = await host.call('workspace.chooseFolder', {}, { timeout: 0 });
+      chooserFailure.set(null);
       if (path && !settings.roots()?.includes(path)) settings.toggle(path);
     } catch (reason) {
-      settings.failure.set(reason);
+      chooserFailure.set(reason);
     } finally {
       choosing.set(false);
     }
@@ -160,11 +197,9 @@ export function ScopeSettings(props: {
           </SettingsAnchor>
         </SettingsSection>
       </SettingsAnchor>
-      <If when={settings.failure() !== null}>
+      <If when={problem() !== null}>
         <SettingsProblem
-          message={renderText(
-            errorText(settings.failure(), 'Could not load or save file search settings.'),
-          )}
+          message={renderText(errorText(problem(), 'Could not load or save file search settings.'))}
         />
       </If>
     </SettingsBody>
