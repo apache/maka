@@ -50,6 +50,8 @@ pub mod session_history;
 mod sql;
 pub mod storage;
 mod store;
+#[cfg(feature = "turso-amax")]
+pub mod turso_amax;
 pub mod usage;
 pub use sql::RunSteeringRefs;
 pub use store::{

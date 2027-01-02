@@ -68,5 +68,8 @@ mod session_activity;
 mod session_catalog;
 #[path = "state_integration/session_groups.rs"]
 mod session_groups;
+#[cfg(feature = "turso-amax")]
+#[path = "state_integration/turso_amax.rs"]
+mod turso_amax;
 #[path = "state_integration/upgrade_compat.rs"]
 mod upgrade_compat;

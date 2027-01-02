@@ -49,6 +49,14 @@ simdutf8 = "0.1.5"
 unicode-normalization = "0.1.26"
 tokio-util.workspace = true
 regex = "1.13.2"
+turso_core = { workspace = true, optional = true }
+turso_sqlite = { workspace = true, optional = true }
+
+[features]
+default = []
+# Experimental opt-in Turso + AMAX storage backend (#8874). Even when compiled
+# with this feature, runtime activation still requires `MAKA_EXPERIMENTAL_TURSO_AMAX=1`.
+turso-amax = ["dep:turso_core", "dep:turso_sqlite"]
 
 tempfile.workspace = true
 zstd.workspace = true

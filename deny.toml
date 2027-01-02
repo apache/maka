@@ -81,6 +81,9 @@ allow-git = [
   "https://github.com/zed-industries/scap",
   "https://github.com/zed-industries/wasm_thread",
   "https://github.com/zed-industries/xim-rs",
+  # Temporary Draft PR source for the opt-in `turso-amax` storage backend (#8874);
+  # `amax-table` is already resolved from crates.io, and `turso` will switch once upstreamed.
+  "https://github.com/likun666661/turso",
 ]
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 unknown-git = "deny"

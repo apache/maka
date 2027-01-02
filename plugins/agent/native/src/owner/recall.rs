@@ -46,8 +46,74 @@ pub(crate) struct Recall {
     pub(super) services: maka_host_runtime::application::NativeServices,
     pub(super) stop: CancellationToken,
     pub(super) workers: tokio_util::task::TaskTracker,
+    #[cfg(feature = "turso-amax")]
+    pub(super) amax: Option<Arc<maka_agent_state::turso_amax::AmaxRecallStore>>,
 }
+
+#[cfg(feature = "turso-amax")]
+pub(super) fn open_amax_from_env(
+    store: &maka_event_log::RootStore,
+) -> Result<Option<Arc<maka_agent_state::turso_amax::AmaxRecallStore>>, String> {
+    if store.checkpoint_execution().is_some() {
+        return Ok(None);
+    }
+    let env_cfg =
+        maka_agent_state::turso_amax::AmaxEnvConfig::from_env().map_err(|err| err.to_string())?;
+    if !env_cfg.enabled {
+        return Ok(None);
+    }
+    let path = match env_cfg.path_override {
+        Some(path) => path,
+        None => store
+            .owned_root()
+            .map_err(|err| err.to_string())?
+            .canonical_path()
+            .join("amax_recall.db"),
+    };
+    let amax = maka_agent_state::turso_amax::AmaxRecallStore::open(&path, env_cfg.store.clone())
+        .map_err(|err| err.to_string())?;
+    tracing::info!(
+        path = %path.display(),
+        tier = ?env_cfg.store.tier,
+        journal = ?env_cfg.store.journal,
+        "Activated experimental Turso AMAX Recall backend"
+    );
+    Ok(Some(Arc::new(amax)))
+}
+
 impl Recall {
+    #[cfg(feature = "turso-amax")]
+    pub(super) fn is_amax_enabled(&self) -> bool {
+        self.amax.is_some()
+    }
+
+    #[cfg(feature = "turso-amax")]
+    pub(super) async fn sync_amax_if_enabled(&self, stop: CancellationToken) {
+        let Some(amax) = self.amax.clone() else {
+            return;
+        };
+        let result = async {
+            let data = self.store.data_writer()?;
+            self.durable.validate_root(&data)?;
+            let legacy = RecallStore::new(data, self.owner.clone(), self.prefix.clone())?;
+            let hybrid = maka_agent_state::turso_amax::HybridRecallStore::new(legacy, amax)?;
+            hybrid.sync_all_sessions(super::now(), true, stop).await
+        }
+        .await;
+        match result {
+            Ok((sessions, records)) if sessions > 0 => {
+                tracing::info!(
+                    sessions,
+                    records,
+                    "Synced Recall sessions into experimental Turso AMAX backend"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Experimental Turso AMAX Recall sync failed");
+            }
+        }
+    }
     fn data(&self, call: &Scope) -> Result<maka_event_log::root_store::DataWriter, ToolError> {
         let data = if let Some(execution) = call.identity.agent() {
             let custody = call
@@ -142,7 +208,27 @@ impl Recall {
         let scope = call.clone();
         self.worker(call, async move {
             recall.check(&scope).await?;
-            let found = match index.search(query, before, after, stop).await {
+            let search_res = {
+                #[cfg(feature = "turso-amax")]
+                if let Some(amax) = recall.amax.clone() {
+                    let hybrid = maka_agent_state::turso_amax::HybridRecallStore::new(index, amax)
+                        .map_err(failed)?;
+                    if let Err(err) = hybrid
+                        .sync_all_sessions(super::now(), true, stop.clone())
+                        .await
+                    {
+                        tracing::warn!(%err, "Turso AMAX pre-search sync skipped");
+                    }
+                    hybrid.search(query, before, after, stop).await
+                } else {
+                    index.search(query, before, after, stop).await
+                }
+                #[cfg(not(feature = "turso-amax"))]
+                {
+                    index.search(query, before, after, stop).await
+                }
+            };
+            let found = match search_res {
                 Ok(found) => found,
                 Err(maka_event_log::StoreError::SessionNotFound) => {
                     return Err(failed("Recall Session unavailable"));
@@ -412,20 +498,55 @@ impl Recall {
         let scope = call.clone();
         let context = self
             .worker(call, async move {
-                let mut context = index
-                    .context(
-                        more.session_id,
-                        more.anchor_message_id,
-                        maka_agent_state::recall::ContextWindow {
-                            before: more.before.unwrap_or(8),
-                            after: more.after.unwrap_or(8),
-                        },
-                        None,
-                        exclude,
-                        stop.clone(),
-                    )
-                    .await
-                    .map_err(failed)?;
+                let window = maka_agent_state::recall::ContextWindow {
+                    before: more.before.unwrap_or(8),
+                    after: more.after.unwrap_or(8),
+                };
+                let mut context = {
+                    #[cfg(feature = "turso-amax")]
+                    if let Some(amax) = recall.amax.clone() {
+                        let hybrid =
+                            maka_agent_state::turso_amax::HybridRecallStore::new(index, amax)
+                                .map_err(failed)?;
+                        hybrid
+                            .context(
+                                more.session_id,
+                                more.anchor_message_id,
+                                window,
+                                None,
+                                exclude,
+                                stop.clone(),
+                            )
+                            .await
+                            .map_err(failed)?
+                    } else {
+                        index
+                            .context(
+                                more.session_id,
+                                more.anchor_message_id,
+                                window,
+                                None,
+                                exclude,
+                                stop.clone(),
+                            )
+                            .await
+                            .map_err(failed)?
+                    }
+                    #[cfg(not(feature = "turso-amax"))]
+                    {
+                        index
+                            .context(
+                                more.session_id,
+                                more.anchor_message_id,
+                                window,
+                                None,
+                                exclude,
+                                stop.clone(),
+                            )
+                            .await
+                            .map_err(failed)?
+                    }
+                };
                 recall.check(&scope).await?;
                 tokio::task::spawn_blocking(move || {
                     preview::tool_messages(&mut context.messages, None, &stop).map_err(failed)?;

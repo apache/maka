@@ -157,6 +157,164 @@ fn read_message(
     })
 }
 
+#[cfg(feature = "turso-amax")]
+pub(crate) struct ExportedRecallRow {
+    pub(crate) owner: String,
+    pub(crate) session: String,
+    pub(crate) internal: bool,
+    pub(crate) transcript_visible: bool,
+    pub(crate) message: Message,
+}
+
+#[cfg(feature = "turso-amax")]
+pub(crate) fn export_all_messages(c: &Connection) -> Result<Vec<ExportedRecallRow>, StoreError> {
+    let sql = format!(
+        "SELECT {COLUMNS}, ns.owner, ns.session, d.internal, d.transcript_visible
+         FROM agent_recall_messages d {ORIGINAL}
+         ORDER BY ns.owner, ns.session, d.sequence, d.ordinal"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut blocks = blocks::BlockReader::default();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let message = read_message(c, row, &mut blocks)?;
+        let owner: String = row.get(19)?;
+        let session: String = row.get(20)?;
+        let internal: i64 = row.get(21)?;
+        let transcript_visible: i64 = row.get(22)?;
+        out.push(ExportedRecallRow {
+            owner,
+            session,
+            internal: internal != 0,
+            transcript_visible: transcript_visible != 0,
+            message,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "turso-amax")]
+pub(crate) fn export_session_messages(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<Vec<ExportedRecallRow>, StoreError> {
+    let sql = format!(
+        "SELECT {COLUMNS}, ns.owner, ns.session, d.internal, d.transcript_visible
+         FROM agent_recall_messages d {ORIGINAL}
+         WHERE ns.owner = ?1 AND ns.session = ?2
+         ORDER BY d.sequence, d.ordinal"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let mut rows = stmt.query(params![owner, session])?;
+    let mut blocks = blocks::BlockReader::default();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let message = read_message(c, row, &mut blocks)?;
+        let row_owner: String = row.get(19)?;
+        let row_session: String = row.get(20)?;
+        let internal: i64 = row.get(21)?;
+        let transcript_visible: i64 = row.get(22)?;
+        out.push(ExportedRecallRow {
+            owner: row_owner,
+            session: row_session,
+            internal: internal != 0,
+            transcript_visible: transcript_visible != 0,
+            message,
+        });
+    }
+    Ok(out)
+}
+
+/// Prune heavy derived SQLite recall tables for a session migrated to Turso AMAX while
+/// keeping `agent_recall_heads` synchronized with `agent_session_history` so legacy
+/// cross-session search does not trigger spurious catch-up re-indexing.
+#[cfg(feature = "turso-amax")]
+pub(crate) fn prune_session_derived_recall(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<usize, StoreError> {
+    let ns_id: Option<i64> = c
+        .prepare_cached("SELECT id FROM agent_namespaces WHERE owner = ?1 AND session = ?2")?
+        .query_row(params![owner, session], |row| row.get(0))
+        .optional()?;
+    let Some(ns_id) = ns_id else {
+        return Ok(0);
+    };
+
+    // Sync watermark with current `agent_session_history` tip before pruning rows.
+    let head_sql = format!(
+        "SELECT h.sequence, {HISTORY_PREFIX_DIGEST}
+         FROM agent_session_history h
+         WHERE h.namespace_id = ?1
+         ORDER BY h.sequence DESC
+         LIMIT 1",
+        HISTORY_PREFIX_DIGEST = super::HISTORY_PREFIX_DIGEST_SQL,
+    );
+    let tip: Option<(i64, String)> = c
+        .prepare_cached(&head_sql)?
+        .query_row([ns_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if let Some((sequence, digest)) = tip {
+        c.prepare_cached(
+            "INSERT INTO agent_recall_heads(owner, session, sequence, digest)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(owner, session) DO UPDATE
+               SET sequence = excluded.sequence, digest = excluded.digest",
+        )?
+        .execute(params![owner, session, sequence, digest])?;
+    }
+
+    // Deleting `agent_recall_messages` fires Maka's delete triggers to clean FTS5/meta/stages.
+    let deleted = c
+        .prepare_cached("DELETE FROM agent_recall_messages WHERE namespace_id = ?1")?
+        .execute([ns_id])?;
+    c.prepare_cached("DELETE FROM agent_recall_blocks WHERE namespace_id = ?1")?
+        .execute([ns_id])?;
+    c.prepare_cached("DELETE FROM agent_recall_external_segments WHERE namespace_id = ?1")?
+        .execute([ns_id])?;
+    c.prepare_cached("DELETE FROM agent_recall_gaps WHERE owner = ?1 AND session = ?2")?
+        .execute(params![owner, session])?;
+    Ok(deleted)
+}
+
+/// Return sessions under `(owner, prefix)` that have authoritative history rows and either
+/// are not yet registered in Turso AMAX or have appended history beyond their recall watermark.
+#[cfg(feature = "turso-amax")]
+pub(crate) fn sessions_needing_amax_sync(
+    c: &Connection,
+    owner: &str,
+    prefix: &str,
+    registered: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT ns.session, MAX(h.sequence) AS tip_seq, COALESCE(rh.sequence, 0) AS head_seq
+         FROM agent_namespaces ns
+         JOIN agent_session_history h ON h.namespace_id = ns.id
+         LEFT JOIN agent_recall_heads rh
+           ON rh.owner = ns.owner AND rh.session = ns.session
+         WHERE ns.owner = ?1
+         GROUP BY ns.id, ns.session, rh.sequence
+         ORDER BY ns.session",
+    )?;
+    let mut rows = stmt.query(params![owner])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        if !session.starts_with(prefix) {
+            continue;
+        }
+        let tip_seq: i64 = row.get(1)?;
+        let head_seq: i64 = row.get(2)?;
+        if tip_seq > 0 && (!registered.contains(&session) || tip_seq > head_seq) {
+            out.push(session);
+        }
+    }
+    Ok(out)
+}
+
 fn unsealed_message_from_header(
     c: &Connection,
     ns_id: crate::namespace::NamespaceId,
