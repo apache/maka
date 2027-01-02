@@ -8281,6 +8281,7 @@ dependencies = [
  "nsh-extra",
  "nsh-system-controls",
  "nsh-testing",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8292,6 +8293,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

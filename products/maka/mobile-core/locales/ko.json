@@ -1538,5 +1538,6 @@
   "Delete this note?": "이 메모를 삭제할까요?",
   "This action cannot be undone.": "이 작업은 되돌릴 수 없습니다.",
   "Could not delete note.": "메모를 삭제할 수 없습니다.",
-  "Load latest": "최신 버전 불러오기"
+  "Load latest": "최신 버전 불러오기",
+  "[Draft] {text}": "[초안] {text}"
 }

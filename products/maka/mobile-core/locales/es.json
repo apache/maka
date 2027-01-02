@@ -1538,5 +1538,6 @@
   "Delete this note?": "¿Eliminar esta nota?",
   "This action cannot be undone.": "Esta acción no se puede deshacer.",
   "Could not delete note.": "No se pudo eliminar la nota.",
-  "Load latest": "Cargar última versión"
+  "Load latest": "Cargar última versión",
+  "[Draft] {text}": "[Borrador] {text}"
 }

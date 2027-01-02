@@ -363,6 +363,26 @@ impl PendingOperationJournal {
         .await
     }
 
+    pub async fn settled_value(
+        &self,
+        op_id: Uuid,
+        root_id: RootId,
+        endpoint: &'static str,
+        method: &'static str,
+    ) -> Result<Option<Value>, RemoteClientError> {
+        self.run(move |database| database.with(|db| {
+            let receipt = db.query_row(
+                "SELECT receipt_json FROM pending_operations WHERE op_id=?1 AND endpoint=?2 AND method=?3 AND state=?4 AND root_id=?5",
+                params![op_id.to_string(), endpoint, method, OperationState::Settled as i64,root_id.as_str()],
+                |row| row.get::<_, String>(0),
+            ).optional()?;
+            Ok(match decode_receipt(receipt)? {
+                Some(OperationReceipt::Success(value) | OperationReceipt::Cleanup { result: Ok(value), .. }) => Some(value),
+                _ => None,
+            })
+        })).await
+    }
+
     /// Includes Pending operations left behind by an interrupted process.
     pub async fn unresolved(
         &self,
@@ -899,6 +919,69 @@ fn migrate_v1_to_v2(db: &Connection) -> Result<(), RemoteClientError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn settled_value_is_scoped_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let op_id = Uuid::new_v4();
+    let root: RootId = "root-1".parse().unwrap();
+    journal
+        .begin(
+            OperationRequest {
+                op_id,
+                root_id: root.clone(),
+                scope: "ios".into(),
+                endpoint: "agent".into(),
+                method: "send".into(),
+                params: serde_json::json!({"sessionId":"a"}),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        journal
+            .settled_value(op_id, root.clone(), "agent", "send")
+            .await
+            .unwrap(),
+        None
+    );
+    let value = serde_json::json!({"kind":"queued","sessionId":"a"});
+    journal
+        .record_receipt(
+            op_id,
+            OperationReceipt::Success(value.clone()),
+            ReceiptSource::Host,
+        )
+        .await
+        .unwrap();
+    journal.close().await.unwrap();
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    assert_eq!(
+        journal
+            .settled_value(op_id, "other".parse().unwrap(), "agent", "send")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        journal
+            .settled_value(op_id, root.clone(), "agent", "edit")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        journal
+            .settled_value(op_id, root, "agent", "send")
+            .await
+            .unwrap(),
+        Some(value)
+    );
 }
 
 #[cfg(test)]

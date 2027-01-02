@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { draftOwner, localChat, recoverDraft, saveText, type LocalRef } from './offline';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -47,6 +48,7 @@ import {
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
+  hasAgentEndpoint,
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
@@ -365,22 +367,80 @@ const draftMap = signal<Record<string, Draft>>({});
 const predictionTurns = new Map<string, { turnId: string; kind: 'dismissed' | 'original' }>();
 let nextQuoteId = 0;
 
-export function getDraft(rootId: string, sessionId: string): Draft {
-  return draftMap()[conversationKey(rootId, sessionId)] ?? emptyDraft;
+type DraftBinding = LocalRef & { title?: string; baka: boolean };
+const tracked = new Map<string, DraftBinding>();
+const draftOperations = new WeakMap<Draft['input'], string>();
+const durableInputs = new Map<string, Draft['input']>();
+export function pruneOfflineDrafts(owners: Set<string>) {
+  const removed = (key: string) => key.startsWith('[') && !owners.has(JSON.parse(key)[0]);
+  for (const key of tracked.keys()) if (removed(key)) tracked.delete(key);
+  for (const key of durableInputs.keys()) if (removed(key)) durableInputs.delete(key);
+  const stale = Object.keys(sendsByChat()).filter(removed);
+  if (stale.length) {
+    const next = { ...sendsByChat() };
+    for (const k of stale) delete next[k];
+    sendsByChat.set(next);
+  }
+  const keys = Object.keys(draftMap()).filter(removed);
+  if (keys.length) {
+    const next = { ...draftMap() };
+    for (const k of keys) delete next[k];
+    draftMap.set(next);
+  }
 }
-
-function updateDraft(rootId: string, sessionId: string, update: (draft: Draft) => Draft) {
-  const key = conversationKey(rootId, sessionId);
+function draftKey(rootId: string, sessionId: string, partition?: string) {
+  const owner = draftOwner(hostById(rootId), partition);
+  return owner ? JSON.stringify([owner, sessionId]) : conversationKey(rootId, sessionId);
+}
+export function getDraft(rootId: string, sessionId: string): Draft {
+  return draftMap()[draftKey(rootId, sessionId)] ?? emptyDraft;
+}
+function trackText(key: string, ref: DraftBinding) {
+  const prior = tracked.get(key);
+  tracked.set(key, ref);
+  if (prior) return;
+  const input = durableInputs.get(key);
+  if (input) {
+    saveText(ref, input.text, true, draftOperations.get(input));
+    return;
+  }
+  const cached = localChat(ref);
+  const restored = cached?.draft;
+  if (!restored) return;
+  const current = draftMap()[key] ?? emptyDraft;
+  const value = { text: restored };
+  if (cached.operationId) draftOperations.set(value, cached.operationId);
+  durableInputs.set(key, value);
+  draftMap.update((all) => ({ ...all, [key]: { ...current, input: value } }));
+}
+function confirmDraft(key: string, input: Draft['input']) {
+  if (durableInputs.get(key) !== input) return;
+  durableInputs.set(key, emptyDraft.input);
+  const ref = tracked.get(key);
+  if (ref) saveText(ref, '', true);
+}
+function changeDraft(key: string, update: (draft: Draft) => Draft) {
   draftMap.update((prev) => {
     const current = prev[key] ?? emptyDraft;
     const next = update(current);
     if (next === current) return prev;
+    if (key.startsWith('[') && next.input !== current.input && next.input !== emptyDraft.input) {
+      durableInputs.set(key, next.input);
+      const ref = tracked.get(key);
+      if (ref) saveText(ref, next.input.text);
+    }
     const drafts = { ...prev };
     if (next.input.text || next.quotes.length || next.links.length || next.reply || next.sending)
       drafts[key] = next;
     else delete drafts[key];
     return drafts;
   });
+}
+function updateDraft(rootId: string, sessionId: string, update: (draft: Draft) => Draft) {
+  changeDraft(
+    untracked(() => draftKey(rootId, sessionId)),
+    update,
+  );
 }
 
 export function setDraft(rootId: string, sessionId: string, text: string) {
@@ -643,9 +703,9 @@ type DraftContent = Pick<Draft, 'input' | 'quotes' | 'links' | 'reply'> & {
   readonly attachments: readonly ReadyAttachment[];
 };
 
-function captureDraft(rootId: string, sessionId: string): DraftContent | null {
+function captureDraft(rootId: string, sessionId: string, slot: string): DraftContent | null {
   const attachments = takeAttachmentSnapshot(conversationKey(rootId, sessionId));
-  return attachments && { ...getDraft(rootId, sessionId), attachments };
+  return attachments && { ...(draftMap()[slot] ?? emptyDraft), attachments };
 }
 type SendTarget = {
   backend: AgentBackendPreference | null;
@@ -662,9 +722,15 @@ function hasContent(draft: DraftContent) {
   return Boolean(sendText(draft) || draft.quotes.length || draft.attachments.length);
 }
 
-function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent) {
+function recordSend(slot: string, input: Draft['input'], operationId: string) {
+  if (!input.text || durableInputs.get(slot) !== input) return;
+  draftOperations.set(input, operationId);
+  const ref = tracked.get(slot);
+  if (ref) return saveText(ref, input.text, true, operationId);
+}
+function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent, slot: string) {
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
-  updateDraft(rootId, sessionId, (draft) => ({
+  changeDraft(slot, (draft) => ({
     ...draft,
     reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
@@ -772,9 +838,10 @@ export async function sendDraft(
   backend: AgentBackendPreference | null,
   active: () => boolean,
 ): Promise<boolean> {
-  const snapshot = captureDraft(rootId, sessionId);
+  const slot = draftKey(rootId, sessionId);
+  const snapshot = captureDraft(rootId, sessionId, slot);
   if (!snapshot || getDraft(rootId, sessionId).sending || !hasContent(snapshot)) return false;
-  updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
+  changeDraft(slot, (draft) => ({ ...draft, sending: true }));
   const fail = (message: string, kind: 'error' | 'warning' = 'error') => {
     if (active()) hapticNotification(kind);
     showToast(message);
@@ -783,11 +850,14 @@ export async function sendDraft(
   try {
     const connection = activeHostInfo(rootId);
     if (!connection) return fail(tr('Computer is offline'));
+    if (!hasAgentEndpoint(connection)) return fail(tr('Unavailable'));
     const selected = await sendBackend(rootId, connection, backend);
     if (activeHostInfo(rootId)?.generation !== connection.generation)
       return fail(tr('Computer is offline'));
     let result: AgentSendResult;
     try {
+      const operationId = crypto.randomUUID();
+      await recordSend(slot, snapshot.input, operationId);
       result = await deliverDraft(
         rootId,
         sessionId,
@@ -796,7 +866,7 @@ export async function sendDraft(
         snapshot,
         { backend: selected, expectedRunId: null },
         'steer',
-        crypto.randomUUID(),
+        operationId,
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
@@ -805,7 +875,8 @@ export async function sendDraft(
         : fail(unconfirmedSend(), 'warning');
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
-    consumeDraft(rootId, sessionId, snapshot);
+    consumeDraft(rootId, sessionId, snapshot, slot);
+    confirmDraft(slot, snapshot.input);
     if (active()) hapticImpact();
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
     return true;
@@ -813,7 +884,7 @@ export async function sendDraft(
     console.warn('Could not send message', cause);
     return fail(sendPreparationError(cause));
   } finally {
-    updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: false }));
+    changeDraft(slot, (draft) => ({ ...draft, sending: false }));
   }
 }
 
@@ -876,7 +947,24 @@ function settledSend(
 }
 
 onRecoveredSend((receipt) => {
-  const key = conversationKey(receipt.rootId, receipt.sessionId);
+  const key = draftKey(receipt.rootId, receipt.sessionId);
+  if ('value' in receipt && receipt.value.kind !== 'rejected') {
+    const clear = (slot: string) => {
+      const input = durableInputs.get(slot);
+      if (
+        !input ||
+        draftMap()[slot]?.input !== input ||
+        draftOperations.get(input) !== receipt.operationId
+      )
+        return;
+      durableInputs.delete(slot);
+      changeDraft(slot, (d) => ({ ...d, input: emptyDraft.input }));
+    };
+    clear(key);
+    recoverDraft(receipt.rootId, receipt.sessionId, receipt.operationId, (owner) =>
+      clear(JSON.stringify([owner, receipt.sessionId])),
+    );
+  }
   sendsByChat.update((all) => {
     const sends = all[key];
     if (!sends) return all;
@@ -892,6 +980,7 @@ onRecoveredSend((receipt) => {
       'value' in receipt ? receipt.value : undefined,
       () => isHostBakaSession(receipt.rootId, receipt.sessionId),
     );
+    if (settled.state !== 'failed') confirmDraft(key, pending.draft.input);
     return { ...all, [key]: sends.with(index, settled) };
   });
 });
@@ -901,8 +990,12 @@ export function createConversationController(
   initialSession: AgentSession,
   active: () => boolean,
   enabled = true,
+  partition?: string,
 ) {
   const sessionId = initialSession.id;
+  const slot = untracked(() => draftKey(rootId, sessionId, partition));
+  const ownsPartition = (id: string) =>
+    slot.startsWith('[') && slot === draftKey(rootId, sessionId, id);
   const observed = signal<{ generation: number; value: AgentObservation } | null>(null);
   const watchObserveTip = signal<{ generation: number; through: number }>();
   const observation = () => currentObservation(observed(), activeHostInfo(rootId)?.generation);
@@ -949,15 +1042,15 @@ export function createConversationController(
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
-  const composerSends = computed(() => sendsByChat()[key] ?? emptySends);
+  const composerSends = computed(() => sendsByChat()[slot] ?? emptySends);
   const updateSends = (update: (sends: readonly ComposerSend[]) => readonly ComposerSend[]) => {
     sendsByChat.update((all) => {
-      const current = all[key] ?? emptySends;
+      const current = all[slot] ?? emptySends;
       const next = update(current);
       if (next === current) return all;
       const updated = { ...all };
-      if (next.length) updated[key] = next;
-      else delete updated[key];
+      if (next.length) updated[slot] = next;
+      else delete updated[slot];
       return updated;
     });
   };
@@ -1011,7 +1104,7 @@ export function createConversationController(
   const roomBusy = signal(false);
   const roomError = signal<string | null>(null);
   const replyTo = (message?: AgentRoomMessage) =>
-    updateDraft(rootId, sessionId, (draft) => ({
+    changeDraft(slot, (draft) => ({
       ...draft,
       reply: message ? roomReply(message) : undefined,
     }));
@@ -1046,6 +1139,7 @@ export function createConversationController(
   effect(() => {
     const settled = handedOff();
     if (!settled.length) return;
+    for (const send of settled) confirmDraft(slot, send.draft.input);
     const ids = new Set(settled.map((send) => send.id));
     updateSends((sends) => sends.filter((send) => !ids.has(send.id)));
   });
@@ -1084,7 +1178,9 @@ export function createConversationController(
       updateSends((sends) =>
         sends.filter((send) => {
           const id = sentMessageId(send);
-          return id === undefined || !ids.has(id);
+          if (id === undefined || !ids.has(id)) return true;
+          confirmDraft(slot, send.draft.input);
+          return false;
         }),
       );
     });
@@ -1761,6 +1857,7 @@ export function createConversationController(
               !steering.has(send.messageId)
             )
               return send;
+            confirmDraft(slot, send.draft.input);
             const { id, historyThrough, draft, delivery, messageId } = send;
             return {
               id,
@@ -1927,6 +2024,7 @@ export function createConversationController(
               kind: 'delivered',
               historyThrough: send?.historyThrough ?? steering.get(id)?.historyThrough ?? 0,
             });
+            if (send) confirmDraft(slot, send.draft.input);
             if (send?.state === 'unknown') {
               const { id: sendId, generation, historyThrough, draft, delivery } = send;
               updateSends((sends) =>
@@ -2118,7 +2216,7 @@ export function createConversationController(
     }
   };
 
-  const draft = () => getDraft(rootId, sessionId);
+  const draft = () => draftMap()[slot] ?? emptyDraft;
   const sending = () => draft().sending;
   const hasDraftReferences = () => !isRoom() && !!(draft().quotes.length || draft().links.length);
   const hasDraftEdits = () =>
@@ -2134,11 +2232,11 @@ export function createConversationController(
   const canDeliver = () =>
     hasDraftContent() &&
     !sending() &&
-    !!activeHostInfo(rootId) &&
+    hasAgentEndpoint(activeHostInfo(rootId)) &&
     draftAttachments(key).every((attachment) => attachment.kind === 'ready');
 
   const submit = async (snapshot: DraftContent, delivery: SendDelivery, retryId?: number) => {
-    if (runControlBusy()) return false;
+    if (runControlBusy() || slot !== draftKey(rootId, sessionId)) return false;
     const room = isRoom();
     const content = room ? { ...snapshot, quotes: [], links: [] } : snapshot;
     if (sending() || !hasContent(content)) return false;
@@ -2159,8 +2257,9 @@ export function createConversationController(
     };
 
     if (!connection) return failPreflight(tr('Computer is offline'));
+    if (!hasAgentEndpoint(connection)) return failPreflight(tr('Unavailable'));
     const { generation } = connection;
-    updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
+    changeDraft(slot, (draft) => ({ ...draft, sending: true }));
     try {
       const original = retryId === undefined ? undefined : failedSend(retryId);
       const pending = original?.state === 'unknown' ? original : undefined;
@@ -2186,7 +2285,7 @@ export function createConversationController(
         batch(() => {
           if (retryId === undefined) {
             updateSends((sends) => [...sends, attempt]);
-            consumeDraft(rootId, sessionId, content);
+            consumeDraft(rootId, sessionId, content, slot);
           } else
             updateSends((sends) => sends.map((item) => (item.id === send.id ? attempt : item)));
         });
@@ -2197,7 +2296,12 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
+        if (keep({ ...send, state: 'failed', detail })) {
+          const ref = tracked.get(slot);
+          if (ref && durableInputs.get(slot) === content.input)
+            saveText(ref, content.input.text, true, draftOperations.get(content.input));
+          notifyFailure(detail);
+        }
         return false;
       };
 
@@ -2245,6 +2349,7 @@ export function createConversationController(
       };
       let result: AgentSendResult;
       try {
+        await recordSend(slot, content.input, attempt.operationId);
         result = await deliverDraft(
           rootId,
           sessionId,
@@ -2298,6 +2403,7 @@ export function createConversationController(
         return false;
       }
       // The watch may have settled the optimistic row before the send receipt.
+      confirmDraft(slot, content.input);
       settle(terminal);
       if (foreground()) hapticImpact();
       if (isCurrent(generation)) {
@@ -2311,17 +2417,21 @@ export function createConversationController(
       console.warn('Could not prepare message', cause);
       return failPreflight(sendPreparationError(cause));
     } finally {
-      updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: false }));
+      changeDraft(slot, (draft) => ({ ...draft, sending: false }));
     }
   };
 
   const sendMessage = async (delivery: SendDelivery = 'steer', target?: RunTarget) => {
     if (!active() || (target && !sameRun(target)) || !canDeliver()) return false;
-    const snapshot = captureDraft(rootId, sessionId);
+    const snapshot = captureDraft(rootId, sessionId, slot);
     return snapshot ? submit(snapshot, delivery) : false;
   };
   const canSendTemplate = () =>
-    active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
+    active() &&
+    hasAgentEndpoint(activeHostInfo(rootId)) &&
+    !isRoom() &&
+    !sending() &&
+    !runControlBusy();
   const sendTemplate = async (source: TemplateSource, text: string) => {
     if (!canSendTemplate()) return false;
     const delivery = templateDelivery(source, settledObservation());
@@ -2335,6 +2445,7 @@ export function createConversationController(
   const dismissPendingSend = (id: number) => {
     const send = failedSend(id);
     if (!send) return;
+    confirmDraft(slot, send.draft.input);
     batch(() => {
       const messageId = sentMessageId(send);
       if (messageId !== undefined) forgetSteering(new Set([messageId]));
@@ -2367,7 +2478,7 @@ export function createConversationController(
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
       mergeAttachments(key, send.draft.attachments);
-      updateDraft(rootId, sessionId, (draft) => ({
+      changeDraft(slot, (draft) => ({
         ...draft,
         input: { text },
         quotes,
@@ -3162,6 +3273,16 @@ export function createConversationController(
     loadingEarlier,
     earlierFailed,
     sending,
+    draft,
+    ownsPartition,
+    bindDraft: (ref: DraftBinding) => trackText(slot, ref),
+    editText: (text: string) =>
+      changeDraft(slot, (d) => (d.input.text === text ? d : { ...d, input: { text } })),
+    retryText: () => {
+      const ref = tracked.get(slot),
+        input = durableInputs.get(slot);
+      if (ref && input) saveText(ref, input.text, true, draftOperations.get(input));
+    },
     hasDraftContent,
     canDeliver,
     hasDraftEdits,

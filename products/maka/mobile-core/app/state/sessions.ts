@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { forgetHistory } from './offline';
 import { diagnosticTimers, recordStep } from './connectionDiagnostics';
 import {
   activeChoices,
@@ -100,6 +101,7 @@ import {
 } from './sessionCatalog';
 
 export interface ScopedSession {
+  localId?: string;
   key: string;
   rootId: string;
   hostName: string;
@@ -1570,13 +1572,20 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
 
 type SessionChange = ServiceMethods['agent']['changeSession'];
 
-function submitSessionChange(rootId: string, generation: number, input: SessionChange['input']) {
-  return hostMutate<SessionChange['output']>(
+async function submitSessionChange(
+  rootId: string,
+  generation: number,
+  input: SessionChange['input'],
+) {
+  const result = await hostMutate<SessionChange['output']>(
     'agent',
     'changeSession',
     { ...input },
     { rootId, generation },
   );
+  if (result.kind === 'removed' && activeHostInfo(rootId)?.generation === generation)
+    forgetHistory(hostById(rootId), result.sessionId);
+  return result;
 }
 
 function changeRejection(

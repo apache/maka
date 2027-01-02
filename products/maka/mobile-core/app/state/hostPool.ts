@@ -24,6 +24,7 @@ import {
   setDiagnosticEpoch,
 } from './connectionDiagnostics';
 import { parseRoomInviteUri } from './roomInvite';
+import { refreshLocal, localHosts, type LocalRef } from './offline';
 import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
 import {
@@ -407,6 +408,7 @@ function applySnapshot(next: HostStateSnapshot) {
   batch(() => {
     usageHosts.prune(next.connections);
     snapshot.set(next);
+    void refreshLocal(next);
     paths.update((previous) =>
       Object.fromEntries(
         Object.entries(previous).filter(
@@ -1006,6 +1008,9 @@ export async function checkHostConnection(rootId: string): Promise<boolean> {
 
 let started = false;
 
+let restored: LocalRef | undefined;
+export const restoredLocal = () => restored;
+
 export function startHostPool() {
   if (started) return;
   started = true;
@@ -1065,13 +1070,25 @@ export function startHostPool() {
         })
       : null;
   void Promise.all([bootstrap(), bookmark]).then(
-    ([{ pendingUri, ...initial }, saved]) => {
+    async ([{ pendingUri, ...initial }, saved]) => {
       setDiagnosticEpoch(initial.diagnosticEpoch ?? 0);
       applySnapshot(initial);
+      if (platform.os === 'ios') await refreshLocal(snapshot()!);
       savedConversation = saved;
       if (pendingUri) handleIncomingUrl(pendingUri);
-      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen())
-        launchComputer = resumeConversation(saved, initial.server);
+      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen()) {
+        const [root, binding, sessionId] = saved?.split(':') ?? [];
+        const cached = localHosts().find(
+          (h) =>
+            h.owner.rootId === root && !!binding && (h.direct === binding || h.server === binding),
+        );
+        if (cached) {
+          launchComputer = root;
+          if (sessionId && cached.chats.some((c) => c.sessionId === sessionId))
+            restored = { id: cached.id, sessionId };
+          else if (sessionId) launchComputer = resumeConversation(saved, initial.server);
+        } else launchComputer = resumeConversation(saved, initial.server);
+      }
       bootstrapped.set(true);
       refreshDirectory();
     },

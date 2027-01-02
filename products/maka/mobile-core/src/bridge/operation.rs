@@ -47,7 +47,7 @@ const ATTACHED_SCOPE: &str = "ios:attachment";
 const RECEIPTS: &str = "receipts";
 
 pub(super) struct Operations {
-    journal: PendingOperationJournal,
+    pub(super) journal: PendingOperationJournal,
     inflight: Mutex<BTreeSet<Uuid>>,
     next_delivery: AtomicU64,
     progress: Mutex<BTreeMap<u64, ProgressWindow>>,

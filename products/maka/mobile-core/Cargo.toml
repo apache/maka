@@ -48,6 +48,11 @@ url = "2.5.9"
 time = { version = "0.3.55", features = ["formatting"] }
 uuid.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+rusqlite.workspace = true
+ring = "0.17.14"
+zeroize = "1"
+
 [build-dependencies]
 nsh-core.workspace = true
 maka-ui-build.workspace = true
@@ -55,6 +60,9 @@ nsh-system-controls.workspace = true
 nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["share", "speech"] }
 
 [target.'cfg(all(not(target_os = "ios"), not(target_os = "android")))'.dev-dependencies]
+rusqlite.workspace = true
+ring = "0.17.14"
+zeroize = "1"
 tokio = { workspace = true, features = ["test-util"] }
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing" }
 maka-ui-build.workspace = true
@@ -63,7 +71,6 @@ maka-agent-facts.workspace = true
 maka-agent-native.workspace = true
 maka-agent-state.workspace = true
 maka-providers.workspace = true
-rusqlite.workspace = true
 maka-event-log.workspace = true
 maka-host-runtime.workspace = true
 maka-packages.workspace = true

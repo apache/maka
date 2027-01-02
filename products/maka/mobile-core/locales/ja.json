@@ -1538,5 +1538,6 @@
   "Delete this note?": "このメモを削除しますか？",
   "This action cannot be undone.": "この操作は取り消せません。",
   "Could not delete note.": "メモを削除できませんでした。",
-  "Load latest": "最新版を読み込む"
+  "Load latest": "最新版を読み込む",
+  "[Draft] {text}": "[下書き] {text}"
 }

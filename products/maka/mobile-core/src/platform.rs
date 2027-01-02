@@ -51,6 +51,11 @@ pub trait MobilePlatform: Send + Sync + 'static {
         Err("Private diagnostics storage is unavailable".into())
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    fn offline_keys(&self) -> Option<&dyn crate::offline::DeviceKeys> {
+        None
+    }
+
     fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
         load_file_identity(support_dir)
     }

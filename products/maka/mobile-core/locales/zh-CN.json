@@ -1538,5 +1538,6 @@
   "Delete this note?": "删除这篇笔记？",
   "This action cannot be undone.": "此操作无法撤销。",
   "Could not delete note.": "删除笔记失败。",
-  "Load latest": "加载最新版"
+  "Load latest": "加载最新版",
+  "[Draft] {text}": "[草稿] {text}"
 }
