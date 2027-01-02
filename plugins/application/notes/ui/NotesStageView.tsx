@@ -117,6 +117,7 @@ import {
   hydrateLiveBlocks,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
+  restoreNoteAssetUris,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -901,17 +902,6 @@ export function NotesStageView(props: {
     }
   };
 
-  /** Map runtime display/playback URLs back to canonical note-asset://<id> before saving. */
-  const dehydrateNoteAssets = (markdown: string): string => {
-    let out = markdown;
-    for (const [runtimeUrl, assetUri] of runtimeUrlToAssetUri.entries()) {
-      if (out.includes(runtimeUrl)) {
-        out = out.split(runtimeUrl).join(assetUri);
-      }
-    }
-    return out;
-  };
-
   const revokeBlobUrls = (urls: Iterable<string>) => {
     if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
     for (const blobUrl of urls) URL.revokeObjectURL(blobUrl);
@@ -931,7 +921,7 @@ export function NotesStageView(props: {
     const urlMap = new Map<string, string>();
     const blobUrls: string[] = [];
     if (matches.length === 0) return { markdown, urlMap, blobUrls };
-    let out = markdown;
+    const resolvedUrls = new Map<string, string>();
     const uniqueUris = new Set(matches.map((m) => m[0]));
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
@@ -945,11 +935,15 @@ export function NotesStageView(props: {
         if (resolved) {
           if (resolved.startsWith('blob:')) blobUrls.push(resolved);
           urlMap.set(resolved, assetUri);
-          out = out.split(assetUri).join(resolved);
+          resolvedUrls.set(assetUri, resolved);
         }
       }),
     );
-    return { markdown: out, urlMap, blobUrls };
+    return {
+      markdown: markdown.replace(NOTE_ASSET_URI_RE, (uri) => resolvedUrls.get(uri) ?? uri),
+      urlMap,
+      blobUrls,
+    };
   };
 
   const publishMetaAndContext = () => {
@@ -1192,7 +1186,10 @@ export function NotesStageView(props: {
       getDocNode: () => editor.getJSON() as RichDocNode,
       getDocJson: () => JSON.stringify(editor.getJSON()),
       serializeBody: () =>
-        dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
+        restoreNoteAssetUris(
+          serializeDocToMarkdown(editor.getJSON() as RichDocNode),
+          runtimeUrlToAssetUri,
+        ),
       paintHighlights: paintReviewDecorations,
       onExternalApplied: (doc, beforeText, afterText) => {
         const ownRename = doc.version === localRenameRevision;

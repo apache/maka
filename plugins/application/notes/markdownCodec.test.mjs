@@ -35,6 +35,7 @@ import {
   normalizeVideoSrcInput,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
+  restoreNoteAssetUris,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -1154,4 +1155,25 @@ test('normalizeVideoSrcInput converts Windows, verbatim, UNC, Explorer-quoted, a
   );
   assert.equal(normalizeVideoSrcInput('note-asset://abc123.mp4'), 'note-asset://abc123.mp4');
   assert.equal(normalizeVideoSrcInput('   '), '');
+});
+
+test('saving notes restores repeated image URLs, keeps unknown data and preserves literal playback URLs', () => {
+  const a = `note-asset://${'a'.repeat(64)}.png`;
+  const b = `note-asset://${'b'.repeat(64)}.png`;
+  const video = `note-asset://${'c'.repeat(64)}.mp4`;
+  const first = 'data:image/png;base64,AAAA';
+  const second = first + 'BBBB';
+  const other = first + 'CCCC';
+  const blob = 'blob:note/$&';
+  const assets = new Map([
+    [first, a],
+    [second, b],
+    [blob, video],
+  ]);
+  assert.equal(restoreNoteAssetUris(other, new Map([[first, a]])), other);
+  const note = (urls) => urls.map((url) => `![](${url})`).join('\n');
+  assert.equal(
+    restoreNoteAssetUris(note([second, first, blob, other, second]), assets),
+    note([b, a, video, other, b]),
+  );
 });
