@@ -20,7 +20,10 @@
 use crate::{
     Error, ExactContent, ExactMedia, ExactMessage, ExactPart, ExactRecord, ExactSink,
     ExactTranscript, MediaBody, Transcript,
-    exact::{content, lines::Rows},
+    exact::{
+        content::{self, Interrupted},
+        lines::Rows,
+    },
     source::Selection,
     transcript::{self, Records},
 };
@@ -327,10 +330,10 @@ impl Conversation {
             .collect::<Vec<_>>();
         pending.sort_unstable_by_key(|call| call.index);
         for call in pending {
-            let text = if call.started {
-                "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded."
+            let interrupted = if call.started {
+                Interrupted::Unknown
             } else {
-                "TOOL_NOT_STARTED: The session was interrupted before the tool started."
+                Interrupted::NotStarted
             };
             messages.push(ExactMessage {
                 reply_info: None,
@@ -341,13 +344,7 @@ impl Conversation {
                     .expect("a pending tool belongs to an assistant turn"),
                 timestamp: None,
                 role: HistoricalRole::Tool,
-                parts: vec![ExactPart::ToolReturn {
-                    call_id: call.id,
-                    name: call.name,
-                    output: ToolOutput::Text(text.into()),
-                    is_error: true,
-                    projection: vec![ExactContent::Text(text.into())],
-                }],
+                parts: vec![interrupted.tool_return(call.id, call.name)],
                 provider_metadata: json!({"type":"interrupted-tool-result"}),
             });
         }
