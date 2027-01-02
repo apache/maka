@@ -61,8 +61,8 @@ mod ios_platform {
             check_size, error,
         },
         platform::{
-            ActivityControl, ActivityPortrait, ActivityPortraitSource, AttachmentPlatform,
-            BoxFuture, MobilePlatform,
+            ActivityControl, ActivityPortrait, ActivityPortraitSource, ActivityPresentation,
+            AttachmentPlatform, BoxFuture, MobilePlatform,
         },
     };
     use maka_remote_client::DeviceIdentity;
@@ -74,7 +74,7 @@ mod ios_platform {
     use tokio_util::sync::CancellationToken;
 
     unsafe extern "C" {
-        fn maka_activity_update_hosts(
+        fn maka_activity_update_tasks(
             running: i32,
             waiting: i32,
             observed_at: f64,
@@ -87,6 +87,8 @@ mod ios_platform {
             first: u8,
             second: u8,
             third: u8,
+            tasks: *const u8,
+            tasks_len: usize,
             png: *const u8,
             len: usize,
         );
@@ -180,8 +182,13 @@ mod ios_platform {
             observed_at: f64,
             partial: bool,
             offline_waiting: bool,
-            portrait: Option<ActivityPortrait<'_>>,
+            presentation: ActivityPresentation<'_>,
         ) -> Result<(), String> {
+            let ActivityPresentation { portrait, tasks } = presentation;
+            let details = match tasks {
+                Some(rows) => serde_json::to_vec(&rows).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
             let mut hosts = 0;
             let mut waiting_slots = 0;
             let mut slots = [0; 3];
@@ -198,7 +205,7 @@ mod ios_platform {
             };
             // SAFETY: Native copies the borrowed bytes synchronously before dispatching.
             unsafe {
-                maka_activity_update_hosts(
+                maka_activity_update_tasks(
                     running,
                     waiting,
                     observed_at,
@@ -211,6 +218,8 @@ mod ios_platform {
                     slots[0],
                     slots[1],
                     slots[2],
+                    details.as_ptr(),
+                    details.len(),
                     png.as_ptr(),
                     png.len(),
                 );
@@ -221,6 +230,8 @@ mod ios_platform {
         fn live_activity_control(&self, control: ActivityControl) -> Result<(), String> {
             let name = match control {
                 ActivityControl::Reconcile => c"maka_live_activity_reconcile",
+                ActivityControl::AllowDetails => c"maka_live_activity_allow_details",
+                ActivityControl::HideDetails => c"maka_live_activity_hide_details",
                 ActivityControl::HidePortrait => c"maka_live_activity_hide_portrait",
                 ActivityControl::Clear => c"maka_live_activity_end",
             };

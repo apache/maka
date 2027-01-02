@@ -286,6 +286,17 @@ const managedWorkBySession = computed(() => {
   return indexManagedWorkItems(snapshots, (rootId) => hasAgentEndpoint(activeHostInfo(rootId)));
 });
 
+export function islandWorkLookup() {
+  const index = managedWorkBySession();
+  const known = knownBakaSessionsByHost();
+  const sources = bakaWorkItemsByHost();
+  return (rootId: string, sessionId: string) => {
+    if (known[rootId]?.has(sessionId)) return;
+    const match = index.get(workMemberKey(rootId, sessionId));
+    if (match && !activeBakaWorkError(sources[match.managerRootId])) return match;
+  };
+}
+
 export function hostBakaWorkItemForSession(
   rootId: string,
   sessionId: string,

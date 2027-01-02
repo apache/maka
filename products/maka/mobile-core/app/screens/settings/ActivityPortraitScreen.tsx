@@ -43,6 +43,11 @@ import {
   portraitReadFailed,
   saveActivityPortrait,
 } from '../../state/activityPortrait';
+import {
+  islandDetailsEnabled,
+  setIslandDetails,
+  savingIslandDetails,
+} from '../../state/liveActivity';
 import { spacing } from '../../theme/tokens';
 import { BannerNotice, GroupRow, Icon, InsetGroup } from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
@@ -118,7 +123,7 @@ export function ActivityPortraitScreen(props: { onBack: () => void }) {
   };
   return (
     <NavPage
-      title={tr('Notification & Island avatar')}
+      title={tr('Notifications & Dynamic Island')}
       headerBackTitle={tr('Settings')}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
@@ -149,7 +154,20 @@ export function ActivityPortraitScreen(props: { onBack: () => void }) {
           <BannerNotice tone="destructive" title={error()} />
         </If>
         <InsetGroup
-          header={tr('This iPhone')}
+          header={tr('Expanded Dynamic Island')}
+          footer={tr(
+            'Only shown when expanded. Lock Screen and compact views stay count-only. Saved on this iPhone.',
+          )}
+        >
+          <SettingSwitch
+            title={tr('Show task & computer names')}
+            checked={islandDetailsEnabled()}
+            disabled={savingIslandDetails()}
+            change={setIslandDetails}
+          />
+        </InsetGroup>
+        <InsetGroup
+          header={tr('Notification & Island avatar')}
           footer={
             current()
               ? tr(

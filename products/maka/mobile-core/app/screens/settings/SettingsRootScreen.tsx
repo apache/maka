@@ -29,7 +29,6 @@ import {
   token,
 } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
-import { activityPortrait } from '../../state/activityPortrait';
 import { pathLabel, type SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
@@ -372,8 +371,7 @@ export function SettingsRootScreen(props: {
                 leading={
                   <IconBadge name="baka" background={token('indigo')} size={28} iconSize={16} />
                 }
-                title={tr('Notification & Island avatar')}
-                value={activityPortrait() === null ? tr('Automatic') : undefined}
+                title={tr('Notifications & Dynamic Island')}
                 chevron
                 divider
                 onPress={props.onOpenActivityPortrait}

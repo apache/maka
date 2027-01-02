@@ -196,9 +196,13 @@ struct ExpandedDetails: View {
     let state: MakaActivity.ContentState
     let historicalWaiting: Bool
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        if !historicalWaiting, redaction.isEmpty, let group = state.hostGroup {
-            VStack(alignment: .leading, spacing: 4) {
+        let tasks = !historicalWaiting && !state.finished && !state.historicalOnly && redaction.isEmpty
+            ? state.tasks ?? [] : []
+        if !historicalWaiting, redaction.isEmpty, state.hostGroup != nil || !tasks.isEmpty {
+            VStack(alignment: .leading, spacing: tasks.isEmpty ? 4 : 3) {
                 HStack(spacing: 6) {
                     if state.waiting > 0 {
                         status(state.waiting, phase: .waiting, title: "Waiting")
@@ -207,14 +211,27 @@ struct ExpandedDetails: View {
                         status(state.running, phase: .running, title: "Running")
                     }
                     Spacer(minLength: 0)
-                    Label {
-                        Text(String(format: NSLocalizedString("%lld computers", comment: ""), Int64(group.count)))
-                    } icon: {
-                        Image(systemName: "laptopcomputer")
+                    if let group = state.hostGroup {
+                        source(Text(String(format: NSLocalizedString("%lld computers", comment: ""), Int64(group.count))))
+                    } else if let first = tasks.first, tasks.allSatisfy({ $0.computer == first.computer }) {
+                        source(Text(verbatim: first.computer)).frame(maxWidth: 132, alignment: .trailing)
                     }
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(.white.opacity(0.12), in: Capsule())
+                }
+                ForEach(tasks.indices.prefix(typeSize.isAccessibilitySize ? 1 : 2), id: \.self) { index in
+                    let task = tasks[index]
+                    HStack(spacing: 6) {
+                        Circle().fill((task.waiting ? ActivityPhase.waiting : .running).tint(fresh: true))
+                            .frame(width: 6, height: 6)
+                            .accessibilityLabel(task.waiting ? Text("Waiting") : Text("Running"))
+                        Text(verbatim: task.title).font(.footnote.weight(.medium))
+                        if state.hostGroup != nil || tasks.first?.computer != tasks.last?.computer {
+                            Spacer(minLength: 0)
+                            Text(verbatim: task.computer).font(.caption).foregroundStyle(.white.opacity(0.72))
+                                .truncationMode(.middle).frame(maxWidth: 96, alignment: .trailing)
+                        }
+                    }
+                    .lineLimit(1)
+                    .accessibilityElement(children: .combine)
                 }
                 (Text("Observed at") + Text(" ") + Text(state.observedAt, style: .time))
                     .font(.caption)
@@ -225,6 +242,13 @@ struct ExpandedDetails: View {
         } else {
             ActivityDetails(state: state, historicalWaiting: historicalWaiting)
         }
+    }
+
+    private func source(_ text: Text) -> some View {
+        Label { text.lineLimit(1).truncationMode(.middle) } icon: { Image(systemName: "laptopcomputer") }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(.white.opacity(0.12), in: Capsule())
     }
 
     private func status(_ count: Int, phase: ActivityPhase, title: LocalizedStringKey) -> some View {

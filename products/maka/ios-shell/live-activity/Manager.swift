@@ -27,6 +27,8 @@ final class ActivityManager {
     private var previous: Task<Void, Never>?
     private var expiry: Timer?
     private var expirySequence = 0
+    private var allowDetails = false
+    private var detailsRevision = 0
     private var inheritedWaitingUntil: Date?
 
     @discardableResult
@@ -40,11 +42,21 @@ final class ActivityManager {
     }
 
     @discardableResult
+    func setDetailsAllowed(_ allowed: Bool) -> Task<Void, Never> {
+        allowDetails = allowed
+        detailsRevision += 1
+        return reconcile(hideDetails: !allowed)
+    }
+
+    @discardableResult
     func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false,
                 offlineWaiting: Bool = false, devicePortrait: Bool = false,
                 avatarPreset: UInt8? = nil, avatarPNG: Data? = nil,
-                hostGroup: MakaActivity.HostGroup? = nil) -> Task<Void, Never> {
-        enqueue {
+                hostGroup: MakaActivity.HostGroup? = nil,
+                tasks: [MakaActivity.IslandTask]? = nil) -> Task<Void, Never> {
+        detailsRevision += 1
+        let revision = detailsRevision
+        return enqueue {
             let activities = Activity<MakaActivity>.activities
             let now = Date()
             guard running >= 0, waiting >= 0, observedAt <= now else { return }
@@ -83,11 +95,23 @@ final class ActivityManager {
             }
             let showPortrait = !idle && (!partial || devicePortrait)
             let showGroup = showPortrait && !devicePortrait && !offlineWaiting && avatarPreset == nil && avatarPNG == nil
-            let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
+            var state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
                                                  finished: false, offlineWaiting: idle,
                                                  avatarPreset: showPortrait ? avatarPreset : nil, avatarPNG: showPortrait ? avatarPNG : nil,
                                                  hostGroup: showGroup ? hostGroup : nil)
             await Self.end(activities.filter { $0.id != activity?.id })
+            if self.allowDetails, revision == self.detailsRevision, !idle, !partial, !offlineWaiting, let tasks {
+                state.tasks = tasks
+            }
+            if state.tasks != nil || state.avatarPNG != nil {
+                do {
+                    try state.fitBudget(attributes: activity?.attributes ?? MakaActivity())
+                } catch {
+                    state.tasks = nil
+                    state.avatarPNG = nil
+                    NSLog("Could not encode Live Activity content")
+                }
+            }
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: state.expiresAt)
                 if let activity {
@@ -108,7 +132,8 @@ final class ActivityManager {
 
     @discardableResult
     func end() -> Task<Void, Never> {
-        enqueue {
+        detailsRevision += 1
+        return enqueue {
             self.cancelExpiry()
             self.inheritedWaitingUntil = nil
             await Self.end(Activity<MakaActivity>.activities)
@@ -116,8 +141,9 @@ final class ActivityManager {
     }
 
     @discardableResult
-    func reconcile(hidePortrait: Bool = false) -> Task<Void, Never> {
-        enqueue {
+    func reconcile(hidePortrait: Bool = false, hideDetails: Bool = false) -> Task<Void, Never> {
+        if hidePortrait { detailsRevision += 1 }
+        return enqueue {
             let activities = Activity<MakaActivity>.activities
             guard Self.hasExtension(), ActivityAuthorizationInfo().areActivitiesEnabled else {
                 self.cancelExpiry()
@@ -125,11 +151,11 @@ final class ActivityManager {
                 await Self.end(activities)
                 return
             }
-            await self.expire(activities, hidePortrait: hidePortrait)
+            await self.expire(activities, hidePortrait: hidePortrait, hideDetails: hideDetails)
         }
     }
 
-    private func expire(_ activities: [Activity<MakaActivity>], hidePortrait: Bool = false) async {
+    private func expire(_ activities: [Activity<MakaActivity>], hidePortrait: Bool = false, hideDetails: Bool = false) async {
         let recovering = expiry == nil
         cancelExpiry()
         let now = Date()
@@ -141,10 +167,14 @@ final class ActivityManager {
                 expired.append(activity)
             } else {
                 // On launch the new process hasn't verified the previous image's owner.
-                if (recovering || hidePortrait) && (state.avatarPreset != nil || state.avatarPNG != nil || state.hostGroup != nil) {
+                let original = state
+                if recovering || hidePortrait {
                     state.avatarPreset = nil
                     state.avatarPNG = nil
                     state.hostGroup = nil
+                }
+                if recovering || hidePortrait || hideDetails || !allowDetails { state.tasks = nil }
+                if state != original {
                     if #available(iOS 16.2, *) {
                         await activity.update(ActivityContent(state: state, staleDate: state.expiresAt))
                     } else {
@@ -210,40 +240,61 @@ final class ActivityManager {
     }
 }
 
-@_cdecl("maka_live_activity_update_hosts")
+@_cdecl("maka_live_activity_update_tasks")
 public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double,
                                    _ partial: Bool, _ offlineWaiting: Bool, _ devicePortrait: Bool,
                                    _ preset: UInt8, _ hosts: Int32, _ waitingSlots: UInt8,
                                    _ first: UInt8, _ second: UInt8, _ third: UInt8,
+                                   _ summary: UnsafePointer<UInt8>?, _ summaryLength: Int,
                                    _ bytes: UnsafePointer<UInt8>?, _ length: Int) {
     let png = bytes.map { Data(bytes: $0, count: length) }
     guard #available(iOS 16.1, *) else { return }
-    Task { @MainActor in
-        ActivityManager.shared.update(
+    var tasks: [MakaActivity.IslandTask]?
+    if let summary {
+        do {
+            tasks = try JSONDecoder().decode([MakaActivity.IslandTask].self, from: Data(bytes: summary, count: summaryLength))
+        } catch {
+            NSLog("Could not decode Live Activity details")
+        }
+    }
+    MainActor.assumeIsolated {
+        _ = ActivityManager.shared.update(
             running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt),
             partial: partial, offlineWaiting: offlineWaiting, devicePortrait: devicePortrait,
             avatarPreset: preset == 0 ? nil : preset, avatarPNG: png,
             hostGroup: hosts > 1 ? MakaActivity.HostGroup(
                 count: Int(hosts), waiting: Int(waitingSlots), presets: third == 0 ? [first, second] : [first, second, third]
-            ) : nil
+            ) : nil, tasks: tasks
         )
     }
+}
+
+@_cdecl("maka_live_activity_allow_details")
+public func makaLiveActivityAllowDetails() {
+    guard #available(iOS 16.1, *) else { return }
+    MainActor.assumeIsolated { _ = ActivityManager.shared.setDetailsAllowed(true) }
+}
+
+@_cdecl("maka_live_activity_hide_details")
+public func makaLiveActivityHideDetails() {
+    guard #available(iOS 16.1, *) else { return }
+    MainActor.assumeIsolated { _ = ActivityManager.shared.setDetailsAllowed(false) }
 }
 
 @_cdecl("maka_live_activity_end")
 public func makaLiveActivityEnd() {
     guard #available(iOS 16.1, *) else { return }
-    Task { @MainActor in ActivityManager.shared.end() }
+    MainActor.assumeIsolated { _ = ActivityManager.shared.end() }
 }
 
 @_cdecl("maka_live_activity_hide_portrait")
 public func makaLiveActivityHidePortrait() {
     guard #available(iOS 16.1, *) else { return }
-    Task { @MainActor in ActivityManager.shared.reconcile(hidePortrait: true) }
+    MainActor.assumeIsolated { _ = ActivityManager.shared.reconcile(hidePortrait: true) }
 }
 
 @_cdecl("maka_live_activity_reconcile")
 public func makaLiveActivityReconcile() {
     guard #available(iOS 16.1, *) else { return }
-    Task { @MainActor in ActivityManager.shared.reconcile() }
+    MainActor.assumeIsolated { _ = ActivityManager.shared.reconcile() }
 }

@@ -222,6 +222,8 @@ export function takeSessionHead() {
   >;
 }
 
+export type IslandTask = { title: string; computer: string; waiting: boolean };
+
 export type LiveActivityInput =
   | {
       kind: 'update';
@@ -233,9 +235,10 @@ export type LiveActivityInput =
       avatarSource?: 'device' | 'automatic';
       avatarPreset?: number;
       avatarPng?: number[];
+      tasks?: IslandTask[];
       hostGroup?: { count: number; waiting: number; presets: number[] };
     }
-  | { kind: 'reconcile' | 'clear' | 'hidePortrait' };
+  | { kind: 'reconcile' | 'clear' | 'hidePortrait' | 'allowDetails' | 'hideDetails' };
 
 export function liveActivity(input: LiveActivityInput): Promise<void> {
   return host.call('ios.liveActivity', input) as Promise<void>;

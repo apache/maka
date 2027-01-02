@@ -17,10 +17,17 @@
  * under the License.
  */
 
-import type { HostStateSnapshot, LiveActivityInput } from '../bridge';
-import { catalogInput, type CatalogWindow } from './sessionCatalogCore.ts';
+import { Buffer } from 'buffer';
+import type { BakaWorkSessionMatch } from './bakaWorkItems';
+import type { HostStateSnapshot, IslandTask, LiveActivityInput } from '../bridge';
+import { isHiddenWorker, catalogInput, type CatalogWindow } from './sessionCatalogCore.ts';
 
-type Snapshot = { running: number; waiting: number; observedAt: number };
+type Snapshot = {
+  running: number;
+  waiting: number;
+  observedAt: number;
+  publicSessions: Map<string, boolean>;
+};
 export type ActivityHost = {
   rootId: string;
   generation: number;
@@ -43,12 +50,89 @@ type Environment = {
 };
 type Request = { host: ActivityHost; sequence: number };
 
+type Lookup = (rootId: string, sessionId: string) => BakaWorkSessionMatch | undefined;
+
+function label(value: string, limit: number) {
+  const text = value.trim();
+  if (
+    !text ||
+    !/^[\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d ._()（）·，、：:+#-]+$/u.test(
+      text,
+    ) ||
+    /(?:^| )--|^(?:git|sh|bash|zsh|npm|npx|pnpm|yarn|bun|cargo|node|python\d*|sudo|curl|cd|rm|ls|make|docker|ssh|kubectl|gh|xcrun|xcodebuild)\s/i.test(
+      text,
+    )
+  )
+    return;
+  if (Buffer.byteLength(text) <= limit) return text;
+  let prefix = '';
+  for (const c of text) {
+    if (Buffer.byteLength(prefix + c) > limit - 3) break;
+    prefix += c;
+  }
+  return prefix + '…';
+}
+
+function islandTasks(
+  hosts: Map<string, ActivityHost>,
+  connected: readonly (Connected & { hostName?: string })[],
+  lookup: Lookup,
+) {
+  const live = new Map<string, Map<string, boolean>>();
+  for (const { rootId } of connected) {
+    const snapshot = hosts.get(rootId)?.snapshot;
+    if (!snapshot || snapshot === 'failed') return;
+    live.set(rootId, snapshot.publicSessions);
+  }
+  const seen = new Set<string>();
+  const result: { key: string; updated: number; task: IslandTask }[] = [];
+  for (const waiting of [true, false]) {
+    for (const { rootId, hostName } of connected) {
+      if (!hostName) continue;
+      for (const [id, pending] of live.get(rootId)!) {
+        if (pending !== waiting) continue;
+        const match = lookup(rootId, id);
+        if (!match || !isHiddenWorker(match) || !live.has(match.managerRootId)) continue;
+        const { item, member } = match;
+        if (
+          item.bucket === 'done' ||
+          (waiting ? !member.waiting : !member.working || member.waiting)
+        )
+          continue;
+        const key = JSON.stringify([match.managerRootId, item.id]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (
+          item.members.some((m) => m.archived || m.adopted || !live.get(m.rootId)?.has(m.sessionId))
+        )
+          continue;
+        const title = label(item.title, 48);
+        const computer = label(hostName, 28);
+        if (!title || !computer) continue;
+        result.push({
+          key,
+          updated: item.updatedAt,
+          task: { title, computer, waiting: waiting || item.bucket === 'needs_you' },
+        });
+        result.sort(
+          (a, b) =>
+            Number(b.task.waiting) - Number(a.task.waiting) ||
+            b.updated - a.updated ||
+            a.key.localeCompare(b.key),
+        );
+        if (result.length > 2) result.pop();
+      }
+    }
+  }
+  return result.length ? result.map((row) => row.task) : undefined;
+}
+
 export function liveActivityModel() {
   const hosts = new Map<string, ActivityHost>();
   const waitingObservedAt = new Map<string, number>();
   let saved: Map<string, boolean> | undefined;
   let selected: Connected[] = [];
-  let lastPublished: { key: string; portrait?: Portrait; grouped?: boolean } | undefined;
+  let lastPublished: { key: string; portrait?: Portrait; sensitive?: boolean } | undefined;
 
   function current({ host, sequence }: Request) {
     return hosts.get(host.rootId) === host && host.sequence === sequence;
@@ -59,7 +143,10 @@ export function liveActivityModel() {
     owner: () => (selected.length === 1 ? selected[0] : undefined),
     selected: () => selected,
     reconcile(environment: Environment | undefined) {
-      if (!environment) return;
+      if (!environment) {
+        lastPublished = undefined;
+        return;
+      }
       const { connected, directory, revoked } = environment;
       const authoritative = directory == null || directory === 'ready';
       const nextSaved = new Map(
@@ -123,23 +210,30 @@ export function liveActivityModel() {
       const { host } = request;
       let running = 0;
       let waiting = 0;
+      const publicSessions = new Map<string, boolean>();
       for (const session of catalog.sessions) {
         if (session.incognito || session.archived) continue;
+        if (
+          session.incognito === false &&
+          (session.activity === 'working' || session.activity === 'waiting')
+        )
+          publicSessions.set(session.id, session.activity === 'waiting');
         if (session.activity === 'waiting') waiting++;
         else if (session.activity === 'working') running++;
       }
       host.retryDelay = 1000;
-      host.snapshot = { running, waiting, observedAt };
+      host.snapshot = { running, waiting, observedAt, publicSessions };
       if (!waiting) waitingObservedAt.delete(host.rootId);
       return true;
     },
     publish(
-      connected: readonly (Connected & { pendingReady: boolean })[],
+      connected: readonly (Connected & { pendingReady: boolean; hostName?: string })[],
       directory: Directory,
       now: number,
       avatar?: ActivityAvatar,
       publicDefault?: ActivityAvatar['thumbnail'],
       groupPreset?: (host: Connected) => number,
+      lookup?: Lookup,
     ): LiveActivityInput | undefined {
       selected = [];
       if (!connected.length) return;
@@ -188,7 +282,7 @@ export function liveActivityModel() {
         }
       }
       if (initializing && !running && !waiting && lastPublished) {
-        if (!lastPublished.portrait && !lastPublished.grouped) return;
+        if (!lastPublished.portrait && !lastPublished.sensitive) return;
         lastPublished = { key: 'hidden' };
         return { kind: 'hidePortrait' };
       }
@@ -230,9 +324,13 @@ export function liveActivityModel() {
           ? thumbnail?.(waiting ? 'waiting' : 'working')
           : undefined;
       const source = portrait === undefined ? undefined : device ? 'device' : 'automatic';
-      const key = `${JSON.stringify(hostGroup)}:${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}:${source}`;
+      const tasks =
+        lookup && active && !partial && connected.every((h) => h.pendingReady)
+          ? islandTasks(hosts, connected, lookup)
+          : undefined;
+      const key = `${JSON.stringify(tasks)}:${JSON.stringify(hostGroup)}:${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}:${source}`;
       if (lastPublished?.key === key && lastPublished.portrait === portrait) return;
-      lastPublished = { key, portrait, grouped: !!hostGroup };
+      lastPublished = { key, portrait, sensitive: !!hostGroup || !!tasks };
       return {
         kind: 'update',
         running,
@@ -241,6 +339,7 @@ export function liveActivityModel() {
         partial,
         offlineWaiting,
         ...(hostGroup && { hostGroup }),
+        ...(tasks && { tasks }),
         ...(source && { avatarSource: source }),
         ...(typeof portrait === 'number'
           ? { avatarPreset: portrait }
