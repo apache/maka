@@ -32,54 +32,67 @@ const hidden = new Map<string, string>();
 const touchedBeforeHydration = new Set<string>();
 let hydrated = false;
 
-const hydration: Promise<void> = Storage.getItem(STORAGE_KEY).then(
-  (raw) => {
-    if (raw) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        parsed = null;
-      }
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [id, digest] of Object.entries(parsed)) {
-          if (typeof digest === 'string' && digest.length > 0 && !touchedBeforeHydration.has(id)) {
-            if (hidden.size >= MAX_HIDDEN_SESSIONS) {
-              const oldest = hidden.keys().next().value;
-              if (oldest !== undefined) hidden.delete(oldest);
-            }
-            hidden.set(id, digest);
-          }
-        }
-      }
-    }
-    hydrated = true;
-    touchedBeforeHydration.clear();
-  },
-  () => {
-    hydrated = true;
-    touchedBeforeHydration.clear();
-  },
-);
+function remember(entries: Map<string, string>, id: string, digest: string) {
+  entries.delete(id);
+  if (entries.size >= MAX_HIDDEN_SESSIONS) {
+    const oldest = entries.keys().next().value;
+    if (oldest !== undefined) entries.delete(oldest);
+  }
+  entries.set(id, digest);
+}
 
-function persistHidden() {
-  void Storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(hidden))).catch(() => {});
+function readHidden(raw: string | null) {
+  const entries = new Map<string, string>();
+  if (raw === null) return entries;
+  const saved: unknown = JSON.parse(raw);
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    throw new Error('Invalid checklist dismissals');
+  }
+  for (const [id, digest] of Object.entries(saved)) {
+    if (typeof digest === 'string' && digest.length > 0) remember(entries, id, digest);
+  }
+  return entries;
+}
+
+const hydration = Storage.getItem(STORAGE_KEY)
+  .then((raw) => {
+    for (const [id, digest] of readHidden(raw)) {
+      if (!touchedBeforeHydration.has(id)) remember(hidden, id, digest);
+    }
+  })
+  .catch((reason) => console.warn('Loading checklist dismissals', reason))
+  .finally(() => {
+    hydrated = true;
+    touchedBeforeHydration.clear();
+  });
+
+let saving = Promise.resolve();
+
+function persistHidden(sessionId: string, digest: string, remove: boolean) {
+  saving = saving
+    .then(async () => {
+      const latest = readHidden(await Storage.getItem(STORAGE_KEY));
+      if (remove) {
+        if (latest.get(sessionId) !== digest) return;
+        latest.delete(sessionId);
+      } else {
+        remember(latest, sessionId, digest);
+      }
+      await Storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(latest)));
+    })
+    .catch((reason) => console.warn('Saving checklist dismissals', reason));
 }
 
 function rememberHidden(sessionId: string, digest: string) {
   if (!hydrated) touchedBeforeHydration.add(sessionId);
-  hidden.delete(sessionId);
-  if (hidden.size >= MAX_HIDDEN_SESSIONS) {
-    const oldest = hidden.keys().next().value;
-    if (oldest !== undefined) hidden.delete(oldest);
-  }
-  hidden.set(sessionId, digest);
-  persistHidden();
+  remember(hidden, sessionId, digest);
+  persistHidden(sessionId, digest, false);
 }
 
-function forgetHidden(sessionId: string) {
-  if (!hydrated) touchedBeforeHydration.add(sessionId);
-  if (hidden.delete(sessionId)) persistHidden();
+function forgetHidden(sessionId: string, digest: string) {
+  if (hidden.get(sessionId) !== digest) return;
+  hidden.delete(sessionId);
+  persistHidden(sessionId, digest, true);
 }
 
 function isStaleRevision(
@@ -122,7 +135,7 @@ export function createChecklistState(source: ComposerChecklistSource, sessionId:
     if (!alive || !shouldAcceptHead(head)) return false;
     const currentDismissed = dismissed();
     const clearDismissed = currentDismissed !== null && (head.digest ?? null) !== currentDismissed;
-    if (clearDismissed) forgetHidden(sessionId);
+    if (clearDismissed) forgetHidden(sessionId, currentDismissed);
     generation += 1;
     batch(() => {
       if (clearDismissed) dismissed.set(null);
