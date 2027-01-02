@@ -1005,3 +1005,92 @@ test('active shortcut recording intercepts registered call, launcher, and comman
   assert.equal(launcherOpens, 1);
   assert.equal(commandRuns, 1);
 });
+
+test('an explicit screenshot edit repairs readable malformed and empty values', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  for (const raw of ['', '{corrupt-json', 'null', '[]', 'false']) {
+    const storage = memoryStorage({ [screenshot]: raw });
+    await writeQuickToolsPreferences(
+      storage,
+      DEFAULT_QUICK_TOOLS_PREFERENCES,
+      new Set(['screenshot.size']),
+    );
+    assert.deepEqual([...storage.map.keys()], [screenshot]);
+    assert.deepEqual(
+      JSON.parse(storage.map.get(screenshot)),
+      DEFAULT_QUICK_TOOLS_PREFERENCES.screenshot,
+    );
+  }
+});
+
+test('a failed screenshot read never replaces preferences or commits sibling writes', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const storage = memoryStorage({ [screenshot]: 'invalid' });
+  storage.getItem = async (key) => {
+    if (key === screenshot) throw new Error('read failed');
+    return null;
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      DEFAULT_QUICK_TOOLS_PREFERENCES,
+      new Set(['toolsEnabled', 'screenshot.size']),
+    ),
+    /read failed/,
+  );
+  assert.deepEqual([...storage.map], [[screenshot, 'invalid']]);
+});
+
+test('a queued screenshot edit cannot persist a color from a failed flush', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const original = { ...DEFAULT_QUICK_TOOLS_PREFERENCES.screenshot, folder: 'A', future: 42 };
+  const storage = memoryStorage({ [screenshot]: JSON.stringify(original) });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let first = true;
+  storage.setItem = async (key, value) => {
+    storage.map.set(key, value);
+    if (first) {
+      first = false;
+      started.resolve();
+      await release.promise;
+      throw new Error('flush failed');
+    }
+  };
+  const prefs = DEFAULT_QUICK_TOOLS_PREFERENCES;
+  const failed = writeQuickToolsPreferences(
+    storage,
+    {
+      ...prefs,
+      screenshot: { ...prefs.screenshot, color: '#FFCC00' },
+    },
+    new Set(['screenshot.color']),
+  );
+  await started.promise;
+  const snapshot = readQuickToolsPreferences(storage, 'macos');
+  const later = writeQuickToolsPreferences(
+    storage,
+    {
+      ...prefs,
+      screenshot: { ...prefs.screenshot, size: 'large' },
+    },
+    new Set(['screenshot.size']),
+  );
+  release.resolve();
+  await assert.rejects(failed, /flush failed/);
+  assert.equal((await snapshot).screenshot.color, original.color);
+  await later;
+  assert.deepEqual(JSON.parse(storage.map.get(screenshot)), { ...original, size: 'large' });
+});
+
+test('a stale Quick Tools snapshot only patches the requested screenshot fields', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const stored = { folder: 'saved', color: '#FFCC00', size: 'small', pictureBoxes: false };
+  const storage = memoryStorage({ [screenshot]: JSON.stringify(stored) });
+  await writeQuickToolsPreferences(
+    storage,
+    DEFAULT_QUICK_TOOLS_PREFERENCES,
+    new Set(['screenshot.size']),
+  );
+  assert.deepEqual(JSON.parse(storage.map.get(screenshot)), { ...stored, size: 'medium' });
+});

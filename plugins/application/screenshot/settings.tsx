@@ -17,6 +17,13 @@
  * under the License.
  */
 
+import {
+  parseScreenshotObject,
+  editableScreenshotObject,
+  restorePreference,
+  runScreenshotPreferenceOp,
+  screenshotPatch,
+} from '../../shared/screenshotPreferences';
 import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
 import {
@@ -70,9 +77,7 @@ const defaults: Preferences = {
 };
 
 /** What was stored, each value kept only when it is one this version understands. */
-function parse(stored: string | null): Preferences {
-  if (stored === null) return defaults;
-  const value = JSON.parse(stored) as Partial<Record<keyof Preferences, unknown>>;
+function parse(value: Record<string, unknown>): Preferences {
   return {
     folder: typeof value.folder === 'string' ? value.folder : defaults.folder,
     color: COLORS.includes(value.color as never) ? (value.color as string) : defaults.color,
@@ -91,46 +96,68 @@ export type ScreenshotSettings = {
 export function createSettings(): ScreenshotSettings {
   const current = signal(defaults);
   const failure = signal<unknown>(null);
-  // A change made before the stored preferences arrive wins over them.
-  let changed = false;
-  Storage.getItem(KEY).then(
-    (stored) => {
-      if (changed) return;
-      try {
-        current.set(parse(stored));
-      } catch (reason) {
-        failure.set(reason);
-      }
-    },
-    (reason) => failure.set(reason),
-  );
-  const stopExternal = subscribeQuickToolsExternalApply((next) => {
-    changed = true;
-    current.set({
-      ...current(),
-      color: next.screenshot.color,
-      size: next.screenshot.size,
-      pictureBoxes: next.screenshot.pictureBoxes,
+  let committed = defaults;
+  const pending: Partial<Preferences>[] = [];
+  const refresh = () => current.set(Object.assign({}, committed, ...pending));
+  let external: Partial<Preferences> = {};
+  void runScreenshotPreferenceOp(() => Storage.getItem(KEY))
+    .then((stored) => {
+      committed = { ...parse(parseScreenshotObject(stored)), ...external };
+      refresh();
+    })
+    .catch((reason) => {
+      failure.set(reason);
     });
-  });
-  cleanup(stopExternal);
-  let saving: Promise<void> = Promise.resolve();
+  cleanup(
+    subscribeQuickToolsExternalApply((next, fields) => {
+      const patch = screenshotPatch(next.screenshot, fields);
+      if (!patch) return;
+      external = { ...external, ...patch };
+      committed = { ...committed, ...patch };
+      refresh();
+    }),
+  );
   return {
     current,
     failure,
     change(patch) {
-      changed = true;
-      const next = { ...current(), ...patch };
-      current.set(next);
-      const value = JSON.stringify(next);
-      const touchedWhitelisted =
-        patch.color !== undefined || patch.size !== undefined || patch.pictureBoxes !== undefined;
-      saving = saving
-        .then(async () => {
-          await Storage.setItem(KEY, value);
-          if (touchedWhitelisted) notifyQuickToolsLocalChange('screenshot');
-        })
-        .catch((reason) => failure.set(reason));
+      pending.push(patch);
+      refresh();
+      void runScreenshotPreferenceOp(async () => {
+        try {
+          const before = await Storage.getItem(KEY);
+          const stored = editableScreenshotObject(before);
+          committed = parse(stored);
+          const value = JSON.stringify({ ...stored, ...patch });
+          try {
+            await Storage.setItem(KEY, value);
+          } catch (reason) {
+            try {
+              await restorePreference(Storage, KEY, value, before);
+            } catch (rollback) {
+              throw new AggregateError(
+                [reason, rollback],
+                'Screenshot preference write and rollback failed',
+              );
+            }
+            throw reason;
+          }
+          committed = { ...committed, ...patch };
+          failure.set(null);
+          if (
+            patch.color !== undefined ||
+            patch.size !== undefined ||
+            patch.pictureBoxes !== undefined
+          ) {
+            notifyQuickToolsLocalChange('screenshot');
+          }
+        } catch (reason) {
+          failure.set(reason);
+        } finally {
+          pending.shift();
+          refresh();
+        }
+      });
     },
   };
 }

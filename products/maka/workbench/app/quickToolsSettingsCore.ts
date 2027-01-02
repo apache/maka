@@ -51,6 +51,13 @@ import {
   parseChoices,
   recordable,
 } from './quick-commands.ts';
+import {
+  parseScreenshotObject,
+  editableScreenshotObject,
+  restorePreference,
+  runScreenshotPreferenceOp,
+  screenshotPatch,
+} from '../../../../plugins/shared/screenshotPreferences.ts';
 
 export const QUICK_TOOLS_STORAGE_KEYS = {
   toolsEnabled: 'maka.quick-launcher.tools-enabled',
@@ -177,21 +184,13 @@ export interface GlobalShortcutAdapter {
   unregister(shortcut: string): void;
 }
 
-function parseRawJsonObject(raw: string | null): Record<string, unknown> {
-  if (raw === null) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Fall back to defaults when on-disk JSON is corrupt.
-  }
-  return {};
-}
-
 function parseScreenshotPreferences(raw: string | null): QuickToolsScreenshotPreferences {
-  const parsed = parseRawJsonObject(raw);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseScreenshotObject(raw);
+  } catch {
+    return { ...DEFAULT_SCREENSHOT_PREFERENCES };
+  }
   return {
     color: SCREENSHOT_COLORS.includes(parsed.color as ScreenshotInkColor)
       ? (parsed.color as ScreenshotInkColor)
@@ -260,7 +259,7 @@ export async function readQuickToolsPreferences(
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.commands),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.quickQaSyncQuestions),
-      storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot),
+      runScreenshotPreferenceOp(() => storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot)),
     ]);
 
   const toolsEnabled = rawEnabled === 'true';
@@ -305,6 +304,17 @@ export async function writeQuickToolsPreferences(
   next: QuickToolsPreferences,
   changedFields: ReadonlySet<string>,
 ): Promise<void> {
+  const screenshot = screenshotPatch(next.screenshot, changedFields);
+  const write = () => writePreferenceBatch(storage, next, changedFields, screenshot);
+  return screenshot ? runScreenshotPreferenceOp(write) : write();
+}
+
+async function writePreferenceBatch(
+  storage: StorageBackend,
+  next: QuickToolsPreferences,
+  changedFields: ReadonlySet<string>,
+  screenshot: Partial<QuickToolsScreenshotPreferences> | undefined,
+): Promise<void> {
   const keys = QUICK_TOOLS_STORAGE_KEYS;
   const writes = new Map<string, string>();
   if (changedFields.has('toolsEnabled')) writes.set(keys.toolsEnabled, String(next.toolsEnabled));
@@ -332,14 +342,13 @@ export async function writeQuickToolsPreferences(
       before: await storage.getItem(key),
     })),
   );
-  if ([...changedFields].some((field) => field.startsWith('screenshot.'))) {
+  if (screenshot) {
     const key = keys.screenshot;
     const before = await storage.getItem(key);
     const value = JSON.stringify({
-      ...parseRawJsonObject(before),
-      color: next.screenshot.color,
-      size: next.screenshot.size,
-      pictureBoxes: next.screenshot.pictureBoxes,
+      ...DEFAULT_SCREENSHOT_PREFERENCES,
+      ...editableScreenshotObject(before),
+      ...screenshot,
     });
     batch.push({ key, value, before });
   }
@@ -350,13 +359,8 @@ export async function writeQuickToolsPreferences(
   const failure = results.find((entry) => entry.status === 'rejected');
   if (!failure) return;
 
-  // NSH can expose an in-memory change even when its disk write rejected.
   const restored = await Promise.allSettled(
-    batch.map(async ({ key, value, before }) => {
-      if (before === value || (await storage.getItem(key)) !== value) return;
-      if (before === null) await storage.removeItem(key);
-      else await storage.setItem(key, before);
-    }),
+    batch.map(({ key, value, before }) => restorePreference(storage, key, value, before)),
   );
   const errors = restored.filter((entry) => entry.status === 'rejected');
   if (errors.length) {
