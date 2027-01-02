@@ -36,6 +36,7 @@ export function createScopes(app: ApplicationHost) {
   const roots = signal<string[] | null>(null);
   const failure = signal<unknown>(null);
   const personal = signal<string[]>([]);
+  let savedRaw: string | null = null;
   let savedRoots: string[] = [];
   const pending: ((paths: string[]) => string[])[] = [];
   Promise.all([Storage.getItem(KEY), app.fileSearchFolders()])
@@ -44,6 +45,7 @@ export function createScopes(app: ApplicationHost) {
       const saved: unknown = raw === null ? folders : JSON.parse(raw);
       if (!Array.isArray(saved) || !saved.every((p) => typeof p === 'string'))
         throw Error('Invalid file search folders');
+      savedRaw = raw;
       savedRoots = [...new Set<string>(saved)];
       roots.set(savedRoots);
     })
@@ -65,14 +67,25 @@ export function createScopes(app: ApplicationHost) {
       roots.set(apply(current));
       saving = saving.then(async () => {
         const next = apply(savedRoots);
+        const value = JSON.stringify(next);
         pending.shift();
         try {
-          await Storage.setItem(KEY, JSON.stringify(next));
+          await Storage.setItem(KEY, value);
+          savedRaw = value;
           savedRoots = next;
           failure.set(null);
         } catch (reason) {
           roots.set(pending.reduce((paths, change) => change(paths), savedRoots));
           failure.set(reason);
+          // NSH may update memory before the flush fails. Do not undo a newer value.
+          try {
+            if (savedRaw !== value && (await Storage.getItem(KEY)) === value) {
+              if (savedRaw === null) await Storage.removeItem(KEY);
+              else await Storage.setItem(KEY, savedRaw);
+            }
+          } catch (rollback) {
+            failure.set(new AggregateError([reason, rollback], 'Folder save and rollback failed'));
+          }
         }
       });
     },
