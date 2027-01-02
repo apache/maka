@@ -2417,6 +2417,16 @@ fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
 }
 
 #[test]
+fn sidebar_saves_a_queued_change_after_the_previous_write_fails() {
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("queue-sidebar-change", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:/saved:/").unwrap();
+    assert!(app.screen().shows("saved:time:true:2"));
+}
+
+#[test]
 fn sidebar_project_folded_from_its_covering_name_keeps_that_name_in_place() {
     const OPEN: &str = "role:button[Collapse Maka]";
     const FOLDED: &str = "role:button[Expand Maka]";
