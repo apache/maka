@@ -24,8 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 
-test('Notes stage keeps personal routes through a failed workspace scan and retries', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+async function loadStage() {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('./ui/index.tsx', import.meta.url))],
     bundle: true,
@@ -56,7 +55,30 @@ test('Notes stage keeps personal routes through a failed workspace scan and retr
       return require(id);
     },
   });
+  return module.exports.activate;
+}
 
+test('Notes stage shares a personal listing retry and reuses the recovered results', async () => {
+  const activate = await loadStage();
+  let lists = 0;
+  const host = {
+    async query() {
+      if (++lists === 1) throw new Error('notes unavailable');
+      return { notes: [{ id: 'plan', title: 'Plan', tags: [], links: [] }] };
+    },
+    subscribe: async () => ({ next: async () => null }),
+  };
+  const { search } = activate({ host, instance: ['notes'] }).exports.notes;
+  const ctx = { sessionId: 's', workspaceAvailable: false };
+  const results = await Promise.all([search('pl', ctx), search('plan', ctx)]);
+  for (const hits of results) assert.equal(hits[0]?.id, 'note:plan');
+  assert.equal((await search('plan', ctx))[0]?.id, 'note:plan');
+  assert.equal(lists, 2);
+});
+
+test('Notes stage keeps personal routes through a failed workspace scan and retries', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const activate = await loadStage();
   const unavailable = new Error('workspace unavailable');
   let offline = true;
   const host = {
@@ -74,7 +96,7 @@ test('Notes stage keeps personal routes through a failed workspace scan and retr
       throw new Error('filename only');
     },
   };
-  const { search } = module.exports.activate({ host, instance: ['notes'] }).exports.notes;
+  const { search } = activate({ host, instance: ['notes'] }).exports.notes;
   const ctx = { sessionId: 's', workspaceAvailable: true };
   const personal = await search('plan', { ...ctx, workspaceAvailable: false });
   assert.equal(personal[0].route.params.uri, 'note://plan');
