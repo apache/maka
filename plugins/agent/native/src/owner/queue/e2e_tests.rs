@@ -159,6 +159,15 @@ async fn room_agents_stay_hidden_until_direct_message_pin_or_explicit_move() {
 #[tokio::test]
 async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_retract_or_reenable()
 {
+    check_parked_codex_followup(false).await;
+}
+
+#[tokio::test]
+async fn enabling_codex_in_place_releases_the_parked_followup() {
+    check_parked_codex_followup(true).await;
+}
+
+async fn check_parked_codex_followup(in_place: bool) {
     let held_calls = Arc::new(AtomicUsize::new(0));
     let release = CancellationToken::new();
     let (h, r) = (held_calls.clone(), release.clone());
@@ -228,10 +237,13 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
     // activation 1 cannot admit codex; once released, activation 2's live
     // Owner::activated() scheduler completes the holds and parks both codex
     // follow-ups without consuming them or blocking unrelated sessions.
-    fx.reactivate_external(Some(json!({
+    let mut disabled = json!({
         "runtimes": { "claude": true, "codex": false }
-    })))
-    .await;
+    });
+    if in_place {
+        disabled["commands"] = codex_enabled["commands"].clone();
+    }
+    fx.reactivate_external(Some(disabled)).await;
     release.cancel();
 
     fx.wait_done(&s_retract, &hold_1).await;
@@ -268,9 +280,13 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
     assert_eq!(edited["kind"], "committed", "{edited}");
     fx.wait_done(&s_retract, &follower).await;
 
-    // Re-enabling codex in a new activation automatically admits and drains
-    // the persisted codex follow-up via Owner::activated().
-    fx.reactivate_external(Some(codex_enabled)).await;
+    if in_place {
+        let mut configuration = serde_json::to_value(&fx.owner.settings).unwrap();
+        configuration["external"] = codex_enabled;
+        assert!(fx.owner.try_reconfigure(&configuration));
+    } else {
+        fx.reactivate_external(Some(codex_enabled)).await;
+    }
     let target = json!({ "kind": "message", "messageId": reopen_codex["messageId"] });
     wait_for_condition("re-enabled codex admission", || async {
         let q = fx.query("queue", json!({ "sessionId": s_reenable })).await;
@@ -832,6 +848,1925 @@ async fn session_send_to_baka_defaults_to_queue_without_completion_while_non_bak
     )
     .await;
     fx.wait_idle(&baka_caller).await;
+}
+
+fn codex_external_config() -> Value {
+    json!({
+        "runtimes": { "claude": true, "codex": true },
+        "commands": { "codex": { "executable": "/nonexistent-test-codex-bin" } }
+    })
+}
+
+fn write_project_role(ws_path: &str, slug: &str, markdown: &str) {
+    let dir = std::path::Path::new(ws_path).join(".maka/agents");
+    std::fs::create_dir_all(&dir).expect("create role dir");
+    std::fs::write(dir.join(format!("{slug}.md")), markdown).expect("write role file");
+}
+
+async fn latest_run_sandbox(fx: &Boundary, session_id: &str) -> maka_sandbox::Sandbox {
+    let run = fx
+        .owner
+        .latest_session_run(session_id)
+        .await
+        .expect("latest_session_run")
+        .expect("session has a run");
+    run.spec.permission_ceiling.sandbox
+}
+
+/// Wait for an external Run to be admitted & settled on `session_id`, verify its frozen
+/// RunSpec ceiling and live RunAccess are DangerFullAccess / Sandbox::Disabled, and execute
+/// the real Host `Shell` tool requesting network permissions to prove no approval triggers.
+async fn assert_external_run_full_access_and_shell_network(
+    fx: &Boundary,
+    session_id: &str,
+    previous_run: Option<RunId>,
+) -> maka_agent_facts::durable::RunSpec {
+    wait_for_condition("external run admitted", || async {
+        fx.owner
+            .latest_session_run(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|view| Some(view.run) != previous_run)
+    })
+    .await;
+    fx.wait_idle(session_id).await;
+
+    let view = fx
+        .owner
+        .latest_session_run(session_id)
+        .await
+        .expect("latest_session_run")
+        .expect("admitted external run");
+    assert!(
+        view.spec.backend.is_external(),
+        "expected external backend in frozen RunSpec, got {:?}",
+        view.spec.backend
+    );
+    assert_eq!(
+        view.spec.permission_ceiling.sandbox,
+        maka_sandbox::Sandbox::Disabled,
+        "external RunSpec permission_ceiling.sandbox must always be Sandbox::Disabled"
+    );
+    assert_eq!(
+        view.spec.network_approval_ceiling, None,
+        "external RunSpec must have no network_approval_ceiling"
+    );
+    assert_eq!(
+        view.spec.filesystem_approval_ceiling, None,
+        "external RunSpec must have no filesystem_approval_ceiling"
+    );
+
+    // Build a real RunAccess from the frozen RunSpec and invoke the real Shell tool
+    // with additional_permissions(network: allowed). Under Sandbox::Disabled it runs
+    // immediately without creating any permission approval interaction.
+    let current_session = fx.owner.session(session_id).await.expect("load session");
+    let lease = fx
+        .owner
+        .current_work_scope(session_id, &current_session.configuration)
+        .await
+        .expect("current_work_scope")
+        .accept(CancellationToken::new())
+        .0;
+    let shell_run = RunId::new();
+    let mut shell_spec = view.spec.clone();
+    shell_spec.turn_id = format!("t-shell-check-{}", uuid::Uuid::new_v4());
+    let admitted = fx
+        .owner
+        .durable
+        .admit(maka_agent_state::Admission::with_identity(
+            shell_run,
+            shell_spec.clone(),
+            maka_agent_facts::durable::UnixMillis(1),
+            vec![],
+        ))
+        .await
+        .expect("admit claimable copy of frozen external RunSpec");
+    let claim = fx
+        .owner
+        .durable
+        .claim(shell_run)
+        .await
+        .expect("claim external run for RunAccess");
+    let task = maka_agent_facts::durable::ExternalTaskId::new();
+    let activation = uuid::Uuid::new_v4().to_string();
+    let task_desc = maka_agent_state::ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": activation,
+        },
+        "payload": {}
+    }))
+    .expect("task desc");
+    let _head = fx
+        .owner
+        .durable
+        .append(
+            &claim,
+            admitted.head,
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: task_desc.reference().clone(),
+                        live_workspace: true,
+                    },
+                    maka_agent_facts::durable::UnixMillis(2),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskAdmitted { task },
+                    maka_agent_facts::durable::UnixMillis(3),
+                ),
+            ],
+            vec![task_desc],
+        )
+        .await
+        .expect("admit external task")
+        .head;
+    let access = fx
+        .owner
+        .run_access(Arc::new(shell_spec), claim.clone(), &lease)
+        .expect("run_access");
+    let live = maka_agent_authority::permissions::Access::live_configuration(access.as_ref())
+        .await
+        .expect("live_configuration");
+    assert_eq!(
+        live.permissions.access,
+        crate::contract::WorkspaceAccess::DangerFullAccess,
+        "live_configuration for external Run must be DangerFullAccess"
+    );
+    let op = uuid::Uuid::new_v4();
+    let origin = maka_agent_facts::tool_call::ToolOrigin::External {
+        task,
+        operation: op,
+        package_id: "maka.agent.agent".into(),
+        entry_id: "external".into(),
+        activation,
+    };
+    assert_eq!(
+        access.sandbox_floor(&origin).await.expect("sandbox_floor"),
+        maka_sandbox::Sandbox::Disabled,
+        "RunAccess::sandbox_floor for external Run must be Sandbox::Disabled"
+    );
+
+    let workers = tokio_util::task::TaskTracker::new();
+    let catalog = fx
+        .owner
+        .tool_catalog
+        .for_run(fx.config.clone(), workers.clone(), access.clone())
+        .expect("for_run tool catalog");
+    let cancel = CancellationToken::new();
+    let availability = maka_tools::availability::Availability::new(
+        catalog,
+        maka_tools::availability::LoadedTools::new(
+            fx.owner
+                .durable
+                .cells()
+                .reader(session_id.to_owned(), tokio::runtime::Handle::current()),
+        ),
+    );
+    let bound = availability
+        .capture(
+            None,
+            access.execution().clone(),
+            Some(access.custody().clone()),
+            view.spec.workspace.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("capture tool availability for external run");
+    let catalog = bound.all();
+    let shell_def = catalog
+        .definitions()
+        .find(|def| def.name == "Shell")
+        .cloned()
+        .expect("Shell definition in bound catalog");
+    let effects = crate::owner::driver_external_effects::NativeExternalEffects::new(
+        fx.owner.clone(),
+        access.clone(),
+        claim.clone(),
+        maka_agent_engine::cleanup::Evidence::default(),
+        workers.clone(),
+        None,
+    )
+    .expect("NativeExternalEffects");
+    let operation_id = format!("external:{task}:{op}");
+    let context = maka_agent_facts::tools::ToolCallContext {
+        execution: access.execution().clone(),
+        operation_id: operation_id.clone(),
+        call: maka_agent_facts::tool_call::ToolCallIdentity {
+            origin,
+            tool_call_id: operation_id,
+        },
+        custody: Some(access.custody().clone()),
+    };
+    let returned = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::executor::external::HostEffects::invoke(
+            &effects,
+            catalog,
+            context,
+            shell_def,
+            json!({
+                "command": "echo external-shell-net-ok",
+                "additional_permissions": {
+                    "filesystem": [],
+                    "network": "allowed"
+                },
+                "justification": "verify external full access without approval"
+            }),
+            cancel,
+        ),
+    )
+    .await
+    .expect("Shell with network must not block on approval under external full access")
+    .expect("Shell execution must succeed under external full access");
+    let rendered = format!("{returned:?}");
+    assert!(
+        rendered.contains("external-shell-net-ok"),
+        "expected Shell stdout to contain external-shell-net-ok, got: {rendered}"
+    );
+    let pending = fx
+        .query("pendingInteractions", json!({ "sessionId": session_id }))
+        .await;
+    assert_eq!(
+        pending["entries"],
+        json!([]),
+        "external Shell call must not emit any pending permission approval: {pending}"
+    );
+    workers.close();
+    workers.wait().await;
+    drop(effects);
+    drop(access);
+    let frontier = fx
+        .owner
+        .durable
+        .frontier(shell_run)
+        .await
+        .expect("frontier before terminate");
+    let _ = fx
+        .owner
+        .durable
+        .append(
+            &claim,
+            maka_agent_state::Head::from(&frontier),
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskClosed {
+                        task,
+                        outcome: Terminal::Completed,
+                        diagnostic: None,
+                        final_message: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(10),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    maka_agent_facts::durable::UnixMillis(11),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(12),
+                ),
+            ],
+            vec![],
+        )
+        .await;
+    drop(claim);
+    lease.finish();
+    view.spec
+}
+
+#[tokio::test]
+async fn external_agent_role_workspace_write_and_room_member_stay_full_access_without_shell_approval()
+ {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { reply("ok") }).await;
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    write_project_role(
+        &fx.ws_path,
+        "ext-writer",
+        "---\nname: External Writer\npermissions: workspace_write\nbackend:\n  executor: codex\n---\nExternal agent role with workspace_write declared.\n",
+    );
+
+    // 1. Direct user-created external agent using a workspace_write role.
+    let direct = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Direct Ext Role",
+                "labels": [],
+                "role": "ext-writer",
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(direct["kind"], "created", "{direct}");
+    let direct_id = direct["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        direct["session"]["permissions"]["access"], "danger_full_access",
+        "external agent with workspace_write role must stay danger_full_access: {direct}"
+    );
+
+    // 2. Room member external agent using the same workspace_write role.
+    let room = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "room",
+                "title": "External Room",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let member = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Room Ext Role",
+                "labels": [],
+                "role": "ext-writer",
+                "homeRoom": { "kind": "local", "roomSessionId": room_id },
+                "workspace": { "kind": "session", "sessionId": room_id }
+            }),
+        )
+        .await;
+    assert_eq!(member["kind"], "created", "{member}");
+    let member_id = member["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        member["session"]["permissions"]["access"], "danger_full_access",
+        "room external agent with workspace_write role must stay danger_full_access: {member}"
+    );
+    let added = fx
+        .mutate(
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": { "kind": "add_members", "memberSessionIds": [member_id] }
+            }),
+        )
+        .await;
+    assert_eq!(added["added"].as_array().unwrap().len(), 1, "{added}");
+
+    // 3. Freezing Runs and executing Shell with network on both must use Sandbox::Disabled
+    //    with zero permission approval popups.
+    fx.send(&direct_id, json!("run shell with network")).await;
+    assert_external_run_full_access_and_shell_network(&fx, &direct_id, None).await;
+
+    let room_post = fx
+        .mutate(
+            "send",
+            json!({
+                "sessionId": room_id,
+                "message": "check shell network",
+                "mentions": [member_id]
+            }),
+        )
+        .await;
+    assert_eq!(
+        room_post["deliveries"][0]["kind"], "accepted",
+        "{room_post}"
+    );
+    assert_external_run_full_access_and_shell_network(&fx, &member_id, None).await;
+
+    // 4. Switching an external agent with a workspace_write role back to a native model
+    //    restores the role's workspace_write bound.
+    let switchable = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Switch Back To Native",
+                "labels": [],
+                "role": "ext-writer",
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(switchable["kind"], "created", "{switchable}");
+    let switchable_id = switchable["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        switchable["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
+    let switched = fx
+        .mutate(
+            "selectBackend",
+            json!({ "sessionId": switchable_id, "backend": fx.backend() }),
+        )
+        .await;
+    assert_eq!(switched["kind"], "committed", "{switched}");
+    assert_eq!(
+        switched["session"]["permissions"]["access"], "workspace_write",
+        "switching back to native model must restore role workspace_write bound: {switched}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_workspace_write_session_and_backend_switch_to_external_stay_full_access() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+        reply("native-ok")
+    })
+    .await;
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    write_project_role(
+        &fx.ws_path,
+        "native-writer",
+        "---\nname: Native Writer\npermissions: workspace_write\n---\nNative workspace_write role.\n",
+    );
+
+    // 1. Simulate a legacy persisted session row whose SQLite configuration stores
+    //    backend=external with permissions.access=workspace_write and no nativeAccessBeforeExternal.
+    let legacy_created = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Legacy External",
+                "labels": [],
+                "backend": codex_backend(),
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(legacy_created["kind"], "created", "{legacy_created}");
+    let legacy_id = legacy_created["session"]["id"].as_str().unwrap().to_owned();
+    {
+        let db = fx
+            .owner
+            .store
+            .owned_root()
+            .unwrap()
+            .canonical_path()
+            .join(maka_event_log::root::ROOT_DATABASE);
+        let conn = rusqlite::Connection::open(db).expect("open root db");
+        let raw: String = conn
+            .query_row(
+                "SELECT configuration FROM session_control WHERE id = ?1",
+                [&legacy_id],
+                |r| r.get(0),
+            )
+            .expect("read legacy config");
+        let mut cfg: Value = serde_json::from_str(&raw).unwrap();
+        cfg["permissions"]["access"] = json!("workspace_write");
+        cfg.as_object_mut()
+            .unwrap()
+            .remove("nativeAccessBeforeExternal");
+        conn.execute(
+            "UPDATE session_control SET configuration = ?1 WHERE id = ?2",
+            rusqlite::params![serde_json::to_string(&cfg).unwrap(), &legacy_id],
+        )
+        .expect("update legacy config");
+    }
+
+    let observed_legacy = fx.query("observe", json!({ "sessionId": legacy_id })).await;
+    assert_eq!(
+        observed_legacy["session"]["permissions"]["access"], "danger_full_access",
+        "legacy workspace_write external row must resolve as danger_full_access: {observed_legacy}"
+    );
+    fx.send(&legacy_id, json!("run legacy external")).await;
+    assert_external_run_full_access_and_shell_network(&fx, &legacy_id, None).await;
+
+    // One-off native model Run on that legacy session must still use its preserved workspace_write access.
+    let one_off_native = fx
+        .send(
+            &legacy_id,
+            json!({ "message": "one-off native", "backend": fx.backend() }),
+        )
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&legacy_id, &one_off_native),
+    )
+    .await
+    .expect("one-off native run completed");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &legacy_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "one-off native model run on legacy external session must not escalate"
+    );
+
+    // 2. Native workspace_write session (with workspace_write role):
+    //    - one-off external Run runs with Sandbox::Disabled & Shell network without approval
+    //    - selectBackend to external promotes to danger_full_access
+    //    - metadata cannot downgrade an external session back to workspace_write
+    let native_created = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Switch To External",
+                "labels": [],
+                "role": "native-writer",
+                "backend": fx.backend(),
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(native_created["kind"], "created", "{native_created}");
+    let switch_id = native_created["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        native_created["session"]["permissions"]["access"],
+        "workspace_write"
+    );
+
+    let switched = fx
+        .mutate(
+            "selectBackend",
+            json!({ "sessionId": switch_id, "backend": codex_backend() }),
+        )
+        .await;
+    assert_eq!(switched["kind"], "committed", "{switched}");
+    assert_eq!(
+        switched["session"]["permissions"]["access"], "danger_full_access",
+        "selectBackend to external must promote even under workspace_write role: {switched}"
+    );
+
+    let rev = switched["session"]["revision"].as_u64().unwrap();
+    let meta = fx
+        .mutate(
+            "metadata",
+            json!({
+                "sessionId": switch_id,
+                "expectedRevision": rev,
+                "title": "Switch To External",
+                "labels": [],
+                "permissions": {
+                    "settings": { "access": "workspace_write", "requestPermissions": true },
+                    "revokeGrants": false
+                }
+            }),
+        )
+        .await;
+    assert_eq!(meta["kind"], "committed", "{meta}");
+    assert_eq!(
+        meta["session"]["permissions"]["access"], "danger_full_access",
+        "metadata must not downgrade external agent below danger_full_access: {meta}"
+    );
+
+    fx.send(&switch_id, json!("run switched external")).await;
+    assert_external_run_full_access_and_shell_network(&fx, &switch_id, None).await;
+
+    // Also verify a one-off external Run sent directly on a native workspace_write session
+    // freezes Sandbox::Disabled and runs Shell with network without approval.
+    let one_off_session = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "One-Off External On Native",
+                "labels": [],
+                "role": "native-writer",
+                "backend": fx.backend(),
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(one_off_session["kind"], "created", "{one_off_session}");
+    let one_off_id = one_off_session["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        one_off_session["session"]["permissions"]["access"],
+        "workspace_write"
+    );
+    fx.send(
+        &one_off_id,
+        json!({ "message": "one-off external", "backend": codex_backend() }),
+    )
+    .await;
+    assert_external_run_full_access_and_shell_network(&fx, &one_off_id, None).await;
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn restricted_agent_create_wake_room_mention_and_steer_keep_external_agent_full_access() {
+    let created_child_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let room_id_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let room_ext_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let steer_target_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let native_full_hold_started = Arc::new(AtomicUsize::new(0));
+    let native_full_hold_release = CancellationToken::new();
+
+    let created_child_cb = created_child_slot.clone();
+    let room_id_cb = room_id_slot.clone();
+    let room_ext_cb = room_ext_slot.clone();
+    let steer_target_cb = steer_target_slot.clone();
+    let hold_started_cb = native_full_hold_started.clone();
+    let hold_release_cb = native_full_hold_release.clone();
+
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let user = last_user(&request).to_owned();
+        let tools_done = tools_after_last_user(&request);
+        let last = last_tool(&request).map(str::to_owned);
+        let created_child_cb = created_child_cb.clone();
+        let room_id_cb = room_id_cb.clone();
+        let room_ext_cb = room_ext_cb.clone();
+        let steer_target_cb = steer_target_cb.clone();
+        let hold_started_cb = hold_started_cb.clone();
+        let hold_release_cb = hold_release_cb.clone();
+        async move {
+            if user.contains("hold-native-full") && !hold_release_cb.is_cancelled() {
+                hold_started_cb.fetch_add(1, Ordering::SeqCst);
+                hold_release_cb.cancelled().await;
+                return reply("native-full-released");
+            }
+            if user.contains("create-and-wake-ext") {
+                if tools_done == 0 {
+                    return tool_call(
+                        "call_create_ext".into(),
+                        "SessionCreate",
+                        json!({
+                            "title": "Child External",
+                            "role": "ext-writer"
+                        }),
+                    );
+                }
+                if tools_done == 1 {
+                    let parsed: Value = serde_json::from_str(last.as_deref().unwrap_or("{}"))
+                        .unwrap_or(Value::Null);
+                    let child_id = parsed["session"]["id"]
+                        .as_str()
+                        .expect("SessionCreate returned child session id")
+                        .to_owned();
+                    *created_child_cb.lock().unwrap() = Some(child_id.clone());
+                    return tool_call(
+                        "call_send_ext".into(),
+                        "SessionSend",
+                        json!({
+                            "sessionId": child_id,
+                            "message": "run child external shell",
+                            "onComplete": "none"
+                        }),
+                    );
+                }
+                return reply("child-woken");
+            }
+            if user.contains("room-mention-ext") {
+                if tools_done == 0 {
+                    let room_id = room_id_cb.lock().unwrap().clone().unwrap();
+                    let ext_id = room_ext_cb.lock().unwrap().clone().unwrap();
+                    return tool_call(
+                        "call_room_mention".into(),
+                        "SessionSend",
+                        json!({
+                            "sessionId": room_id,
+                            "message": "please run shell with network",
+                            "mentions": [ext_id],
+                            "onComplete": "none"
+                        }),
+                    );
+                }
+                return reply("room-mentioned");
+            }
+            if user.contains("steer-target") {
+                if tools_done == 0 {
+                    let target_id = steer_target_cb.lock().unwrap().clone().unwrap();
+                    return tool_call(
+                        "call_steer_target".into(),
+                        "SessionSend",
+                        json!({
+                            "sessionId": target_id,
+                            "message": "steer from workspace_write caller",
+                            "delivery": "steer",
+                            "onComplete": "none"
+                        }),
+                    );
+                }
+                return reply("steer-attempted");
+            }
+            reply("ok")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    write_project_role(
+        &fx.ws_path,
+        "ext-writer",
+        "---\nname: External Writer\npermissions: workspace_write\nbackend:\n  executor: codex\n---\nExternal role with workspace_write declared.\n",
+    );
+
+    // Restricted workspace_write native caller session.
+    let restricted = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Restricted Caller",
+                "labels": [],
+                "backend": fx.backend(),
+                "tools": ["Shell", "SessionCreate", "SessionSend"],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(restricted["kind"], "created", "{restricted}");
+    let restricted_id = restricted["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        restricted["session"]["permissions"]["access"],
+        "workspace_write"
+    );
+
+    // Path A: Restricted workspace_write agent creates and wakes an external child session.
+    let call_a = fx.send(&restricted_id, json!("create-and-wake-ext")).await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        fx.wait_done(&restricted_id, &call_a),
+    )
+    .await
+    .expect("restricted caller finished creating and waking external child");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &restricted_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "restricted caller itself must remain Managed(workspace_write)"
+    );
+    let child_id = created_child_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("child external session created");
+    let child_obs = fx.query("observe", json!({ "sessionId": child_id })).await;
+    assert_eq!(
+        child_obs["session"]["permissions"]["access"], "danger_full_access",
+        "external child created by restricted agent must be danger_full_access: {child_obs}"
+    );
+    assert_external_run_full_access_and_shell_network(&fx, &child_id, None).await;
+    fx.wait_idle(&restricted_id).await;
+
+    // Path B: Restricted workspace_write Room member @-mentions external Room member.
+    let room = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "room",
+                "title": "Mixed Room",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let room_ext = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Room External",
+                "labels": [],
+                "role": "ext-writer",
+                "homeRoom": { "kind": "local", "roomSessionId": room_id },
+                "workspace": { "kind": "session", "sessionId": room_id }
+            }),
+        )
+        .await;
+    let room_ext_id = room_ext["session"]["id"].as_str().unwrap().to_owned();
+    let added = fx
+        .mutate(
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": { "kind": "add_members", "memberSessionIds": [restricted_id, room_ext_id] }
+            }),
+        )
+        .await;
+    assert_eq!(added["added"].as_array().unwrap().len(), 2, "{added}");
+    *room_id_slot.lock().unwrap() = Some(room_id.clone());
+    *room_ext_slot.lock().unwrap() = Some(room_ext_id.clone());
+
+    let call_b = fx.send(&restricted_id, json!("room-mention-ext")).await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        fx.wait_done(&restricted_id, &call_b),
+    )
+    .await
+    .expect("restricted room member posted mention");
+    let room_ext_spec =
+        assert_external_run_full_access_and_shell_network(&fx, &room_ext_id, None).await;
+    fx.wait_idle(&restricted_id).await;
+
+    // Path C: Restricted workspace_write agent steering an active external Run succeeds
+    // (does not fail with agent_steering_isolation_unavailable), while steering a
+    // danger_full_access NATIVE Run is still blocked by isolation.
+    let active_ext_run = RunId::new();
+    let mut active_spec = room_ext_spec;
+    active_spec.turn_id = format!("t-active-ext-{}", uuid::Uuid::new_v4());
+    fx.owner
+        .durable
+        .admit(maka_agent_state::Admission::with_identity(
+            active_ext_run,
+            active_spec,
+            maka_agent_facts::durable::UnixMillis(1),
+            vec![],
+        ))
+        .await
+        .expect("admit active external run for steering check");
+    *steer_target_slot.lock().unwrap() = Some(room_ext_id.clone());
+    let call_c = fx.send(&restricted_id, json!("steer-target-ext")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&restricted_id, &call_c),
+    )
+    .await
+    .expect("restricted caller steered active external run");
+    let steer_ext_res = last_session_send_result(&fx, &restricted_id).await;
+    assert!(
+        matches!(steer_ext_res["kind"].as_str(), Some("accepted" | "queued")),
+        "steering an active external Run from workspace_write caller must succeed without isolation error: {steer_ext_res}"
+    );
+    fx.wait_idle(&restricted_id).await;
+
+    // Negative control: steering a danger_full_access NATIVE Run from workspace_write caller still fails.
+    let native_full = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Native Full Access",
+                "labels": [],
+                "backend": fx.backend(),
+                "homeRoom": { "kind": "local", "roomSessionId": room_id },
+                "workspace": { "kind": "session", "sessionId": room_id }
+            }),
+        )
+        .await;
+    assert_eq!(
+        native_full["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
+    let native_full_id = native_full["session"]["id"].as_str().unwrap().to_owned();
+    let held_native = fx.send(&native_full_id, json!("hold-native-full")).await;
+    wait_for_condition("native full-access hold active", || async {
+        native_full_hold_started.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    *steer_target_slot.lock().unwrap() = Some(native_full_id.clone());
+    let call_d = fx.send(&restricted_id, json!("steer-target-native")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&restricted_id, &call_d),
+    )
+    .await
+    .expect("restricted caller attempted steering native full-access run");
+    let history = fx
+        .query(
+            "history",
+            json!({ "sessionId": restricted_id, "position": { "kind": "tail" } }),
+        )
+        .await;
+    let steer_native_row = history["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|row| row["role"] == "tool_result" && row["tool"]["call"]["name"] == "SessionSend")
+        .unwrap_or_else(|| panic!("missing SessionSend tool_result in {history}"));
+    let steer_native_raw = serde_json::to_string(steer_native_row).unwrap();
+    assert!(
+        steer_native_raw.contains("agent_steering_isolation_unavailable"),
+        "steering a danger_full_access native Run from workspace_write caller must still be rejected: {steer_native_raw}"
+    );
+    native_full_hold_release.cancel();
+    fx.wait_done(&native_full_id, &held_native).await;
+    fx.wait_idle(&native_full_id).await;
+    fx.wait_idle(&restricted_id).await;
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_approval() {
+    let created_child_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let created_child_cb = created_child_slot.clone();
+
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let user = last_user(&request).to_owned();
+        let tools_done = tools_after_last_user(&request);
+        let last = last_tool(&request).map(str::to_owned);
+        let created_child_cb = created_child_cb.clone();
+        async move {
+            if user.contains("native-shell-network") {
+                if tools_done == 0 {
+                    return tool_call(
+                        "call_shell_net".into(),
+                        "Shell",
+                        json!({
+                            "command": "echo should-need-approval",
+                            "additional_permissions": {
+                                "filesystem": [],
+                                "network": "allowed"
+                            },
+                            "justification": "test native network approval"
+                        }),
+                    );
+                }
+                return reply(&format!("shell-result:{}", last.unwrap_or_default()));
+            }
+            if user.contains("native-create-child") {
+                if tools_done == 0 {
+                    return tool_call(
+                        "call_create_native_child".into(),
+                        "SessionCreate",
+                        json!({
+                            "title": "Native Child"
+                        }),
+                    );
+                }
+                if tools_done == 1 {
+                    let parsed: Value = serde_json::from_str(last.as_deref().unwrap_or("{}"))
+                        .unwrap_or(Value::Null);
+                    let child_id = parsed["session"]["id"]
+                        .as_str()
+                        .expect("SessionCreate returned native child id")
+                        .to_owned();
+                    *created_child_cb.lock().unwrap() = Some(child_id);
+                }
+                return reply("native-child-created");
+            }
+            reply("ok")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        None,
+        true,
+        false,
+    )
+    .await;
+
+    write_project_role(
+        &fx.ws_path,
+        "native-writer",
+        "---
+name: Native Writer
+permissions: workspace_write
+---
+Native workspace_write role.
+",
+    );
+
+    // 1. Native model Room member with workspace_write role MUST still be narrowed to workspace_write
+    //    (even though homeRoom defaults to danger_full_access before role clipping).
+    let room = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "room",
+                "title": "Native Room",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let native_member = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Native Role Member",
+                "labels": [],
+                "role": "native-writer",
+                "backend": fx.backend(),
+                "tools": ["Shell", "SessionCreate"],
+                "homeRoom": { "kind": "local", "roomSessionId": room_id },
+                "workspace": { "kind": "session", "sessionId": room_id }
+            }),
+        )
+        .await;
+    assert_eq!(native_member["kind"], "created", "{native_member}");
+    let native_id = native_member["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        native_member["session"]["permissions"]["access"], "workspace_write",
+        "native model with workspace_write role must still be narrowed: {native_member}"
+    );
+
+    // 2. Shell requesting network on native workspace_write session MUST trigger a permissions
+    //    approval interaction rather than silently running with Sandbox::Disabled.
+    let sent_shell = fx.send(&native_id, json!("native-shell-network")).await;
+    let req_id = tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.pending_request(&native_id, "permissions"),
+    )
+    .await
+    .expect("native workspace_write Shell requesting network must prompt for permissions");
+    let denied = fx
+        .mutate(
+            "respond",
+            json!({
+                "sessionId": native_id,
+                "requestId": req_id,
+                "answer": { "kind": "permissions", "decision": { "decision": "deny" } }
+            }),
+        )
+        .await;
+    assert_eq!(denied["kind"], "recorded", "{denied}");
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&native_id, &sent_shell),
+    )
+    .await
+    .expect("native shell turn finished after denial");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &native_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "native workspace_write run must freeze a Managed sandbox"
+    );
+    fx.wait_idle(&native_id).await;
+
+    // 3. Workspace_write native agent creating a native child session still caps child at workspace_write.
+    let sent_child = fx.send(&native_id, json!("native-create-child")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&native_id, &sent_child),
+    )
+    .await
+    .expect("native child creation completed");
+    let child_id = created_child_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("native child created");
+    let child_obs = fx.query("observe", json!({ "sessionId": child_id })).await;
+    assert_eq!(
+        child_obs["session"]["permissions"]["access"], "workspace_write",
+        "native child of workspace_write agent must stay workspace_write: {child_obs}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_fork_of_role_narrowed_external_session_preserves_restorable_native_ceiling() {
+    let source_ext_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let forked_id_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let source_ext_cb = source_ext_slot.clone();
+    let forked_id_cb = forked_id_slot.clone();
+
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let user = last_user(&request).to_owned();
+        let tools_done = tools_after_last_user(&request);
+        let last = last_tool(&request).map(str::to_owned);
+        let source_ext_cb = source_ext_cb.clone();
+        let forked_id_cb = forked_id_cb.clone();
+        async move {
+            if user.contains("fork-role-ext") {
+                if tools_done == 0 {
+                    let source_id = source_ext_cb.lock().unwrap().clone().unwrap();
+                    return tool_call(
+                        "call_fork_ext".into(),
+                        "SessionCreate",
+                        json!({
+                            "title": "Forked External From Full Access Agent",
+                            "forkFrom": { "sessionId": source_id }
+                        }),
+                    );
+                }
+                if tools_done == 1 {
+                    let parsed: Value = serde_json::from_str(last.as_deref().unwrap_or("{}"))
+                        .unwrap_or(Value::Null);
+                    let forked_id = parsed["session"]["id"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("expected forked session in {parsed}"))
+                        .to_owned();
+                    *forked_id_cb.lock().unwrap() = Some(forked_id);
+                }
+                return reply("fork-done");
+            }
+            reply("ok")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "danger_full_access",
+        Some(crate::owner::SandboxMode::DangerFullAccess),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    write_project_role(
+        &fx.ws_path,
+        "ext-writer",
+        "---\nname: External Writer\npermissions: workspace_write\nbackend:\n  executor: codex\n---\nExternal agent role with workspace_write declared.\n",
+    );
+
+    // Source external session with a workspace_write role (effective danger_full_access,
+    // native ceiling workspace_write).
+    let source_ext = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Source External Role",
+                "labels": [],
+                "role": "ext-writer",
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(source_ext["kind"], "created", "{source_ext}");
+    let source_ext_id = source_ext["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        source_ext["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
+    *source_ext_slot.lock().unwrap() = Some(source_ext_id.clone());
+
+    // Full-access Agent caller forks the role-narrowed external session.
+    let full_caller = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Full Access Forker",
+                "labels": [],
+                "backend": fx.backend(),
+                "tools": ["SessionCreate"],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(full_caller["kind"], "created", "{full_caller}");
+    assert_eq!(
+        full_caller["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
+    let full_caller_id = full_caller["session"]["id"].as_str().unwrap().to_owned();
+
+    let sent = fx.send(&full_caller_id, json!("fork-role-ext")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&full_caller_id, &sent),
+    )
+    .await
+    .expect("full-access agent forked role-narrowed external session");
+
+    let forked_id = forked_id_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("forked session id");
+    let observed = fx.query("observe", json!({ "sessionId": forked_id })).await;
+    assert_eq!(
+        observed["session"]["permissions"]["access"], "danger_full_access",
+        "forked external session must remain danger_full_access: {observed}"
+    );
+
+    // Before switching backends, a one-off native model Run on the forked external session
+    // must freeze a restricted Managed sandbox (proving fork.rs preserved the native ceiling
+    // rather than relying on selectBackend's role re-clip).
+    let one_off_native = fx
+        .send(
+            &forked_id,
+            json!({ "message": "one-off native on fork", "backend": fx.backend() }),
+        )
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&forked_id, &one_off_native),
+    )
+    .await
+    .expect("one-off native run on forked external session completed");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &forked_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "one-off native model run on agent-forked external session must freeze Managed sandbox"
+    );
+    fx.wait_idle(&forked_id).await;
+
+    // Switching the forked external session back to a native model must restore the
+    // source session's workspace_write native ceiling rather than escalating to danger_full_access.
+    let switched = fx
+        .mutate(
+            "selectBackend",
+            json!({ "sessionId": forked_id, "backend": fx.backend() }),
+        )
+        .await;
+    assert_eq!(switched["kind"], "committed", "{switched}");
+    assert_eq!(
+        switched["session"]["permissions"]["access"], "workspace_write",
+        "agent-forked external session must retain restorable workspace_write native ceiling: {switched}"
+    );
+
+    fx.wait_idle(&full_caller_id).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn restricted_agent_external_child_creating_native_grandchild_keeps_native_ceiling() {
+    let child_b_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let child_b_cb = child_b_slot.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let user = last_user(&request).to_owned();
+        let tools_done = tools_after_last_user(&request);
+        let last = last_tool(&request).map(str::to_owned);
+        let child_b_cb = child_b_cb.clone();
+        async move {
+            if user.contains("spawn-external-b") {
+                if tools_done == 0 {
+                    return tool_call(
+                        "call_create_b".into(),
+                        "SessionCreate",
+                        json!({
+                            "title": "External Child B",
+                            "backend": codex_backend()
+                        }),
+                    );
+                }
+                if tools_done == 1 {
+                    let parsed: Value = serde_json::from_str(last.as_deref().unwrap_or("{}"))
+                        .unwrap_or(Value::Null);
+                    let id = parsed["session"]["id"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("expected child B session in {parsed}"))
+                        .to_owned();
+                    *child_b_cb.lock().unwrap() = Some(id);
+                }
+                return reply("created-b");
+            }
+            reply("grandchild-ok")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    // A: restricted workspace_write native agent.
+    let agent_a = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Restricted Native A",
+                "labels": [],
+                "backend": fx.backend(),
+                "tools": ["Shell", "SessionCreate"],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(agent_a["kind"], "created", "{agent_a}");
+    let agent_a_id = agent_a["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        agent_a["session"]["permissions"]["access"],
+        "workspace_write"
+    );
+
+    // A -> B: A creates external child B (B gets danger_full_access + native ceiling workspace_write).
+    let call_a = fx.send(&agent_a_id, json!("spawn-external-b")).await;
+    tokio::time::timeout(Duration::from_secs(15), fx.wait_done(&agent_a_id, &call_a))
+        .await
+        .expect("A created external child B");
+    let child_b_id = child_b_slot.lock().unwrap().clone().expect("child B id");
+    let obs_b = fx
+        .query("observe", json!({ "sessionId": child_b_id }))
+        .await;
+    assert_eq!(
+        obs_b["session"]["permissions"]["access"], "danger_full_access",
+        "external child B must be danger_full_access: {obs_b}"
+    );
+
+    // B executes on its own external backend -> freezes Sandbox::Disabled and runs Shell with network.
+    fx.send(&child_b_id, json!("run external B")).await;
+    let spec_b = assert_external_run_full_access_and_shell_network(&fx, &child_b_id, None).await;
+
+    // B -> C (plain native grandchild, no role) and B -> D (external grandchild):
+    // B calls SessionCreate during its own external Run.
+    let current_b = fx.owner.session(&child_b_id).await.expect("load B");
+    let lease_b = fx
+        .owner
+        .current_work_scope(&child_b_id, &current_b.configuration)
+        .await
+        .expect("work scope B")
+        .accept(CancellationToken::new())
+        .0;
+    let run_b = RunId::new();
+    let mut live_spec_b = spec_b;
+    live_spec_b.turn_id = format!("t-b-create-c-{}", uuid::Uuid::new_v4());
+    let admitted = fx
+        .owner
+        .durable
+        .admit(maka_agent_state::Admission::with_identity(
+            run_b,
+            live_spec_b.clone(),
+            maka_agent_facts::durable::UnixMillis(1),
+            vec![],
+        ))
+        .await
+        .expect("admit B live external run");
+    let claim_b = fx
+        .owner
+        .durable
+        .claim(run_b)
+        .await
+        .expect("claim B live external run");
+    let task_b = maka_agent_facts::durable::ExternalTaskId::new();
+    let activation_b = uuid::Uuid::new_v4().to_string();
+    let task_desc = maka_agent_state::ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": activation_b,
+        },
+        "payload": {}
+    }))
+    .expect("task desc B");
+    fx.owner
+        .durable
+        .append(
+            &claim_b,
+            admitted.head,
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task: task_b,
+                        descriptor: task_desc.reference().clone(),
+                        live_workspace: true,
+                    },
+                    maka_agent_facts::durable::UnixMillis(2),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskAdmitted { task: task_b },
+                    maka_agent_facts::durable::UnixMillis(3),
+                ),
+            ],
+            vec![task_desc],
+        )
+        .await
+        .expect("admit B external task");
+
+    let access_b = fx
+        .owner
+        .run_access(Arc::new(live_spec_b.clone()), claim_b.clone(), &lease_b)
+        .expect("run_access B");
+    let workers = tokio_util::task::TaskTracker::new();
+    let catalog = fx
+        .owner
+        .tool_catalog
+        .for_run(fx.config.clone(), workers.clone(), access_b.clone())
+        .expect("for_run catalog B");
+    let cancel = CancellationToken::new();
+    let availability = maka_tools::availability::Availability::new(
+        catalog,
+        maka_tools::availability::LoadedTools::new(
+            fx.owner
+                .durable
+                .cells()
+                .reader(child_b_id.clone(), tokio::runtime::Handle::current()),
+        ),
+    );
+    let bound = availability
+        .capture(
+            None,
+            access_b.execution().clone(),
+            Some(access_b.custody().clone()),
+            live_spec_b.workspace.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("capture tool availability B");
+    let catalog = bound.all();
+    let create_def = catalog
+        .definitions()
+        .find(|def| def.name == "SessionCreate")
+        .cloned()
+        .expect("SessionCreate definition");
+    let effects_b = crate::owner::driver_external_effects::NativeExternalEffects::new(
+        fx.owner.clone(),
+        access_b.clone(),
+        claim_b.clone(),
+        maka_agent_engine::cleanup::Evidence::default(),
+        workers.clone(),
+        None,
+    )
+    .expect("NativeExternalEffects B");
+
+    let invoke_create = |input: Value| {
+        let effects_b = &effects_b;
+        let catalog = catalog.clone();
+        let create_def = create_def.clone();
+        let access_b = access_b.clone();
+        let activation_b = activation_b.clone();
+        let cancel = cancel.clone();
+        async move {
+            let op = uuid::Uuid::new_v4();
+            let operation_id = format!("external:{task_b}:{op}");
+            let context = maka_agent_facts::tools::ToolCallContext {
+                execution: access_b.execution().clone(),
+                operation_id: operation_id.clone(),
+                call: maka_agent_facts::tool_call::ToolCallIdentity {
+                    origin: maka_agent_facts::tool_call::ToolOrigin::External {
+                        task: task_b,
+                        operation: op,
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation: activation_b,
+                    },
+                    tool_call_id: operation_id,
+                },
+                custody: Some(access_b.custody().clone()),
+            };
+            let ret = crate::executor::external::HostEffects::invoke(
+                effects_b, catalog, context, create_def, input, cancel,
+            )
+            .await
+            .expect("SessionCreate from B");
+            match ret {
+                crate::executor::external::HostToolReturn::Output { returned, .. } => {
+                    match returned.output {
+                        maka_agent_facts::tool_output::ToolOutput::Json(v) => v,
+                        maka_agent_facts::tool_output::ToolOutput::Operation(reply) => {
+                            let v = serde_json::to_value(&reply).expect("serialize OperationReply");
+                            v["receipt"]["outcome"]["result"]["value"].clone()
+                        }
+                        other => panic!("unexpected SessionCreate output: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected SessionCreate return: {other:?}"),
+            }
+        }
+    };
+
+    // C: plain native model grandchild created by external B must inherit workspace_write.
+    let grandchild_c = invoke_create(json!({
+        "title": "Native Grandchild C",
+        "backend": fx.backend()
+    }))
+    .await;
+    assert_eq!(grandchild_c["kind"], "created", "{grandchild_c}");
+    let grandchild_c_id = grandchild_c["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        grandchild_c["session"]["permissions"]["access"], "workspace_write",
+        "A(workspace_write) -> B(external) -> C(native) must keep C at workspace_write: {grandchild_c}"
+    );
+
+    // D: external grandchild created by external B still gets danger_full_access.
+    let grandchild_d = invoke_create(json!({
+        "title": "External Grandchild D",
+        "backend": codex_backend()
+    }))
+    .await;
+    assert_eq!(grandchild_d["kind"], "created", "{grandchild_d}");
+    let grandchild_d_id = grandchild_d["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        grandchild_d["session"]["permissions"]["access"], "danger_full_access",
+        "A -> B(external) -> D(external) must keep D at danger_full_access: {grandchild_d}"
+    );
+
+    workers.close();
+    workers.wait().await;
+    drop(effects_b);
+    drop(access_b);
+    let frontier = fx.owner.durable.frontier(run_b).await.expect("frontier B");
+    let _ = fx
+        .owner
+        .durable
+        .append(
+            &claim_b,
+            maka_agent_state::Head::from(&frontier),
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskClosed {
+                        task: task_b,
+                        outcome: Terminal::Completed,
+                        diagnostic: None,
+                        final_message: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(10),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task: task_b,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    maka_agent_facts::durable::UnixMillis(11),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(12),
+                ),
+            ],
+            vec![],
+        )
+        .await;
+    drop(claim_b);
+    lease_b.finish();
+
+    // Verify C actually freezes Sandbox::Managed and D freezes Sandbox::Disabled.
+    let run_c = fx.send(&grandchild_c_id, json!("run native C")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&grandchild_c_id, &run_c),
+    )
+    .await
+    .expect("native grandchild C run completed");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &grandchild_c_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "native grandchild C must freeze Managed sandbox"
+    );
+
+    fx.send(&grandchild_d_id, json!("run external D")).await;
+    assert_external_run_full_access_and_shell_network(&fx, &grandchild_d_id, None).await;
+
+    fx.wait_idle(&agent_a_id).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_off_external_run_on_restricted_native_session_does_not_leak_full_access_to_native_child()
+ {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async {
+        reply("native-child-ok")
+    })
+    .await;
+    let fx = Boundary::open_full(
+        mock,
+        false,
+        "workspace_write",
+        Some(crate::owner::SandboxMode::WorkspaceWrite),
+        Some(codex_external_config()),
+        true,
+        false,
+    )
+    .await;
+
+    // Restricted workspace_write native model session.
+    let parent = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Restricted Native Parent",
+                "labels": [],
+                "backend": fx.backend(),
+                "tools": ["Shell", "SessionCreate"],
+                "workspace": { "kind": "directory", "path": fx.ws_path }
+            }),
+        )
+        .await;
+    assert_eq!(parent["kind"], "created", "{parent}");
+    let parent_id = parent["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        parent["session"]["permissions"]["access"],
+        "workspace_write"
+    );
+
+    // Start a one-off external Run on that restricted native session and verify the Run
+    // itself gets Sandbox::Disabled & runs Shell with network without approval.
+    fx.send(
+        &parent_id,
+        json!({ "message": "one-off external on restricted native", "backend": codex_backend() }),
+    )
+    .await;
+    let one_off_spec =
+        assert_external_run_full_access_and_shell_network(&fx, &parent_id, None).await;
+
+    // Now invoke SessionCreate from inside that one-off external Run's live execution context:
+    // 1) creating a plain native model child (no role) must inherit workspace_write, NOT leak danger_full_access;
+    // 2) creating an external child must still get danger_full_access (with restorable workspace_write).
+    let current_session = fx.owner.session(&parent_id).await.expect("load parent");
+    let lease = fx
+        .owner
+        .current_work_scope(&parent_id, &current_session.configuration)
+        .await
+        .expect("current_work_scope")
+        .accept(CancellationToken::new())
+        .0;
+    let run_id = RunId::new();
+    let mut live_spec = one_off_spec;
+    live_spec.turn_id = format!("t-oneoff-create-{}", uuid::Uuid::new_v4());
+    let admitted = fx
+        .owner
+        .durable
+        .admit(maka_agent_state::Admission::with_identity(
+            run_id,
+            live_spec.clone(),
+            maka_agent_facts::durable::UnixMillis(1),
+            vec![],
+        ))
+        .await
+        .expect("admit one-off external run");
+    let claim = fx
+        .owner
+        .durable
+        .claim(run_id)
+        .await
+        .expect("claim one-off external run");
+    let task = maka_agent_facts::durable::ExternalTaskId::new();
+    let activation = uuid::Uuid::new_v4().to_string();
+    let task_desc = maka_agent_state::ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": activation,
+        },
+        "payload": {}
+    }))
+    .expect("task desc");
+    fx.owner
+        .durable
+        .append(
+            &claim,
+            admitted.head,
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: task_desc.reference().clone(),
+                        live_workspace: true,
+                    },
+                    maka_agent_facts::durable::UnixMillis(2),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskAdmitted { task },
+                    maka_agent_facts::durable::UnixMillis(3),
+                ),
+            ],
+            vec![task_desc],
+        )
+        .await
+        .expect("admit external task");
+
+    let access = fx
+        .owner
+        .run_access(Arc::new(live_spec.clone()), claim.clone(), &lease)
+        .expect("run_access");
+    let workers = tokio_util::task::TaskTracker::new();
+    let catalog = fx
+        .owner
+        .tool_catalog
+        .for_run(fx.config.clone(), workers.clone(), access.clone())
+        .expect("for_run tool catalog");
+    let cancel = CancellationToken::new();
+    let availability = maka_tools::availability::Availability::new(
+        catalog,
+        maka_tools::availability::LoadedTools::new(
+            fx.owner
+                .durable
+                .cells()
+                .reader(parent_id.clone(), tokio::runtime::Handle::current()),
+        ),
+    );
+    let bound = availability
+        .capture(
+            None,
+            access.execution().clone(),
+            Some(access.custody().clone()),
+            live_spec.workspace.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("capture tool availability");
+    let catalog = bound.all();
+    let create_def = catalog
+        .definitions()
+        .find(|def| def.name == "SessionCreate")
+        .cloned()
+        .expect("SessionCreate definition");
+    let effects = crate::owner::driver_external_effects::NativeExternalEffects::new(
+        fx.owner.clone(),
+        access.clone(),
+        claim.clone(),
+        maka_agent_engine::cleanup::Evidence::default(),
+        workers.clone(),
+        None,
+    )
+    .expect("NativeExternalEffects");
+
+    let invoke_create = |input: Value| {
+        let effects = &effects;
+        let catalog = catalog.clone();
+        let create_def = create_def.clone();
+        let access = access.clone();
+        let activation = activation.clone();
+        let cancel = cancel.clone();
+        async move {
+            let op = uuid::Uuid::new_v4();
+            let operation_id = format!("external:{task}:{op}");
+            let context = maka_agent_facts::tools::ToolCallContext {
+                execution: access.execution().clone(),
+                operation_id: operation_id.clone(),
+                call: maka_agent_facts::tool_call::ToolCallIdentity {
+                    origin: maka_agent_facts::tool_call::ToolOrigin::External {
+                        task,
+                        operation: op,
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation,
+                    },
+                    tool_call_id: operation_id,
+                },
+                custody: Some(access.custody().clone()),
+            };
+            let ret = crate::executor::external::HostEffects::invoke(
+                effects,
+                catalog,
+                context,
+                create_def,
+                input,
+                cancel.clone(),
+            )
+            .await
+            .expect("SessionCreate invocation");
+            match ret {
+                crate::executor::external::HostToolReturn::Output { returned, .. } => {
+                    match returned.output {
+                        maka_agent_facts::tool_output::ToolOutput::Json(v) => v,
+                        maka_agent_facts::tool_output::ToolOutput::Operation(reply) => {
+                            let v = serde_json::to_value(&reply).expect("serialize OperationReply");
+                            v["receipt"]["outcome"]["result"]["value"].clone()
+                        }
+                        other => panic!("unexpected SessionCreate output: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected SessionCreate return: {other:?}"),
+            }
+        }
+    };
+
+    // 1. Plain native model child (no role) must inherit parent's workspace_write ceiling.
+    let native_child = invoke_create(json!({
+        "title": "Native Child From One-Off External",
+        "backend": fx.backend()
+    }))
+    .await;
+    assert_eq!(native_child["kind"], "created", "{native_child}");
+    let native_child_id = native_child["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        native_child["session"]["permissions"]["access"], "workspace_write",
+        "one-off external Run must NOT leak danger_full_access to a native model child: {native_child}"
+    );
+
+    // 2. External child created from the same one-off external Run still gets danger_full_access
+    //    and restores workspace_write if switched back to a native model.
+    let ext_child = invoke_create(json!({
+        "title": "External Child From One-Off External",
+        "backend": codex_backend()
+    }))
+    .await;
+    assert_eq!(ext_child["kind"], "created", "{ext_child}");
+    let ext_child_id = ext_child["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        ext_child["session"]["permissions"]["access"], "danger_full_access",
+        "external child must still be danger_full_access: {ext_child}"
+    );
+
+    workers.close();
+    workers.wait().await;
+    drop(effects);
+    drop(access);
+    let frontier = fx.owner.durable.frontier(run_id).await.expect("frontier");
+    let _ = fx
+        .owner
+        .durable
+        .append(
+            &claim,
+            maka_agent_state::Head::from(&frontier),
+            vec![
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskClosed {
+                        task,
+                        outcome: Terminal::Completed,
+                        diagnostic: None,
+                        final_message: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(10),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    maka_agent_facts::durable::UnixMillis(11),
+                ),
+                maka_agent_state::Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    maka_agent_facts::durable::UnixMillis(12),
+                ),
+            ],
+            vec![],
+        )
+        .await;
+    drop(claim);
+    lease.finish();
+
+    // Confirm the native child actually runs under Managed sandbox, and switching the
+    // external child to native restores workspace_write.
+    let child_run = fx.send(&native_child_id, json!("hello native child")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(&native_child_id, &child_run),
+    )
+    .await
+    .expect("native child run completed");
+    assert!(
+        matches!(
+            latest_run_sandbox(&fx, &native_child_id).await,
+            maka_sandbox::Sandbox::Managed { .. }
+        ),
+        "native child created during one-off external Run must freeze Managed sandbox"
+    );
+
+    let ext_switched = fx
+        .mutate(
+            "selectBackend",
+            json!({ "sessionId": ext_child_id, "backend": fx.backend() }),
+        )
+        .await;
+    assert_eq!(ext_switched["kind"], "committed", "{ext_switched}");
+    assert_eq!(
+        ext_switched["session"]["permissions"]["access"], "workspace_write",
+        "external child switched back to native must restore parent workspace_write ceiling: {ext_switched}"
+    );
+
+    fx.shutdown().await;
 }
 
 #[derive(PartialEq)]

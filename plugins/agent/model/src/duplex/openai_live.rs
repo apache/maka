@@ -21,6 +21,7 @@ use super::*;
 #[derive(Default)]
 pub struct OpenAiLive {
     ready: bool,
+    draining: bool,
     user_no: u64,
     user_through_ms: u64,
     delegation: Option<(u64, String)>,
@@ -59,10 +60,12 @@ impl OpenAiLive {
             }));
         self.user_no += 1;
     }
+
     fn output(&self) -> String {
         format!("baka:{}", self.spoken_no)
     }
 }
+
 impl RealtimeModelAdapter for OpenAiLive {
     fn capabilities(&self) -> RealtimeCapabilities {
         RealtimeCapabilities {
@@ -73,9 +76,17 @@ impl RealtimeModelAdapter for OpenAiLive {
             vision: Vision::None,
             context: ContextSupport::Delegation,
             user_endpoint: true,
+            emits_user_transcript: RealtimeProtocol::OpenaiLive.emits_user_transcript(),
+            user_text: false,
             silence_interval: None,
+            window: WindowSpec {
+                policy: WindowPolicy::ServerManaged,
+                max_session_age: Some(Duration::from_secs(30 * 60)),
+            },
+            session_relative_clock: true,
         }
     }
+
     fn open(&mut self, setup: Setup) -> Result<Value, String> {
         *self = Self::default();
         let mut session = json!({"model":setup.model,"instructions":setup.system,"audio":{"format":{"type":"audio/pcm","rate":24000}},"delegation":{"type":"client"}});
@@ -85,14 +96,33 @@ impl RealtimeModelAdapter for OpenAiLive {
         }
         Ok(json!({"type":"session.start","session":session}))
     }
+
     fn ready(&self) -> bool {
         self.ready
     }
+
     fn close(&self) -> Option<Value> {
-        Some(json!({"type":"session.close"}))
+        (!self.draining).then(|| json!({"type":"session.close"}))
     }
+
+    fn begin_drain(&mut self) -> Result<Batch, String> {
+        let mut out = Batch::default();
+        let frame = self.close();
+        self.draining = true;
+        self.ready = false;
+        self.endpoint(u64::MAX, &mut out);
+        if let Some(frame) = frame {
+            out.send.push(frame);
+        }
+        Ok(out)
+    }
+
     fn push_media(&mut self, m: Media) -> Result<Batch, String> {
-        if !self.ready || m.jpeg.is_some() || m.audio.is_empty() || !m.audio.len().is_multiple_of(2)
+        if !self.ready
+            || self.draining
+            || m.jpeg.is_some()
+            || m.audio.is_empty()
+            || !m.audio.len().is_multiple_of(2)
         {
             return Err("expected Live PCM16".into());
         }
@@ -100,19 +130,23 @@ impl RealtimeModelAdapter for OpenAiLive {
             json!({"type":"session.input_audio.append","audio":STANDARD.encode(m.audio)}),
         ))
     }
+
     fn append_context(&mut self, c: Context) -> Result<Batch, String> {
-        if !self.ready {
+        if !self.ready || self.draining {
             return Err("Live session not started".into());
         }
         let (kind, id, text) = match c {
             Context::Thinking { id, text } => ("session.thinking.append", id, text),
             Context::Commentary { id, text } => ("session.commentary.append", id, text),
-            Context::Background(text) => {
+            Context::Background(text) if !self.draining => {
                 return Ok(Batch::send(
                     json!({"type":"session.instructions.append","content":text}),
                 ));
             }
-            Context::UserEndpoint { through_ms } => {
+            Context::UserText(_) => {
+                return Err("OpenAI Live does not support typed user text".into());
+            }
+            Context::UserEndpoint { through_ms } if !self.draining => {
                 let mut out = Batch::default();
                 if through_ms > self.user_through_ms {
                     if self.user_through_ms != 0 {
@@ -124,7 +158,7 @@ impl RealtimeModelAdapter for OpenAiLive {
                 self.user_through_ms = through_ms;
                 return Ok(out);
             }
-            Context::RollWindow(_) | Context::ToolResult { .. } => {
+            Context::ToolResult { .. } | Context::Background(_) | Context::UserEndpoint { .. } => {
                 return Err("client delegation expects commentary".into());
             }
         };
@@ -132,6 +166,7 @@ impl RealtimeModelAdapter for OpenAiLive {
             json!({"type":kind,"delegation_id":id,"content":text}),
         ))
     }
+
     fn report_playout(&mut self, p: Playout) -> Batch {
         let mut out = Batch::default();
         let id = self.output();
@@ -159,13 +194,16 @@ impl RealtimeModelAdapter for OpenAiLive {
         self.spoken_no += 1;
         out
     }
+
     fn receive(&mut self, v: Value) -> Result<Batch, String> {
         let mut out = Batch::default();
         let kind = field(&v, "type")?;
         match kind {
             "session.started" => {
-                self.ready = true;
-                out.events.push(Event::ActivityHint(ActivityHint::Ready));
+                if !self.draining {
+                    self.ready = true;
+                    out.events.push(Event::ActivityHint(ActivityHint::Ready));
+                }
             }
             "session.delegation.created" if v["delegation"]["target"] == "client" => {
                 let offset_ms = number(&v, "offset_ms")?;
@@ -214,7 +252,26 @@ impl RealtimeModelAdapter for OpenAiLive {
             }),
             "session.closed" => {
                 self.endpoint(u64::MAX, &mut out);
-                out.events.push(Event::Closed(field(&v, "reason")?.into()));
+                self.ready = false;
+                if self.draining {
+                    out.signals.push(LifecycleSignal::Drained);
+                } else {
+                    let reason = field(&v, "reason")?;
+                    match reason {
+                        "expired" | "connection_lost" => {
+                            out.events.push(Event::StopAudio);
+                            out.signals.push(LifecycleSignal::Recoverable {
+                                recovery: RecoveryMode::Rebuild,
+                                reason: reason.into(),
+                                wire_limit_tokens: None,
+                                wait_for_eof: false,
+                            });
+                        }
+                        _ => {
+                            out.events.push(Event::Closed(reason.into()));
+                        }
+                    }
+                }
             }
             "error" => return Err(v["error"].to_string()),
             _ => {}

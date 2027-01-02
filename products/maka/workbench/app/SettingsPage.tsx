@@ -710,6 +710,7 @@ export function RowLine() {
 export type SettingsRowProps = {
   label: string;
   description?: string;
+  tabularNums?: boolean;
   strongLabel?: boolean;
   /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
@@ -763,7 +764,11 @@ function renderSettingsRow(
       <If when={props.description}>
         <Text
           class={prettyTextClass}
-          style={{ ...descriptionStyle, color: theme().surfaces.group.foregrounds.muted }}
+          style={{
+            ...descriptionStyle,
+            color: theme().surfaces.group.foregrounds.muted,
+            ...(props.tabularNums ? { fontVariant: ['tabular-nums'] as const } : undefined),
+          }}
         >
           {props.description}
         </Text>

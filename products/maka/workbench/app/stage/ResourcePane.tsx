@@ -66,31 +66,31 @@ import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
+import { useBakaNavigation } from '../bakaNavigation';
 import { StageLaunchpad } from '../StageLaunchpad';
 import { Terminal } from '../Terminal';
 import { AgentTerminals, PersonalTerminals, TerminalCloseConfirmDialog } from '../Terminals';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  layered,
-  lineWidth,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  shortcut,
-  singleLineText,
-  stateLayer,
-  textTooltip,
-  floatingStyle,
-  fontWeights,
-} from '../ui';
+  Tooltip,
+  layeredColor,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveFloatingElevation,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveStatusDotColor,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
 import { CompactStageHeader, type StageTabDisplay } from './CompactStageHeader';
@@ -168,9 +168,11 @@ export function ResourcePane(props: {
   sidebarDocked?: boolean;
   compact?: boolean;
   hidden?: boolean;
+  openBesideSession?(sessionId: string): boolean | void;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
+  const bakaNavigation = useBakaNavigation();
   const compact = () => props.compact && !resources.fullscreen();
   const visible = () => !props.hidden && resources.shown();
   const sessionId = resources.sessionId();
@@ -220,12 +222,45 @@ export function ResourcePane(props: {
     cleanup(keymap.bind('mod+]', () => resources.goForward(), historyOptions));
   });
 
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const panelBtnFg = (role: 'text' | 'secondary' | 'muted' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const activeTabFg = (role: 'text' | 'secondary' | 'muted' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.group.background;
+    const hover = layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast);
+    return resolveReadableToneAcross(t.surfaces.group.foregrounds[role], [bg, hover, press], t);
+  };
+  const tabFg = (role: 'text' | 'secondary' | 'muted' | 'accentText', selected: boolean) =>
+    selected ? activeTabFg(role) : panelBtnFg(role);
   const canCloseActiveWithShortcut = platform.os !== 'web' && platform.idiom !== 'terminal';
-  const closeTabTooltip = (name: () => string, active: () => boolean) =>
-    textTooltip(() => {
-      const label = tr('Close {name}', { name: name() });
-      return canCloseActiveWithShortcut && active() ? shortcut(label, 'mod+w') : label;
-    }, 'bottom');
+  const closeTabTooltip = (name: () => string, active: () => boolean) => (
+    <Tooltip
+      placement="bottom"
+      content={(() => {
+        const label = tr('Close {name}', { name: name() });
+        return canCloseActiveWithShortcut && active() ? shortcutLabel(label, 'mod+w') : label;
+      })()}
+    />
+  );
 
   effect(() => {
     if (
@@ -440,7 +475,7 @@ export function ResourcePane(props: {
             paddingRight(),
           ),
           borderBottomWidth: 1,
-          borderBottomColor: C.lineSoft,
+          borderBottomColor: theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           flexShrink: 0,
@@ -448,12 +483,15 @@ export function ResourcePane(props: {
         }}
       >
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="panel"
           accessibilityLabel={tr('Go back')}
-          tooltip={textTooltip(() => tr('Go back'), 'bottom')}
+          tooltip={<Tooltip content={tr('Go back')} placement="bottom" />}
           disabled={!resources.canGoBack()}
           onPress={resources.goBack}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -461,18 +499,19 @@ export function ResourcePane(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
         >
-          <Icon name="back" size={14} color={C.secondary} />
+          <Icon name="back" size={14} color={panelBtnFg('secondary')} />
         </Button>
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="panel"
           accessibilityLabel={tr('Go forward')}
-          tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
+          tooltip={<Tooltip content={tr('Go forward')} placement="bottom" />}
           disabled={!resources.canGoForward()}
           onPress={resources.goForward}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -480,10 +519,8 @@ export function ResourcePane(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
         >
-          <Icon name="right" size={14} color={C.secondary} />
+          <Icon name="right" size={14} color={panelBtnFg('secondary')} />
         </Button>
 
         <Scroll
@@ -539,16 +576,22 @@ export function ResourcePane(props: {
                           height: 26,
                           flexDirection: 'row',
                           alignItems: 'center',
-                          borderRadius: radius(8),
-                          backgroundColor: selected() || lifted() ? C.card : 'transparent',
-                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                          borderColor: selected() || lifted() ? C.lineSoft : 'transparent',
-                          boxShadow: lifted() ? floatingStyle().boxShadow : undefined,
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                          backgroundColor:
+                            selected() || lifted()
+                              ? theme().surfaces.group.background
+                              : 'transparent',
+                          borderWidth: theme().terminal ? 0 : theme().geometry.lineWidth,
+                          borderColor:
+                            selected() || lifted() ? theme().colors.lineSoft : 'transparent',
+                          boxShadow: lifted() ? resolveFloatingElevation(theme()) : undefined,
                           zIndex: lifted() ? 1 : 0,
                           transform: [{ translateX: shift }],
                         }}
                         hoverStyle={
-                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                          selected()
+                            ? undefined
+                            : { backgroundColor: theme().surfaces.panel.states.hover }
                         }
                       >
                         <View
@@ -564,11 +607,11 @@ export function ResourcePane(props: {
                               kind: sec(),
                             })}
                             style={{
-                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
-                              height: platform.idiom === 'terminal' ? 26 : 24,
+                              minHeight: theme().terminal ? 26 : 24,
+                              height: theme().terminal ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(7),
+                              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -581,20 +624,22 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            activeStyle={quietActiveStyle()}
-                            focusVisibleStyle={quietFocusStyle()}
+                            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                            focusVisibleStyle={resolveFocusRingStyle(theme())}
                           >
                             <Icon
                               name={meta().icon}
                               size={13}
-                              color={selected() ? C.text : C.secondary}
+                              color={selected() ? tabFg('text', true) : tabFg('secondary', false)}
                             />
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  color: selected() ? C.text : C.secondary,
-                                  fontWeight: selected() ? fontWeights.medium : undefined,
+                                  ...captionStyle(),
+                                  color: selected()
+                                    ? tabFg('text', true)
+                                    : tabFg('secondary', false),
+                                  fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
                                   flexShrink: 1,
                                   minWidth: 0,
                                 },
@@ -617,18 +662,24 @@ export function ResourcePane(props: {
                                   height: 6,
                                   borderRadius: 3,
                                   flexShrink: 0,
-                                  backgroundColor:
+                                  backgroundColor: resolveStatusDotColor(
+                                    theme(),
                                     resources.terminals.attention() === 'danger'
-                                      ? C.danger
+                                      ? 'danger'
                                       : resources.terminals.attention() === 'success'
-                                        ? C.success
-                                        : C.accent,
+                                        ? 'success'
+                                        : 'accent',
+                                    'panel',
+                                  ),
                                 }}
                               />
                             </If>
                           </Tab>
                         </View>
                         <Button
+                          emphasis="quiet"
+                          size="sm"
+                          surface={selected() ? 'group' : 'panel'}
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
                           tooltip={closeTabTooltip(() => meta().label, selected)}
                           onPress={inputAction(resources.closeSection, {
@@ -638,16 +689,16 @@ export function ResourcePane(props: {
                           style={{
                             width: 22,
                             height: 22,
+                            minHeight: 22,
+                            paddingHorizontal: 0,
+                            paddingVertical: 0,
                             marginRight: 2,
-                            borderRadius: radius(4),
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
                         >
-                          <Icon name="close" size={12} color={C.muted} />
+                          <Icon name="close" size={12} color={tabFg('muted', selected())} />
                         </Button>
                       </View>
                     );
@@ -689,18 +740,24 @@ export function ResourcePane(props: {
                           height: 26,
                           flexDirection: 'row',
                           alignItems: 'center',
-                          borderRadius: radius(8),
-                          backgroundColor: selected() || lifted() ? C.card : 'transparent',
-                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                          borderColor: selected() || lifted() ? C.lineSoft : 'transparent',
-                          boxShadow: lifted() ? floatingStyle().boxShadow : undefined,
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                          backgroundColor:
+                            selected() || lifted()
+                              ? theme().surfaces.group.background
+                              : 'transparent',
+                          borderWidth: theme().terminal ? 0 : theme().geometry.lineWidth,
+                          borderColor:
+                            selected() || lifted() ? theme().colors.lineSoft : 'transparent',
+                          boxShadow: lifted() ? resolveFloatingElevation(theme()) : undefined,
                           zIndex: lifted() ? 1 : 0,
                           transform: [{ translateX: shift }],
                           opacity:
                             tabReorder.state()?.dropRect && dragging() && !lifted() ? 0.35 : 1,
                         }}
                         hoverStyle={
-                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                          selected()
+                            ? undefined
+                            : { backgroundColor: theme().surfaces.panel.states.hover }
                         }
                       >
                         <View
@@ -721,13 +778,13 @@ export function ResourcePane(props: {
                             accessibilityLabel={tr('Preview {name}', {
                               name: tabLabel(),
                             })}
-                            tooltip={textTooltip(tabLabel, 'bottom')}
+                            tooltip={<Tooltip content={tabLabel()} placement="bottom" />}
                             style={{
-                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
-                              height: platform.idiom === 'terminal' ? 26 : 24,
+                              minHeight: theme().terminal ? 26 : 24,
+                              height: theme().terminal ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(7),
+                              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -735,30 +792,32 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            activeStyle={quietActiveStyle()}
-                            focusVisibleStyle={quietFocusStyle()}
+                            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                            focusVisibleStyle={resolveFocusRingStyle(theme())}
                           >
                             <Icon
                               name={tabIcon(tab())}
                               size={13}
                               color={
                                 tab().kind === 'pr'
-                                  ? C.accentText
+                                  ? tabFg('accentText', selected())
                                   : selected()
-                                    ? C.text
-                                    : C.secondary
+                                    ? tabFg('text', true)
+                                    : tabFg('secondary', false)
                               }
                             />
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  color: selected() ? C.text : C.secondary,
-                                  fontWeight: selected() ? fontWeights.medium : undefined,
+                                  ...captionStyle(),
+                                  color: selected()
+                                    ? tabFg('text', true)
+                                    : tabFg('secondary', false),
+                                  fontWeight: selected() ? FONT_WEIGHTS.medium : undefined,
                                   flexShrink: 1,
                                   minWidth: 0,
                                 },
-                                singleLineText,
+                                SINGLE_LINE_TEXT,
                               ]}
                             >
                               {parts().text}
@@ -766,9 +825,9 @@ export function ResourcePane(props: {
                             <If when={Boolean(parts().badge)}>
                               <Text
                                 style={{
-                                  ...captionTextStyle,
+                                  ...captionStyle(),
                                   fontFamily: 'monospace',
-                                  color: C.muted,
+                                  color: tabFg('muted', selected()),
                                   flexShrink: 0,
                                 }}
                               >
@@ -778,6 +837,9 @@ export function ResourcePane(props: {
                           </Tab>
                         </View>
                         <Button
+                          emphasis="quiet"
+                          size="sm"
+                          surface={selected() ? 'group' : 'panel'}
                           onPress={inputAction(resources.closeTab, {
                             sessionId: tab().sessionId,
                             instance: tab().instance,
@@ -789,16 +851,16 @@ export function ResourcePane(props: {
                           style={{
                             width: 22,
                             height: 22,
+                            minHeight: 22,
+                            paddingHorizontal: 0,
+                            paddingVertical: 0,
                             marginRight: 2,
-                            borderRadius: radius(4),
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
                         >
-                          <Icon name="close" size={12} color={C.muted} />
+                          <Icon name="close" size={12} color={tabFg('muted', selected())} />
                         </Button>
                       </View>
                     );
@@ -809,21 +871,24 @@ export function ResourcePane(props: {
 
             {/* + New Tab Button right after the last tab */}
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
               accessibilityLabel={tr('New tab')}
-              tooltip={textTooltip(() => tr('New tab'), 'bottom')}
+              tooltip={<Tooltip content={tr('New tab')} placement="bottom" />}
               onPress={inputAction(resources.openLaunchpad, { sessionId })}
               style={{
                 width: 28,
                 height: 28,
-                borderRadius: radius(8),
+                minHeight: 28,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
             >
-              <Icon name="plus" size={14} color={C.muted} />
+              <Icon name="plus" size={14} color={panelBtnFg('muted')} />
             </Button>
           </Tabs>
         </Scroll>
@@ -835,72 +900,96 @@ export function ResourcePane(props: {
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
               <If when={props.docked}>
                 <Button
+                  emphasis="quiet"
+                  size="sm"
+                  surface="panel"
                   accessibilityLabel={tr('Enter fullscreen')}
-                  tooltip={textTooltip(
-                    () => shortcut(tr('Enter fullscreen'), 'shift+mod+f'),
-                    'bottom',
-                  )}
+                  tooltip={
+                    <Tooltip
+                      content={shortcutLabel(tr('Enter fullscreen'), 'shift+mod+f')}
+                      placement="bottom"
+                    />
+                  }
                   onPress={() => resources.setFullscreen(true)}
                   style={{
                     width: 28,
                     height: 28,
-                    borderRadius: radius(8),
+                    minHeight: 28,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
-                  <Icon name="expand" size={14} color={C.muted} />
+                  <Icon name="expand" size={14} color={panelBtnFg('muted')} />
                 </Button>
               </If>
               <Button
+                emphasis="quiet"
+                size="sm"
+                surface="panel"
                 accessibilityLabel={tr('Close workspace preview')}
                 onPress={inputAction(resources.close, closeTarget())}
-                tooltip={textTooltip(() => tr('Close workspace preview · Esc'), 'bottom')}
+                tooltip={
+                  <Tooltip content={tr('Close workspace preview · Esc')} placement="bottom" />
+                }
                 style={{
                   width: 28,
                   height: 28,
-                  borderRadius: radius(8),
+                  minHeight: 28,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
               >
                 <Icon
                   name={
                     props.docked ? (isRtlLayout() ? 'sidebarCollapse' : 'panelRightClose') : 'close'
                   }
                   size={props.docked ? 15 : 14}
-                  color={C.secondary}
+                  color={panelBtnFg('secondary')}
                 />
               </Button>
             </View>
           }
         >
           <Button
+            emphasis="default"
+            size="sm"
+            surface="panel"
+            fill={theme().surfaces.group.background}
             accessibilityLabel={tr('Exit fullscreen')}
-            tooltip={textTooltip(() => shortcut(tr('Exit fullscreen'), 'shift+mod+f'), 'bottom')}
+            tooltip={
+              <Tooltip
+                content={shortcutLabel(tr('Exit fullscreen'), 'shift+mod+f')}
+                placement="bottom"
+              />
+            }
             onPress={() => resources.setFullscreen(false)}
             style={{
               height: 28,
+              minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
-              backgroundColor: C.card,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+              borderWidth: theme().highContrast ? theme().geometry.lineWidth : 0,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
-            activeStyle={{ backgroundColor: layered(C.card, 'press') }}
-            focusStyle={quietFocusStyle()}
           >
-            <Icon name="minimize" size={13} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+            <Icon name="minimize" size={13} color={activeTabFg('secondary')} />
+            <Text
+              style={{
+                ...captionStyle(),
+                color: activeTabFg('text'),
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
               {tr('Exit fullscreen')}
             </Text>
           </Button>
@@ -941,7 +1030,7 @@ export function ResourcePane(props: {
       style={{
         flex: 1,
         minHeight: 0,
-        backgroundColor: C.panel,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <DragGhostOverlay
@@ -1203,6 +1292,33 @@ export function ResourcePane(props: {
                       );
                       return true;
                     },
+                    openFile(target) {
+                      const sid =
+                        target.sessionId ?? tabSessionId ?? resources.sessionId() ?? undefined;
+                      return resources.openFileSourceRef({ ...target, sessionId: sid });
+                    },
+                    openDiff(target) {
+                      const sid =
+                        target.sessionId ?? tabSessionId ?? resources.sessionId() ?? undefined;
+                      return resources.openDiffSourceRef({ ...target, sessionId: sid });
+                    },
+                    openBesideSession(targetSessionId) {
+                      if (props.openBesideSession) {
+                        const result = props.openBesideSession(targetSessionId);
+                        return result !== false;
+                      }
+                      const nav = bakaNavigation;
+                      const rootId = nav?.work.draftRootId();
+                      if (nav?.work && rootId) {
+                        nav.work.openBeside({
+                          rootId,
+                          sessionId: targetSessionId,
+                          kind: 'agent',
+                        });
+                        return true;
+                      }
+                      return false;
+                    },
                     close() {
                       void resources.closeTab({
                         sessionId: tabSessionId,
@@ -1443,10 +1559,32 @@ function OriginalImageCanvas(props: {
       },
     );
   };
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const toolbarFg = (role: 'secondary' | 'muted') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   const controlButtonStyle = () => ({
     width: 28,
     height: 28,
-    borderRadius: radius(8),
+    minHeight: 28,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
     flexShrink: 0,
@@ -1486,12 +1624,15 @@ function OriginalImageCanvas(props: {
         <If when={count() > 1}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
               pressScale="icon"
               ref={(node) => {
                 previousButton = node;
               }}
               accessibilityLabel={tr('Previous image')}
-              tooltip={textTooltip(() => tr('Previous image · ←'))}
+              tooltip={<Tooltip content={tr('Previous image · ←')} />}
               disabled={index() === 0}
               onFocusIn={() => {
                 focusedPager = -1;
@@ -1502,18 +1643,28 @@ function OriginalImageCanvas(props: {
               onPress={() => go(-1)}
               style={controlButtonStyle()}
             >
-              <Icon name="back" size={14} color={C.secondary} />
+              <Icon name="back" size={14} color={toolbarFg('secondary')} />
             </Button>
-            <Text style={{ ...captionTextStyle, fontFamily: 'monospace', color: C.secondary }}>
+            <Text
+              style={{
+                ...captionStyle(),
+                fontFamily: 'monospace',
+                fontVariant: ['tabular-nums'],
+                color: theme().surfaces.panel.foregrounds.secondary,
+              }}
+            >
               {`${index() + 1}/${count()}`}
             </Text>
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
               pressScale="icon"
               ref={(node) => {
                 nextButton = node;
               }}
               accessibilityLabel={tr('Next image')}
-              tooltip={textTooltip(() => tr('Next image · →'))}
+              tooltip={<Tooltip content={tr('Next image · →')} />}
               disabled={index() === count() - 1}
               onFocusIn={() => {
                 focusedPager = 1;
@@ -1524,7 +1675,7 @@ function OriginalImageCanvas(props: {
               onPress={() => go(1)}
               style={controlButtonStyle()}
             >
-              <Icon name="right" size={14} color={C.secondary} />
+              <Icon name="right" size={14} color={toolbarFg('secondary')} />
             </Button>
           </View>
         </If>
@@ -1532,47 +1683,60 @@ function OriginalImageCanvas(props: {
           testID="image-preview-dimensions"
           style={[
             {
-              ...captionTextStyle,
+              ...captionStyle(),
               fontFamily: 'monospace',
+              fontVariant: ['tabular-nums'],
               flex: 1,
               minWidth: 0,
-              color: C.muted,
+              color: theme().surfaces.panel.foregrounds.muted,
             },
-            singleLineText,
+            SINGLE_LINE_TEXT,
           ]}
         >
           {canvas.size() ? `${canvas.size()!.width} × ${canvas.size()!.height}` : ''}
         </Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             pressScale="icon"
             accessibilityLabel={tr('Zoom image out')}
-            tooltip={textTooltip(() => shortcut(tr('Zoom image out'), 'minus'))}
+            tooltip={<Tooltip content={shortcutLabel(tr('Zoom image out'), 'minus')} />}
             disabled={!canvas.size()}
             onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'out' })}
             style={controlButtonStyle()}
           >
-            <Icon name="minus" size={14} color={C.secondary} />
+            <Icon name="minus" size={14} color={toolbarFg('secondary')} />
           </Button>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             testID="image-preview-zoom-toggle"
             accessibilityLabel={
               canvas.nextToggleKind() === 'actual'
                 ? tr('Show image at actual size')
                 : tr('Fit image to window')
             }
-            tooltip={textTooltip(() =>
-              canvas.nextToggleKind() === 'actual'
-                ? shortcut(tr('Show image at actual size'), '1')
-                : shortcut(tr('Fit image to window'), '0'),
-            )}
+            tooltip={
+              <Tooltip
+                content={
+                  canvas.nextToggleKind() === 'actual'
+                    ? shortcutLabel(tr('Show image at actual size'), '1')
+                    : shortcutLabel(tr('Fit image to window'), '0')
+                }
+              />
+            }
             disabled={!canvas.size()}
             onPress={canvas.toggleZoom}
             style={{
               height: 28,
+              minHeight: 28,
               minWidth: 48,
               paddingHorizontal: 6,
-              borderRadius: radius(8),
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
@@ -1580,45 +1744,52 @@ function OriginalImageCanvas(props: {
           >
             <Text
               style={{
-                ...captionTextStyle,
+                ...captionStyle(),
                 fontFamily: 'monospace',
-                color: C.secondary,
+                fontVariant: ['tabular-nums'],
+                color: toolbarFg('secondary'),
               }}
             >
               {canvas.size() ? `${canvas.zoomPercent()}%` : ''}
             </Text>
           </Button>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             pressScale="icon"
             accessibilityLabel={tr('Zoom image in')}
-            tooltip={textTooltip(() => shortcut(tr('Zoom image in'), 'plus'))}
+            tooltip={<Tooltip content={shortcutLabel(tr('Zoom image in'), 'plus')} />}
             disabled={!canvas.size()}
             onPress={() => canvas.control({ key: galleryImageKey(image()), kind: 'in' })}
             style={controlButtonStyle()}
           >
-            <Icon name="plus" size={14} color={C.secondary} />
+            <Icon name="plus" size={14} color={toolbarFg('secondary')} />
           </Button>
           <View
             style={{
               width: 1,
               height: 14,
-              backgroundColor: C.lineSoft,
+              backgroundColor: theme().colors.lineSoft,
               marginHorizontal: 2,
               flexShrink: 0,
             }}
           />
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             ref={(node) => {
               fullscreenButton = node;
             }}
             pressScale="icon"
             accessibilityLabel={tr('Open image full screen')}
-            tooltip={textTooltip(() => tr('Open full screen'))}
+            tooltip={<Tooltip content={tr('Open full screen')} />}
             disabled={!canvas.size() && !page()}
             onPress={openFullscreen}
             style={controlButtonStyle()}
           >
-            <Icon name="expand" size={14} color={C.secondary} />
+            <Icon name="expand" size={14} color={toolbarFg('secondary')} />
           </Button>
         </View>
       </View>
@@ -1634,6 +1805,8 @@ function OriginalImage(props: {
   active(): boolean;
   openImageViewer: OpenImageViewer;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const host = useHost();
   effect(() => {
     if (!props.visible()) return;
@@ -1652,6 +1825,24 @@ function OriginalImage(props: {
       });
     });
   };
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const linkBtnFg = (role: 'text' | 'secondary') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
       <If when={showSourceHeader()}>
@@ -1659,7 +1850,11 @@ function OriginalImage(props: {
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+                {
+                  ...captionStyle(),
+                  color: theme().surfaces.panel.foregrounds.secondary,
+                  fontWeight: FONT_WEIGHTS.medium,
+                },
                 { numberOfLines: 1 },
               ]}
             >
@@ -1667,8 +1862,11 @@ function OriginalImage(props: {
             </Text>
             <If when={Boolean(props.image.hostname)}>
               <Text
-                tooltip={textTooltip(() => props.image.externalUrl ?? props.image.hostname!)}
-                style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                tooltip={<Tooltip content={props.image.externalUrl ?? props.image.hostname!} />}
+                style={[
+                  { ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted },
+                  { numberOfLines: 1 },
+                ]}
               >
                 {props.image.hostname!}
               </Text>
@@ -1676,21 +1874,25 @@ function OriginalImage(props: {
           </View>
           <If when={Boolean(props.image.externalUrl)}>
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="panel"
               accessibilityLabel={tr('Open in browser')}
-              tooltip={textTooltip(() => tr('Open in browser'))}
+              tooltip={<Tooltip content={tr('Open in browser')} />}
               onPress={inputAction(openExternal, null)}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
                 minHeight: 28,
                 paddingHorizontal: 8,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 5,
               }}
-              focusStyle={quietFocusStyle()}
             >
-              <Icon name="arrow" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open in browser')}</Text>
+              <Icon name="arrow" size={13} color={linkBtnFg('secondary')} />
+              <Text style={{ ...captionStyle(), color: linkBtnFg('text') }}>
+                {tr('Open in browser')}
+              </Text>
             </Button>
           </If>
         </View>

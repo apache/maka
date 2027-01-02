@@ -639,7 +639,16 @@ impl SeekTable {
         blob: &rusqlite::blob::Blob<'_>,
         expected_logical: Option<u64>,
     ) -> io::Result<Self> {
-        let blob_len = blob.len();
+        Self::from_range(blob, 0, blob.len(), expected_logical, None)
+    }
+
+    fn from_range(
+        blob: &rusqlite::blob::Blob<'_>,
+        base: usize,
+        blob_len: usize,
+        expected_logical: Option<u64>,
+        max_frames: Option<usize>,
+    ) -> io::Result<Self> {
         if blob_len < SKIPPABLE_HEADER_SIZE + SEEKABLE_FOOTER_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -647,15 +656,21 @@ impl SeekTable {
             ));
         }
         let mut footer = [0_u8; SEEKABLE_FOOTER_SIZE];
-        blob.read_at_exact(&mut footer, blob_len - SEEKABLE_FOOTER_SIZE)
+        blob.read_at_exact(&mut footer, base + blob_len - SEEKABLE_FOOTER_SIZE)
             .map_err(io::Error::other)?;
         let (num_frames, table_start, frame_size) = Self::parse_footer(&footer, blob_len as u64)?;
         let start = usize::try_from(table_start).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "seekable table offset overflow")
         })?;
+        if max_frames.is_some_and(|max| num_frames > max) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized frame directory",
+            ));
+        }
         let prefix_len = blob_len - SEEKABLE_FOOTER_SIZE - start;
         let mut prefix = vec![0_u8; prefix_len];
-        blob.read_at_exact(&mut prefix, start)
+        blob.read_at_exact(&mut prefix, base + start)
             .map_err(io::Error::other)?;
         Self::parse_body(
             &prefix,
@@ -994,6 +1009,13 @@ fn decode_packed_via_ctx(
 }
 
 pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), StoreError> {
+    if !connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='maka_root_instance_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        crate::connection::register_instance_id(connection, crate::connection::new_instance_id())?;
+    }
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
     connection.create_scalar_function("maka_content_bytes", 2, flags, move |ctx| {
@@ -1439,6 +1461,7 @@ pub fn read(
 pub struct SeekableZstdReader<'c> {
     blob: rusqlite::blob::Blob<'c>,
     table: SeekTable,
+    embedded: bool,
     pos: u64,
     cached_frame: Option<usize>,
     comp_buf: Vec<u8>,
@@ -1461,6 +1484,41 @@ impl<'c> SeekableZstdReader<'c> {
         Ok(Self {
             blob,
             table,
+            embedded: false,
+            pos: 0,
+            cached_frame: None,
+            comp_buf: Vec::new(),
+            frame_buf: Vec::new(),
+        })
+    }
+
+    pub fn open_range(
+        blob: rusqlite::blob::Blob<'c>,
+        base: usize,
+        len: usize,
+        logical: u64,
+    ) -> Result<Self, StoreError> {
+        if base.checked_add(len).is_none_or(|end| end > blob.len()) || logical > i32::MAX as u64 {
+            return Err(StoreError::InvalidTransition(
+                "invalid seekable content range".into(),
+            ));
+        }
+        let count = (logical as usize).div_ceil(SEEKABLE_FRAME_BYTES);
+        let mut table = SeekTable::from_range(&blob, base, len, Some(logical), Some(count))?;
+        for entry in &mut table.entries {
+            if entry.comp_size as usize > SEEKABLE_FRAME_BYTES * 2
+                || entry.dec_size as usize > SEEKABLE_FRAME_BYTES
+            {
+                return Err(StoreError::InvalidTransition(
+                    "invalid embedded seekable frame".into(),
+                ));
+            }
+            entry.comp_offset += base as u64;
+        }
+        Ok(Self {
+            blob,
+            table,
+            embedded: true,
             pos: 0,
             cached_frame: None,
             comp_buf: Vec::new(),
@@ -1487,9 +1545,31 @@ impl<'c> SeekableZstdReader<'c> {
             .read_at_exact(&mut self.comp_buf, comp_offset)
             .map_err(io::Error::other)?;
         self.frame_buf.resize(entry.dec_size as usize, 0);
-        let written = with_decompressor(|decompressor| {
-            decompressor.decompress_to_buffer(&self.comp_buf, &mut self.frame_buf)
-        })?;
+        let written = if self.embedded {
+            if self.comp_buf.get(4).is_none_or(|flags| flags & 4 == 0)
+                || zstd::zstd_safe::find_frame_compressed_size(&self.comp_buf)
+                    != Ok(self.comp_buf.len())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid archive seekable frame",
+                ));
+            }
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(self.comp_buf.as_slice())?;
+            decoder.window_log_max(16)?;
+            decoder.read_exact(&mut self.frame_buf)?;
+            if decoder.read(&mut [0])? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized archive seekable frame",
+                ));
+            }
+            self.frame_buf.len()
+        } else {
+            with_decompressor(|decompressor| {
+                decompressor.decompress_to_buffer(&self.comp_buf, &mut self.frame_buf)
+            })?
+        };
         if written != entry.dec_size as usize {
             self.cached_frame = None;
             return Err(io::Error::new(
@@ -2260,5 +2340,5 @@ pub fn recompress_legacy_batch(
 mod stream;
 pub use stream::{
     PreparedStreamBatch, PreparedStreamContent, prepare_stream, prepare_stream_raw,
-    put_prepared_stream, put_stream,
+    put_prepared_stream, put_stream, write_seekable_if_smaller,
 };

@@ -17,26 +17,64 @@
  * under the License.
  */
 
+import { computed, platform, token } from 'nsh';
+import { tr } from '../../locale';
+import { activeHostInfo } from '../../state/hostPool';
+import { GroupRow, IconBadge, InsetGroup } from '../../ui';
 import { DeviceDetailScreen } from './DeviceDetailScreen';
-import { HostSettingsRows } from './SettingsRootScreen';
-import type { HostSettingDomain } from './hostSettingDomains';
+import { hostSettingGroups, type HostSettingDomain } from './hostSettingDomains';
 
 export function ComputerSettingsScreen(props: {
   rootId: string;
-  onOpenLog(): void;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
-  onOpenAutomations: (rootId: string) => void;
+  onOpenAutomations?: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
+  const groups = computed(() =>
+    hostSettingGroups(
+      activeHostInfo(props.rootId)?.endpoints ?? [],
+      !!props.onOpenAutomations,
+      platform.os === 'ios',
+    ),
+  );
+
   return (
     <DeviceDetailScreen
       rootId={props.rootId}
-      onOpenLog={props.onOpenLog}
       onBack={props.onBack}
-      onOpenNotes={props.onOpenNotes}
-      onOpenAutomations={props.onOpenAutomations}
-      settings={<HostSettingsRows rootId={props.rootId} onOpen={props.onOpen} />}
+      settings={
+        <Each of={groups()} key={(group) => group.header}>
+          {(group) => (
+            <InsetGroup header={tr(group().header)}>
+              <Each of={group().rows} key={(row) => row.domain}>
+                {(row, index) => (
+                  <GroupRow
+                    leading={
+                      <IconBadge
+                        name={row().icon}
+                        background={token(row().badge)}
+                        size={28}
+                        iconSize={15}
+                      />
+                    }
+                    title={tr(row().title)}
+                    multiline
+                    chevron
+                    divider={index() < group().rows.length - 1}
+                    onPress={() => {
+                      const { domain } = row();
+                      if (domain === 'notes') props.onOpenNotes(props.rootId);
+                      else if (domain === 'automations') props.onOpenAutomations?.(props.rootId);
+                      else props.onOpen(domain, props.rootId);
+                    }}
+                  />
+                )}
+              </Each>
+            </InsetGroup>
+          )}
+        </Each>
+      }
     />
   );
 }

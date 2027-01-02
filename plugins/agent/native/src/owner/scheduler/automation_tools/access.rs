@@ -214,14 +214,20 @@ impl NativeCallAccess for Call {
         through: Option<u64>,
         before: Option<&'a str>,
         context: &'a Context,
-    ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
+    ) -> BoxFuture<'a, Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>>
+    {
         Box::pin(async move {
             self.current().await?;
             let owner = &self.owner;
-            owner
+            let (markdown, through) = owner
                 .render_session_markdown(session_id, through, before, None, context.scope())
                 .await
-                .map_err(ToolError::Failed)
+                .map_err(ToolError::Failed)?;
+            Ok(maka_agent_authority::computer::RenderedSessionResource {
+                markdown,
+                through,
+                terminal_run: None,
+            })
         })
     }
     fn read_external_history<'a>(

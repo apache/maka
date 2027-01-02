@@ -20,7 +20,7 @@
 import { Text, View } from 'nsh';
 import type { ProfileAvatar as Avatar } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
-import { C, isDark, fontWeights } from './ui';
+import { FONT_WEIGHTS, useResolvedTheme } from '@maka-agent/ui';
 
 type AvatarColors = { background: string; foreground: string };
 
@@ -42,8 +42,10 @@ const palette = {
 } satisfies Record<'light' | 'dark', Record<Avatar, AvatarColors>>;
 
 export function ProfileAvatar(props: { name: string; avatar?: Avatar | null; size: number }) {
-  const color = () => (props.avatar ? palette[isDark() ? 'dark' : 'light'][props.avatar] : null);
-  const foreground = () => color()?.foreground ?? C.secondary;
+  const theme = () => useResolvedTheme();
+  const color = () =>
+    props.avatar ? palette[theme().dark ? 'dark' : 'light'][props.avatar] : null;
+  const foreground = () => color()?.foreground ?? theme().surfaces.panel.foregrounds.secondary;
   const initial = () => Array.from(props.name.trim())[0]?.toLocaleUpperCase();
   return (
     <View
@@ -55,7 +57,7 @@ export function ProfileAvatar(props: { name: string; avatar?: Avatar | null; siz
         flexShrink: 0,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: color()?.background ?? C.surface,
+        backgroundColor: color()?.background ?? theme().surfaces.group.background,
       }}
     >
       <If
@@ -65,7 +67,7 @@ export function ProfileAvatar(props: { name: string; avatar?: Avatar | null; siz
         <Text
           style={{
             fontSize: props.size * 0.46,
-            fontWeight: fontWeights.semibold,
+            fontWeight: FONT_WEIGHTS.semibold,
             color: foreground(),
           }}
         >

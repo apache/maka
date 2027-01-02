@@ -216,13 +216,14 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
             <Each of={props.options ?? []} key={(opt) => opt.id}>
               {(opt, index) => {
                 const isSelected = () => selectedSet().has(opt().id);
+                const isSingle = () => mode() === 'single';
                 const optRecipe = () =>
                   resolveChoiceOptionRecipe(theme(), {
                     surface: containerSurface(),
                     selected: isSelected(),
                     disabled: opt().disabled,
+                    selectionMode: isSingle() ? 'single' : 'multiple',
                   });
-                const isSingle = () => mode() === 'single';
                 return (
                   <View onKeyDown={(event) => handleOptionKeyDown(index(), event)}>
                     <Button
@@ -270,7 +271,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
                             height: 16,
                             marginTop: 2,
                             flexShrink: 0,
-                            borderRadius: isSingle() ? 8 : 4,
+                            borderRadius: optRecipe().indicatorRadius,
                             borderWidth: 1.5,
                             borderColor: optRecipe().indicatorBorderColor,
                             backgroundColor: optRecipe().indicatorBackgroundColor,
@@ -293,7 +294,7 @@ export function ChoiceApprovalPattern(props: ChoiceApprovalPatternProps): JSX.El
                                 style={{
                                   width: 6,
                                   height: 6,
-                                  borderRadius: 3,
+                                  borderRadius: optRecipe().indicatorDotRadius,
                                   backgroundColor: optRecipe().indicatorMarkColor,
                                 }}
                               />

@@ -886,6 +886,10 @@ impl RemoteCallHandle {
         self.link.path_summary()
     }
 
+    pub fn stats(&self) -> Option<maka_remote_transport::ConnectionStats> {
+        self.link.stats()
+    }
+
     pub async fn query(
         &self,
         endpoint: &str,
@@ -1396,6 +1400,10 @@ impl RemoteHostConnection {
     /// Inspect the currently selected QUIC route. WebSocket has no QUIC path.
     pub fn path_summary(&self) -> Option<maka_remote_transport::PathSummary> {
         self.handle.link.path_summary()
+    }
+
+    pub fn stats(&self) -> Option<maka_remote_transport::ConnectionStats> {
+        self.handle.link.stats()
     }
 
     /// Wait for anchor disconnection, including Host-side grant revocation.

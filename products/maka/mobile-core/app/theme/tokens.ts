@@ -58,7 +58,7 @@ export const spacing = {
   rowMinHeight: 44,
   buttonMinHeight: 50,
   hairline: 0.5,
-  tabBarClearance: 128,
+  tabBarHeight: 54,
 } as const;
 
 export const type = {

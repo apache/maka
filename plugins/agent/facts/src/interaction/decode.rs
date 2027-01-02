@@ -131,6 +131,18 @@ fn request(v: &Value) -> Result<InteractionRequest> {
                 application_location: field(v, "applicationLocation")?,
             }
         }
+        Some("human_handover") => {
+            shape(
+                v,
+                &["kind", "toolUseId", "processRef", "reason", "promptKind"],
+            )?;
+            InteractionRequest::HumanHandover {
+                tool_use_id: field(v, "toolUseId")?,
+                process_ref: field(v, "processRef")?,
+                reason: field(v, "reason")?,
+                prompt_kind: field(v, "promptKind")?,
+            }
+        }
         Some("form") => {
             shape(v, &["kind", "toolUseId", "message", "requester", "fields"])?;
             let input = crate::capability::form_decode::decode_input(&serde_json::json!({
@@ -199,6 +211,14 @@ fn answer(v: &Value) -> Result<InteractionAnswer> {
             shape(v, &["kind"])?;
             InteractionAnswer::SystemPermissionCancel {}
         }
+        Some("human_handover_confirm") => {
+            shape(v, &["kind"])?;
+            InteractionAnswer::HumanHandoverConfirm {}
+        }
+        Some("human_handover_cancel") => {
+            shape(v, &["kind"])?;
+            InteractionAnswer::HumanHandoverCancel {}
+        }
         Some("form") => InteractionAnswer::Form {
             result: result(v, false)?,
         },
@@ -255,6 +275,10 @@ fn outcome(v: &Value) -> Result<InteractionOutcome> {
         Some("system_permission_granted") => {
             shape(v, &["kind", "committedAt"])?;
             InteractionOutcome::SystemPermissionGranted { committed_at }
+        }
+        Some("human_handover_completed") => {
+            shape(v, &["kind", "committedAt"])?;
+            InteractionOutcome::HumanHandoverCompleted { committed_at }
         }
         Some("closure") => {
             shape(v, &["kind", "reason", "committedAt"])?;

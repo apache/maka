@@ -22,6 +22,8 @@ mod pdf_bridge;
 #[path = "fixtures/table_pointer.rs"]
 mod table_pointer;
 
+#[path = "workbench_ui/baka_realtime_call_text.rs"]
+mod baka_realtime_call_text;
 #[path = "workbench_ui/baka_realtime_settings.rs"]
 mod baka_realtime_settings;
 #[path = "workbench_ui/baka_root_quick_terminal.rs"]
@@ -42,6 +44,8 @@ mod composer_paste;
 mod composer_selection;
 #[path = "workbench_ui/composer_todo_bar.rs"]
 mod composer_todo_bar;
+#[path = "workbench_ui/computer_stage_tuck.rs"]
+mod computer_stage_tuck;
 #[path = "workbench_ui/cross_root_message_row.rs"]
 mod cross_root_message_row;
 #[path = "workbench_ui/csv_table_viewer.rs"]
@@ -62,6 +66,8 @@ mod gpu_canvas_e2e;
 mod hold_dictation;
 #[path = "workbench_ui/import_settings.rs"]
 mod import_settings;
+#[path = "workbench_ui/interaction_human_handover.rs"]
+mod interaction_human_handover;
 #[path = "workbench_ui/interaction_permission_scope.rs"]
 mod interaction_permission_scope;
 #[path = "workbench_ui/interaction_question_stepper.rs"]
@@ -70,12 +76,28 @@ mod interaction_question_stepper;
 mod maka_ui_gallery;
 #[path = "workbench_ui/maka_ui_patterns.rs"]
 mod maka_ui_patterns;
+#[path = "workbench_ui/maka_ui_pr10_migration.rs"]
+mod maka_ui_pr10_migration;
+#[path = "workbench_ui/maka_ui_pr11_migration.rs"]
+mod maka_ui_pr11_migration;
+#[path = "workbench_ui/maka_ui_pr12_migration.rs"]
+mod maka_ui_pr12_migration;
+#[path = "workbench_ui/maka_ui_pr13_migration.rs"]
+mod maka_ui_pr13_migration;
+#[path = "workbench_ui/maka_ui_pr14_migration.rs"]
+mod maka_ui_pr14_migration;
+#[path = "workbench_ui/maka_ui_pr15_migration.rs"]
+mod maka_ui_pr15_migration;
 #[path = "workbench_ui/maka_ui_pr5_migration.rs"]
 mod maka_ui_pr5_migration;
 #[path = "workbench_ui/maka_ui_pr6_migration.rs"]
 mod maka_ui_pr6_migration;
 #[path = "workbench_ui/maka_ui_pr7_migration.rs"]
 mod maka_ui_pr7_migration;
+#[path = "workbench_ui/maka_ui_pr8_migration.rs"]
+mod maka_ui_pr8_migration;
+#[path = "workbench_ui/maka_ui_pr9_migration.rs"]
+mod maka_ui_pr9_migration;
 #[path = "workbench_ui/maka_ui_provider.rs"]
 mod maka_ui_provider;
 #[path = "workbench_ui/markdown_file_editor_tables.rs"]
@@ -144,5 +166,7 @@ mod storage_system_and_nav;
 mod stream_reveal;
 #[path = "workbench_ui/terminal_sidebar.rs"]
 mod terminal_sidebar;
+#[path = "workbench_ui/unread_sync.rs"]
+mod unread_sync;
 #[path = "workbench_ui/video_view_card.rs"]
 mod video_view_card;

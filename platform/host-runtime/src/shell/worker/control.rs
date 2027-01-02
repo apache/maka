@@ -21,22 +21,43 @@ use super::Worker;
 use crate::shell::{
     Result,
     control::{Control, ControlError, Input},
-    terminal::{PendingWrite, Terminal},
+    terminal::{PendingWrite, Terminal, zeroize_bytes},
 };
 use maka_plugin_core::shell_run::ShellObservation;
+use maka_plugin_core::terminal::input::InputAction;
 use maka_plugin_core::terminal::input::encode_actions_with_paste;
 use maka_plugin_core::terminal::input::encode_controller_actions;
 use maka_process::pty::PtyChild;
 use std::sync::Arc;
+
+fn zeroize_string(text: &mut String) {
+    // SAFETY: overwriting with NUL bytes preserves valid UTF-8 before clearing.
+    unsafe { zeroize_bytes(text.as_bytes_mut()) };
+    text.clear();
+}
+
+fn zeroize_actions(actions: &mut Vec<InputAction>) {
+    for action in actions.iter_mut() {
+        match action {
+            InputAction::Text(text) | InputAction::Paste(text) => zeroize_string(text),
+            _ => {}
+        }
+    }
+    actions.clear();
+}
 
 impl Worker {
     pub(super) async fn control(
         &mut self,
         terminal: &mut Terminal,
         child: &mut PtyChild,
-        control: Control,
+        mut control: Control,
     ) -> Result<()> {
         if control.cancellation.is_cancelled() {
+            match &mut control.input {
+                Input::Raw(text) => zeroize_string(text),
+                Input::Actions(actions) | Input::Interactive(actions) => zeroize_actions(actions),
+            }
             let _ = control.reply.send(Err(ControlError::rejected(
                 "PTY control cancelled before effect",
             )));
@@ -45,18 +66,20 @@ impl Worker {
         let interactive = matches!(&control.input, Input::Interactive(_));
         let bytes = match control.input {
             Input::Raw(bytes) => bytes,
-            Input::Actions(actions) | Input::Interactive(actions) => {
+            Input::Actions(mut actions) | Input::Interactive(mut actions) => {
                 let encode = if interactive {
                     encode_controller_actions
                 } else {
                     encode_actions_with_paste
                 };
-                match encode(
+                let encoded = encode(
                     &actions,
                     terminal.preview.input,
                     control.size.unwrap_or(terminal.preview.size),
                     terminal.bracketed_paste(),
-                ) {
+                );
+                zeroize_actions(&mut actions);
+                match encoded {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         let _ = control.reply.send(Err(ControlError::rejected(error)));
@@ -94,11 +117,17 @@ impl Worker {
                 return Err(error);
             }
         }
+        let was_secret = self.secret_input;
+        self.refresh_layer1(terminal, child);
+        if self.secret_input != was_secret {
+            self.publish(terminal);
+        }
         if bytes.is_empty() {
             let _ = control.reply.send(Ok(crate::shell::WriteReceipt {
                 accepted_bytes: 0,
                 resized,
                 resize_changed,
+                secret_input: self.secret_input,
                 record: self.current_cut(),
             }));
         } else {
@@ -107,6 +136,7 @@ impl Worker {
                 Some(control.reply),
                 resized,
                 resize_changed,
+                self.secret_input,
             ));
         }
         Ok(())

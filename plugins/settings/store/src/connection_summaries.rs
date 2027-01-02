@@ -32,6 +32,8 @@ pub struct ConnectionSummary {
     pub provider: Identity,
     pub enabled: bool,
     pub enabled_model_count: usize,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -52,7 +54,8 @@ impl ConfigurationStore {
                         'name', json_extract(document, '$.name'),
                         'provider', json_extract(document, '$.provider'),
                         'enabled', json(CASE json_extract(document, '$.enabled') WHEN 1 THEN 'true' ELSE 'false' END),
-                        'enabledModelCount', json_array_length(document, '$.enabledModelIds'))
+                        'enabledModelCount', json_array_length(document, '$.enabledModelIds'),
+                        'baseUrl', json_extract(document, '$.configuration.baseUrl'))
                      FROM connections ORDER BY rowid")?.query_map(rusqlite::params![], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
                 Ok(ConnectionSummaries {
                     revision: crate::database::unsigned(revision)?,

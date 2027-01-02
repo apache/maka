@@ -204,14 +204,15 @@ impl Owner {
         let session = target.spec.session_id.as_str();
         self.require_execution_spec(&target.spec).await?;
         if target.spec.owner != self.run_owner()
-            || !parent
-                .sandbox_floor()
-                .contains(&target.spec.permission_ceiling.sandbox)
-                .map_err(|error| error.to_string())?
-            || !parent
-                .sandbox_floor()
-                .contains(&target.spec.approval_ceiling())
-                .map_err(|error| error.to_string())?
+            || (!is_external_backend_spec(&target.spec.backend)
+                && (!parent
+                    .sandbox_floor()
+                    .contains(&target.spec.permission_ceiling.sandbox)
+                    .map_err(|error| error.to_string())?
+                    || !parent
+                        .sandbox_floor()
+                        .contains(&target.spec.approval_ceiling())
+                        .map_err(|error| error.to_string())?))
         {
             return Err("agent_steering_isolation_unavailable".into());
         }

@@ -17,11 +17,16 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
+import { cleanup, platform, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
-import { questionAnswer, type QuestionAnswer, type QuestionValues } from '../questionAnswer';
+import {
+  questionAnswer,
+  type QuestionAnswer,
+  type QuestionValue,
+  type QuestionValues,
+} from '../questionAnswer';
 import { hapticSelection } from '../state/preferences';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
@@ -29,10 +34,11 @@ import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider, GroupRow } from './InsetGroup';
 
-export function questionDraft() {
+export function questionDraft(onFocusChange?: (field: symbol, focused: boolean) => void) {
   const answers = signal<QuestionValues>({});
   const composing = signal<ReadonlySet<number>>(new Set());
   return {
+    onFocusChange,
     answers,
     answer: (count: number) => questionAnswer(count, answers(), composing()),
     isComposing: (index: number) => composing().has(index),
@@ -45,7 +51,7 @@ export function questionDraft() {
         return next;
       });
     },
-    set(index: number, value: string | null) {
+    set(index: number, value: QuestionValue) {
       answers.update((previous) => ({ ...previous, [index]: value }));
     },
   };
@@ -59,6 +65,13 @@ export function QuestionFields(props: {
   surface?: 'grouped';
 }) {
   cleanup(props.draft.endComposition);
+  const focus = props.draft.onFocusChange;
+  const ios = platform.os === 'ios';
+  const fieldValue = (index: number) => {
+    const answer = props.draft.answers()[index];
+    if (typeof answer === 'string') return ios ? '' : answer;
+    return answer?.custom ?? '';
+  };
   const grouped = () => props.surface === 'grouped';
   const disabled = (index: number) => props.busy || props.draft.isComposing(index);
   const choose = (index: number, value: string | null) => {
@@ -69,116 +82,141 @@ export function QuestionFields(props: {
   return (
     <View style={{ paddingHorizontal: grouped() ? spacing.pageX : 0, gap: 12 }}>
       <Each of={props.questions} key={(_, index) => index}>
-        {(question, index) => (
-          <View
-            testID="question-fields"
-            style={{
-              backgroundColor: token(grouped() ? 'surface' : 'inline-card'),
-              borderRadius: spacing.groupRadius,
-              borderCurve: 'continuous',
-              overflow: 'hidden',
-            }}
-          >
-            <View style={{ padding: spacing.pageX, gap: 4 }}>
-              <If when={props.questions.length > 1}>
-                <Text style={{ ...type.caption, color: token('glass-muted') }}>
-                  {formatCount(index() + 1) + ' / ' + formatCount(props.questions.length)}
+        {(question, index) => {
+          const field = Symbol();
+          if (focus) cleanup(() => focus(field, false));
+          return (
+            <View
+              testID="question-fields"
+              style={{
+                backgroundColor: token(grouped() ? 'surface' : 'inline-card'),
+                borderRadius: spacing.groupRadius,
+                borderCurve: 'continuous',
+                overflow: 'hidden',
+              }}
+            >
+              <View style={{ padding: spacing.pageX, gap: 4 }}>
+                <If when={props.questions.length > 1}>
+                  <Text style={{ ...type.caption, color: token('glass-muted') }}>
+                    {formatCount(index() + 1) + ' / ' + formatCount(props.questions.length)}
+                  </Text>
+                </If>
+                <Text
+                  ref={(node) => {
+                    if (index() === 0) props.headingRef?.(node);
+                  }}
+                  role="header"
+                  style={{ ...type.headline, color: token('foreground') }}
+                >
+                  {question().question}
                 </Text>
-              </If>
-              <Text
-                ref={(node) => {
-                  if (index() === 0) props.headingRef?.(node);
-                }}
-                role="header"
-                style={{ ...type.headline, color: token('foreground') }}
-              >
-                {question().question}
-              </Text>
-            </View>
-            <View style={{ backgroundColor: token(grouped() ? 'surface' : 'inline-command') }}>
-              <Each of={question().options} key={(option) => option.label}>
-                {(option) => (
-                  <>
-                    <GroupDivider inset={spacing.pageX} />
-                    <Button
-                      accessibilityLabel={option().label}
-                      accessibilityHint={option().description}
-                      selected={props.draft.answers()[index()] === option().label}
-                      disabled={disabled(index())}
-                      onPress={() => choose(index(), option().label)}
-                      class="active:bg-row-pressed disabled:opacity-45"
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 12,
-                        paddingHorizontal: spacing.pageX,
-                        paddingVertical: 10,
-                        minHeight: spacing.rowMinHeight,
-                      }}
-                    >
-                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                        <Text style={{ ...type.body, color: token('foreground') }}>
-                          {option().label}
-                        </Text>
-                        <If when={option().description}>
-                          <Text style={{ ...type.footnote, color: token('glass-muted') }}>
-                            {option().description}
+              </View>
+              <View style={{ backgroundColor: token(grouped() ? 'surface' : 'inline-command') }}>
+                <Each of={question().options} key={(option) => option.label}>
+                  {(option) => (
+                    <>
+                      <GroupDivider inset={spacing.pageX} />
+                      <Button
+                        accessibilityLabel={option().label}
+                        accessibilityHint={option().description}
+                        selected={props.draft.answers()[index()] === option().label}
+                        disabled={disabled(index())}
+                        onPress={() => choose(index(), option().label)}
+                        class="active:bg-row-pressed disabled:opacity-45"
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 12,
+                          paddingHorizontal: spacing.pageX,
+                          paddingVertical: 10,
+                          minHeight: spacing.rowMinHeight,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                          <Text style={{ ...type.body, color: token('foreground') }}>
+                            {option().label}
                           </Text>
-                        </If>
-                      </View>
-                      <View style={{ width: 18 }}>
-                        <If when={props.draft.answers()[index()] === option().label}>
-                          <Icon name="check" color={token('glass-accent')} size={18} />
-                        </If>
-                      </View>
-                    </Button>
-                  </>
-                )}
-              </Each>
-            </View>
-            <GroupDivider inset={spacing.pageX} />
-            <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 12, gap: 6 }}>
-              <Text style={{ ...type.footnote, color: token('glass-muted') }}>
-                {tr('Write your own answer')}
-              </Text>
-              <Input
-                accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
-                value={props.draft.answers()[index()] ?? ''}
-                multiline
-                disabled={props.busy}
-                onChange={({ value }) => {
-                  if (!props.busy) props.draft.set(index(), value);
-                }}
-                onCompositionChange={({ composing }) =>
-                  props.draft.setComposing(index(), composing)
-                }
+                          <If when={option().description}>
+                            <Text style={{ ...type.footnote, color: token('glass-muted') }}>
+                              {option().description}
+                            </Text>
+                          </If>
+                        </View>
+                        <View style={{ width: 18 }}>
+                          <If when={props.draft.answers()[index()] === option().label}>
+                            <Icon name="check" color={token('glass-accent')} size={18} />
+                          </If>
+                        </View>
+                      </Button>
+                    </>
+                  )}
+                </Each>
+              </View>
+              <GroupDivider inset={spacing.pageX} />
+              <View
                 style={{
-                  ...type.body,
-                  minHeight: spacing.rowMinHeight,
-                  color: token('foreground'),
-                  backgroundColor: token(grouped() ? 'grouped-bg' : 'inline-command'),
-                  borderRadius: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
+                  paddingHorizontal: spacing.pageX,
+                  paddingVertical: 12,
+                  gap: 6,
+                  ...(ios ? { minHeight: spacing.rowMinHeight, justifyContent: 'center' } : {}),
                 }}
+              >
+                <If when={!ios}>
+                  <Text style={{ ...type.footnote, color: token('glass-muted') }}>
+                    {tr('Write your own answer')}
+                  </Text>
+                </If>
+                <Input
+                  hitSlop={ios ? { top: 12, bottom: 12 } : undefined}
+                  placeholder={ios ? tr('Write your own answer') : undefined}
+                  accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
+                  value={fieldValue(index())}
+                  multiline
+                  onFocus={focus ? () => focus(field, true) : undefined}
+                  onBlur={focus ? () => focus(field, false) : undefined}
+                  disabled={props.busy}
+                  onChange={({ value }) => {
+                    if (!props.busy) props.draft.set(index(), ios ? { custom: value } : value);
+                  }}
+                  onCompositionChange={({ composing }) =>
+                    props.draft.setComposing(index(), composing)
+                  }
+                  style={{
+                    ...type.body,
+                    color: token('foreground'),
+                    ...(ios
+                      ? {
+                          maxHeight: 220,
+                          backgroundColor: 'transparent',
+                          placeholderColor: token('muted-foreground'),
+                        }
+                      : {
+                          minHeight: spacing.rowMinHeight,
+                          backgroundColor: token(grouped() ? 'grouped-bg' : 'inline-command'),
+                          borderRadius: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                        }),
+                  }}
+                />
+              </View>
+              <GroupDivider inset={spacing.pageX} />
+              <GroupRow
+                title={tr('Skip')}
+                tone="primary"
+                accessibilityLabel={tr('Skip') + ' · ' + question().question}
+                disabled={disabled(index())}
+                selected={props.draft.answers()[index()] === null}
+                trailing={
+                  <If when={props.draft.answers()[index()] === null}>
+                    <Icon name="check" color={token('glass-accent')} size={18} />
+                  </If>
+                }
+                onPress={() => choose(index(), null)}
               />
             </View>
-            <GroupDivider inset={spacing.pageX} />
-            <GroupRow
-              title={tr('Skip')}
-              tone="primary"
-              accessibilityLabel={tr('Skip') + ' · ' + question().question}
-              disabled={disabled(index())}
-              selected={props.draft.answers()[index()] === null}
-              trailing={
-                <If when={props.draft.answers()[index()] === null}>
-                  <Icon name="check" color={token('glass-accent')} size={18} />
-                </If>
-              }
-              onPress={() => choose(index(), null)}
-            />
-          </View>
-        )}
+          );
+        }}
       </Each>
     </View>
   );

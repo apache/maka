@@ -35,26 +35,59 @@ async function createDesktopRuntime({
   open = async () => 'baka',
   stored = null,
   os = 'macos',
+  cascadeSupported = os === 'macos',
+  locale = 'en',
+  ttsVoices = [
+    { id: 'com.apple.voice.compact.en-US.Samantha', name: 'Samantha', language: 'en-US' },
+    { id: 'com.apple.voice.compact.zh-CN.Tingting', name: 'Tingting', language: 'zh-CN' },
+  ],
   startSession = true,
   connections = [],
   realtimeConnections = [{ connectionId: 'local', name: 'MiniCPM' }],
   createResult = { kind: 'committed', connection: { connectionId: 'migrated' } },
 } = {}) {
   const starts = [];
+  const resolvedPayloads = [];
   const storedAtStart = [];
   const imports = [];
   const saved = [];
   const toasts = [];
+  const sentTexts = [];
+  const snapshotQueue = [];
+  let waitingSnapshot = null;
   const release = Promise.withResolvers();
   const ended = Promise.withResolvers();
   const restarted = Promise.withResolvers();
   let currentStored = stored;
+  const pushSnapshot = (snapshot) => {
+    if (waitingSnapshot) {
+      const resolve = waitingSnapshot;
+      waitingSnapshot = null;
+      resolve(snapshot);
+      return;
+    }
+    snapshotQueue.push(snapshot);
+  };
   const host = {
+    resolveRealtimeEndpoint: (payload) => {
+      resolvedPayloads.push(payload);
+      if (payload.endpoint === '//evil.example/backend') {
+        throw new Error('Expected a relative path or full HTTP(S)/WS(S) realtime endpoint');
+      }
+      return `ws://resolved/${payload.backend}${payload.endpoint ?? ''}`;
+    },
+    ...(cascadeSupported === null ? {} : { realtimeCascadeSupported: () => cascadeSupported }),
+    ...(ttsVoices === null ? {} : { realtimeTtsVoices: () => ttsVoices }),
     realtimeCapabilities: () => ({
-      minicpm: { vision: true },
-      openai_live: { vision: false },
-      openai_realtime: { vision: false },
-      gemini_live: { vision: true },
+      minicpm: { vision: true, tools: true, userText: true, defaultModel: 'MiniCPM-o-5.5' },
+      openai_live: { vision: false, tools: false, userText: false, defaultModel: 'gpt-live-1.2' },
+      openai_realtime: { vision: false, tools: true, userText: true, defaultModel: 'gpt-realtime' },
+      gemini_live: {
+        vision: true,
+        tools: true,
+        userText: false,
+        defaultModel: 'gemini-live-duplex-1',
+      },
     }),
     startRealtime(input) {
       starts.push(input);
@@ -62,7 +95,21 @@ async function createDesktopRuntime({
       if (starts.length === 2) restarted.resolve(input);
     },
     muteRealtime() {},
-    nextRealtime: () => ended.promise,
+    sendRealtimeText: async (text) => {
+      sentTexts.push(text);
+    },
+    nextRealtime: () => {
+      if (snapshotQueue.length > 0) return Promise.resolve(snapshotQueue.shift());
+      return new Promise((resolve) => {
+        waitingSnapshot = resolve;
+        void ended.promise.then((value) => {
+          if (waitingSnapshot === resolve) {
+            waitingSnapshot = null;
+            resolve(value);
+          }
+        });
+      });
+    },
     stopRealtime: () => release.promise,
   };
   const signal = (value) =>
@@ -128,7 +175,10 @@ async function createDesktopRuntime({
     },
     './settingsReply': { settingsValue: (reply) => reply },
     './quick-commands': quickCommands,
-    './locale': { tr: (text, args) => (args ? text.replace('{reason}', args.reason) : text) },
+    './locale': {
+      currentLocale: () => locale,
+      tr: (text, args) => (args ? text.replace('{reason}', args.reason) : text),
+    },
     './toastStore': {
       toast: {
         show: (item) => toasts.push(item),
@@ -151,8 +201,15 @@ async function createDesktopRuntime({
   }
   return {
     live,
+    isCallTextActive: module.exports.isCallTextActive,
     desktopControl: module.exports.desktopControl,
+    previewRealtimeEndpoint: module.exports.previewRealtimeEndpoint,
+    supportsCascade: module.exports.supportsCascade,
+    listSystemTtsVoices: module.exports.listSystemTtsVoices,
+    resolvedPayloads,
     starts,
+    sentTexts,
+    pushSnapshot,
     storedAtStart,
     imports,
     saved,
@@ -711,4 +768,239 @@ test('a first hotkey start pins the single connection before opening the microph
   await new Promise(setImmediate);
   assert.equal(runtime.starts[0].config.connectionId, 'local');
   assert.equal(runtime.storedAtStart[0].connectionId, 'local');
+});
+
+test('endpoint override persists, clears on connection or backend switch, and delegates preview to host single source', async () => {
+  const runtime = await createDesktopRuntime({ startSession: false });
+  runtime.live.change({
+    enabled: true,
+    connectionId: 'local',
+    model: 'MiniCPM-o-5.5',
+    endpoint: '  /backend  ',
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, '  /backend  ');
+  runtime.live.start(true);
+  await new Promise(setImmediate);
+  assert.equal(runtime.starts[0].config.endpoint, '/backend');
+
+  // Switching to another connection on the same backend clears stale endpoint override.
+  runtime.live.change({ connectionId: 'other-conn' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().connectionId, 'other-conn');
+  assert.equal(runtime.readStored().endpoint, undefined);
+
+  // Switching backend also clears endpoint override.
+  runtime.live.change({ endpoint: '/custom' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, '/custom');
+  runtime.live.change({ backend: 'openai_realtime' });
+  await new Promise(setImmediate);
+  assert.equal(runtime.readStored().endpoint, undefined);
+
+  const ok = runtime.previewRealtimeEndpoint({
+    baseUrl: 'http://127.0.0.1:19095/v1',
+    backend: 'minicpm',
+    model: '  MiniCPM-o-5.5  ',
+    screen: true,
+    endpoint: '  /backend  ',
+  });
+  assert.equal(ok?.kind, 'ok');
+  assert.equal(ok?.url, 'ws://resolved/minicpm/backend');
+  assert.equal(runtime.resolvedPayloads.length, 1);
+  assert.equal(runtime.resolvedPayloads[0].baseUrl, 'http://127.0.0.1:19095/v1');
+  assert.equal(runtime.resolvedPayloads[0].backend, 'minicpm');
+  assert.equal(runtime.resolvedPayloads[0].model, 'MiniCPM-o-5.5');
+  assert.equal(runtime.resolvedPayloads[0].screen, true);
+  assert.equal(runtime.resolvedPayloads[0].endpoint, '/backend');
+
+  const bad = runtime.previewRealtimeEndpoint({
+    baseUrl: 'http://127.0.0.1:19095',
+    backend: 'minicpm',
+    screen: false,
+    endpoint: '//evil.example/backend',
+  });
+  assert.equal(bad?.kind, 'error');
+});
+
+test('sendText gates on active call and userText capability and trims input', async () => {
+  const runtime = await createDesktopRuntime({
+    startSession: false,
+    stored: JSON.stringify({
+      enabled: true,
+      backend: 'openai_realtime',
+      connectionId: 'conn-1',
+      screen: false,
+      typing: null,
+      hold: null,
+      call: null,
+    }),
+  });
+
+  assert.equal(await runtime.live.sendText('before call'), false);
+  assert.deepEqual(runtime.sentTexts, []);
+
+  runtime.live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(await runtime.live.sendText('while connecting'), false);
+
+  runtime.pushSnapshot({
+    phase: 'listening',
+    level: 0,
+    latencyMs: 32,
+    screen: false,
+    userText: true,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.isCallTextActive(runtime.live.session(), runtime.live.state()), true);
+  assert.equal(await runtime.live.sendText('   '), false);
+  assert.equal(await runtime.live.sendText('  check build status  '), true);
+  assert.deepEqual(runtime.sentTexts, ['check build status']);
+
+  runtime.pushSnapshot({
+    phase: 'listening',
+    level: 0,
+    latencyMs: 32,
+    screen: false,
+    userText: false,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
+  assert.equal(runtime.isCallTextActive(runtime.live.session(), runtime.live.state()), false);
+  assert.equal(await runtime.live.sendText('blocked when unsupported'), false);
+  assert.deepEqual(runtime.sentTexts, ['check build status']);
+
+  runtime.ended.resolve({
+    phase: 'idle',
+    level: 0,
+    latencyMs: null,
+    screen: false,
+    userText: false,
+    caption: '',
+    error: null,
+  });
+  await new Promise(setImmediate);
+});
+
+test('local voice pipeline mode preserves realtime config, persists settings, and passes mode/voice/locale on start', async () => {
+  const { live, starts, saved, toasts, readStored, listSystemTtsVoices } =
+    await createDesktopRuntime({
+      startSession: false,
+      locale: 'zh-CN',
+      realtimeConnections: [],
+    });
+
+  // Default callMode is realtime for backward compatibility.
+  assert.equal(live.preferences().callMode, 'realtime');
+  assert.equal(listSystemTtsVoices().length, 2);
+
+  live.change({
+    enabled: true,
+    connectionId: 'rt-conn',
+    model: 'MiniCPM-o-5.5',
+    callMode: 'cascade',
+  });
+  assert.equal(live.preferences().callMode, 'cascade');
+  assert.equal(live.preferences().connectionId, 'rt-conn');
+
+  // Missing explicit text connection & model blocks call start cleanly.
+  live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(starts.length, 0);
+  assert.equal(toasts.at(-1)?.message, 'Choose a text model');
+
+  // Selecting text model + OS TTS voice starts with mode=cascade, voice, locale, screen=false.
+  live.change({
+    cascadeConnectionId: 'openai-main',
+    cascadeModel: '  gpt-4.1  ',
+    cascadeVoice: 'com.apple.voice.compact.zh-CN.Tingting',
+    screen: true,
+  });
+  live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(starts.length, 1);
+  assert.deepEqual(
+    { ...starts[0].config },
+    {
+      mode: 'cascade',
+      connectionId: 'openai-main',
+      model: 'gpt-4.1',
+      voice: 'com.apple.voice.compact.zh-CN.Tingting',
+      locale: 'zh-CN',
+      screen: false,
+      test: false,
+    },
+  );
+
+  // Reloading persisted preferences restores cascade fields cleanly.
+  const persisted = readStored();
+  assert.equal(persisted.callMode, 'cascade');
+  assert.equal(persisted.cascadeConnectionId, 'openai-main');
+  assert.equal(persisted.cascadeVoice, 'com.apple.voice.compact.zh-CN.Tingting');
+  assert.ok(saved.length >= 2);
+
+  const reloaded = await createDesktopRuntime({
+    startSession: false,
+    stored: JSON.stringify(persisted),
+    locale: 'zh-TW',
+  });
+  assert.equal(reloaded.live.preferences().callMode, 'cascade');
+  assert.equal(reloaded.live.preferences().cascadeConnectionId, 'openai-main');
+  assert.equal(reloaded.live.preferences().cascadeVoice, 'com.apple.voice.compact.zh-CN.Tingting');
+
+  // Clearing voice falls back to omitting voice (system default), and passes zh-TW locale.
+  reloaded.live.change({ cascadeVoice: null });
+  reloaded.live.start(false);
+  await new Promise(setImmediate);
+  assert.deepEqual(
+    { ...reloaded.starts[0].config },
+    {
+      mode: 'cascade',
+      connectionId: 'openai-main',
+      model: 'gpt-4.1',
+      locale: 'zh-TW',
+      screen: false,
+      test: false,
+    },
+  );
+});
+
+test('listSystemTtsVoices degrades gracefully when host binding is unavailable', async () => {
+  const { listSystemTtsVoices } = await createDesktopRuntime({
+    startSession: false,
+    ttsVoices: null,
+  });
+  assert.deepEqual([...listSystemTtsVoices()], []);
+});
+
+test('non-macOS platforms gate cascade mode and safely fall back stored cascade prefs to realtime', async () => {
+  const stored = JSON.stringify({
+    enabled: true,
+    callMode: 'cascade',
+    backend: 'minicpm',
+    connectionId: 'local',
+    cascadeConnectionId: 'openai-main',
+    cascadeModel: 'gpt-4.1',
+    screen: false,
+    typing: quickCommands.typingShortcut,
+    hold: null,
+    call: null,
+  });
+  const winRuntime = await createDesktopRuntime({
+    startSession: false,
+    os: 'windows',
+    cascadeSupported: false,
+    stored,
+  });
+  assert.equal(winRuntime.supportsCascade(), false);
+  assert.equal(winRuntime.live.callMode(), 'realtime');
+  winRuntime.live.start(false);
+  await new Promise(setImmediate);
+  assert.equal(winRuntime.starts.length, 1);
+  assert.equal(winRuntime.starts[0].config.mode, undefined);
+  assert.equal(winRuntime.starts[0].config.backend, 'minicpm');
+  assert.equal(winRuntime.starts[0].config.connectionId, 'local');
 });

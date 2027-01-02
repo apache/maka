@@ -210,3 +210,25 @@ test('all keeps distinct titles and message anchors when a task shares a convers
     ['c', 'r', 'old', 'msg-r', 'msg-c', 'msg-old-room', 'msg-old', 'old-room'],
   );
 });
+
+test('recent search ranks navigable tasks by update time before limiting board results', () => {
+  const tasks = Array.from({ length: 13 }, (_, i) => ({
+    title: `Build ${i}`,
+    updatedAt: i === 12 ? 50 : 20 - i,
+    members: [{ rootId: 'desk', sessionId: `s${i}` }],
+  }));
+  const snapshot = {
+    rootId: 'desk',
+    items: [...tasks, { title: 'Unlinked', updatedAt: 60, members: [] }],
+  };
+  const recent = taskMatches(snapshot, null, true, () => true);
+  const hits = mergeMatches('desk', recent, [], true);
+  assert.deepEqual(
+    hits.map((hit) => searchDestination('desk', hit).ref.sessionId),
+    ['s12', ...tasks.slice(0, 11).map((task) => task.members[0].sessionId)],
+  );
+  assert.deepEqual(
+    taskMatches(snapshot, ['build'], false, () => true).map((hit) => hit.item),
+    tasks,
+  );
+});

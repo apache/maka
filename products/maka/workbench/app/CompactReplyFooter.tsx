@@ -24,7 +24,7 @@ import { tr } from './locale';
 import { isValidMessageTimestamp } from './messageTimeCore';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import type { replyMetrics } from './replyDetails';
-import { C, IconButton, captionTextStyle, textTooltip } from './ui';
+import { FONT_SIZES, IconButton, Tooltip, useResolvedTheme } from '@maka-agent/ui';
 
 // The 16 pt copy glyph is centered in a 24 pt target and inset within its icon.
 export const compactCopyInset = -3;
@@ -35,6 +35,7 @@ export function CompactReplyFooter(props: {
   at?: number;
   metrics(): ReturnType<typeof replyMetrics>;
 }) {
+  const theme = () => useResolvedTheme();
   const details = computed(() => {
     const { elapsed, name } = props.metrics();
     const at = props.at;
@@ -61,13 +62,15 @@ export function CompactReplyFooter(props: {
       {props.extra}
       <If when={details()}>
         <Text
-          tooltip={textTooltip(() => {
-            const at = props.at;
-            return isValidMessageTimestamp(at) ? messageDateTime(at) : undefined;
-          })}
+          tooltip={
+            <Tooltip
+              content={isValidMessageTimestamp(props.at) ? messageDateTime(props.at) : undefined}
+            />
+          }
           style={{
-            ...captionTextStyle,
-            color: C.muted,
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().colors.muted,
             flexShrink: 1,
             fontVariant: ['tabular-nums'],
           }}
@@ -107,7 +110,7 @@ export function LocalMessageCopy(props: { text(): string; user?: boolean }) {
   };
   return (
     <IconButton
-      compact
+      size="sm"
       label={props.user ? tr('Copy user message') : tr('Copy message')}
       tooltip={copied() ? tr('Copied') : undefined}
       icon={copied() ? 'check' : 'copy'}

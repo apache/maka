@@ -97,7 +97,7 @@ export function DisclosureSymbol(props: { expanded: boolean }) {
       accessibilityElementsHidden
       symbol={props.expanded ? 'expanded' : 'collapsed'}
       tint={token('tertiary-foreground')}
-      style={{ width: 13, height: 13, pointerEvents: 'none' }}
+      style={{ width: 13, height: 13, flexShrink: 0, pointerEvents: 'none' }}
     />
   );
 }

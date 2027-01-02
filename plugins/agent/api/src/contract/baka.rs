@@ -670,14 +670,33 @@ pub struct RealtimeConnections {
 pub struct RealtimeConnection {
     pub connection_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeCallMode {
+    #[default]
+    Realtime,
+    Cascade,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeStart {
-    pub backend: maka_agent_facts::duplex::RealtimeProtocol,
+    #[serde(default)]
+    pub mode: RealtimeCallMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<maka_agent_facts::duplex::RealtimeProtocol>,
     pub connection_id: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     pub screen: bool,
     pub test: bool,
 }
@@ -702,6 +721,29 @@ pub enum RealtimeCommand {
     UserEndpoint {
         through_ms: u64,
     },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechStarted {
+        turn_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechAudio {
+        turn_id: u64,
+        audio: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserSpeechFailed {
+        turn_id: u64,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    UserUtterance {
+        text: String,
+        start_ms: u64,
+    },
+    CancelSpeech,
+    Text {
+        text: String,
+    },
     Interrupt,
     StopActions,
     Hangup,
@@ -710,17 +752,27 @@ pub enum RealtimeCommand {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RealtimeUpdate {
+    #[serde(rename_all = "camelCase")]
     Ready {
         id: uuid::Uuid,
+        #[serde(default)]
+        sidecar_user_transcript: bool,
+        #[serde(default)]
+        user_text: bool,
     },
     Audio {
         data: String,
         output: maka_agent_facts::duplex::Output,
     },
+    SpeakClause {
+        id: String,
+        output: maka_agent_facts::duplex::Output,
+        text: String,
+    },
     StopAudio,
     FcDecision {
         unit: u64,
-        listen: bool,
+        state: maka_agent_facts::duplex::FcTurnState,
     },
     AwaitPlayout {
         id: String,

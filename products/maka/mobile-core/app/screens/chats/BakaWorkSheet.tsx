@@ -66,6 +66,7 @@ import {
   Icon,
   InsetGroup,
   StatusDot,
+  glassContentPressStyle,
   glassSurfaceStyle,
   useLiquidGlass,
 } from '../../ui';
@@ -198,6 +199,7 @@ export function BakaTaskButton(props: { groups: BakaWorkGroups; onPress: () => v
     <Button
       testID="baka-tasks"
       accessibilityLabel={[tr('Tasks'), fullSummary(), lead()?.title].filter(Boolean).join(' · ')}
+      activeStyle={glassContentPressStyle()}
       onPress={props.onPress}
       style={{
         ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
@@ -431,7 +433,7 @@ function BakaWorkRow(props: {
       >
         {(member) => (
           <If
-            when={platform.os === 'ios' && props.item.members.length > 1}
+            when={props.item.members.length > 1}
             else={
               <Button
                 testID={'baka-work-row:' + props.item.id}
@@ -575,7 +577,11 @@ export function BakaWorkSheet(props: {
         props.onClose();
         next?.();
       }}
-      style={{ flex: 1, minHeight: 0 }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: platform.os === 'android' ? token('grouped-bg') : undefined,
+      }}
     >
       <BakaWorkContent
         rootId={props.rootId}

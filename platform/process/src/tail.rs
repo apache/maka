@@ -19,10 +19,12 @@
 
 use std::{collections::VecDeque, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 
 pub(crate) const TAIL_BYTES: usize = 65_536;
-pub(crate) const DRAIN: Duration = Duration::from_secs(2);
+const DRAIN: Duration = Duration::from_secs(2);
+const IDLE_DRAIN: Duration = Duration::from_millis(200);
 
 pub(crate) struct Tail {
     bytes: VecDeque<u8>,
@@ -67,7 +69,7 @@ impl Tail {
 
 pub(crate) async fn capture(
     mut pipe: impl AsyncRead + Unpin,
-    exited: CancellationToken,
+    mut settled: watch::Receiver<bool>,
     limit: usize,
     observer: Option<(
         tokio::sync::mpsc::Sender<crate::PipeEvent>,
@@ -80,21 +82,31 @@ pub(crate) async fn capture(
         prefix_dropped: false,
         reached_eof: false,
     };
-    let deadline = async {
-        exited.cancelled().await;
-        tokio::time::sleep(DRAIN).await
+    let mut exited = settled.clone();
+    let hard = async {
+        exited
+            .changed()
+            .await
+            .expect("lifecycle holds drain sender");
+        sleep(DRAIN).await;
     };
-    tokio::pin!(deadline);
+    let shorten = async {
+        settled
+            .wait_for(|&short| short)
+            .await
+            .expect("lifecycle holds drain sender");
+    };
+    let idle = sleep(IDLE_DRAIN);
+    tokio::pin!(hard, shorten, idle);
+    let mut short_drain = false;
     let mut buffer = [0; 8192];
-    loop {
+    tail.reached_eof = loop {
         tokio::select! {
             biased;
-            _ = &mut deadline => break,
+            _ = &mut hard => break false,
+            _ = &mut shorten, if !short_drain => short_drain = true,
             read = pipe.read(&mut buffer) => match read {
-                Ok(0) => {
-                    tail.reached_eof = true;
-                    break;
-                }
+                Ok(0) => break true,
                 Ok(n) => {
                     tail.push(&buffer[..n]);
                     if let Some((observer, stream)) = &observer {
@@ -103,14 +115,41 @@ pub(crate) async fn capture(
                         let event = crate::PipeEvent::Output { stream: *stream, bytes: buffer[..n].to_vec() };
                         tokio::select! {
                             biased;
-                            _ = &mut deadline => break,
+                            _ = &mut hard => break false,
                             _ = observer.send(event) => {}
                         }
                     }
-                },
-                Err(_) => break,
-            }
+                }
+                Err(_) => break false,
+            },
+            _ = &mut idle, if short_drain => break false,
         }
-    }
+        if short_drain {
+            idle.as_mut().reset(Instant::now() + IDLE_DRAIN);
+        }
+    };
     tail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn short_drain_waits_for_two_hundred_milliseconds_of_idle() {
+        let (reader, mut writer) = duplex(8);
+        let (settled, drain) = watch::channel(false);
+        let start = Instant::now();
+        let (mut tail, ()) = tokio::join!(capture(reader, drain, 8, None), async {
+            settled.send_replace(true);
+            for byte in b"abc" {
+                sleep(Duration::from_millis(100)).await;
+                writer.write_all(&[*byte]).await.unwrap();
+            }
+        });
+        assert_eq!(tail.text(), "abc");
+        assert!(!tail.reached_eof);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
 }

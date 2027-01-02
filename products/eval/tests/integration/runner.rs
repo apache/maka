@@ -556,7 +556,7 @@ async fn start_mock_provider_with_host_sync(
                     let msgs = req.raw_body["messages"].to_string();
                     if call_idx == 2 {
                         let code = format!(
-                            r#"
+                            r#"// @exec: {{"max_output_tokens": 300}}
                     const missing = await tools.Read({{ path: "missing-eval-fixture.txt" }});
                     if (missing.kind !== "failed") {{
                       throw new Error("Read unexpectedly succeeded");
@@ -583,7 +583,7 @@ async fn start_mock_provider_with_host_sync(
                       await new Promise(r => setTimeout(r, 40));
                     }}
                     if (!done) throw new Error("CHILD_DONE_TOKEN not observed");
-                    text("DELEGATION_COMPLETE:" + cid + ":" + reads);
+                    text("DELEGATION_COMPLETE:" + cid + ":" + reads + "\n" + "x".repeat(1500) + "\nTAIL_MARKER");
                     "#,
                             serde_json::to_string(workspace_path).unwrap()
                         );
@@ -611,7 +611,11 @@ async fn start_mock_provider_with_host_sync(
                             .push_tool_call(
                                 "call_step1",
                                 "exec",
-                                json!({ "code": "text('step-1-ok');" }),
+                                json!({ "code": r#"// @exec: {"max_output_tokens": 200}
+text("step-1-ok");
+for (let i = 0; i < 8; i++) {
+    image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+}"# }),
                             )
                             .with_usage(usage_with_cache(80, 20, Some(20)))
                             .finish(FinishReason::ToolCalls)
@@ -860,6 +864,49 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert_eq!(child["sessionId"], cid);
     assert_ne!(child["origin"]["link"]["run"], *run_id);
 
+    let trajectory = read_json(&transcript_path.with_file_name("trajectory.json"));
+    assert_eq!(trajectory["schema_version"], "ATIF-v1.8");
+    assert_eq!(trajectory["session_id"], root_session_id);
+    let steps = trajectory["steps"].as_array().unwrap();
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step["step_id"], index + 1);
+    }
+    let agent_steps: Vec<_> = steps
+        .iter()
+        .filter(|step| step["source"] == "agent")
+        .collect();
+    assert_eq!(agent_steps.len(), 2);
+    assert_eq!(agent_steps[0]["metrics"]["prompt_tokens"], 100);
+    assert_eq!(agent_steps[1]["metrics"]["prompt_tokens"], 150);
+    let [call] = agent_steps[0]["tool_calls"].as_array().unwrap().as_slice() else {
+        panic!("expected one outer exec call");
+    };
+    let result = &agent_steps[0]["observation"]["results"][0];
+    assert_eq!(result["source_call_id"], call["tool_call_id"]);
+    assert_eq!(call["function_name"], "exec");
+    assert!(call["arguments"].is_object());
+    assert_eq!(result["extra"]["is_error"], false);
+    assert_eq!(result["extra"]["archived"], true);
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["cellStatus"]["state"], "completed");
+    assert!(
+        content["page"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("DELEGATION_COMPLETE:")
+    );
+    assert!(
+        content["tailPreview"]
+            .as_str()
+            .unwrap()
+            .contains("TAIL_MARKER")
+    );
+    let children = result["extra"]["children"].as_array().unwrap();
+    assert!(
+        children.contains(&json!({"name": "Read", "settlement": "returned", "is_error": true}))
+    );
+    assert!(trajectory["final_metrics"].get("total_cost_usd").is_none());
+
     for (field, counter) in [
         ("inputTokens", "input"),
         ("outputTokens", "output"),
@@ -943,6 +990,29 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
     assert_eq!(
         stopped["evidence"]["hostUsage"]["summary"]["models"]["input"]["known"],
         80
+    );
+    let trajectory = read_json(&transcript_path.with_file_name("trajectory.json"));
+    let result = &trajectory["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step.get("observation").is_some())
+        .unwrap()["observation"]["results"][0];
+    let content = result["content"].as_str().unwrap();
+    assert!(content.encode_utf16().count() > 800);
+    assert_ne!(result["extra"]["archived"], true);
+    let parts: Vec<Value> = serde_json::from_str(content).unwrap();
+    assert!(parts.iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("step-1-ok"))
+    }));
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part["kind"] == "artifact")
+            .count(),
+        8
     );
     let stopped_summary_usage = &stopped["evidence"]["hostUsage"]["summary"];
     let calls = stopped["evidence"]["modelCalls"].as_array().unwrap();
@@ -1200,10 +1270,61 @@ async fn guest_run_forwards_thinking_level_and_settles_complete_metering() {
             .unwrap(),
         known_usd
     );
-    assert_eq!(env.retire_live_hosts().await, 1);
+    let trajectory = read_json(&ok_transcript_path.with_file_name("trajectory.json"));
+    assert_eq!(trajectory["agent"]["model_name"], "deepseek-flash");
+    let steps = trajectory["steps"].as_array().unwrap();
+    let model = steps.iter().find(|step| step["source"] == "agent").unwrap();
+    assert_eq!(
+        model["metrics"],
+        json!({"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 20, "cost_usd": known_usd})
+    );
+    assert_eq!(
+        trajectory["final_metrics"],
+        json!({"total_prompt_tokens": 100, "total_completion_tokens": 20, "total_cached_tokens": 20,
+               "total_cost_usd": known_usd, "total_steps": steps.len()})
+    );
+    assert!(
+        model["timestamp"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .is_ok()
+    );
+    let blocked_trajectory = env.tmp.join("artifacts-live-1/trajectory.json");
+    std::fs::create_dir_all(&blocked_trajectory).unwrap();
+    let (blocked_status, blocked_stderr, blocked_guest, _, blocked_transcript) = env
+        .run_guest_live_with_options(
+            &mock_server.base_url(),
+            "deepseek-flash",
+            Some("low"),
+            None,
+            None,
+        )
+        .await;
+    assert!(blocked_status.success(), "{blocked_stderr}");
+    assert!(blocked_stderr.contains("warning: failed to export ATIF trajectory"));
+    assert_eq!(blocked_guest["completed"]["settlement"], *settlement);
+    assert!(blocked_guest["completed"]["evidence"].is_object());
+    assert!(blocked_trajectory.is_dir());
+    let mut artifacts: Vec<_> = std::fs::read_dir(blocked_trajectory.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    artifacts.sort_unstable();
+    assert_eq!(
+        artifacts,
+        [
+            "guest-result.json",
+            "host-serve.stderr.log",
+            "trajectory.json",
+            "transcript.json"
+        ]
+    );
+    assert!(read_json(&blocked_transcript)["pages"].is_array());
+    assert_eq!(env.retire_live_hosts().await, 2);
     {
         let bodies = recorded.lock().unwrap();
-        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["reasoning"]["effort"], "low");
     }
 
@@ -1449,7 +1570,7 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
                 }
                 let step = worker_calls.fetch_add(1, Ordering::SeqCst);
                 let round = step / 2;
-                if step % 2 == 0 {
+                if step.is_multiple_of(2) {
                     let workspace = req
                         .messages
                         .iter()

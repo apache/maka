@@ -24,7 +24,7 @@ import {
   type SegmentSearchHighlight,
 } from './conversationFindCore';
 import type { Row } from './history';
-import { isDark } from './ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 /** Canonical history and a live opening address the same original text. */
 export function SourceText(props: {
@@ -32,6 +32,7 @@ export function SourceText(props: {
   sourceId: string;
   highlight?(): SegmentSearchHighlight | null;
 }) {
+  const theme = () => useResolvedTheme();
   const fragments = () => props.row().fragments ?? [{ offset: 0, text: props.row().text }];
   const slices = () => {
     const active = props.highlight?.();
@@ -59,7 +60,10 @@ export function SourceText(props: {
               slice().kind === 'plain'
                 ? undefined
                 : {
-                    backgroundColor: searchMatchBackground(isDark(), slice().kind === 'current'),
+                    backgroundColor: searchMatchBackground(
+                      theme().dark,
+                      slice().kind === 'current',
+                    ),
                   }
             }
           >

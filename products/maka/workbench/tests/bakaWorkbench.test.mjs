@@ -165,7 +165,7 @@ test('a computer filter keeps a mixed task intact and never opens its offline tw
   assert.deepEqual([...withArchived.native.get('desk')], ['same']);
 });
 
-test('the board lists every bucket without a cap and holds slots stably on hover', () => {
+test('the board lists every bucket without a cap and removes departed items immediately', () => {
   const first = { id: 'a', bucket: 'needs_you' };
   const middle = { id: 'b', bucket: 'needs_you' };
   const running = { id: 'd', bucket: 'in_progress' };
@@ -189,20 +189,32 @@ test('the board lists every bucket without a cap and holds slots stably on hover
 
   const movedFirst = { ...first, bucket: 'in_progress' };
   const incoming = { id: 'f', bucket: 'needs_you' };
-  const held = groupWorkItems([movedFirst, running, incoming, done], initial);
-  assert.deepEqual(held.slots.needs_you, [
-    { kind: 'placeholder', previous: first },
-    { kind: 'placeholder', previous: middle },
-  ]);
-  assert.deepEqual(held.slots.in_progress, [{ kind: 'item', item: running }]);
-  assert.deepEqual(held.counts, { needs_you: 1, in_progress: 2, done: 1 });
-
-  const heldModel = buildWorkListModel(held, BOARD_WORK_BUCKETS, new Set(['done']));
+  const updated = groupWorkItems([movedFirst, running, incoming, done]);
   assert.deepEqual(
-    heldModel.rows.map((row) => row.key),
-    ['header:in_progress', 'item:in_progress:d', 'header:done'],
+    updated.slots.needs_you.map((item) => item.id),
+    ['f'],
   );
-  const cleared = groupWorkItems([done], held);
+  assert.deepEqual(
+    updated.slots.in_progress.map((item) => item.id),
+    ['a', 'd'],
+  );
+  assert.deepEqual(updated.counts, { needs_you: 1, in_progress: 2, done: 1 });
+
+  const updatedModel = buildWorkListModel(updated, BOARD_WORK_BUCKETS, new Set(['done']));
+  assert.deepEqual(
+    updatedModel.rows.map((row) => row.key),
+    [
+      'header:needs_you',
+      'item:needs_you:f',
+      'header:in_progress',
+      'item:in_progress:a',
+      'item:in_progress:d',
+      'header:done',
+    ],
+  );
+  assert.ok(!updatedModel.rows.some((row) => row.key.startsWith('blank:')));
+
+  const cleared = groupWorkItems([done]);
   const board = buildWorkListModel(cleared, BOARD_WORK_BUCKETS, defaultCollapsedBoardWorkBuckets());
   assert.deepEqual(
     board.rows.map((row) => row.key),
@@ -210,33 +222,19 @@ test('the board lists every bucket without a cap and holds slots stably on hover
   );
   assert.deepEqual(board.stickyHeaderIndices, [0]);
 
-  const released = groupWorkItems([movedFirst, running, incoming, done]);
-  assert.deepEqual(
-    released.slots.needs_you.map((slot) => (slot.kind === 'item' ? slot.item.id : null)),
-    ['f'],
-  );
-  assert.deepEqual(
-    released.slots.in_progress.map((slot) => (slot.kind === 'item' ? slot.item.id : null)),
-    ['a', 'd'],
-  );
-
   const many = Array.from({ length: 1200 }, (_, i) => ({ id: `t-${i}`, bucket: 'in_progress' }));
-  const manyInitial = groupWorkItems(many);
-  const manyHeld = groupWorkItems(many.slice(1), manyInitial);
-  assert.deepEqual(manyHeld.slots.in_progress[0], { kind: 'placeholder', previous: many[0] });
-  assert.equal(
-    manyHeld.slots.in_progress[1199]?.kind === 'item' && manyHeld.slots.in_progress[1199].item.id,
-    't-1199',
-  );
-  assert.equal(manyHeld.counts.in_progress, 1199);
+  const manyAfterDrop = groupWorkItems(many.slice(1));
+  assert.equal(manyAfterDrop.slots.in_progress[0]?.id, 't-1');
+  assert.equal(manyAfterDrop.slots.in_progress[1198]?.id, 't-1199');
+  assert.equal(manyAfterDrop.counts.in_progress, 1199);
 
-  assert.equal(
-    buildWorkListModel(manyHeld, BOARD_WORK_BUCKETS, new Set()).rows[1].kind,
-    'placeholder',
-  );
+  const manyRows = buildWorkListModel(manyAfterDrop, BOARD_WORK_BUCKETS, new Set()).rows;
+  assert.equal(manyRows[1].kind, 'item');
+  assert.equal(manyRows[1].key, 'item:in_progress:t-1');
+  assert.ok(!manyRows.some((row) => row.key.startsWith('blank:')));
 });
 
-test('the sidebar never folds a stopped task and moves no row under the pointer', () => {
+test('the sidebar never folds a stopped task and removes finished tasks without blank placeholders', () => {
   const ask = (id) => ({ id, bucket: 'needs_you', members: [], openChoices: [{}] });
   const stopped = (id) => ({
     id,
@@ -266,7 +264,6 @@ test('the sidebar never folds a stopped task and moves no row under the pointer'
   ]);
 
   const later = [stopped('a'), ...items.slice(1), run('r2'), run('r3')];
-  assert.deepEqual(keys(groupSidebarWork(later, groups)), keys(groups));
   const settled = groupSidebarWork(later);
   assert.equal(keys(settled)[0], 'item:needs_you:a');
   assert.deepEqual(keys(settled).slice(-2), ['fold:needs_you', 'fold:in_progress']);
@@ -276,6 +273,15 @@ test('the sidebar never folds a stopped task and moves no row under the pointer'
     'item:in_progress:r2',
     'item:in_progress:r3',
   ]);
+
+  const afterOneDone = groupSidebarWork(later.filter((item) => item.id !== 'r2'));
+  const rowsAfterOneDone = buildSidebarWorkRows(afterOneDone, new Set(['in_progress']));
+  assert.deepEqual(rowsAfterOneDone.map((row) => row.key).slice(-2), [
+    'item:in_progress:r1',
+    'item:in_progress:r3',
+  ]);
+  assert.ok(!rowsAfterOneDone.some((row) => row.key.startsWith('blank:')));
+
   const open = (id) => buildSidebarWorkRows(settled, new Set(), (item) => item.id === id);
   assert.equal(open('r2').at(-1).key, 'item:in_progress:r2');
   assert.equal(open('b').at(-2).key, 'item:needs_you:b');

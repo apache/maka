@@ -39,16 +39,16 @@ import {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { isRoomModelShareRequest, type RoomModelShareRequest } from './roomSpacesCore';
 import {
-  ActionButton,
   Button,
-  C,
   PILL,
-  captionTextStyle,
-  controlStyle,
-  lineWidth,
-  quietFocusStyle,
-  radius,
-} from './ui';
+  darkBackground,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export type PluginSurfaceStatus = 'loading' | 'ready' | 'error';
 
@@ -117,6 +117,7 @@ function captureSurfaceRef<T extends object>(ref: T | ((node: T) => void) | unde
 /** Host-owned shell around `<PluginSurface>` with an unforgeable system escape
  * and trust capsule rendered as a sibling above the clipped plugin viewport. */
 export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
+  const theme = () => useResolvedTheme();
   const status = signal<PluginSurfaceStatus>('loading');
   const errorMessage = signal<string | null>(null);
 
@@ -167,11 +168,17 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
   };
 
   const capsuleDotColor = () => {
+    const t = theme();
     const current = status();
-    if (current === 'ready') return C.accent;
-    if (current === 'error') return C.text;
-    return C.muted;
+    if (current === 'ready') return t.colors.accent;
+    if (current === 'error') return t.surfaces.group.foregrounds.text;
+    return t.surfaces.group.foregrounds.muted;
   };
+  const badgeMuted = () =>
+    resolveReadableToneForeground(theme().colors.muted, theme().colors.raised, {
+      dark: darkBackground(theme().colors.raised),
+      highContrast: theme().highContrast,
+    });
 
   return (
     <View
@@ -179,7 +186,7 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
       style={{
         flex: 1,
         flexDirection: 'column',
-        backgroundColor: C.background,
+        backgroundColor: theme().colors.background,
         overflow: 'hidden',
         ...props.style,
       }}
@@ -195,9 +202,9 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
           paddingHorizontal: 12,
           paddingVertical: 6,
           gap: 8,
-          backgroundColor: C.surface,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.line,
+          backgroundColor: theme().surfaces.group.background,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.line,
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 }}>
@@ -211,8 +218,8 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
           />
           <Text
             style={{
-              ...captionTextStyle,
-              color: C.text,
+              ...resolveSecondaryTextStyle(theme()),
+              color: theme().surfaces.group.foregrounds.text,
               fontWeight: '600',
             }}
           >
@@ -226,12 +233,14 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                   paddingHorizontal: 6,
                   paddingVertical: 1,
                   borderRadius: PILL,
-                  backgroundColor: C.raised,
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
+                  backgroundColor: theme().colors.raised,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{props.communityBadge}</Text>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: badgeMuted() }}>
+                  {props.communityBadge}
+                </Text>
               </View>
             ) : null
           }
@@ -242,12 +251,14 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                   paddingHorizontal: 6,
                   paddingVertical: 1,
                   borderRadius: PILL,
-                  backgroundColor: C.raised,
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
+                  backgroundColor: theme().colors.raised,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{props.trustBadge}</Text>
+                <Text style={{ ...resolveSecondaryTextStyle(theme()), color: badgeMuted() }}>
+                  {props.trustBadge}
+                </Text>
               </View>
             ) : null
           }
@@ -258,12 +269,18 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
           {() =>
             props.onEscape ? (
               <Button
+                emphasis="quiet"
                 testID={`room-plugin-escape-${props.spaceId}`}
                 onPress={() => props.onEscape?.()}
-                style={controlStyle()}
-                focusStyle={quietFocusStyle()}
+                style={resolveControlStyle(theme())}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: theme().surfaces.group.foregrounds.text,
+                  }}
+                >
                   {props.escapeLabel ?? 'Leave'}
                 </Text>
               </Button>
@@ -337,7 +354,7 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                 alignItems: 'center',
                 justifyContent: 'center',
                 padding: 20,
-                backgroundColor: C.background,
+                backgroundColor: theme().colors.background,
               }}
             >
               <View
@@ -345,21 +362,38 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                   maxWidth: 420,
                   padding: 16,
                   gap: 8,
-                  borderRadius: radius(10),
-                  backgroundColor: C.surface,
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
+                  borderRadius: resolveThemeNominalRadius(theme(), 10),
+                  backgroundColor: theme().surfaces.group.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '600' }}>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: theme().surfaces.group.foregrounds.text,
+                    fontWeight: '600',
+                  }}
+                >
                   {props.title}
                 </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{err}</Text>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: resolveReadableToneForeground(
+                      theme().surfaces.group.foregrounds.muted,
+                      theme().surfaces.group.background,
+                      theme(),
+                    ),
+                  }}
+                >
+                  {err}
+                </Text>
                 {props.onEscape ? (
                   <View style={{ flexDirection: 'row', justifyContent: 'flex-end', paddingTop: 4 }}>
-                    <ActionButton
+                    <Button
+                      emphasis="default"
                       label={props.escapeLabel ?? 'Leave'}
-                      tone="default"
                       onPress={() => props.onEscape?.()}
                     />
                   </View>
@@ -391,6 +425,7 @@ export interface SpaceSlotProps {
 /** Multi-space composition primitive for hosting a primary Room Space alongside
  * a companion drawer/pane (such as Room Chat). */
 export function SpaceSlot(props: SpaceSlotProps): JSX.Element {
+  const theme = () => useResolvedTheme();
   const placement = () => props.placement ?? 'right';
   const extent = () => props.secondaryExtent ?? 340;
   const showSecondary = () => {
@@ -421,14 +456,14 @@ export function SpaceSlot(props: SpaceSlotProps): JSX.Element {
               placement() === 'right'
                 ? {
                     width: extent(),
-                    borderLeftWidth: lineWidth(),
-                    borderLeftColor: C.line,
+                    borderLeftWidth: theme().geometry.lineWidth,
+                    borderLeftColor: theme().colors.line,
                     overflow: 'hidden',
                   }
                 : {
                     height: extent(),
-                    borderTopWidth: lineWidth(),
-                    borderTopColor: C.line,
+                    borderTopWidth: theme().geometry.lineWidth,
+                    borderTopColor: theme().colors.line,
                     overflow: 'hidden',
                   }
             }

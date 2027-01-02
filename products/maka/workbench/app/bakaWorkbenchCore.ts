@@ -30,54 +30,25 @@ export const BOARD_WORK_BUCKETS = [
   'done',
 ] as const satisfies readonly WorkBucket[];
 
-export type WorkBucketSlot =
-  | { kind: 'item'; item: WorkItem }
-  | { kind: 'placeholder'; previous: WorkItem };
-
 export type WorkBucketGroups = {
-  slots: Record<WorkBucket, readonly WorkBucketSlot[]>;
+  slots: Record<WorkBucket, readonly WorkItem[]>;
   counts: Record<WorkBucket, number>;
 };
 
-export function groupWorkItems(
-  items: readonly WorkItem[],
-  held?: WorkBucketGroups,
-): WorkBucketGroups {
+export function groupWorkItems(items: readonly WorkItem[]): WorkBucketGroups {
+  const slots: Record<WorkBucket, WorkItem[]> = {
+    needs_you: [],
+    in_progress: [],
+    done: [],
+  };
   const counts: Record<WorkBucket, number> = {
     needs_you: 0,
     in_progress: 0,
     done: 0,
   };
-  if (!held) {
-    const slots: Record<WorkBucket, WorkBucketSlot[]> = {
-      needs_you: [],
-      in_progress: [],
-      done: [],
-    };
-    for (const item of items) {
-      slots[item.bucket].push({ kind: 'item', item });
-      counts[item.bucket]++;
-    }
-    return { slots, counts };
-  }
-  const liveById = new Map<string, WorkItem>();
   for (const item of items) {
+    slots[item.bucket].push(item);
     counts[item.bucket]++;
-    liveById.set(item.id, item);
-  }
-  const slots: Record<WorkBucket, WorkBucketSlot[]> = {
-    needs_you: [],
-    in_progress: [],
-    done: [],
-  };
-  for (const bucket of BOARD_WORK_BUCKETS) {
-    slots[bucket] = held.slots[bucket].map((slot) => {
-      if (slot.kind === 'placeholder') return slot;
-      const live = liveById.get(slot.item.id);
-      return live && live.bucket === bucket
-        ? { kind: 'item', item: live }
-        : { kind: 'placeholder', previous: slot.item };
-    });
   }
   return { slots, counts };
 }
@@ -94,12 +65,6 @@ export type WorkListRow =
       key: string;
       bucket: WorkBucket;
       item: WorkItem;
-    }
-  | {
-      kind: 'placeholder';
-      key: string;
-      bucket: WorkBucket;
-      previous: WorkItem;
     };
 
 export type WorkListModel = {
@@ -115,8 +80,8 @@ export function buildWorkListModel(
   const rows: WorkListRow[] = [];
   const stickyHeaderIndices: number[] = [];
   for (const bucket of buckets) {
-    const slots = groups.slots[bucket];
-    if (!slots.some((slot) => slot.kind === 'item')) continue;
+    const items = groups.slots[bucket];
+    if (items.length === 0) continue;
     stickyHeaderIndices.push(rows.length);
     rows.push({
       kind: 'header',
@@ -125,23 +90,13 @@ export function buildWorkListModel(
       count: groups.counts[bucket],
     });
     if (collapsed.has(bucket)) continue;
-    for (let index = 0; index < slots.length; index++) {
-      const slot = slots[index]!;
-      if (slot.kind === 'item') {
-        rows.push({
-          kind: 'item',
-          key: `item:${bucket}:${slot.item.id}`,
-          bucket,
-          item: slot.item,
-        });
-      } else {
-        rows.push({
-          kind: 'placeholder',
-          key: `blank:${bucket}:${index}`,
-          bucket,
-          previous: slot.previous,
-        });
-      }
+    for (const item of items) {
+      rows.push({
+        kind: 'item',
+        key: `item:${bucket}:${item.id}`,
+        bucket,
+        item,
+      });
     }
   }
   return { rows, stickyHeaderIndices };
@@ -175,17 +130,7 @@ export type SidebarWorkGroups = WorkBucketGroups & {
   runningFolded: boolean;
 };
 
-/** Order and fold stay as they are while `held`, so no row moves under the pointer. */
-export function groupSidebarWork(
-  items: readonly WorkItem[],
-  held?: SidebarWorkGroups,
-): SidebarWorkGroups {
-  if (held)
-    return {
-      ...groupWorkItems(items, held),
-      waitingShown: held.waitingShown,
-      runningFolded: held.runningFolded,
-    };
+export function groupSidebarWork(items: readonly WorkItem[]): SidebarWorkGroups {
   const groups = groupWorkItems(blockedFirst(items));
   const blocked = items.filter(isBlocked).length;
   return {
@@ -215,27 +160,16 @@ export function buildSidebarWorkRows(
   current: (item: WorkItem) => boolean = () => false,
 ): SidebarWorkRow[] {
   const rows: SidebarWorkRow[] = [];
-  const append = (bucket: WorkBucket, slots: readonly WorkBucketSlot[]) =>
-    slots.forEach((slot, index) =>
-      rows.push(
-        slot.kind === 'item'
-          ? { kind: 'item', key: `item:${bucket}:${slot.item.id}`, bucket, item: slot.item }
-          : {
-              kind: 'placeholder',
-              key: `blank:${bucket}:${index}`,
-              bucket,
-              previous: slot.previous,
-            },
-      ),
-    );
-  const live = (slots: readonly WorkBucketSlot[]) => slots.some((slot) => slot.kind === 'item');
-
-  const isCurrent = (slot: WorkBucketSlot) => slot.kind === 'item' && current(slot.item);
+  const append = (bucket: WorkBucket, items: readonly WorkItem[]) => {
+    for (const item of items) {
+      rows.push({ kind: 'item', key: `item:${bucket}:${item.id}`, bucket, item });
+    }
+  };
 
   const waiting = groups.slots.needs_you;
-  if (live(waiting)) {
+  if (waiting.length > 0) {
     const rest = waiting.slice(groups.waitingShown);
-    const below = open.has('needs_you') ? rest : rest.filter(isCurrent);
+    const below = open.has('needs_you') ? rest : rest.filter(current);
     append('needs_you', waiting.slice(0, groups.waitingShown));
     if (rest.length > 0)
       rows.push({
@@ -248,7 +182,7 @@ export function buildSidebarWorkRows(
     append('needs_you', below);
   }
   const running = groups.slots.in_progress;
-  if (live(running)) {
+  if (running.length > 0) {
     const runningOpen = !groups.runningFolded || open.has('in_progress');
     if (groups.runningFolded)
       rows.push({
@@ -258,7 +192,7 @@ export function buildSidebarWorkRows(
         count: groups.counts.in_progress,
         open: runningOpen,
       });
-    append('in_progress', runningOpen ? running : running.filter(isCurrent));
+    append('in_progress', runningOpen ? running : running.filter(current));
   }
   return rows;
 }

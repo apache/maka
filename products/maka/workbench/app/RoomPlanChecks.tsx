@@ -19,6 +19,20 @@
 
 import { cleanup, Scroll, signal, Text, View } from 'nsh';
 import { Popover } from 'nsh/base';
+import {
+  Button,
+  FONT_SIZES,
+  dropdownMotionConfig,
+  resolveControlStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSecondaryTextStyle,
+  resolveSectionHeaderStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { AgentScheduledDetail } from '../../../../packages/plugin-sdk/src/index.js';
 import { outcomeLabelKey } from './Automations';
 import { discoveryOutcome } from './discoveryCore';
@@ -27,21 +41,6 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { messageTime } from './localDayClock';
 import { type MessageKey, tr } from './locale';
-import {
-  bodyTextStyle,
-  Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  menuRowHoverStyle,
-  quietFocusStyle,
-  radius,
-  sectionHeaderTextStyle,
-  stateLayer,
-  textTooltip,
-} from './ui';
 
 const SHOWN_CHECKS = 50;
 
@@ -88,6 +87,7 @@ export function RoomPlanChecks(props: {
   inspecting?(): string | null;
   onOpen(sessionId: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const host = useOptionalHost();
   const open = signal(false);
   const checks = signal<{ rows: Check[]; empty: MessageKey } | null>(null);
@@ -121,7 +121,40 @@ export function RoomPlanChecks(props: {
     }
   };
   const toneColor = (tone: Check['tone']) =>
-    tone === 'failed' ? C.danger : tone === 'found' || tone === 'running' ? C.accent : C.muted;
+    tone === 'failed'
+      ? theme().colors.danger
+      : tone === 'found' || tone === 'running'
+        ? theme().colors.accent
+        : theme().colors.muted;
+  const floatingTone = (role: 'muted' | 'accentText' | 'danger') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const raw = role === 'danger' ? t.colors.danger : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      raw,
+      [
+        bg,
+        resolveOpaqueLayer(t.surfaces.floating.states.hover, bg),
+        resolveOpaqueLayer(t.surfaces.floating.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const triggerTone = (active: boolean) => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      active ? t.colors.accentText : t.colors.muted,
+      [
+        bg,
+        resolveOpaqueLayer(t.states.hover, bg),
+        resolveOpaqueLayer(t.states.press, bg),
+        resolveOpaqueLayer(t.states.selected, bg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
+  const dropdown = () => dropdownMotionConfig(theme(), 'bottom', 'end');
 
   return (
     <If when={host !== null}>
@@ -136,14 +169,21 @@ export function RoomPlanChecks(props: {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'end')}
-        popupStyle={{ ...floatingStyle(), width: 280, gap: 4 }}
+        popupStartingStyle={dropdown().popupStartingStyle}
+        popupEndingStyle={dropdown().popupEndingStyle}
+        popupStyle={{
+          ...resolveFloatingSurfaceStyle(theme()),
+          ...dropdown().popupTransitionStyle,
+          width: 280,
+          gap: 4,
+        }}
         trigger={
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Recent checks') + ' · ' + props.name}
-            tooltip={textTooltip(() => tr('Recent checks'))}
+            tooltip={tr('Recent checks')}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme()),
               flexShrink: 0,
               minHeight: 24,
               height: 24,
@@ -152,28 +192,48 @@ export function RoomPlanChecks(props: {
               paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: open() ? stateLayer('selected') : 'transparent',
+              backgroundColor: open() ? theme().states.selected : 'transparent',
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="activity" size={13} color={open() ? C.accentText : C.muted} />
+            <Icon name="activity" size={13} color={triggerTone(open())} />
           </Button>
         }
       >
-        <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingTop: 4 }}>
+        <Text
+          style={{
+            ...resolveSectionHeaderStyle(theme(), 'floating'),
+            paddingHorizontal: 8,
+            paddingTop: 4,
+          }}
+        >
           {tr('Recent checks')}
         </Text>
         <If when={failed()}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, padding: 8 }}>
-            <Text style={{ ...captionTextStyle, color: C.muted, flex: 1 }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: floatingTone('muted'),
+                flex: 1,
+              }}
+            >
               {tr('Could not load recent checks')}
             </Text>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Retry')}
               onPress={() => void load()}
-              style={controlStyle()}
+              style={resolveControlStyle(theme())}
             >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: floatingTone('accentText'),
+                }}
+              >
+                {tr('Retry')}
+              </Text>
             </Button>
           </View>
         </If>
@@ -183,7 +243,13 @@ export function RoomPlanChecks(props: {
           </View>
         </If>
         <If when={!failed() && checks() !== null && list().length === 0}>
-          <Text style={{ ...captionTextStyle, color: C.muted, padding: 8 }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: floatingTone('muted'),
+              padding: 8,
+            }}
+          >
             {tr(checks()!.empty)}
           </Text>
         </If>
@@ -200,6 +266,7 @@ export function RoomPlanChecks(props: {
                   check().sessionId !== null && props.inspecting?.() === check().sessionId;
                 return (
                   <Button
+                    emphasis="bare"
                     accessibilityLabel={[time(), label()].filter(Boolean).join(' · ')}
                     disabled={check().sessionId === null}
                     onPress={() => {
@@ -211,15 +278,19 @@ export function RoomPlanChecks(props: {
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'flex-start',
                       gap: 8,
                       minHeight: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(8),
-                      backgroundColor: current() ? stateLayer('selected') : 'transparent',
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: current()
+                        ? theme().surfaces.floating.states.selected
+                        : 'transparent',
                     }}
-                    hoverStyle={menuRowHoverStyle()}
-                    activeStyle={menuRowHoverStyle()}
-                    focusStyle={quietFocusStyle()}
+                    hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                    activeStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
                     <View
                       accessibilityElementsHidden
@@ -233,8 +304,9 @@ export function RoomPlanChecks(props: {
                     />
                     <Text
                       style={{
-                        ...bodyTextStyle,
-                        color: C.text,
+                        fontSize: FONT_SIZES.body,
+                        lineHeight: theme().terminal ? 16 : 20,
+                        color: theme().surfaces.floating.foregrounds.text,
                         flexShrink: 0,
                         fontVariant: ['tabular-nums'],
                       }}
@@ -244,8 +316,11 @@ export function RoomPlanChecks(props: {
                     <Text
                       style={[
                         {
-                          ...captionTextStyle,
-                          color: check().tone === 'failed' ? C.danger : C.muted,
+                          ...resolveSecondaryTextStyle(theme()),
+                          color:
+                            check().tone === 'failed'
+                              ? floatingTone('danger')
+                              : floatingTone('muted'),
                           flex: 1,
                           minWidth: 0,
                           textAlign: 'right',

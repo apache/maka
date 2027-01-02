@@ -21,6 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  extractDocumentTitle,
   extractFrontmatterStatus,
   parseFrontmatterMeta,
   splitFrontmatter,
@@ -479,13 +480,18 @@ test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and m
 test('editing quoted property keys updates the existing entry without adding a duplicate', () => {
   const note =
     '\uFEFF---\r\n"status": todo # keep\r\n' +
+    '"Title": Plan # keep\r\n' +
     "'priority': low\r\n" +
-    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n...\r\n# Body\r\n';
-  assert.equal(updateFrontmatterStatus(note, 'done'), note.replace('todo', 'done'));
+    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n  "title": nested\r\n...\r\n# Body\r\n';
+  const edited = updateFrontmatterStatus(note, 'done');
+  assert.equal(edited, note.replace('todo', 'done'));
+  assert.equal(extractDocumentTitle(edited), 'Plan');
+  assert.equal(extractDocumentTitle(note.replace('"Title"', "'title'")), 'Plan');
   assert.equal(updateFrontmatterPriority(note, 'medium'), note.replace('low', 'medium'));
   assert.equal(updateFrontmatterTags(note, ['ux', 'new']), note.replace('[ux]', '[ux, new]'));
   assert.equal(extractFrontmatterStatus(note), 'todo');
   const meta = parseFrontmatterMeta(note);
+  assert.equal(meta.title, 'Plan');
   assert.equal(meta.priority, 'low');
   assert.deepEqual(meta.tags, ['ux']);
 
@@ -605,6 +611,65 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.deepEqual(parsed.tags, ['重要']);
 });
 
+test('editing multiline flow tags replaces the whole list without changing adjacent fields', () => {
+  const end = 'priority: high\r\n---\r\n# Body\r\n';
+  const raw = '---\r\ntags: [alpha,\r\n  beta]\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'gamma']),
+    '---\r\ntags: [alpha, beta, gamma]\r\n' + end,
+  );
+  assert.deepEqual(tags, ['alpha', 'beta']);
+  assert.equal(updateFrontmatterTags(raw, []), '---\r\n' + end);
+});
+
+test('multiline flow tags respect quotes, comments and the next top-level field', () => {
+  const raw = '---\ntags: [alpha, # ]\n  # keep\n  \'a, b\',\n  "x # ]"] # tags\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'a, b', 'x # ]']);
+  assert.equal(
+    updateFrontmatterTags(raw, ['beta']),
+    '---\ntags: [beta] # ]\n  # keep\n# tags\n---\nBody',
+  );
+  const nested = '---\ntags:\n  ["a]\n  #b",\n  beta\n]\n---\nBody';
+  assert.deepEqual(parseFrontmatterMeta(nested).tags, ['a] #b', 'beta']);
+  assert.equal(updateFrontmatterTags(nested, ['beta']), '---\ntags: [beta]\n---\nBody');
+  const broken = '---\ntags: [alpha,\npriority: [high]\n---\nBody';
+  assert.equal(updateFrontmatterTags(broken, ['beta']), broken);
+});
+
+test('flow tags distinguish literal quotes and hashes from syntax', () => {
+  for (const [list, expected] of [
+    ['[#todo, work]', ['#todo', 'work']],
+    ['[ # keep\n  alpha]', ['alpha']],
+    ['["a\\\\b", "x\\"y"]', ['a\\b', 'x"y']],
+    ["[alpha, the '90s]", ['alpha', "the '90s"]],
+    ["[alpha,\n  Class of '24, beta] # keep", ['alpha', "Class of '24", 'beta']],
+  ]) {
+    const raw = '---\ntags: ' + list + '\n---\nBody';
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, expected);
+    const edited = updateFrontmatterTags(raw, [...expected, 'gamma']);
+    assert.deepEqual(parseFrontmatterMeta(edited).tags, [...expected, 'gamma']);
+    if (list.includes('# keep')) assert.match(edited, /# keep/);
+  }
+});
+
+for (const list of [
+  '[alpha,\n  [beta, delta]\n]',
+  '[alpha, [beta]',
+  '["alpha\n# [done"]',
+  '["alpha\n] done"]',
+  '["proj\\\n  ect", proj ect]',
+  '["\\u4e2d\\u6587",\n  beta]',
+  '[broken,',
+]) {
+  test('incomplete or unsupported tag lists prevent edits but keep other tags: ' + list, () => {
+    const raw = '---\ntags: [alpha,\n  beta]\nTags: ' + list + '\npriority: high\n---\nBody';
+    assert.equal(updateFrontmatterTags(raw, ['gamma']), raw);
+    assert.equal(updateFrontmatterTags(raw, []), raw);
+    assert.deepEqual(parseFrontmatterMeta(raw).tags, ['alpha', 'beta']);
+  });
+}
+
 test('editing block tags across comments preserves the comments and the rest of the note', () => {
   const start = '\uFEFF---\r\ntitle: Keep\r\n';
   const end = 'priority: high\r\n...\r\n# Body\r\n';
@@ -618,6 +683,45 @@ test('editing block tags across comments preserves the comments and the rest of 
   assert.deepEqual(tags, ['ux', 'pool']);
   assert.equal(updateFrontmatterTags(raw, ['pool']), start + 'tags: [pool]\r\n' + rest);
   assert.equal(updateFrontmatterTags(raw, []), start + rest);
+});
+
+test('clearing priority keeps an indented comment out of a literal status', () => {
+  const start = '---\nstatus: |-\n  done\n';
+  const source = start + 'priority: high\n  # keep\n---\nBody\n';
+  const cleared = updateFrontmatterPriority(source, null);
+  assert.equal(extractFrontmatterStatus(cleared), 'done');
+  assert.equal(cleared, start + '# keep\n---\nBody\n');
+});
+
+test('clearing status keeps a comment after a blank line out of a folded title', () => {
+  const start = '\uFEFF---\r\ntitle: >2- # heading\r\n  Plan\r\n';
+  const end = '  # keep\r\n...\r\nBody\r\n';
+  const source = start + 'status: done\r\n\r\n' + end;
+  const cleared = updateFrontmatterStatus(source, null);
+  assert.equal(parseFrontmatterMeta(cleared).title, 'Plan');
+  assert.equal(cleared, start + '\r\n# keep\r\n...\r\nBody\r\n');
+  assert.equal(updateFrontmatterStatus(source, 'todo'), source.replace('done', 'todo'));
+  assert.equal(
+    updateFrontmatterStatus('---\ntitle: Plan\nstatus: done\n  # keep\n---\n', null),
+    '---\ntitle: Plan\n  # keep\n---\n',
+  );
+});
+
+test('clearing status respects quoted keys and nested block scalar boundaries', () => {
+  const end = '    # keep\n---\nBody\n';
+  for (const prefix of [
+    '"draft:title": |-\n  Plan\n',
+    'meta:\n  title: |-\n    Plan\n',
+    'meta:\n  - |-\n    Plan\n',
+  ]) {
+    const start = '---\n' + prefix;
+    assert.equal(
+      updateFrontmatterStatus(start + 'status: done\n' + end, null),
+      start + end.trimStart(),
+    );
+  }
+  const start = '---\nmeta:\n  title: |-\n    Plan\n  author: Zara\n';
+  assert.equal(updateFrontmatterStatus(start + 'status: done\n' + end, null), start + end);
 });
 
 test('clearing tags keeps standalone comments out of preceding block scalars', () => {
@@ -672,9 +776,39 @@ test('quoted inline tags containing " # " and "," round-trip losslessly across p
   assert.deepEqual(parseFrontmatterMeta('---\ntags: ~\n---\n# Body').tags, []);
 });
 
-test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async () => {
+test('expired workspace indexes release inactive sessions without dropping fresh or in-flight edits', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const cache = createWorkspaceMarkdownCache();
+  const scan = async () => [{ label: 'a.md' }];
+  await cache.getOrScan('inactive', scan);
+  await cache.getOrScan('reopened', scan);
+  t.mock.timers.tick(10_000);
+  cache.invalidate('reopened');
+  await cache.getOrScan('reopened', scan);
+  let finish;
+  const pending = cache.getOrScan(
+    'busy',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  t.mock.timers.tick(5_000);
+  const edit = { label: 'new.md' };
+  assert.equal(cache.applyIncrementalUpdate('inactive', edit), null);
+  assert.deepEqual(cache.applyIncrementalUpdate('reopened', edit), [{ label: 'a.md' }, edit]);
+  t.mock.timers.tick(10_000);
+  assert.equal(cache.applyIncrementalUpdate('reopened', edit), null);
+  cache.applyIncrementalUpdate('busy', edit);
+  finish([]);
+  assert.deepEqual(await pending, [edit]);
+  cache.invalidate();
+});
+
+test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async (t) => {
   let now = 1_000;
   const cache = createWorkspaceMarkdownCache(15_000, () => now);
+  t.after(() => cache.invalidate());
   let scanCalls = 0;
 
   // 1. Seed cache via initial scan, then incrementally update one file with zero rescan.

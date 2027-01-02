@@ -190,7 +190,13 @@ pub(super) enum Part {
         alias = "LocalImage"
     )]
     Image,
-    #[serde(rename = "audio", alias = "input_audio", alias = "Audio")]
+    #[serde(
+        rename = "audio",
+        alias = "input_audio",
+        alias = "Audio",
+        alias = "local_audio",
+        alias = "LocalAudio"
+    )]
     Audio,
     #[serde(other)]
     Other,

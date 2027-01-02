@@ -43,21 +43,23 @@ import { cannotStartTerminal, shellLabel } from '../Terminals';
 import { terminalShortcut } from '../terminalLayout';
 import {
   Button,
-  C,
-  captionTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  lineWidth,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  quietFocusStyle,
-  radius,
-  selectedRowStyle,
-  singleLineText,
-  textTooltip,
-} from '../ui';
+  FONT_SIZES,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSelectedRowStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
 export type StageTabDisplay = {
@@ -111,6 +113,41 @@ export function CompactStageHeader(props: {
     if (droppedToEmpty && open()) open.set(false);
   });
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const headerFg = (role: 'text' | 'secondary' | 'muted') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const floatingRowFg = (
+    role: 'text' | 'secondary' | 'muted' | 'accentText',
+    selected: boolean,
+  ) => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const sel = resolveOpaqueLayer(resolveSelectedRowStyle(t, 'floating').backgroundColor, bg);
+    const hover = resolveOpaqueLayer(t.surfaces.floating.states.hover, bg);
+    const press = resolveOpaqueLayer(t.surfaces.floating.states.press, bg);
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      selected ? [sel, hover, press] : [bg, hover, press],
+      t,
+    );
+  };
+
   function Position(props: {
     title: string;
     badge?: string | null;
@@ -131,15 +168,19 @@ export function CompactStageHeader(props: {
           alignItems: 'center',
           minHeight: 32,
           paddingEnd: 4,
-          borderRadius: radius(8),
-          ...(props.selected ? selectedRowStyle() : {}),
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+          ...(props.selected ? resolveSelectedRowStyle(theme(), 'floating') : {}),
         }}
-        hoverStyle={props.selected ? undefined : menuRowHoverStyle()}
+        hoverStyle={
+          props.selected ? undefined : { backgroundColor: theme().surfaces.floating.states.hover }
+        }
       >
         <Button
-          surface="bare"
+          emphasis="bare"
+          size="sm"
+          surface="floating"
           accessibilityLabel={accessibleTitle()}
-          tooltip={textTooltip(() => props.tooltip ?? accessibleTitle())}
+          tooltip={<Tooltip content={props.tooltip ?? accessibleTitle()} />}
           selected={props.selected}
           disabled={props.disabled}
           onPress={() => {
@@ -152,14 +193,14 @@ export function CompactStageHeader(props: {
             minHeight: 32,
             paddingStart: 8,
             paddingEnd: 4,
-            paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
-            borderRadius: radius(8),
+            paddingVertical: theme().terminal ? 8 : 6,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
             gap: 8,
           }}
-          focusVisibleStyle={quietFocusStyle()}
+          focusVisibleStyle={resolveFocusRingStyle(theme())}
         >
           <View
             style={{
@@ -170,19 +211,33 @@ export function CompactStageHeader(props: {
               flexShrink: 0,
             }}
           >
-            <Icon name={props.icon} size={14} color={props.selected ? C.text : C.secondary} />
+            <Icon
+              name={props.icon}
+              size={14}
+              color={
+                props.selected ? floatingRowFg('text', true) : floatingRowFg('secondary', false)
+              }
+            />
           </View>
           <Text
-            style={[{ ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 }, singleLineText]}
+            style={[
+              {
+                ...captionStyle(),
+                color: floatingRowFg('text', props.selected),
+                flex: 1,
+                minWidth: 0,
+              },
+              SINGLE_LINE_TEXT,
+            ]}
           >
             {props.title}
           </Text>
           <If when={Boolean(props.badge)}>
             <Text
               style={{
-                ...menuDetailTextStyle,
+                ...resolveMenuDetailTextStyle(theme()),
                 fontFamily: 'monospace',
-                color: C.muted,
+                color: floatingRowFg('muted', props.selected),
                 flexShrink: 0,
               }}
             >
@@ -190,7 +245,14 @@ export function CompactStageHeader(props: {
             </Text>
           </If>
           <If when={props.quickTerminal}>
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{keymap.label('ctrl+`')}</Text>
+            <Text
+              style={{
+                ...resolveMenuDetailTextStyle(theme()),
+                color: floatingRowFg('muted', props.selected),
+              }}
+            >
+              {keymap.label('ctrl+`')}
+            </Text>
           </If>
           <If when={props.selected}>
             <View
@@ -203,26 +265,32 @@ export function CompactStageHeader(props: {
                 flexShrink: 0,
               }}
             >
-              <Icon name="check" size={14} color={C.accentText} />
+              <Icon name="check" size={14} color={floatingRowFg('accentText', true)} />
             </View>
           </If>
         </Button>
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="floating"
           pressScale="icon"
           accessibilityLabel={tr('Close {name}', { name: accessibleTitle() })}
-          tooltip={textTooltip(() => tr('Close {name}', { name: accessibleTitle() }))}
+          tooltip={<Tooltip content={tr('Close {name}', { name: accessibleTitle() })} />}
           disabled={props.disabled}
           onPress={props.close}
           style={{
             width: 24,
             height: 24,
-            borderRadius: radius(6),
+            minHeight: 24,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
           }}
         >
-          <Icon name="close" size={12} color={C.muted} />
+          <Icon name="close" size={12} color={floatingRowFg('muted', props.selected)} />
         </Button>
       </View>
     );
@@ -235,13 +303,20 @@ export function CompactStageHeader(props: {
         accessibilityLabel={props.label}
         disabled={props.disabled}
         onSelect={props.select}
-        style={menuRowStyle()}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
+        style={resolveMenuRowStyle(theme())}
+        hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+        focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
       >
-        <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>{props.label}</Text>
+        <Text style={{ ...captionStyle(), flex: 1, color: floatingRowFg('text', false) }}>
+          {props.label}
+        </Text>
         <If when={props.keys}>
-          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+          <Text
+            style={{
+              ...resolveMenuDetailTextStyle(theme()),
+              color: floatingRowFg('muted', false),
+            }}
+          >
             {keymap.label(props.keys!)}
           </Text>
         </If>
@@ -256,8 +331,8 @@ export function CompactStageHeader(props: {
       style={{
         height: PANEL_HEADER_HEIGHT,
         flexShrink: 0,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
         ...compactPanelInsets(props.docked),
         flexDirection: 'row',
         alignItems: 'center',
@@ -270,35 +345,42 @@ export function CompactStageHeader(props: {
         align="start"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'start')}
+        {...dropdownMotionConfig(theme(), 'bottom', 'start')}
         style={{ flexShrink: 1, minWidth: 0, maxWidth: 200 }}
-        popupStyle={{ ...floatingStyle(), width: 264 }}
+        popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 264 }}
         trigger={
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             ref={props.attachFirstControl}
             testID="compact-stage-switcher"
             accessibilityLabel={titleParts().full}
-            tooltip={textTooltip(() => titleParts().full, 'bottom')}
+            tooltip={<Tooltip content={titleParts().full} placement="bottom" />}
             style={{
               height: COMPACT_HEADER_BUTTON_SIZE,
+              minHeight: COMPACT_HEADER_BUTTON_SIZE,
               minWidth: 0,
               maxWidth: '100%',
               flexDirection: 'row',
               alignItems: 'center',
               paddingHorizontal: 6,
-              borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+              paddingVertical: 0,
+              borderRadius: theme().terminal
+                ? 0
+                : lookRadius(theme().look, COMPACT_HEADER_BUTTON_RADIUS),
               gap: 4,
             }}
           >
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.text,
+                  ...captionStyle(),
+                  color: headerFg('text'),
                   flexShrink: 1,
                   minWidth: 0,
                 },
-                singleLineText,
+                SINGLE_LINE_TEXT,
               ]}
             >
               {titleParts().text}
@@ -306,16 +388,16 @@ export function CompactStageHeader(props: {
             <If when={Boolean(titleParts().badge)}>
               <Text
                 style={{
-                  ...captionTextStyle,
+                  ...captionStyle(),
                   fontFamily: 'monospace',
-                  color: C.muted,
+                  color: headerFg('muted'),
                   flexShrink: 0,
                 }}
               >
                 {titleParts().badge!}
               </Text>
             </If>
-            <Icon name="down" size={13} color={C.secondary} />
+            <Icon name="down" size={13} color={headerFg('secondary')} />
           </Button>
         }
       >
@@ -390,16 +472,22 @@ export function CompactStageHeader(props: {
                 }}
               </Each>
             </Scroll>
-            <View testID="compact-stage-new-tab-separator" style={menuSeparatorStyle()} />
+            <View
+              testID="compact-stage-new-tab-separator"
+              style={resolveMenuSeparatorStyle(theme())}
+            />
           </If>
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="floating"
             accessibilityLabel={tr('New tab…')}
             onPress={() => {
               open.set(false);
               resources.openLaunchpad({ sessionId });
             }}
-            style={menuRowStyle()}
-            focusVisibleStyle={menuRowHoverStyle()}
+            style={resolveMenuRowStyle(theme())}
+            focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
           >
             <View
               style={{
@@ -410,10 +498,13 @@ export function CompactStageHeader(props: {
                 flexShrink: 0,
               }}
             >
-              <Icon name="plus" size={14} color={C.secondary} />
+              <Icon name="plus" size={14} color={floatingRowFg('secondary', false)} />
             </View>
             <Text
-              style={[{ ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 }, singleLineText]}
+              style={[
+                { ...captionStyle(), color: floatingRowFg('text', false), flex: 1, minWidth: 0 },
+                SINGLE_LINE_TEXT,
+              ]}
             >
               {tr('New tab…')}
             </Text>
@@ -425,21 +516,29 @@ export function CompactStageHeader(props: {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionProps('bottom', 'end')}
-        popupStyle={{ ...floatingStyle(), minWidth: 212 }}
+        {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+        popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 212 }}
         trigger={
           <Button
+            emphasis="quiet"
+            size="sm"
+            surface="panel"
             accessibilityLabel={tr('More')}
-            tooltip={textTooltip(() => tr('More'), 'bottom')}
+            tooltip={<Tooltip content={tr('More')} placement="bottom" />}
             style={{
               width: COMPACT_HEADER_BUTTON_SIZE,
               height: COMPACT_HEADER_BUTTON_SIZE,
+              minHeight: COMPACT_HEADER_BUTTON_SIZE,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+              borderRadius: theme().terminal
+                ? 0
+                : lookRadius(theme().look, COMPACT_HEADER_BUTTON_RADIUS),
             }}
           >
-            <Icon name="more" size={16} color={C.secondary} />
+            <Icon name="more" size={16} color={headerFg('secondary')} />
           </Button>
         }
       >
@@ -469,7 +568,7 @@ export function CompactStageHeader(props: {
               />
             </If>
           </If>
-          <View style={menuSeparatorStyle()} />
+          <View style={resolveMenuSeparatorStyle(theme())} />
         </If>
         <If when={props.docked}>
           <Action
@@ -490,7 +589,7 @@ export function CompactStageHeader(props: {
           disabled={!resources.canGoForward()}
           select={resources.goForward}
         />
-        <View style={menuSeparatorStyle()} />
+        <View style={resolveMenuSeparatorStyle(theme())} />
         <Action
           label={tr('Close workspace preview')}
           select={inputAction(resources.close, {

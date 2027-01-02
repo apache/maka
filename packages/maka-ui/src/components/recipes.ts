@@ -18,6 +18,9 @@
  */
 
 import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MOTION_TW,
   PILL,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
@@ -27,18 +30,26 @@ import {
   compositeOver,
   concentricRadius,
   contrast,
+  controlWellRadius,
   darkBackground,
+  isSharpCornerLook,
   layeredColor,
   lookChoice,
+  lookRadius,
+  lookShadow,
   mix,
   outerConcentricRadius,
+  proportionalLineHeight,
   resolveElevationShadow,
   resolveStatusDot,
+  resolveSurfaceLightingShadow,
+  resolveWellSurfaceLevel,
   withAlpha,
   type CornerRadiusRole,
   type ResolvedTheme,
   type StatusDotTone,
   type SurfaceLevel,
+  type SurfaceVariant,
 } from '../tokens/index.ts';
 import { resolveThemeCornerRadius, resolveThemeNominalRadius } from '../runtime/contract.ts';
 
@@ -56,8 +67,8 @@ export type ButtonSize = 'sm' | 'md';
 
 export type ButtonPressScale = 'default' | 'icon' | 'none';
 
-/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars). */
-export type ControlSurface = 'panel' | 'canvas' | 'group';
+/** Backing surface context for transparent or surface-aware controls (supports mixed-polarity sidebars and floating overlays). */
+export type ControlSurface = 'panel' | 'canvas' | 'group' | 'sheet' | 'floating';
 
 export type ButtonRecipeInput = {
   emphasis?: ButtonEmphasis;
@@ -688,7 +699,7 @@ export function resolveButtonRecipe(
       borderColor: undefined,
       borderWidth: 0,
       foregroundColor: fg,
-      iconColor: tone === 'danger' ? fg : selected ? surfaceFg.accentText : surfaceFg.muted,
+      iconColor: tone === 'danger' || selected ? fg : surfaceFg.muted,
       boxShadow: undefined,
       focusRingColor,
       focusBorderColor,
@@ -785,7 +796,7 @@ export function resolvePillRecipe(
   const size = options.size ?? 'md';
   const surface: SurfaceLevel = options.surface ?? 'panel';
   const height = size === 'sm' ? 20 : 24;
-  const borderRadius = theme.terminal ? 0 : capsuleRadius(height);
+  const borderRadius = theme.terminal || isSharpCornerLook(theme.look) ? 0 : capsuleRadius(height);
   const c = theme.colors;
   const isCanvas = surface === 'canvas';
   const canvasSurface = theme.surfaces.canvas;
@@ -917,6 +928,7 @@ export type SegmentedRecipe = {
   wellBackgroundColor: string;
   wellBorderColor: string | undefined;
   wellBorderWidth: number;
+  wellBoxShadow: string | undefined;
   wellRadius: number;
   segmentRadius: number;
   segmentMinHeight: number;
@@ -925,6 +937,7 @@ export type SegmentedRecipe = {
   selectedBoxShadow: string | undefined;
   selectedForegroundColor: string;
   unselectedForegroundColor: string;
+  countColor: string;
   hoverBackgroundColor: string;
   pressBackgroundColor: string;
 };
@@ -959,26 +972,61 @@ export function resolveSegmentedRecipe(
   const c = theme.colors;
   const segmentRadius = terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'control' });
   const wellRadius = terminal ? 0 : outerConcentricRadius(segmentRadius, wellPadding);
+  const well = resolveSurfaceStyle(theme, {
+    level: resolveWellSurfaceLevel(theme),
+    variant: 'well',
+    bordered: true,
+    radius: wellRadius,
+  });
+  const selectedBackgroundColor = terminal
+    ? c.raised
+    : theme.dark
+      ? theme.surfaces.inline.background
+      : theme.surfaces.sheet.background;
+  const hoverLayer = theme.states.hover;
+  const pressLayer = theme.states.press;
+  const wellBg = well.backgroundColor;
+  const hoverBg = terminal ? c.raised : resolveOpaqueLayer(hoverLayer, wellBg);
+  const pressBg = terminal ? c.pressed : resolveOpaqueLayer(pressLayer, wellBg);
+  const contrastCtx = { dark: theme.dark, highContrast: theme.highContrast };
+  const selectedForegroundColor = resolveReadableToneAcross(
+    c.text,
+    [selectedBackgroundColor],
+    contrastCtx,
+  );
+  const unselectedForegroundColor = resolveReadableToneAcross(
+    c.secondary,
+    [wellBg, hoverBg, pressBg],
+    contrastCtx,
+  );
+  const countColor = resolveReadableToneAcross(
+    c.muted,
+    [wellBg, selectedBackgroundColor, hoverBg, pressBg],
+    contrastCtx,
+  );
 
   return {
     wellPadding,
-    wellBackgroundColor: terminal ? c.surface : withAlpha(c.text, theme.dark ? 0.08 : 0.055),
-    wellBorderColor: terminal ? c.line : undefined,
-    wellBorderWidth: terminal ? theme.geometry.lineWidth : 0,
+    wellBackgroundColor: wellBg,
+    wellBorderColor: well.borderColor,
+    wellBorderWidth: well.borderWidth,
+    wellBoxShadow: well.boxShadow,
     wellRadius,
     segmentRadius,
     segmentMinHeight: terminal ? 22 : size === 'sm' ? 24 : 28,
-    selectedBackgroundColor: terminal ? c.raised : theme.surfaces.sheet.background,
+    selectedBackgroundColor,
     selectedBoxShadow: resolveSegmentedThumbShadow(theme),
-    selectedForegroundColor: c.text,
-    unselectedForegroundColor: c.secondary,
-    hoverBackgroundColor: theme.states.hover,
-    pressBackgroundColor: theme.states.press,
+    selectedForegroundColor,
+    unselectedForegroundColor,
+    countColor,
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
   };
 }
 
 export type SurfaceStyleOptions = {
   level: SurfaceLevel;
+  variant?: SurfaceVariant;
   lifted?: boolean;
   bordered?: boolean;
   radius?: CornerRadiusRole | number;
@@ -1006,8 +1054,11 @@ export function resolveSurfaceStyle(
   theme: ResolvedTheme,
   options: SurfaceStyleOptions,
 ): ResolvedSurfaceStyle {
+  const variant: SurfaceVariant = options.variant ?? 'default';
   const recipe = theme.surfaces[options.level];
-  const bordered = options.bordered ?? (options.level !== 'canvas' && options.level !== 'panel');
+  const bordered =
+    options.bordered ??
+    (variant !== 'default' || (options.level !== 'canvas' && options.level !== 'panel'));
   const radiusRole: CornerRadiusRole =
     typeof options.radius === 'number'
       ? { kind: 'concentric', outer: options.radius, inset: 0 }
@@ -1023,7 +1074,17 @@ export function resolveSurfaceStyle(
         : resolveThemeCornerRadius(theme, radiusRole);
 
   let boxShadow: string | undefined = recipe.boxShadow ?? undefined;
-  if (options.level === 'sheet' && options.lifted && !theme.terminal) {
+  if (variant === 'well' || variant === 'tile') {
+    boxShadow =
+      resolveSurfaceLightingShadow(
+        variant,
+        theme.isCustomLook ? theme.look : null,
+        theme.colors,
+        theme.dark,
+        theme.highContrast,
+        theme.terminal,
+      ) ?? undefined;
+  } else if (options.level === 'sheet' && options.lifted && !theme.terminal) {
     boxShadow =
       resolveElevationShadow(
         1,
@@ -1034,9 +1095,15 @@ export function resolveSurfaceStyle(
       ) ?? undefined;
   }
 
+  const borderColor = bordered
+    ? variant !== 'default' && theme.highContrast
+      ? theme.colors.line
+      : recipe.border
+    : undefined;
+
   return {
     backgroundColor: recipe.background,
-    borderColor: bordered ? recipe.border : undefined,
+    borderColor,
     borderWidth: bordered ? recipe.borderWidth : 0,
     borderRadius,
     boxShadow,
@@ -1121,6 +1188,11 @@ export function resolveSwitchRecipe(
   const thumbSize = trackHeight - trackPadding * 2;
   const travel = trackWidth - trackPadding * 2 - thumbSize;
   const thumbTranslateX = options.checked ? (options.rtl ? -travel : travel) : 0;
+  const sharp = theme.terminal || isSharpCornerLook(theme.look);
+  const trackRadius = sharp ? 0 : capsuleRadius(trackHeight);
+  const thumbRadius = sharp
+    ? 0
+    : concentricRadius(capsuleRadius(trackHeight), trackPadding, capsuleRadius(thumbSize));
   const c = theme.colors;
   const panelBg = theme.surfaces.panel.background;
   const groupBg = theme.surfaces.group.background;
@@ -1134,15 +1206,11 @@ export function resolveSwitchRecipe(
       trackWidth,
       trackHeight,
       trackPadding,
-      trackRadius: capsuleRadius(trackHeight),
+      trackRadius,
       trackBackgroundColor: c.accent,
       trackBorderColor: undefined,
       thumbSize,
-      thumbRadius: concentricRadius(
-        capsuleRadius(trackHeight),
-        trackPadding,
-        capsuleRadius(thumbSize),
-      ),
+      thumbRadius,
       thumbBackgroundColor: thumbColor,
       thumbTranslateX,
     };
@@ -1171,15 +1239,11 @@ export function resolveSwitchRecipe(
     trackWidth,
     trackHeight,
     trackPadding,
-    trackRadius: capsuleRadius(trackHeight),
+    trackRadius,
     trackBackgroundColor: trackBg,
     trackBorderColor: theme.highContrast ? c.line : undefined,
     thumbSize,
-    thumbRadius: concentricRadius(
-      capsuleRadius(trackHeight),
-      trackPadding,
-      capsuleRadius(thumbSize),
-    ),
+    thumbRadius,
     thumbBackgroundColor: thumbColor,
     thumbTranslateX,
   };
@@ -1630,6 +1694,182 @@ export function resolveSegmentedThumbStyle(theme: ResolvedTheme): {
   };
 }
 
+/**
+ * Canonical pill/rounded control geometry shared by standalone toolbar/chip controls.
+ */
+export function resolveControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  return {
+    minHeight: options.touch ? 36 : 32,
+    paddingHorizontal: 10,
+    paddingVertical: theme.terminal ? 8 : 6,
+    borderRadius: theme.terminal ? 0 : lookRadius(theme.look, options.radius ?? PILL),
+    justifyContent: 'center',
+  };
+}
+
+/**
+ * Canonical surface-aware selected row fill (solid `raised` fill in terminal mode).
+ */
+export function resolveSelectedRowStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'surfaces'>,
+  surface: SurfaceLevel = 'panel',
+): { readonly backgroundColor: string } {
+  return {
+    backgroundColor: theme.terminal ? theme.colors.raised : theme.surfaces[surface].states.selected,
+  };
+}
+
+/**
+ * Pure sheet card/container surface recipe shared by panels, bubble menus, storage cards,
+ * and editor blocks. Omits `boxShadow` in terminal mode and when `lifted` is false.
+ */
+export function resolveSheetStyle(
+  theme: ResolvedTheme,
+  options: { readonly radius?: number; readonly lifted?: boolean } = {},
+): {
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly borderRadius: number;
+  readonly boxShadow?: string;
+} {
+  const surface = resolveSurfaceStyle(theme, {
+    level: 'sheet',
+    radius: options.radius ?? 12,
+    lifted: options.lifted ?? false,
+    bordered: true,
+  });
+  return {
+    backgroundColor: surface.backgroundColor,
+    borderWidth: surface.borderWidth,
+    borderColor: surface.borderColor ?? theme.colors.lineSoft,
+    borderRadius: surface.borderRadius,
+    ...(surface.boxShadow ? { boxShadow: surface.boxShadow } : {}),
+  };
+}
+
+/**
+ * Canonical horizontal hairline separator inside floating menus and action popovers.
+ */
+export function resolveMenuSeparatorStyle(theme: Pick<ResolvedTheme, 'colors'>): {
+  readonly height: number;
+  readonly backgroundColor: string;
+  readonly marginVertical: number;
+  readonly marginHorizontal: number;
+} {
+  return {
+    height: 1,
+    backgroundColor: theme.colors.lineSoft,
+    marginVertical: 4,
+    marginHorizontal: 8,
+  };
+}
+
+/**
+ * Canonical bordered field box recipe for search boxes and inline inputs (flat in terminal mode).
+ */
+export function resolveFieldBoxStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'geometry' | 'colors'>,
+): {
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+  readonly backgroundColor?: string;
+} {
+  if (theme.terminal) return {};
+  return {
+    borderWidth: theme.geometry.lineWidth,
+    borderColor: theme.colors.line,
+    backgroundColor: theme.colors.background,
+  };
+}
+
+/**
+ * Canonical conversation reading/body text recipe combining chat line spacing and look tracking.
+ */
+export function resolveReadingTextStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'typography'>,
+  options: {
+    readonly chatLineSpacing?: 'standard' | 'comfortable' | 'compact';
+    readonly includeLetterSpacing?: boolean;
+  } = {},
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight?: '400';
+  readonly letterSpacing?: number;
+} {
+  const base = theme.terminal
+    ? { fontSize: FONT_SIZES.body, lineHeight: proportionalLineHeight(FONT_SIZES.body, true) }
+    : {
+        fontSize: FONT_SIZES.body,
+        fontWeight: FONT_WEIGHTS.regular,
+        lineHeight:
+          options.chatLineSpacing === 'compact'
+            ? proportionalLineHeight(FONT_SIZES.body, false)
+            : Math.round(FONT_SIZES.body * 1.6 * 10) / 10,
+      };
+  const spacing = options.includeLetterSpacing === false ? 0 : theme.typography.letterSpacing;
+  return spacing ? { ...base, letterSpacing: spacing } : base;
+}
+
+/**
+ * Pure composer/selection-bar sheet field recipe with focus ring, high-contrast border fallback,
+ * lifted top highlight or standalone sheet elevation, and terminal-safe zero-shadow degradation.
+ */
+export function resolveComposerFieldStyle(
+  theme: ResolvedTheme,
+  options: { readonly focused?: boolean; readonly standalone?: boolean } = {},
+): {
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly boxShadow?: string;
+} {
+  const focused = Boolean(options.focused);
+  const standalone = Boolean(options.standalone);
+  const lineW = theme.geometry.lineWidth;
+  const borderStyle =
+    lineW > 1 || theme.highContrast
+      ? {
+          borderWidth: standalone ? lineW : 1,
+          borderColor: focused
+            ? theme.states.focusRing
+            : standalone
+              ? theme.colors.lineSoft
+              : 'transparent',
+        }
+      : {
+          borderWidth: lineW,
+          borderColor: focused ? theme.states.focusRing : theme.colors.lineSoft,
+        };
+  let boxShadow: string | undefined;
+  if (!theme.terminal) {
+    if (standalone) {
+      boxShadow =
+        resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false) ?? undefined;
+    } else if (theme.geometry.elevation === 'lifted') {
+      const highlight = darkBackground(theme.colors.background)
+        ? withAlpha('#ffffff', 0.05)
+        : theme.colors.highlight;
+      if (highlight) boxShadow = `inset 0 1px 0 ${highlight}`;
+    }
+  }
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...borderStyle,
+    ...(boxShadow ? { boxShadow } : {}),
+  };
+}
+
 export type TooltipBodyKind = 'empty' | 'text' | 'element';
 
 /**
@@ -1646,6 +1886,1097 @@ export function resolveTooltipBody(input: {
     return body.length === 0 ? { kind: 'empty' } : { kind: 'text', text: body };
   }
   return { kind: 'element' };
+}
+
+/**
+ * Minimum luminance contrast between `sheet` and `canvas` required to render a selected sidebar
+ * row with `surfaces.sheet.background` instead of a translucent selection layer.
+ */
+export const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+
+/**
+ * Whether the active theme uses `surfaces.sheet.background` (vs a translucent `canvas` selection
+ * layer) for selected sidebar rows. Always `false` in terminal mode.
+ */
+export function sidebarSelectedUsesSheet(
+  theme: Pick<ResolvedTheme, 'terminal' | 'surfaces'>,
+): boolean {
+  return (
+    !theme.terminal &&
+    contrast(theme.surfaces.sheet.background, theme.surfaces.canvas.background) >=
+      SIDEBAR_SHEET_MIN_CONTRAST
+  );
+}
+
+/**
+ * Pure selected sidebar row style resting on `surfaces.canvas` (sidebar chrome).
+ * Falls back to a flat `colors.raised` fill in terminal mode, uses `surfaces.canvas.states.selected`
+ * when sheet and canvas lack luminance separation, and adds explicit borders in high-contrast themes.
+ */
+export function resolveSidebarSelectedRowStyle(theme: ResolvedTheme): {
+  readonly backgroundColor: string;
+  readonly boxShadow?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.raised };
+  }
+  const high = theme.highContrast || lookChoice(theme.look, 'contrast') === 'high';
+  const hcBorder = high
+    ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line }
+    : {};
+  if (!sidebarSelectedUsesSheet(theme)) {
+    const canvasDark = darkBackground(theme.surfaces.canvas.background);
+    const subtleRing = `inset 0 0 0 1px ${withAlpha(
+      theme.surfaces.canvas.foregrounds.text,
+      canvasDark ? 0.06 : 0.055,
+    )}`;
+    return {
+      backgroundColor: theme.surfaces.canvas.states.selected,
+      ...(high ? hcBorder : { boxShadow: subtleRing }),
+    };
+  }
+  const sheetDark = darkBackground(theme.surfaces.sheet.background);
+  const ring = `inset 0 0 0 1px ${
+    high ? theme.colors.line : withAlpha(theme.colors.text, sheetDark ? 0.09 : 0.05)
+  }`;
+  const lifted = theme.geometry.elevation === 'lifted';
+  const level1Shadow =
+    lifted && !high
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      : undefined;
+  let boxShadow: string;
+  if (lifted && sheetDark && !high) {
+    boxShadow = `inset 0 1px 0 ${theme.colors.highlight}, ${ring}`;
+  } else if (level1Shadow) {
+    boxShadow = `${ring}, ${level1Shadow}`;
+  } else {
+    boxShadow = ring;
+  }
+  return {
+    backgroundColor: theme.surfaces.sheet.background,
+    ...hcBorder,
+    boxShadow,
+  };
+}
+
+/**
+ * Pure compact toolbar control geometry shared by composer pickers and chips.
+ * Keeps a 28pt height on desktop and degrades cleanly to terminal cell padding.
+ */
+export function resolveComposerToolbarControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly height?: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  const base = resolveControlStyle(theme, options);
+  if (theme.terminal) {
+    return { ...base, paddingHorizontal: 12 };
+  }
+  return {
+    ...base,
+    minHeight: options.touch ? 36 : 28,
+    height: options.touch ? 36 : 28,
+    paddingHorizontal: 6,
+    paddingVertical: 0,
+  };
+}
+
+/**
+ * Pure 28pt header control geometry shared by pane/capsule header actions.
+ */
+export function resolveHeaderControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly height?: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  const base = resolveControlStyle(theme, options);
+  if (theme.terminal) {
+    return { ...base, paddingHorizontal: 12 };
+  }
+  return {
+    ...base,
+    minHeight: options.touch ? 36 : 28,
+    height: options.touch ? 36 : 28,
+    paddingHorizontal: 8,
+    paddingVertical: 0,
+  };
+}
+
+/**
+ * Canonical floating menu section label style with WCAG-verified foreground on `surfaces.floating`.
+ */
+export function resolveMenuLabelStyle(
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'> & {
+    readonly terminal?: boolean;
+  },
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight: '500';
+  readonly color: string;
+  readonly paddingHorizontal: number;
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
+} {
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, Boolean(theme.terminal)),
+    fontWeight: FONT_WEIGHTS.medium,
+    color: resolveReadableToneForeground(
+      theme.surfaces.floating.foregrounds.muted,
+      theme.surfaces.floating.background,
+      theme,
+    ),
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 4,
+  };
+}
+
+/**
+ * Canonical section header text style solved for readability against its host surface.
+ */
+export function resolveSectionHeaderStyle(
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'> & {
+    readonly terminal?: boolean;
+  },
+  surface: SurfaceLevel = 'panel',
+): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight: '500';
+  readonly color: string;
+} {
+  const bg = theme.surfaces[surface].background;
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, Boolean(theme.terminal)),
+    fontWeight: FONT_WEIGHTS.medium,
+    color: resolveReadableToneForeground(theme.surfaces[surface].foregrounds.muted, bg, {
+      dark: darkBackground(bg),
+      highContrast: theme.highContrast,
+    }),
+  };
+}
+
+/**
+ * Canonical compact secondary/detail text geometry inside menus, popovers, and cards.
+ */
+export function resolveMenuDetailTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+} {
+  return {
+    fontSize: FONT_SIZES.small,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, theme.terminal),
+  };
+}
+
+/**
+ * Level-2 elevation shadow for floating overlays; returns `undefined` in terminal or flat looks.
+ */
+export function resolveFloatingElevation(theme: ResolvedTheme): string | undefined {
+  if (theme.terminal) return undefined;
+  return theme.surfaces.floating.boxShadow ?? undefined;
+}
+
+/**
+ * Keyboard focus treatment for filled/action buttons: an outside accent ring on graphical
+ * surfaces so label contrast on the filled button stays untouched, and a flat actionHover fill
+ * in terminal mode.
+ */
+export function resolveActionFocusStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'colors' | 'states'>,
+): {
+  readonly backgroundColor?: string;
+  readonly outlineStyle?: 'solid';
+  readonly outlineWidth?: number;
+  readonly outlineColor?: string;
+  readonly outlineOffset?: number;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.actionHover };
+  }
+  return {
+    outlineStyle: 'solid',
+    outlineWidth: 2,
+    outlineColor: theme.states.focusRing,
+    outlineOffset: 2,
+  };
+}
+
+/**
+ * Optical text style for single-line sidebar and panel header labels.
+ */
+export function resolveSidebarLabelStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  transform?: Array<{ translateY: number }>;
+} {
+  if (theme.terminal) {
+    return {
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: proportionalLineHeight(FONT_SIZES.secondary, true),
+    };
+  }
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, false),
+    transform: [{ translateY: -0.5 }],
+  };
+}
+
+/**
+ * Canonical input corner radius (flat 0 in terminal mode to prevent cell raster clipping).
+ */
+export function resolveInputBorderRadius(theme: Pick<ResolvedTheme, 'terminal' | 'look'>): number {
+  return theme.terminal ? 0 : lookRadius(theme.look, 8);
+}
+
+/**
+ * Canonical modal/panel title text geometry.
+ */
+export function resolveTitleTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly letterSpacing: number;
+  readonly fontWeight: '600';
+} {
+  return {
+    fontSize: FONT_SIZES.title,
+    lineHeight: proportionalLineHeight(FONT_SIZES.title, theme.terminal),
+    letterSpacing: -0.2,
+    fontWeight: FONT_WEIGHTS.semibold,
+  };
+}
+
+/**
+ * Canonical secondary body/label text geometry (16pt cell line height in terminal mode).
+ */
+export function resolveSecondaryTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+} {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, theme.terminal),
+  };
+}
+
+/**
+ * Canonical square icon slot geometry for compact composer toolbar controls.
+ */
+export function resolveComposerIconSlotStyle(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: { readonly touch?: boolean } = {},
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly flexShrink: 0;
+  readonly alignItems: 'center';
+  readonly justifyContent: 'center';
+} {
+  const size = theme.terminal ? 32 : options.touch ? 34 : 28;
+  return {
+    width: size,
+    height: size,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  };
+}
+
+/**
+ * Canonical icon and chevron dimensions for composer toolbar controls across idioms.
+ */
+export function resolveComposerToolbarMetrics(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: { readonly touch?: boolean } = {},
+): { readonly iconSize: number; readonly chevronSize: number } {
+  return {
+    iconSize: theme.terminal ? 16 : options.touch ? 16 : 14,
+    chevronSize: theme.terminal ? 16 : 12,
+  };
+}
+
+/** Nominal corner radius for the chat/room composer sheet field. */
+export const COMPOSER_CORNER = 18;
+
+/** Concentric tray inset framing the composer shelf and field. */
+export const COMPOSER_TRAY_INSET = 4;
+
+/**
+ * Pure composer tray outer band recipe framing the composer shelf and field.
+ * Returns an empty style in terminal mode or when no shelf is docked.
+ */
+export function resolveComposerTrayStyle(
+  theme: ResolvedTheme,
+  corner: number = COMPOSER_CORNER,
+  hasShelf = true,
+): {
+  readonly backgroundColor?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+  readonly borderRadius?: number;
+  readonly padding?: number;
+  readonly boxShadow?: string;
+} {
+  if (theme.terminal || !hasShelf) return {};
+  const lineW = theme.geometry.lineWidth;
+  const shadow = resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false);
+  const trayBg =
+    darkBackground(theme.surfaces.canvas.background) !== theme.dark
+      ? theme.surfaces.group.background
+      : theme.surfaces.canvas.background;
+  return {
+    backgroundColor: trayBg,
+    borderWidth: lineW,
+    borderColor: theme.highContrast ? theme.colors.line : theme.colors.lineSoft,
+    borderRadius: outerConcentricRadius(
+      resolveThemeNominalRadius(theme, corner),
+      COMPOSER_TRAY_INSET,
+    ),
+    padding: Math.max(0, COMPOSER_TRAY_INSET - lineW),
+    ...(shadow ? { boxShadow: shadow } : {}),
+  };
+}
+
+/**
+ * Pure raised pill/control recipe (sheet fill, subtle ink ring or high-contrast border,
+ * and optional level-1 lift). Falls back to a flat raised fill in terminal mode.
+ */
+export function resolveRaisedControlStyle(theme: ResolvedTheme): {
+  readonly backgroundColor: string;
+  readonly boxShadow?: string;
+  readonly borderWidth?: number;
+  readonly borderColor?: string;
+} {
+  if (theme.terminal) {
+    return { backgroundColor: theme.colors.raised };
+  }
+  const high = theme.highContrast || lookChoice(theme.look, 'contrast') === 'high';
+  const sheetBg = theme.surfaces.sheet.background;
+  const sheetDark = darkBackground(sheetBg);
+  const ring = `inset 0 0 0 1px ${high ? theme.colors.line : withAlpha(theme.colors.text, 0.07)}`;
+  const ownShadow = theme.look ? lookShadow(theme.look, theme.dark, 0.5) : null;
+  const lifted = theme.geometry.elevation === 'lifted';
+  const level1 =
+    lifted && !high
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      : undefined;
+  let boxShadow: string;
+  if (ownShadow) {
+    boxShadow = `${ring}, ${ownShadow}`;
+  } else if (lifted && sheetDark && !high) {
+    boxShadow = `inset 0 1px 0 ${theme.colors.highlight}, ${ring}${level1 ? `, ${level1}` : ''}`;
+  } else if (level1) {
+    boxShadow = `${ring}, ${level1}`;
+  } else {
+    boxShadow = ring;
+  }
+  return {
+    backgroundColor: sheetBg,
+    ...(high ? { borderWidth: theme.geometry.lineWidth, borderColor: theme.colors.line } : {}),
+    boxShadow,
+  };
+}
+
+/**
+ * Pure look-owned shadow style for buttons/controls (scale 0.5) or raised cards (scale 1).
+ * Always empty in terminal mode.
+ */
+export function resolveControlShadowStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look' | 'dark'>,
+  scale = 0.5,
+): { readonly boxShadow?: string } {
+  if (theme.terminal || !theme.look) return {};
+  const shadow = lookShadow(theme.look, theme.dark, scale);
+  return shadow ? { boxShadow: shadow } : {};
+}
+
+/**
+ * Canonical display headline text geometry (16pt cell line height in terminal mode).
+ */
+export function resolveDisplayTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly fontWeight?: '600';
+  readonly letterSpacing?: number;
+} {
+  if (theme.terminal) {
+    return {
+      fontSize: FONT_SIZES.body,
+      lineHeight: 16,
+    };
+  }
+  return {
+    fontSize: FONT_SIZES.display,
+    lineHeight: proportionalLineHeight(FONT_SIZES.display, false),
+    fontWeight: FONT_WEIGHTS.semibold,
+    letterSpacing: -0.2,
+  };
+}
+
+/**
+ * Pure rich tooltip bubble style (10pt padding, 8pt gap, level-2 elevation on desktop,
+ * flat zero-radius in terminal mode).
+ */
+export function resolveRichTooltipStyle(
+  theme: ResolvedTheme,
+  options: { readonly padding?: number; readonly maxWidth?: number } = {},
+): {
+  readonly borderRadius: number;
+  readonly padding: number;
+  readonly gap: number;
+  readonly backgroundColor: string;
+  readonly borderWidth: number;
+  readonly borderColor: string;
+  readonly maxWidth: number;
+  readonly boxShadow?: string;
+} {
+  const floating = resolveFloatingSurfaceStyle(theme, {
+    padding: options.padding ?? 10,
+    maxWidth: options.maxWidth ?? 280,
+  });
+  return {
+    borderRadius: theme.terminal ? 0 : resolveThemeNominalRadius(theme, 8),
+    padding: floating.padding,
+    gap: 8,
+    backgroundColor: floating.backgroundColor,
+    borderWidth: floating.borderWidth,
+    borderColor: theme.colors.line,
+    maxWidth: options.maxWidth ?? 280,
+    ...(floating.boxShadow ? { boxShadow: floating.boxShadow } : {}),
+  };
+}
+
+/**
+ * Semantic 6-series categorical chart palette derived purely from theme tokens (zero hex
+ * literals) and solved to at least 3:1 graphical contrast on the target surface.
+ */
+export function resolveChartSeriesColors(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'sheet',
+): readonly [string, string, string, string, string, string] {
+  const backdrop = theme.surfaces[surface].background;
+  const surfaceDark = darkBackground(backdrop);
+  const ctx = { dark: surfaceDark, highContrast: theme.highContrast };
+  const c = theme.colors;
+  const raw: readonly [string, string, string, string, string, string] = [
+    c.accent,
+    c.success,
+    mix(c.accent, c.danger, 0.48),
+    c.warning,
+    c.danger,
+    c.secondary,
+  ];
+  return [
+    resolveReadableToneForeground(raw[0], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[1], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[2], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[3], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[4], backdrop, ctx, 3.0),
+    resolveReadableToneForeground(raw[5], backdrop, ctx, 3.0),
+  ];
+}
+
+export type SidebarSelectedRowInteractiveColors = {
+  readonly usesSheet: boolean;
+  readonly restBg: string;
+  readonly hoverBg: string;
+  readonly pressBg: string;
+  readonly textColor: string;
+  readonly secondaryColor: string;
+  readonly mutedColor: string;
+  readonly accentColor: string;
+  readonly warningColor: string;
+  readonly dangerColor: string;
+  readonly successColor: string;
+};
+
+/**
+ * Solves opaque rest/hover/press backgrounds and WCAG-verified foregrounds for a selected row
+ * resting on the sidebar chrome. On mixed-polarity dark sidebars (e.g. Paper Light #101010),
+ * hover and press stay opaque light layers derived from `surfaces.sheet` rather than falling back
+ * to dark `canvas.states` overlays.
+ */
+const sidebarSelectedRowColorsCache = new WeakMap<
+  ResolvedTheme,
+  SidebarSelectedRowInteractiveColors
+>();
+
+export function resolveSidebarSelectedRowInteractiveColors(
+  theme: ResolvedTheme,
+): SidebarSelectedRowInteractiveColors {
+  const cached = sidebarSelectedRowColorsCache.get(theme);
+  if (cached) return cached;
+  const usesSheet = sidebarSelectedUsesSheet(theme);
+  let result: SidebarSelectedRowInteractiveColors;
+  if (usesSheet) {
+    const sheet = theme.surfaces.sheet;
+    const restBg = sheet.background;
+    const hoverBg = resolveOpaqueLayer(sheet.states.hover, restBg);
+    const pressBg = resolveOpaqueLayer(sheet.states.press, restBg);
+    const bgs = [restBg, hoverBg, pressBg];
+    const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+    result = {
+      usesSheet: true,
+      restBg,
+      hoverBg,
+      pressBg,
+      textColor: resolveReadableToneAcross(sheet.foregrounds.text, bgs, ctx),
+      secondaryColor: resolveReadableToneAcross(sheet.foregrounds.secondary, bgs, ctx),
+      mutedColor: resolveReadableToneAcross(sheet.foregrounds.muted, bgs, ctx),
+      accentColor: resolveReadableToneAcross(sheet.foregrounds.accentText, bgs, ctx),
+      warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+      dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+      successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+    };
+  } else {
+    const canvas = theme.surfaces.canvas;
+    const restBg = theme.terminal
+      ? theme.colors.raised
+      : resolveOpaqueLayer(canvas.states.selected, canvas.background);
+    const hoverBg = theme.terminal
+      ? theme.colors.pressed
+      : resolveOpaqueLayer(canvas.states.hover, restBg);
+    const pressBg = theme.terminal
+      ? theme.colors.pressed
+      : resolveOpaqueLayer(canvas.states.press, restBg);
+    const bgs = [restBg, hoverBg, pressBg];
+    const ctx = { dark: darkBackground(restBg), highContrast: theme.highContrast };
+    result = {
+      usesSheet: false,
+      restBg,
+      hoverBg,
+      pressBg,
+      textColor: resolveReadableToneAcross(canvas.foregrounds.text, bgs, ctx),
+      secondaryColor: resolveReadableToneAcross(canvas.foregrounds.secondary, bgs, ctx),
+      mutedColor: resolveReadableToneAcross(canvas.foregrounds.muted, bgs, ctx),
+      accentColor: resolveReadableToneAcross(canvas.foregrounds.accentText, bgs, ctx),
+      warningColor: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+      dangerColor: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+      successColor: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+    };
+  }
+  sidebarSelectedRowColorsCache.set(theme, result);
+  return result;
+}
+
+/**
+ * Shared desktop hover/focus reveal utility classes for message action bars.
+ * Always visible on terminal or touch idioms; animates opacity unless reducedMotion is enabled.
+ */
+export function resolveHoverRevealClass(
+  theme: Pick<ResolvedTheme, 'terminal' | 'reducedMotion'>,
+  options: { readonly keepVisible?: boolean; readonly touch?: boolean } = {},
+): string | undefined {
+  if (theme.terminal || options.touch) return undefined;
+  const transition = theme.reducedMotion
+    ? ''
+    : ` transition-opacity duration-200 ${MOTION_TW.easeOut}`;
+  if (options.keepVisible) return `opacity-100${transition}`;
+  return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
+}
+
+/**
+ * Shared inspector slide/scale Presence classes (omitted in terminal or reducedMotion mode).
+ */
+export function resolveInspectorPanelMotion(
+  theme: Pick<ResolvedTheme, 'terminal' | 'reducedMotion' | 'motion'>,
+  variant: 'docked' | 'floating' = 'docked',
+): {
+  readonly class?: string;
+  readonly startingClass?: string;
+  readonly endingClass?: string;
+} {
+  if (theme.terminal || theme.reducedMotion) return {};
+  const m = theme.motion;
+  const easeTw = MOTION_TW.easeStandard;
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${m.overlayEnter} ${easeTw}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${m.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${m.scaleDropdownOut}] duration-${m.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${m.panelEnter} ${easeTw}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${m.panelExit}`,
+  };
+}
+
+/**
+ * Shared LayoutAnimation bezier descriptor for docked inspector open/close transitions.
+ */
+export function resolveInspectorLayoutTransition(
+  theme: Pick<ResolvedTheme, 'motion'>,
+  opening: boolean,
+): {
+  readonly type: 'bezier';
+  readonly bezier: [number, number, number, number];
+  readonly duration: number;
+} {
+  return {
+    type: 'bezier',
+    bezier: [...theme.motion.easeCurve] as [number, number, number, number],
+    duration: opening ? theme.motion.panelEnter : theme.motion.panelExit,
+  };
+}
+
+/**
+ * Pure 1-point top-edge inset highlight for frameless floating popups (e.g. QuickLauncher)
+ * whose outer drop shadow is rendered by the host OS window.
+ * Returns an empty object in terminal mode, high-contrast mode, or flat/non-lifted looks.
+ */
+export function resolveTopHighlightStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'highContrast' | 'geometry' | 'colors'>,
+): { readonly boxShadow?: string } {
+  if (theme.terminal || theme.highContrast || theme.geometry.elevation !== 'lifted') return {};
+  return { boxShadow: `inset 0 1px 0 ${theme.colors.highlight}` };
+}
+
+export type FeedbackSurfaceKind = 'panel' | 'chrome' | 'floating';
+export type FeedbackToneKind = 'info' | 'warning' | 'danger';
+
+export type FeedbackSurfaceRecipe = {
+  readonly hostSurface: 'panel' | 'canvas' | 'floating';
+  readonly oppositePolarity: boolean;
+  readonly containerBg: string;
+  readonly borderColor: string;
+  readonly hostTextColor: string;
+  readonly hostMutedColor: string;
+  readonly textColor: string;
+  readonly iconColor: string;
+  readonly messageColor: string;
+  readonly detailColor: string;
+  readonly actionPrimaryColor: string;
+  readonly actionSecondaryColor: string;
+  readonly dismissColor: string;
+  readonly hoverBackgroundColor: string;
+  readonly pressBackgroundColor: string;
+};
+
+/**
+ * Pure surface-aware feedback recipe for toasts, floating notice capsules, empty-error states,
+ * and inline callout strips. Isolates opposite-polarity dark chrome sidebars (such as Paper Light
+ * #101010 / #333333) and solves all text, icon, and action foregrounds across actual composited
+ * rest/hover/press backgrounds.
+ */
+export function resolveFeedbackSurfaceRecipe(
+  theme: ResolvedTheme,
+  surface: FeedbackSurfaceKind = 'panel',
+  tone: FeedbackToneKind = 'info',
+): FeedbackSurfaceRecipe {
+  const hostSurface =
+    surface === 'chrome' ? 'canvas' : surface === 'floating' ? 'floating' : 'panel';
+  const host = theme.surfaces[hostSurface];
+  const oppositePolarity =
+    surface === 'chrome' && darkBackground(theme.surfaces.canvas.background) !== theme.dark;
+
+  const containerBg =
+    surface === 'floating'
+      ? theme.surfaces.floating.background
+      : surface === 'chrome'
+        ? theme.terminal
+          ? theme.colors.raised
+          : oppositePolarity
+            ? resolveOpaqueLayer(
+                theme.surfaces.canvas.states.selected,
+                theme.surfaces.canvas.background,
+              )
+            : theme.colors.raised
+        : theme.terminal
+          ? theme.colors.surface
+          : theme.surfaces.group.background;
+
+  const borderColor = oppositePolarity
+    ? theme.surfaces.canvas.border
+    : theme.highContrast
+      ? theme.colors.line
+      : theme.colors.lineSoft;
+
+  const hoverLayer = theme.terminal ? theme.colors.raised : host.states.hover;
+  const pressLayer = theme.terminal ? theme.colors.pressed : host.states.press;
+  const hoverBg = theme.terminal
+    ? theme.colors.raised
+    : resolveOpaqueLayer(hoverLayer, containerBg);
+  const pressBg = theme.terminal
+    ? theme.colors.pressed
+    : resolveOpaqueLayer(pressLayer, containerBg);
+
+  const containerCtx = {
+    dark: darkBackground(containerBg),
+    highContrast: theme.highContrast,
+  };
+  const bgs = [containerBg, hoverBg, pressBg];
+
+  const rawIcon =
+    tone === 'danger'
+      ? theme.colors.danger
+      : tone === 'warning'
+        ? theme.colors.warning
+        : host.foregrounds.muted;
+  const rawMessage =
+    tone === 'danger'
+      ? theme.colors.danger
+      : tone === 'warning'
+        ? theme.colors.warning
+        : host.foregrounds.secondary;
+
+  return {
+    hostSurface,
+    oppositePolarity,
+    containerBg,
+    borderColor,
+    hostTextColor: host.foregrounds.text,
+    hostMutedColor: host.foregrounds.muted,
+    textColor: resolveReadableToneAcross(host.foregrounds.text, bgs, containerCtx),
+    iconColor: resolveReadableToneForeground(rawIcon, containerBg, containerCtx),
+    messageColor: resolveReadableToneForeground(rawMessage, containerBg, containerCtx),
+    detailColor: resolveReadableToneForeground(host.foregrounds.muted, containerBg, containerCtx),
+    actionPrimaryColor: resolveReadableToneAcross(host.foregrounds.accentText, bgs, containerCtx),
+    actionSecondaryColor: resolveReadableToneAcross(host.foregrounds.secondary, bgs, containerCtx),
+    dismissColor: resolveReadableToneAcross(host.foregrounds.muted, bgs, containerCtx),
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
+  };
+}
+
+export type InteractiveSurfaceTextColors = {
+  readonly restBg: string;
+  readonly hoverBg: string;
+  readonly pressBg: string;
+  readonly selectedBg: string;
+  readonly text: string;
+  readonly secondary: string;
+  readonly muted: string;
+  readonly accent: string;
+  readonly danger: string;
+  readonly warning: string;
+  readonly success: string;
+};
+
+/**
+ * Solves primary, secondary, muted, accent, and status foregrounds across the actual composited
+ * rest/hover/press (and optional selected) backgrounds of an interactive row or card on `surface`.
+ */
+const interactiveSurfaceTextCache = new WeakMap<
+  ResolvedTheme,
+  Map<string, InteractiveSurfaceTextColors>
+>();
+
+export function resolveInteractiveSurfaceTextColors(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'panel',
+  options: { readonly includeSelected?: boolean; readonly backdrop?: string } = {},
+): InteractiveSurfaceTextColors {
+  const cacheKey = `${surface}|${options.includeSelected ? 1 : 0}|${options.backdrop ?? ''}`;
+  let byKey = interactiveSurfaceTextCache.get(theme);
+  const cached = byKey?.get(cacheKey);
+  if (cached) return cached;
+  const host = theme.surfaces[surface];
+  const restBg =
+    options.backdrop !== undefined
+      ? resolveOpaqueLayer(options.backdrop, host.background)
+      : host.background;
+  const restDark = darkBackground(restBg);
+  const hasExplicitBackdrop = options.backdrop !== undefined && !theme.terminal;
+
+  let hoverBg: string;
+  let pressBg: string;
+  let selectedBg: string;
+  const bgs: string[] = [restBg];
+
+  if (theme.terminal) {
+    hoverBg = theme.colors.raised;
+    pressBg = theme.colors.pressed;
+    selectedBg = theme.colors.raised;
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  } else if (hasExplicitBackdrop) {
+    // host.states.{hover,press,selected} are 6-digit opaque hexes pre-composited onto
+    // host.background, so resolveOpaqueLayer(host.states.*, restBg) would ignore options.backdrop.
+    // Composite translucent theme.states.* overlays (mirroring resolveButtonRecipe's tinted-state
+    // clamp) and default+fill layeredColor states directly onto restBg so every real Button
+    // emphasis path (subtle, quiet, default+fill) is covered.
+    const minRatio = theme.highContrast ? 7.0 : 4.5;
+    const clampBackdropState = (candidate: string, state: 'hover' | 'press'): string => {
+      const opaque = resolveOpaqueLayer(candidate, restBg);
+      if (Math.max(contrast('#ffffff', opaque), contrast('#0d1016', opaque)) >= minRatio) {
+        return opaque;
+      }
+      const toward = restDark ? '#000000' : '#ffffff';
+      return mix(restBg, toward, state === 'press' ? 0.18 : 0.1);
+    };
+    const quietOnBackdrop = clampBackdropState(theme.states.quiet, 'hover');
+    const hoverOnBackdrop = clampBackdropState(theme.states.hover, 'hover');
+    const pressOnBackdrop = clampBackdropState(theme.states.press, 'press');
+    const selectedOnBackdrop = clampBackdropState(theme.states.selected, 'hover');
+    const layeredHover = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'hover',
+      restDark,
+      theme.highContrast,
+    );
+    const layeredPress = layeredColor(
+      restBg,
+      host.foregrounds.text,
+      'press',
+      restDark,
+      theme.highContrast,
+    );
+    hoverBg = hoverOnBackdrop;
+    pressBg = pressOnBackdrop;
+    selectedBg = selectedOnBackdrop;
+    bgs.push(quietOnBackdrop, hoverOnBackdrop, pressOnBackdrop, layeredHover, layeredPress);
+    if (options.includeSelected) {
+      bgs.push(selectedOnBackdrop);
+      if (darkBackground(host.states.selected) === restDark) {
+        bgs.push(host.states.selected);
+      }
+      if (darkBackground(theme.surfaces.group.states.selected) === restDark) {
+        bgs.push(theme.surfaces.group.states.selected);
+      }
+    }
+  } else {
+    hoverBg = resolveOpaqueLayer(host.states.hover, restBg);
+    pressBg = resolveOpaqueLayer(host.states.press, restBg);
+    selectedBg = resolveOpaqueLayer(host.states.selected, restBg);
+    bgs.push(hoverBg, pressBg);
+    if (options.includeSelected) bgs.push(selectedBg);
+  }
+
+  const ctx = { dark: restDark, highContrast: theme.highContrast };
+
+  const result: InteractiveSurfaceTextColors = {
+    restBg,
+    hoverBg,
+    pressBg,
+    selectedBg,
+    text: resolveReadableToneAcross(host.foregrounds.text, bgs, ctx),
+    secondary: resolveReadableToneAcross(host.foregrounds.secondary, bgs, ctx),
+    muted: resolveReadableToneAcross(host.foregrounds.muted, bgs, ctx),
+    accent: resolveReadableToneAcross(host.foregrounds.accentText, bgs, ctx),
+    danger: resolveReadableToneAcross(theme.colors.danger, bgs, ctx),
+    warning: resolveReadableToneAcross(theme.colors.warning, bgs, ctx),
+    success: resolveReadableToneAcross(theme.colors.success, bgs, ctx),
+  };
+  if (!byKey) {
+    byKey = new Map();
+    interactiveSurfaceTextCache.set(theme, byKey);
+  }
+  byKey.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Inset panel shadow framing the primary content panel inside the desktop chrome.
+ */
+export function resolveInsetPanelShadow(theme: Pick<ResolvedTheme, 'dark'>): string {
+  return theme.dark ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
+}
+
+/**
+ * Shared transition classes for toggling conversation reading modes (Chat vs Trajectory).
+ */
+export function resolveReadingMotion(theme: Pick<ResolvedTheme, 'terminal' | 'motion'>): {
+  readonly class?: string;
+  readonly startingClass?: string;
+  readonly endingClass?: string;
+} {
+  if (theme.terminal) return {};
+  const ease = `${MOTION_TW.ease} ${MOTION_TW.reduce}`;
+  return {
+    class: `transition-[opacity,transform] duration-${theme.motion.overlayEnter} ${ease}`,
+    startingClass: 'opacity-0 -translate-y-[4px]',
+    endingClass: `opacity-0 duration-${theme.motion.overlayExit}`,
+  };
+}
+
+/**
+ * Compact toolbar tab/control geometry derived from resolveControlStyle.
+ */
+export function resolveToolbarControlStyle(
+  theme: Pick<ResolvedTheme, 'terminal' | 'look'>,
+  options: { readonly touch?: boolean; readonly radius?: number } = {},
+): {
+  readonly minHeight: number;
+  readonly paddingHorizontal: number;
+  readonly paddingVertical: number;
+  readonly borderRadius: number;
+  readonly justifyContent: 'center';
+} {
+  return {
+    ...resolveControlStyle(theme, options),
+    paddingHorizontal: theme.terminal ? 12 : 8,
+  };
+}
+
+/** Leading icon/mark/chevron slot width shared by desktop stream disclosure rows. */
+export const DISCLOSURE_LEADING_SLOT = 16;
+/** Horizontal gap between the leading slot and label lane on desktop stream disclosure rows. */
+export const DISCLOSURE_GAP = 8;
+
+/**
+ * Horizontal padding of disclosure rows in a turn (status, process group, thinking, tool).
+ */
+export function resolveDisclosureInset(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  terminalInset = 0,
+): number {
+  return theme.terminal ? terminalInset : 8;
+}
+
+/**
+ * Where a disclosure row's text starts, past its 16-point glyph and gap.
+ */
+export function resolveDisclosureContentInset(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  terminalInset = 0,
+): number {
+  return theme.terminal ? terminalInset : DISCLOSURE_LEADING_SLOT + DISCLOSURE_GAP;
+}
+
+/**
+ * Flex title text style shared by disclosure headers.
+ */
+export function resolveDisclosureTitleStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly flex: 1;
+  readonly minWidth: 0;
+} {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, theme.terminal),
+    flex: 1,
+    minWidth: 0,
+  };
+}
+
+export type ViewSegmentRecipe = {
+  readonly trackBackgroundColor: string;
+  readonly trackBorderRadius: number;
+  readonly thumbBackgroundColor: string;
+  readonly thumbStyle: {
+    readonly backgroundColor: string;
+    readonly boxShadow?: string;
+    readonly borderWidth?: number;
+    readonly borderColor?: string;
+  };
+  readonly segmentBorderRadius: number;
+  readonly hoverBackgroundColor: string;
+  readonly pressBackgroundColor: string;
+  readonly selectedTextColor: string;
+  readonly unselectedTextColor: string;
+  readonly disabledTextColor: string;
+};
+
+/**
+ * Pure recipe for horizontal view-segment tracks and tabs (Conversation Chat/Trajectory,
+ * SessionInspector Assets/Workspace) with WCAG-verified foregrounds across track/thumb/hover/press.
+ */
+export function resolveViewSegmentRecipe(
+  theme: ResolvedTheme,
+  surface: SurfaceLevel = 'panel',
+): ViewSegmentRecipe {
+  const host = theme.surfaces[surface];
+  const trackFill = theme.terminal
+    ? theme.colors.background
+    : `${host.foregrounds.text}${alphaHex(0.055)}`;
+  const trackBg = theme.terminal
+    ? theme.colors.background
+    : resolveOpaqueLayer(trackFill, host.background);
+  const thumb = resolveSegmentedThumbStyle(theme);
+  const thumbBg = theme.terminal
+    ? theme.colors.raised
+    : resolveOpaqueLayer(thumb.backgroundColor, trackBg);
+  const hoverLayer = theme.terminal ? theme.colors.raised : host.states.hover;
+  const pressLayer = theme.terminal ? theme.colors.pressed : host.states.press;
+  const hoverBg = theme.terminal ? theme.colors.raised : resolveOpaqueLayer(hoverLayer, trackBg);
+  const pressBg = theme.terminal ? theme.colors.pressed : resolveOpaqueLayer(pressLayer, trackBg);
+
+  const thumbCtx = { dark: darkBackground(thumbBg), highContrast: theme.highContrast };
+  const trackCtx = { dark: darkBackground(trackBg), highContrast: theme.highContrast };
+
+  return {
+    trackBackgroundColor: trackFill,
+    trackBorderRadius: theme.terminal
+      ? lookRadius(theme.look, 8)
+      : controlWellRadius(lookRadius(theme.look, PILL), 2),
+    thumbBackgroundColor: thumbBg,
+    thumbStyle: thumb,
+    segmentBorderRadius: theme.terminal ? lookRadius(theme.look, 6) : lookRadius(theme.look, PILL),
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
+    selectedTextColor: resolveReadableToneAcross(host.foregrounds.text, [thumbBg], thumbCtx),
+    unselectedTextColor: resolveReadableToneAcross(
+      host.foregrounds.secondary,
+      [trackBg, hoverBg, pressBg],
+      trackCtx,
+    ),
+    disabledTextColor: theme.terminal
+      ? theme.colors.muted
+      : resolveReadableToneAcross(host.foregrounds.muted, [trackBg], trackCtx),
+  };
+}
+
+/**
+ * Resolves tooltip open delay from theme motion tokens with warm-group support.
+ * Returns 0ms under reduced motion or during an active warm-group hover sweep; otherwise
+ * returns the explicit override or `theme.motion.tooltipDelay` (350ms default).
+ */
+export function resolveTooltipDelay(
+  theme: Pick<ResolvedTheme, 'reducedMotion' | 'motion'>,
+  options: { readonly delay?: number; readonly warm?: boolean } = {},
+): number {
+  if (typeof options.delay === 'number') return options.delay;
+  if (theme.reducedMotion || options.warm) return 0;
+  return theme.motion.tooltipDelay;
+}
+
+export type ScrollFadeAxis = 'horizontal' | 'vertical';
+export type ScrollFadeEdges = 'auto' | 'both' | 'start' | 'end' | 'none';
+export type ScrollFadeEdgeLength = number | { readonly start?: number; readonly end?: number };
+
+export type ResolveScrollFadeOptions = {
+  readonly fadeSize?: number;
+  readonly edges?: ScrollFadeEdges;
+};
+
+/**
+ * Resolves NSH native `<Scroll fadingEdgeLength>` from theme and edge options.
+ * Returns `undefined` in terminal mode, when `edges === 'none'`, or when `fadeSize <= 0`.
+ */
+export function resolveScrollFadeEdgeLength(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: ResolveScrollFadeOptions = {},
+): ScrollFadeEdgeLength | undefined {
+  if (theme.terminal) return undefined;
+  const edges = options.edges ?? 'auto';
+  if (edges === 'none') return undefined;
+  const fadeSize = options.fadeSize ?? 24;
+  if (fadeSize <= 0) return undefined;
+  if (edges === 'start') return { start: fadeSize };
+  if (edges === 'end') return { end: fadeSize };
+  return fadeSize;
 }
 
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

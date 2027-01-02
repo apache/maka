@@ -274,7 +274,7 @@ export function ScanScreen(props: {
               <View
                 style={{
                   width: '100%',
-                  maxWidth: 320,
+                  maxWidth: 480,
                   padding: 24,
                   borderRadius: 18,
                   borderCurve: 'continuous',
@@ -331,13 +331,6 @@ export function ScanScreen(props: {
                   </Text>
                 </If>
                 <View style={{ width: '100%', gap: 8, marginTop: 6 }}>
-                  <If when={platform.os === 'ios'}>
-                    <ActionButton
-                      title={tr('Diagnostics')}
-                      variant="quiet"
-                      onPress={props.onOpenLog}
-                    />
-                  </If>
                   <If when={settingsError()}>
                     <Text style={{ ...type.footnote, color: token('destructive') }}>
                       {settingsError()}
@@ -356,6 +349,13 @@ export function ScanScreen(props: {
                     variant={offerSettings() ? 'glassSecondary' : 'glassPrimary'}
                     onPress={openPaste}
                   />
+                  <If when={platform.os === 'ios'}>
+                    <ActionButton
+                      title={tr('Diagnostics')}
+                      variant="quiet"
+                      onPress={props.onOpenLog}
+                    />
+                  </If>
                 </View>
               </View>
             </Scroll>

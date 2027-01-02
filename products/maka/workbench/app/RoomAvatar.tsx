@@ -41,7 +41,7 @@ import { useOptionalHost } from './host';
 import { immutableAsset } from './immutableAsset';
 import { tr } from './locale';
 import { guestMember, roomAvatarColor, roomAvatarInitial } from './roomMessage';
-import { fontWeights, motion } from './ui';
+import { FONT_WEIGHTS, MOTION_TOKENS, resolveOnSolidColor, useResolvedTheme } from '@maka-agent/ui';
 
 /** Finds the roster place a conversation belongs to, so all checks of a plan look alike. */
 export const RoomSeats = context<(id: string) => string>((id) => id);
@@ -190,9 +190,11 @@ export function RoomAvatar(props: {
     setSrc(rawUri);
   });
 
+  const theme = () => useResolvedTheme();
   const radius = props.size / 2;
   const textSize = props.fontSize ?? Math.max(8, Math.round(props.size * 0.45));
-  const textWeight = props.fontWeight ?? fontWeights.semibold;
+  const textWeight = props.fontWeight ?? FONT_WEIGHTS.semibold;
+  const avatarBg = () => roomAvatarColor(seat(id()));
 
   return (
     <View
@@ -202,7 +204,7 @@ export function RoomAvatar(props: {
         height: props.size,
         borderRadius: radius,
         overflow: 'hidden',
-        backgroundColor: roomAvatarColor(seat(id())),
+        backgroundColor: avatarBg(),
         borderWidth: props.borderWidth ?? 0,
         borderColor: props.borderColor ?? 'transparent',
         alignItems: 'center',
@@ -215,7 +217,7 @@ export function RoomAvatar(props: {
           style={{
             fontSize: textSize,
             fontWeight: textWeight,
-            color: '#FFFFFF',
+            color: resolveOnSolidColor(avatarBg(), theme()).foreground,
           }}
         >
           {roomAvatarInitial(name())}
@@ -243,7 +245,7 @@ export function RoomAvatar(props: {
             objectFit: 'cover',
             opacity: loaded() ? 1 : 0,
             ...(platform.idiom !== 'terminal' && !reduceMotion()
-              ? { transition: `opacity ${motion.indicatorIn}ms ${motion.ease}` }
+              ? { transition: `opacity ${MOTION_TOKENS.indicatorIn}ms ${MOTION_TOKENS.ease}` }
               : {}),
           }}
         />

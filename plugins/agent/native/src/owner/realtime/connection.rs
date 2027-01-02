@@ -19,7 +19,8 @@
 use super::{Owner, failure};
 use maka_agent_api::contract::RealtimeStart;
 use maka_agent_facts::{
-    configuration::{ConnectionVersionBasis, CredentialVersionBasis},
+    configuration::{ConnectionCatalogEntry, ConnectionVersionBasis, CredentialVersionBasis},
+    context::effective_input_limit,
     duplex::RealtimeProtocol,
 };
 use maka_agent_ports::{
@@ -29,7 +30,7 @@ use maka_agent_ports::{
 use maka_config::connection_summaries::ConnectionSummary;
 use maka_model::{
     ModelError, SendAuthorization,
-    duplex::{Event, Input, RealtimeModelAdapter, Session, Setup},
+    duplex::{ContinuitySource, Event, Input, RealtimeModelAdapter, Session, Setup},
 };
 use maka_network::Policy;
 use std::sync::{
@@ -44,38 +45,43 @@ fn endpoint(
     protocol: RealtimeProtocol,
     model: &str,
     screen: bool,
+    endpoint_override: Option<&str>,
 ) -> Result<String, String> {
-    use RealtimeProtocol::*;
-    let mut url = reqwest::Url::parse(base.trim()).map_err(failure)?;
-    let scheme = match url.scheme() {
+    maka_agent_facts::duplex::resolve_realtime_endpoint(
+        base,
+        protocol,
+        model,
+        screen,
+        endpoint_override,
+    )
+}
+
+fn same_realtime_origin(base: &str, target: &str) -> bool {
+    let Ok(mut base_url) = reqwest::Url::parse(base.trim()) else {
+        return false;
+    };
+    let ws_scheme = match base_url.scheme() {
         "http" => "ws",
         "https" => "wss",
-        _ => return Err("Expected an HTTP or HTTPS connection".into()),
+        "ws" => "ws",
+        "wss" => "wss",
+        _ => return false,
     };
-    url.set_scheme(scheme)
-        .map_err(|_| "Invalid realtime URL scheme")?;
-    let path = url.path().trim_end_matches('/');
-    let suffix = match protocol {
-        OpenaiLive => "/live/sessions",
-        OpenaiRealtime => "/realtime",
-        GeminiLive => "/interactions/live",
-        Minicpm if path.ends_with("/v1") => "/realtime",
-        Minicpm if path.is_empty() => "/backend",
-        Minicpm => return Ok(url.into()),
+    if base_url.set_scheme(ws_scheme).is_err() {
+        return false;
+    }
+    let Ok(target_url) = reqwest::Url::parse(target.trim()) else {
+        return false;
     };
-    if !path.ends_with(suffix) {
-        url.set_path(&format!("{path}{suffix}"));
+    base_url.origin() == target_url.origin()
+}
+
+fn credentials_for_endpoint(base: &str, target: &str, credentials: Credentials) -> Credentials {
+    if same_realtime_origin(base, target) {
+        credentials
+    } else {
+        Credentials::RequestHeaders(Default::default())
     }
-    if suffix == "/realtime" {
-        if !url.query_pairs().any(|(k, _)| k == "model") {
-            url.query_pairs_mut().append_pair("model", model);
-        }
-        if protocol == Minicpm && !url.query_pairs().any(|(k, _)| k == "mode") {
-            url.query_pairs_mut()
-                .append_pair("mode", if screen { "omni" } else { "audio" });
-        }
-    }
-    Ok(url.into())
 }
 
 fn headers(protocol: RealtimeProtocol, credentials: Credentials) -> Vec<(String, String)> {
@@ -136,6 +142,68 @@ pub(super) async fn candidates(
     Ok(catalog.connections)
 }
 
+pub(super) fn configured_context_limit_from_row(
+    row: &ConnectionCatalogEntry,
+    snapshot: &maka_providers::catalog::Snapshot,
+    model: &str,
+) -> Option<u32> {
+    let override_entry = row
+        .model_overrides
+        .as_ref()
+        .and_then(|models| models.get(model));
+    let from_override =
+        override_entry.and_then(|ov| effective_input_limit(ov.context_window, ov.input_limit));
+    let from_row = row
+        .models
+        .iter()
+        .find(|info| info.id == model)
+        .and_then(|info| effective_input_limit(info.context_window, info.input_limit));
+    let from_catalog = snapshot
+        .model_base(
+            &row.provider.name,
+            model,
+            override_entry.and_then(|ov| ov.catalog_model.as_ref()),
+        )
+        .and_then(|info| effective_input_limit(info.context_window, info.input_limit));
+    let from_config = [
+        "contextWindow",
+        "context_window",
+        "n_ctx",
+        "maxContextTokens",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        row.configuration
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+    });
+    from_override
+        .or(from_row)
+        .or(from_catalog)
+        .or(from_config)
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+pub(crate) async fn resolve_configured_limit(
+    owner: &Owner,
+    config: &RealtimeStart,
+    model: &str,
+) -> Option<u32> {
+    let backend = config.backend?;
+    let id = config.connection_id.as_ref()?;
+    let material = owner
+        .configuration
+        .observe_enabled_connection(id.clone())
+        .await
+        .ok()??;
+    if !maka_providers::supports_realtime(&material.connection.provider, backend) {
+        return None;
+    }
+    let snapshot = owner.catalog.snapshot.read().await.clone().ok()?;
+    configured_context_limit_from_row(&material.connection, &snapshot, model)
+}
+
 pub(crate) async fn run(
     owner: &Arc<Owner>,
     config: &RealtimeStart,
@@ -143,8 +211,10 @@ pub(crate) async fn run(
     setup: Setup,
     input: mpsc::Receiver<Input>,
     events: mpsc::Sender<Event>,
+    continuity: Option<Arc<dyn ContinuitySource>>,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    let backend = config.backend.ok_or("Missing realtime protocol backend")?;
     let session = if config.test {
         None
     } else {
@@ -161,39 +231,48 @@ pub(crate) async fn run(
         .await
         .map_err(failure)?
         .filter(|material| {
-            maka_providers::supports_realtime(&material.connection.provider, config.backend)
+            maka_providers::supports_realtime(&material.connection.provider, backend)
         })
         .ok_or("Choose a model connection")?;
     let row = material.connection;
     let snapshot = owner.catalog.snapshot.read().await.clone()?;
+    let configured_limit_tokens = configured_context_limit_from_row(&row, &snapshot, &setup.model);
     let definition = maka_providers::definition(&row.provider, snapshot)?;
+    let base_url = row.configuration["baseUrl"]
+        .as_str()
+        .ok_or("Missing realtime base URL")?
+        .to_owned();
     let url = endpoint(
-        row.configuration["baseUrl"]
-            .as_str()
-            .ok_or("Missing realtime base URL")?,
-        config.backend,
+        &base_url,
+        backend,
         &setup.model,
         config.screen,
+        config.endpoint.as_deref(),
     )?;
-    let credential = material.credential.as_ref().map(|key| key.credential());
-    if credential.is_some_and(|key| key.refresh_at.is_some()) {
-        return Err("Realtime connections require an API key or anonymous access".into());
-    }
-    let credentials = definition
-        .authorize(
-            Connection {
-                id: row.connection_id,
-                revision: row.revision,
-                configuration: row.configuration,
-            },
-            credential.cloned(),
-            session.as_deref().unwrap_or("realtime-probe").to_owned(),
-        )
-        .await
-        .map_err(failure)?;
+    let credentials = if same_realtime_origin(&base_url, &url) {
+        let credential = material.credential.as_ref().map(|key| key.credential());
+        if credential.is_some_and(|key| key.refresh_at.is_some()) {
+            return Err("Realtime connections require an API key or anonymous access".into());
+        }
+        definition
+            .authorize(
+                Connection {
+                    id: row.connection_id,
+                    revision: row.revision,
+                    configuration: row.configuration,
+                },
+                credential.cloned(),
+                session.as_deref().unwrap_or("realtime-probe").to_owned(),
+            )
+            .await
+            .map_err(failure)?
+    } else {
+        Credentials::RequestHeaders(Default::default())
+    };
+    let credentials = credentials_for_endpoint(&base_url, &url, credentials);
     let connect = Connect {
         url,
-        headers: headers(config.backend, credentials),
+        headers: headers(backend, credentials),
     };
     let policy = Policy::from_host_settings(
         &material.network.proxy,
@@ -234,6 +313,8 @@ pub(crate) async fn run(
                 setup,
                 input,
                 events,
+                configured_limit_tokens,
+                continuity,
             },
             stop,
         )
@@ -304,9 +385,133 @@ fn realtime_endpoints_preserve_gateway_paths_and_query_parameters() {
             false,
             "wss://relay/backend",
         ),
+        (
+            Minicpm,
+            "https://api.modelbest.ai/v1/realtime",
+            true,
+            "wss://api.modelbest.ai/v1/realtime?model=a%2Fb&mode=omni",
+        ),
+        (
+            Minicpm,
+            "https://api.modelbest.ai/v1/realtime?mode=audio",
+            true,
+            "wss://api.modelbest.ai/v1/realtime?mode=audio&model=a%2Fb",
+        ),
+        (
+            Minicpm,
+            "http://127.0.0.1:19095",
+            false,
+            "ws://127.0.0.1:19095/backend",
+        ),
     ] {
-        assert_eq!(endpoint(base, protocol, "a/b", screen).unwrap(), want);
+        assert_eq!(endpoint(base, protocol, "a/b", screen, None).unwrap(), want);
     }
+
+    for (protocol, base, screen, override_ep, want) in [
+        (
+            Minicpm,
+            "http://127.0.0.1:19095/v1",
+            true,
+            "/backend",
+            "ws://127.0.0.1:19095/backend",
+        ),
+        (
+            Minicpm,
+            "http://127.0.0.1:19095",
+            true,
+            "/v1/realtime",
+            "ws://127.0.0.1:19095/v1/realtime?model=a%2Fb&mode=omni",
+        ),
+        (
+            Minicpm,
+            "http://127.0.0.1:19095",
+            true,
+            "wss://proxy.example/v1/realtime?model=custom",
+            "wss://proxy.example/v1/realtime?model=custom&mode=omni",
+        ),
+        (
+            Minicpm,
+            "http://127.0.0.1:19095/v1",
+            false,
+            "ws://127.0.0.1:29095/backend",
+            "ws://127.0.0.1:29095/backend",
+        ),
+        (
+            OpenaiLive,
+            "https://api.openai.com/v1",
+            false,
+            "/proxy/live",
+            "wss://api.openai.com/proxy/live",
+        ),
+        (
+            OpenaiRealtime,
+            "http://127.0.0.1:8080/v1",
+            false,
+            "/custom/realtime",
+            "ws://127.0.0.1:8080/custom/realtime?model=a%2Fb",
+        ),
+        (
+            OpenaiRealtime,
+            "https://gateway.example/v1?tenant=T",
+            false,
+            "/gateway/ws",
+            "wss://gateway.example/gateway/ws?tenant=T&model=a%2Fb",
+        ),
+        (
+            OpenaiRealtime,
+            "https://gateway.example/v1?tenant=T&model=old",
+            false,
+            "/gateway/ws?model=custom",
+            "wss://gateway.example/gateway/ws?tenant=T&model=custom",
+        ),
+        (
+            Minicpm,
+            "https://gateway.example/v1?tenant=T",
+            true,
+            "/v1/realtime",
+            "wss://gateway.example/v1/realtime?tenant=T&model=a%2Fb&mode=omni",
+        ),
+        (
+            Minicpm,
+            "https://gateway.example/v1?tenant=T&mode=omni",
+            true,
+            "/v1/realtime?mode=audio",
+            "wss://gateway.example/v1/realtime?tenant=T&mode=audio&model=a%2Fb",
+        ),
+        (
+            GeminiLive,
+            "https://generativelanguage.googleapis.com/v1beta",
+            true,
+            "wss://proxy.example/gemini-live",
+            "wss://proxy.example/gemini-live",
+        ),
+    ] {
+        assert_eq!(
+            endpoint(base, protocol, "a/b", screen, Some(override_ep)).unwrap(),
+            want
+        );
+    }
+
+    assert!(
+        endpoint(
+            "http://127.0.0.1:19095",
+            Minicpm,
+            "a/b",
+            false,
+            Some("//evil/x")
+        )
+        .is_err()
+    );
+    assert!(
+        endpoint(
+            "http://127.0.0.1:19095",
+            Minicpm,
+            "a/b",
+            false,
+            Some("ftp://bad/x")
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -322,6 +527,34 @@ fn realtime_authentication_respects_anonymous_connections() {
         headers(GeminiLive, Credentials::ApiKey("key".into())),
         [("x-goog-api-key".into(), "key".into())]
     );
+
+    // Same-origin override forwards the connection credential.
+    let same = credentials_for_endpoint(
+        "https://api.openai.com/v1",
+        "wss://api.openai.com/custom/realtime?model=gpt-realtime",
+        Credentials::ApiKey("secret-key".into()),
+    );
+    assert_eq!(
+        headers(OpenaiRealtime, same),
+        [("authorization".into(), "Bearer secret-key".into())]
+    );
+
+    // Cross-host, cross-port, or scheme-downgrade overrides must never receive the connection API key.
+    for cross in [
+        "wss://evil.example/v1/realtime?model=gpt-realtime",
+        "wss://api.openai.com:8443/v1/realtime?model=gpt-realtime",
+        "ws://api.openai.com/v1/realtime?model=gpt-realtime",
+    ] {
+        let stripped = credentials_for_endpoint(
+            "https://api.openai.com/v1",
+            cross,
+            Credentials::ApiKey("secret-key".into()),
+        );
+        assert!(
+            headers(OpenaiRealtime, stripped).is_empty(),
+            "must not forward API key to cross-origin endpoint {cross}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -371,9 +604,10 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         "connectionId":basis.connection_id,"backend":"openai_realtime","screen":false,"test":true
     }))
     .unwrap();
+    let backend = config.backend.unwrap();
     let setup = || Setup {
         interrupt: Default::default(),
-        model: config.backend.default_model().into(),
+        model: backend.default_model().into(),
         system: "test".into(),
         tools: vec![],
         bootstrap: Default::default(),
@@ -383,10 +617,11 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
     let client = run(
         &fx.owner,
         &config,
-        adapter(config.backend, false),
+        adapter(backend, false),
         setup(),
         rx,
         tx,
+        None,
         Default::default(),
     );
     let gateway = async {
@@ -428,16 +663,17 @@ async fn realtime_connects_to_the_selected_keyless_gateway() {
         .remove_connection(RemoveCatalogConnectionInput { expected: basis })
         .await
         .unwrap();
-    let remaining = candidates(&fx.owner, config.backend).await.unwrap();
+    let remaining = candidates(&fx.owner, backend).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].basis.connection_id, fx.connection_id);
     let stale = run(
         &fx.owner,
         &config,
-        adapter(config.backend, false),
+        adapter(backend, false),
         setup(),
         mpsc::channel(1).1,
         mpsc::channel(1).0,
+        None,
         Default::default(),
     )
     .await;

@@ -151,12 +151,9 @@ impl DetachedGroups {
             return Ok(());
         }
         let archive = if frozen {
-            let payload: Vec<u8> = c.query_row(
-                "SELECT payload FROM agent_session_archives WHERE namespace_id=?1",
-                [ns],
-                |r| r.get(0),
-            )?;
-            Some(crate::cold_archive::decode_archive(&payload)?)
+            Some(crate::cold_archive::decode_archive_row(
+                c, ns, owner, session,
+            )?)
         } else {
             None
         };

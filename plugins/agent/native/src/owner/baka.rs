@@ -1424,6 +1424,47 @@ impl Baka {
         Ok(labels)
     }
 
+    pub(super) async fn messages_after(
+        &self,
+        session: &str,
+        after: u64,
+        since_at: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<BakaMessage>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = (after > 0).then(|| message_key(session, after));
+        let mut messages = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                if let Some(value) = entry.record.data.value() {
+                    let msg = serde_json::from_value::<BakaMessage>(value.clone())
+                        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                    if since_at.is_none_or(|floor| msg.at >= floor) {
+                        messages.push(msg);
+                        if messages.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if messages.len() >= limit || page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        Ok(messages)
+    }
+
     pub(super) async fn recent_messages(
         &self,
         session: &str,
@@ -3170,8 +3211,12 @@ impl Owner {
         }))
     }
 
-    /// Only steering committed for this logical Run can affect its next step.
+    /// Only steering committed for a Run whose active delivery consumes mid-turn steering
+    /// can reach it before the current Turn ends.
     async fn has_steering_for(&self, context: &ToolCallContext) -> Result<bool, String> {
+        if context.execution.is_automation() {
+            return Ok(false);
+        }
         let queue = self
             .durable
             .queue()
@@ -3181,7 +3226,18 @@ impl Owner {
             )
             .await
             .map_err(|error| error.to_string())?;
-        Ok(!queue.entries.is_empty())
+        if queue.entries.is_empty() {
+            return Ok(false);
+        }
+        let view = self
+            .durable
+            .frontier(context.execution.run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(matches!(
+            self.active_delivery(&view).await?,
+            crate::executor::ActiveDelivery::Steer
+        ))
     }
     pub(super) async fn check_baka_invocation(
         &self,
@@ -4026,7 +4082,7 @@ mod delivery_tests;
 pub(in crate::owner) mod realtime_desktop;
 
 #[cfg(test)]
-mod prompt_tests {
+pub(super) mod prompt_tests {
     use super::*;
     use maka_agent_facts::i18n::baka as baka_i18n;
 
@@ -6786,7 +6842,9 @@ mod prompt_tests {
         }
     }
 
-    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(in crate::owner) async fn open_baka_on(
+        fx: &super::settings_test_support::Boundary,
+    ) -> String {
         let opened = fx
             .mutate(
                 "openBaka",
@@ -6993,9 +7051,11 @@ mod prompt_tests {
         let (call, setup) = driver::open(
             &fx.owner,
             &request,
-            "openai_live".into(),
+            maka_model::duplex::RealtimeProtocol::OpenaiLive,
             "live".into(),
             false,
+            true,
+            None,
             Default::default(),
         )
         .await
@@ -7019,14 +7079,18 @@ mod prompt_tests {
         drop(tx);
         let (input, _output) = mpsc::channel(8);
         let started = maka_agent_facts::durable::UnixMillis(now() as i64 - 800);
+        let (_continuity_tx, continuity_rx) = mpsc::channel(1);
         driver::drive(
             call,
             &request,
             events,
+            continuity_rx,
+            None,
             input,
             watch::channel(0).1,
             started,
             live.capabilities().context,
+            None,
         )
         .await
         .unwrap();
@@ -7227,26 +7291,49 @@ mod prompt_tests {
         assert_eq!(resolved["kind"], "resolved", "{resolved}");
         fx.wait_idle(&session).await;
         use crate::owner::realtime::Boundary as Window;
-        call.finalize(
-            FactId::new(),
-            occurred,
-            FinalSpeech::User {
-                text: "测试长上下文".repeat(1000),
-                backchannel: false,
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        let before = script.calls.load(std::sync::atomic::Ordering::SeqCst);
-        let early = call
-            .project("doc", 16384, Window::Window { used: 12287 })
+        for i in 0..8u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(now() as i64),
+                FinalSpeech::User {
+                    text: format!("轮次{i}: {}", "测试长上下文".repeat(150)),
+                    backchannel: false,
+                },
+                false,
+            )
             .await
             .unwrap();
-        assert!(early.refresh.is_none());
+        }
+        let before = script.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let rebuild = call
+            .project(
+                "doc",
+                Window::Rebuild {
+                    budget: maka_model::duplex::RollBudget {
+                        effective_limit_tokens: Some(16_384),
+                        tighten: false,
+                    },
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(rebuild.refresh.is_none());
         let (full, duplicate) = tokio::try_join!(
-            call.project("doc", 16384, Window::Window { used: 12288 }),
-            call.project("doc", 16384, Window::Open)
+            call.project(
+                "doc",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            ),
+            call.project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
         )
         .unwrap();
         assert_ne!(full.refresh.is_some(), duplicate.refresh.is_some());
@@ -7258,7 +7345,16 @@ mod prompt_tests {
             .unwrap()
             .unwrap();
         assert_eq!(digest.digest_text, "The user chose to continue.");
-        let cached = call.project("doc", 16384, Window::Open).await.unwrap();
+        let cached = call
+            .project(
+                "doc",
+                Window::Open {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
         assert!(cached.refresh.is_none());
         assert!(
             cached
@@ -7266,12 +7362,201 @@ mod prompt_tests {
                 .digest
                 .contains("The user chose to continue.")
         );
+        assert!(
+            cached
+                .bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("轮次7")),
+            "verbatim tail must keep latest turns intact: {:?}",
+            cached.bootstrap.recent
+        );
         assert_eq!(
             script.calls.load(std::sync::atomic::Ordering::SeqCst),
             before + 1
         );
         call.close().await.unwrap();
         fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_live_digest_covers_over_256_backlog_without_skipping_oldest() {
+        use super::settings_test_support::{Boundary, Script, mock_ai};
+        use crate::owner::realtime::{Boundary as Window, FinalSpeech, Host};
+        use maka_agent_facts::durable::{FactId, UnixMillis};
+
+        let (script, _, _) = Script::new();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        let mock = mock_ai(script, move |_script, req, _n| {
+            let seen = seen.clone();
+            async move {
+                if req
+                    .system_text
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Summarize the call history"))
+                {
+                    let body = req
+                        .messages
+                        .iter()
+                        .map(|m| m.text.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    seen.lock().await.push(body);
+                    return super::settings_test_support::reply("Covered oldest prefix.");
+                }
+                super::settings_test_support::reply("ok")
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "initial").await;
+        fx.wait_done(&session, &sent).await;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut call = Host(Arc::downgrade(&fx.owner))
+            .open(&scope, "minicpm".into(), "o5".into())
+            .await
+            .unwrap();
+        // Record 270 utterances (> 256 single-page window) in monotonic order.
+        let base_ts = now() as i64 - 500_000;
+        let mut seqs = Vec::with_capacity(270);
+        for i in 1..=270u64 {
+            call.finalize(
+                FactId::new(),
+                UnixMillis(base_ts + i as i64),
+                FinalSpeech::User {
+                    text: format!("backlog-turn-{i:03} alpha"),
+                    backchannel: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let all_forward = fx
+            .owner
+            .durable
+            .utterances_after(fx.owner.run_owner(), session.clone(), 0, 300)
+            .await
+            .unwrap();
+        assert_eq!(all_forward.len(), 270);
+        seqs.extend(all_forward.iter().map(|(seq, _)| *seq));
+        let seq_256 = seqs[255];
+
+        let proj = call
+            .project(
+                "voice call",
+                Window::Prewarm {
+                    effective_limit_tokens: Some(16_384),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        // Verbatim Tail still preserves the very latest turns (270) from the tail page.
+        assert!(
+            proj.bootstrap
+                .recent
+                .iter()
+                .any(|line| line.contains("backlog-turn-270")),
+            "verbatim tail must keep newest turns: {:?}",
+            proj.bootstrap.recent
+        );
+        // Background digest must start from backlog-turn-001 (oldest) and stop at <= seq_256.
+        let digest = proj.refresh.unwrap().await.unwrap().unwrap();
+        assert!(
+            digest.up_to_sequence <= seq_256,
+            "watermark {} must not advance past forward prefix page ceiling {}",
+            digest.up_to_sequence,
+            seq_256
+        );
+        let prompts = captured.lock().await;
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("backlog-turn-001"),
+            "digest input must start from the oldest unsummarized utterance, not skip 1..=14"
+        );
+        assert!(
+            !prompts[0].contains("backlog-turn-270"),
+            "digest input must never swallow the Verbatim Sliding Tail"
+        );
+        call.close().await.unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_outbox_messages_after_skips_over_100_pre_compaction_entries() {
+        let (_dir, _root, baka) = temp_baka_store("baka-compaction-outbox-").await;
+        let storage = baka.storage.clone();
+        let session = "s_outbox_compaction";
+        let baseline_at: i64 = 50_000;
+
+        // 105 pre-compaction outbox messages (at < baseline_at) + 10 post-compaction messages (at >= baseline_at).
+        let mut mutations = Vec::with_capacity(116);
+        for seq in 1..=115u64 {
+            let at = if seq <= 105 {
+                10_000 + seq as i64
+            } else {
+                baseline_at + (seq - 105) as i64 * 100
+            };
+            let msg = BakaMessage {
+                worker_result: None,
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Outbox #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+                handoff: None,
+                reply_to_message_id: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 115,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        storage.batch(mutations).await.unwrap();
+
+        // After compaction, outbox_floor starts at 0 with since_at = Some(baseline_at).
+        // Must skip all 105 pre-compaction entries and return the 10 post-compaction entries (106..=115).
+        let post = baka
+            .messages_after(session, 0, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(post.len(), 10);
+        assert_eq!(post.first().unwrap().sequence, 106);
+        assert_eq!(post.last().unwrap().sequence, 115);
+
+        // Next incremental call from outbox_through = 110 returns only 111..=115.
+        let delta = baka
+            .messages_after(session, 110, Some(baseline_at), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            delta.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![111, 112, 113, 114, 115]
+        );
     }
 
     #[tokio::test]
@@ -9220,6 +9505,155 @@ mod prompt_tests {
             .await;
         assert_eq!(history["through"], 4);
         assert_eq!(history["messages"][3]["handoff"], expected);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_user_quotes_deduplicate_sources_and_strip_caller_snapshots() {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        const ORIGINAL: &str =
+            "Release palette: amber.\nVerification: keep the existing checklist.";
+        let seen_quote_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt_capture = seen_quote_prompts.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let prompt_capture = prompt_capture.clone();
+            async move {
+                if last_tool(&req).is_none() {
+                    let prompt = last_user(&req).to_owned();
+                    if prompt.contains("Start the synthetic exchange") {
+                        tool_call(
+                            format!("call-send-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "synthetic-publication",
+                                "messages": [{"text": ORIGINAL}]
+                            }),
+                        )
+                    } else {
+                        prompt_capture.lock().unwrap().push(prompt);
+                        tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                    }
+                } else {
+                    tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({}))
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let baka_id = open_baka_on(&fx).await;
+        let first = send_baka(&fx, &baka_id, "Start the synthetic exchange").await;
+        fx.wait_done(&baka_id, &first).await;
+        let outbox = fx
+            .query(
+                "bakaOutbox",
+                serde_json::json!({"sessionId": baka_id, "tail": true}),
+            )
+            .await;
+        assert_eq!(outbox["messages"][0]["text"], ORIGINAL);
+        let source_turn_id = outbox["messages"][0]["turnId"].clone();
+
+        let provenance = serde_json::json!({
+            "sessionId": baka_id,
+            "sessionName": "Synthetic chat",
+            "capturedAt": 1,
+            "truncated": false
+        });
+        let legacy = serde_json::json!({
+            "text": "legacy excerpt",
+            "label": "Baka",
+            "sourceMessageId": "baka/1",
+            "source": provenance
+        });
+        let selected = serde_json::json!({
+            "text": "amber",
+            "label": "Baka",
+            "sourceMessageId": "baka/1",
+            "sourceTurnId": source_turn_id,
+            "source": provenance
+        });
+        let mut annotated = selected.clone();
+        annotated["text"] = serde_json::json!("Verification");
+        annotated["note"] = serde_json::json!("Explain the colour");
+        annotated["sourceSnapshot"] = serde_json::json!("caller-supplied snapshot");
+        let unrelated = serde_json::json!({
+            "text": "ordinary excerpt",
+            "sourceMessageId": "assistant/1",
+            "sourceSnapshot": "untrusted ordinary snapshot"
+        });
+        let sent = fx
+            .send(
+                &baka_id,
+                serde_json::json!({
+                    "message": "Follow up on the marked phrases",
+                    "backend": fx.backend(),
+                    "quotes": [legacy, selected, annotated, unrelated]
+                }),
+            )
+            .await;
+        fx.wait_done(&baka_id, &sent).await;
+
+        let entry = fx
+            .owner
+            .durable
+            .queue()
+            .message_entry(
+                baka_id.clone(),
+                sent["messageId"].as_str().unwrap().to_owned(),
+            )
+            .await
+            .unwrap()
+            .expect("delivered quoted message");
+        let bytes = fx
+            .owner
+            .durable
+            .queue()
+            .content(baka_id.clone(), entry.request.id, entry.request.source)
+            .await
+            .unwrap();
+        let source: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes).unwrap();
+        let persisted = serde_json::to_value(source).unwrap();
+        let quotes = persisted["content"]["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 4);
+        assert_eq!(
+            quotes
+                .iter()
+                .filter(|quote| quote.get("sourceSnapshot").is_some())
+                .count(),
+            1
+        );
+        assert!(quotes[0].get("sourceSnapshot").is_none());
+        assert_eq!(quotes[1]["sourceSnapshot"], ORIGINAL);
+        assert!(quotes[2].get("sourceSnapshot").is_none());
+        assert!(quotes[3].get("sourceSnapshot").is_none());
+        let persisted_text = persisted.to_string();
+        assert!(!persisted_text.contains("caller-supplied snapshot"));
+        assert!(!persisted_text.contains("untrusted ordinary snapshot"));
+
+        let prompts = seen_quote_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(prompt.contains("<quoted_excerpt"));
+        assert!(prompt.contains("<annotated_excerpt"));
+        assert!(prompt.contains("<user_comment>\nExplain the colour\n</user_comment>"));
+        assert!(prompt.contains("<excerpt>\namber\n</excerpt>"));
+        assert!(prompt.contains("<excerpt>\nVerification\n</excerpt>"));
+        assert!(prompt.contains("legacy excerpt"));
+        assert!(prompt.contains("ordinary excerpt"));
+        assert!(!prompt.contains("caller-supplied snapshot"));
+        assert!(!prompt.contains("untrusted ordinary snapshot"));
+        assert_eq!(prompt.matches("<source_message").count(), 1);
+        assert_eq!(prompt.matches(ORIGINAL).count(), 1);
+        assert!(
+            prompt.contains(&format!(
+                "<source_message message_id=\"baka/1\" turn_id=\"{}\">\n{ORIGINAL}\n</source_message>",
+                source_turn_id.as_str().unwrap()
+            )),
+            "quoted prompt must contain the complete original publication once: {prompt:?}"
+        );
         fx.shutdown().await;
     }
 
@@ -11738,6 +12172,453 @@ mod prompt_tests {
         );
 
         fx.wait_idle(&baka_id).await;
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn baka_sleep_allows_pending_completion_on_interrupt_resume_runtimes_and_rejects_on_steerable_runtimes()
+     {
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply};
+        use maka_agent_facts::{
+            durable::{
+                ExecutionIdentity, ExternalTaskId, FactId, RunId, RunSpec, SCHEMA_VERSION, Trigger,
+                UnixMillis,
+            },
+            executor::{Selection as ExecutorSelection, Settings as ExecutorSettings},
+            input::{DeliveredMessage, MessageInput, RunInput},
+            message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+            tool_call::{ToolCallIdentity, ToolOrigin},
+        };
+        use maka_agent_state::{
+            Admission, ContentBlob,
+            queue::{
+                Placement as QueuePlacement, PreparedEnqueue, PreparedRequest, QueueCommand,
+                QueueEdit, RequestId,
+            },
+        };
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, _, _| async move {
+            reply("unused")
+        })
+        .await;
+        let external_config = serde_json::json!({
+            "runtimes": {
+                "antigravity": true,
+                "codex": true,
+                "claude": false
+            },
+            "acpAgents": {
+                "custom-acp": {
+                    "name": "Custom ACP",
+                    "enabled": true,
+                    "executable": "/bin/true"
+                }
+            }
+        });
+        struct StubRootRouter;
+        impl maka_host_runtime::application::RootRouter for StubRootRouter {
+            fn call<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: serde_json::Value,
+                _: maka_host_runtime::application::Attachments,
+                _: Option<Uuid>,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<serde_json::Value, maka_host_runtime::application::RootCallError>,
+            > {
+                Box::pin(async {
+                    Err(maka_host_runtime::application::RootCallError::Unavailable(
+                        "unused".into(),
+                    ))
+                })
+            }
+        }
+
+        let fx = Boundary::open_baka_with_external_and_router(
+            mock,
+            Some(external_config),
+            Arc::new(StubRootRouter),
+        )
+        .await;
+        let baka_id = open_baka_on(&fx).await;
+        fx.owner.stop_baka_wake().await;
+        let session = fx.owner.session(&baka_id).await.expect("baka session");
+        let external_owner = fx
+            .owner
+            .executors
+            .local_external_owner()
+            .expect("external owner enabled");
+
+        struct Case<'a> {
+            label: &'a str,
+            host_root_id: Option<&'a str>,
+            runtime: Option<&'a str>,
+            acp_protocol: Option<u8>,
+            expect_rejected: bool,
+        }
+        let cases = [
+            Case {
+                label: "local_antigravity",
+                host_root_id: None,
+                runtime: Some("antigravity"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "local_custom_acp_v1",
+                host_root_id: None,
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(1),
+                expect_rejected: false,
+            },
+            Case {
+                label: "local_custom_acp_v2",
+                host_root_id: None,
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(2),
+                expect_rejected: true,
+            },
+            Case {
+                label: "local_codex",
+                host_root_id: None,
+                runtime: Some("codex"),
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+            Case {
+                label: "local_model",
+                host_root_id: None,
+                runtime: None,
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+            Case {
+                label: "remote_antigravity",
+                host_root_id: Some("peer-1"),
+                runtime: Some("antigravity"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_legacy",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_v1",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(1),
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_v2",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(2),
+                expect_rejected: true,
+            },
+            Case {
+                label: "remote_codex",
+                host_root_id: Some("peer-1"),
+                runtime: Some("codex"),
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+        ];
+
+        let mut at_ms = 10_000i64;
+        for Case {
+            label,
+            host_root_id,
+            runtime,
+            acp_protocol,
+            expect_rejected,
+        } in cases
+        {
+            at_ms += 1_000;
+            let run = RunId::new();
+            let turn_id = format!("t-{label}-{}", Uuid::new_v4());
+            let empty = ContentBlob::json(&serde_json::json!({})).expect("empty blob");
+            let prompt = MessageInput::from(format!("prompt for {label}"));
+            let prompt_source = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-prompt-{label}"),
+                    submitted_content_digest: prompt.content_digest().expect("digest"),
+                    content: prompt.clone(),
+                    origin: None,
+                },
+                unprepared_content: prompt.clone(),
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input_blob = ContentBlob::json(&RunInput::Message {
+                content: prompt,
+                request_fingerprint: None,
+                source_messages: vec![prompt_source],
+            })
+            .expect("input blob");
+
+            let (backend_json, extra_blobs) = match runtime {
+                Some(runtime_name) => {
+                    let selection = ExecutorSelection {
+                        host_root_id: host_root_id.map(str::to_owned),
+                        executor: "external".into(),
+                        settings: ExecutorSettings {
+                            runtime: Some(runtime_name.into()),
+                            ..Default::default()
+                        },
+                    };
+                    let accepted = fx
+                        .owner
+                        .executors
+                        .select(selection.clone())
+                        .expect("select external executor")
+                        .accepted;
+                    let descriptor = ContentBlob::json(&accepted).expect("descriptor blob");
+                    (
+                        serde_json::json!({
+                            "kind": "executor",
+                            "selection": selection,
+                            "descriptor": descriptor.reference()
+                        }),
+                        vec![descriptor],
+                    )
+                }
+                None => {
+                    let model_desc = ContentBlob::json(&serde_json::json!({
+                        "provider": "mock",
+                        "model": "mock-model"
+                    }))
+                    .expect("model descriptor");
+                    (
+                        serde_json::json!({
+                            "kind": "model",
+                            "binding": {
+                                "connection_id": "mock",
+                                "connection_slug": "mock",
+                                "model": "mock-model"
+                            },
+                            "descriptor": model_desc.reference()
+                        }),
+                        vec![model_desc],
+                    )
+                }
+            };
+
+            let spec: RunSpec = serde_json::from_value(serde_json::json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": baka_id,
+                "owner": fx.owner.run_owner(),
+                "turnId": turn_id,
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-prompt-{label}") },
+                "workspace": session.configuration.workspace.path,
+                "permissionBasis": session.configuration.permission_basis(),
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": backend_json,
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "memoryAdmission": "disabled",
+                "automaticMemoryEpoch": null,
+                "systemPrompt": empty.reference(),
+                "toolSelection": empty.reference(),
+                "input": input_blob.reference(),
+                "budget": { "retries": 0 }
+            }))
+            .expect("construct RunSpec");
+
+            let mut blobs = vec![input_blob, empty.clone()];
+            blobs.extend(extra_blobs.clone());
+            fx.owner
+                .durable
+                .admit(Admission::with_identity(
+                    run,
+                    spec.clone(),
+                    UnixMillis(at_ms),
+                    blobs,
+                ))
+                .await
+                .expect("admit live caller run");
+
+            if let Some(version) = acp_protocol {
+                external_owner.set_active_acp_protocol(run, version);
+            }
+
+            // Enqueue a genuine Placement::Completion targeting this live caller run so SQLite
+            // populates target_run = Some(run) on the pending completion row.
+            let comp_text = MessageInput::from(format!("worker completed for {label}"));
+            let comp_msg_id = format!("m-comp-{label}");
+            let comp_source = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: comp_msg_id.clone(),
+                    submitted_content_digest: comp_text.content_digest().expect("digest"),
+                    content: comp_text.clone(),
+                    origin: Some(MessageOrigin::SessionCompletion {
+                        session_id: format!("worker-{label}"),
+                        message_id: format!("w-msg-{label}"),
+                    }),
+                },
+                unprepared_content: comp_text.clone(),
+                submitted_placement: Placement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let comp_source_blob = ContentBlob::json(&comp_source).expect("comp source");
+            let comp_input_blob = ContentBlob::json(&RunInput::Message {
+                content: comp_text,
+                request_fingerprint: None,
+                source_messages: vec![comp_source],
+            })
+            .expect("comp input");
+            let comp_resources_blob =
+                ContentBlob::json(&Vec::<serde_json::Value>::new()).expect("comp resources");
+            let comp_req_id = RequestId(format!("req-comp-{label}"));
+            let mut comp_spec = spec.clone();
+            comp_spec.turn_id = format!("t-comp-{label}-{}", Uuid::new_v4());
+            comp_spec.trigger = Trigger::Message {
+                message_id: comp_msg_id.clone(),
+            };
+            comp_spec.input = comp_input_blob.reference().clone();
+
+            let expected_revision = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka_id.clone())
+                .await
+                .expect("queue revision");
+            let mut enqueue_blobs = vec![
+                comp_source_blob.clone(),
+                comp_input_blob.clone(),
+                comp_resources_blob.clone(),
+                empty.clone(),
+            ];
+            enqueue_blobs.extend(extra_blobs);
+            let prepared_enqueue = PreparedEnqueue {
+                session: baka_id.clone(),
+                command: QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(at_ms + 1),
+                    expected_revision,
+                    edit: QueueEdit::Enqueue {
+                        request: Box::new(PreparedRequest {
+                            id: comp_req_id.clone(),
+                            message_id: comp_msg_id,
+                            enqueue_memory_epoch: None,
+                            source: comp_source_blob.reference().clone(),
+                            resources: comp_resources_blob.reference().clone(),
+                            required_tools: BTreeSet::new(),
+                            spec: comp_spec,
+                        }),
+                        placement: QueuePlacement::Completion { caller: run },
+                    },
+                },
+                contents: enqueue_blobs,
+                followup: None,
+            };
+            fx.owner
+                .store
+                .data_writer()
+                .expect("data writer")
+                .write(prepared_enqueue)
+                .await
+                .expect("enqueue completion");
+
+            let steering_rows = fx
+                .owner
+                .durable
+                .queue()
+                .steering(baka_id.clone(), run)
+                .await
+                .expect("steering query");
+            assert_eq!(
+                steering_rows.entries.len(),
+                1,
+                "{label}: completion must populate target_run in durable queue"
+            );
+
+            let context = ToolCallContext {
+                execution: ExecutionIdentity {
+                    session_id: baka_id.clone(),
+                    turn_id,
+                    run_id: run,
+                },
+                operation_id: format!("op-sleep-{label}"),
+                call: ToolCallIdentity {
+                    tool_call_id: format!("call-sleep-{label}"),
+                    origin: ToolOrigin::External {
+                        task: ExternalTaskId::new(),
+                        operation: Uuid::new_v4(),
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation: "test-activation".into(),
+                    },
+                },
+                custody: None,
+            };
+            let effect = fx
+                .owner
+                .baka
+                .prepare(
+                    SLEEP.into(),
+                    serde_json::json!({}),
+                    context,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("prepare sleep");
+            let running = effect
+                .begin(0, CancellationToken::new())
+                .expect("begin sleep");
+            let (_custody, execution) = running.execute();
+            let outcome = execution.await;
+            if expect_rejected {
+                let Err(err) = outcome else {
+                    panic!(
+                        "{label}: steerable runtime must reject sleep while completion steering is pending"
+                    );
+                };
+                assert!(
+                    err.to_string().contains("A message is about to reach you"),
+                    "{label}: unexpected rejection error: {err}"
+                );
+            } else {
+                if let Err(err) = outcome {
+                    panic!(
+                        "{label}: interrupt-resume runtime must allow sleep instead of falsely promising mid-turn steering: {err}"
+                    );
+                }
+                let pending = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(baka_id.clone(), comp_req_id)
+                    .await
+                    .expect("query completion entry");
+                assert!(
+                    pending.is_some(),
+                    "{label}: completion must remain queued for followup after sleep"
+                );
+            }
+
+            if acp_protocol.is_some() {
+                external_owner.clear_active_acp_protocol(run);
+            }
+        }
+
         fx.shutdown().await;
     }
 }

@@ -31,7 +31,8 @@
 
 use super::assets::{
     AssetInstallStatus, QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_LICENSE,
-    QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VERSION, VoiceAssetManager,
+    QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VERSION, QWEN3_ASR_1_7B_ASSET_IDS,
+    QWEN3_ASR_1_7B_LICENSE, QWEN3_ASR_1_7B_Q8_MODEL_ID, QWEN3_ASR_1_7B_VERSION, VoiceAssetManager,
     WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_DECODER_ASSET_ID,
     WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID,
     WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION, WHISPER_SMALL_INT8_ASSET_IDS,
@@ -154,6 +155,22 @@ pub fn whisper_model_display_label(model_id: &str) -> &'static str {
     }
 }
 
+/// Returns `true` when `model_id` is a built-in Candle Qwen3-ASR model tier.
+pub fn is_qwen3_asr_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        QWEN3_ASR_0_6B_Q8_MODEL_ID | QWEN3_ASR_1_7B_Q8_MODEL_ID
+    )
+}
+
+/// Short user-facing name for a built-in Candle Qwen3-ASR model tier.
+pub fn qwen3_asr_model_display_label(model_id: &str) -> &'static str {
+    match model_id {
+        QWEN3_ASR_1_7B_Q8_MODEL_ID => "Qwen3-ASR 1.7B",
+        _ => "Qwen3-ASR 0.6B",
+    }
+}
+
 impl LocalAsrRegistry {
     /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier),
     /// MIT Whisper Small INT8 (CPU balanced quality tier), and Apache-2.0 Qwen3-ASR 0.6B Q8_0
@@ -195,6 +212,21 @@ impl LocalAsrRegistry {
                     license: QWEN3_ASR_0_6B_LICENSE.into(),
                     backend: LocalAsrBackendKind::CandleQwen3,
                     required_asset_ids: QWEN3_ASR_0_6B_ASSET_IDS
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    supports_language_hint: true,
+                },
+                LocalAsrModelDescriptor {
+                    id: QWEN3_ASR_1_7B_Q8_MODEL_ID.into(),
+                    display_name: match probe_qwen3_device() {
+                        Qwen3DeviceMode::Metal => "Qwen3-ASR 1.7B (Q8_0 Metal)".into(),
+                        Qwen3DeviceMode::Cpu => "Qwen3-ASR 1.7B (Q8_0 CPU)".into(),
+                    },
+                    version: QWEN3_ASR_1_7B_VERSION.into(),
+                    license: QWEN3_ASR_1_7B_LICENSE.into(),
+                    backend: LocalAsrBackendKind::CandleQwen3,
+                    required_asset_ids: QWEN3_ASR_1_7B_ASSET_IDS
                         .iter()
                         .map(|id| (*id).to_owned())
                         .collect(),

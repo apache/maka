@@ -24,17 +24,17 @@ import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
 import {
   Button,
-  C,
-  captionTextStyle,
-  floatingStyle,
-  lineWidth,
+  floatingSurfaceStyle,
+  FONT_SIZES,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  shortcut,
-  textTooltip,
-} from './ui';
+  resolveButtonRecipe,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 
 export function ConversationFindBar(props: {
   active(): boolean;
@@ -104,8 +104,11 @@ export function ConversationFindBar(props: {
     );
   });
 
-  const isTerminal = platform.idiom === 'terminal';
-  const isTouch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  const theme = () => useResolvedTheme();
+  const isTerminal = () => theme().terminal;
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const hostSurface = () => (isTerminal() ? ('inline' as const) : ('floating' as const));
+  const fg = () => theme().surfaces[hostSurface()].foregrounds;
 
   return (
     <View
@@ -113,19 +116,19 @@ export function ConversationFindBar(props: {
       onFocusIn={() => barFocused.set(true)}
       onFocusOut={() => barFocused.set(false)}
       style={
-        isTerminal
+        isTerminal()
           ? {
               flexDirection: 'row',
               alignItems: 'center',
               paddingHorizontal: 10,
               height: 32,
-              backgroundColor: C.card,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
+              backgroundColor: theme().surfaces.inline.background,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
               gap: 6,
             }
           : {
-              ...floatingStyle(),
+              ...floatingSurfaceStyle(theme()),
               position: 'absolute',
               top: props.topOffset ? props.topOffset() : 8,
               right: props.rightOffset ? props.rightOffset() : 12,
@@ -141,13 +144,13 @@ export function ConversationFindBar(props: {
             }
       }
     >
-      <Icon name="search" size={14} color={C.muted} />
+      <Icon name="search" size={14} color={fg().muted} />
       <Input
         ref={(node) => {
           inputRef = node;
         }}
         testID="conversation-find-input"
-        autoFocus={!isTouch && props.focusSeq() > 0}
+        autoFocus={!isTouch() && props.focusSeq() > 0}
         autoCorrect={false}
         autoCapitalize="none"
         submitBehavior="submit"
@@ -164,21 +167,22 @@ export function ConversationFindBar(props: {
           backgroundColor: 'transparent',
           borderWidth: 0,
           padding: 0,
-          color: C.text,
-          placeholderColor: C.muted,
-          fontSize: captionTextStyle.fontSize,
+          color: fg().text,
+          placeholderColor: fg().muted,
+          fontSize: FONT_SIZES.secondary,
         }}
       />
       <If when={hasQuery()}>
         <Text
           testID="conversation-find-count"
           style={{
-            ...captionTextStyle,
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: isTerminal() ? 16 : 20,
             color:
               props.failed?.() ||
               (props.count() === 0 && !props.searching?.() && !props.hasMore?.())
-                ? C.danger
-                : C.muted,
+                ? resolveSurfaceStatusForeground(theme(), hostSurface(), 'danger')
+                : fg().muted,
             fontVariant: ['tabular-nums'],
             flexShrink: 0,
           }}
@@ -186,82 +190,122 @@ export function ConversationFindBar(props: {
           {counter()}
         </Text>
       </If>
-      <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 2 }} />
+      <View
+        style={{
+          width: 1,
+          height: 14,
+          backgroundColor: theme().colors.lineSoft,
+          marginHorizontal: 2,
+        }}
+      />
       <Button
+        emphasis="quiet"
         testID="conversation-find-prev"
         accessibilityLabel={tr('Previous match')}
-        tooltip={textTooltip(() => shortcut(tr('Previous match'), 'shift+mod+g'), 'bottom')}
+        tooltip={
+          <Tooltip
+            content={shortcutLabel(tr('Previous match'), 'shift+mod+g')}
+            placement="bottom"
+          />
+        }
         disabled={!canStep()}
         onPress={() => props.onStep(-1)}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="up" size={14} color={!canStep() ? C.muted : C.secondary} />
+        <Icon
+          name="up"
+          size={14}
+          color={
+            !canStep() ? fg().muted : resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor
+          }
+        />
       </Button>
       <Button
+        emphasis="quiet"
         testID="conversation-find-next"
         accessibilityLabel={tr('Next match')}
-        tooltip={textTooltip(() => shortcut(tr('Next match'), 'mod+g'), 'bottom')}
+        tooltip={<Tooltip content={shortcutLabel(tr('Next match'), 'mod+g')} placement="bottom" />}
         disabled={!canStep()}
         onPress={() => props.onStep(1)}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="down" size={14} color={!canStep() ? C.muted : C.secondary} />
+        <Icon
+          name="down"
+          size={14}
+          color={
+            !canStep() ? fg().muted : resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor
+          }
+        />
       </Button>
       <If when={Boolean(props.onSearchHistory)}>
         <Button
+          emphasis="quiet"
           testID="conversation-find-history"
           accessibilityLabel={tr('Search conversation history')}
-          tooltip={textTooltip(() => tr('Search conversation history'), 'bottom')}
+          tooltip={<Tooltip content={tr('Search conversation history')} placement="bottom" />}
           onPress={() => props.onSearchHistory?.()}
           style={{
             width: 24,
             height: 24,
+            minHeight: 24,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             borderRadius: PILL,
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="archive" size={14} color={C.secondary} />
+          <Icon
+            name="archive"
+            size={14}
+            color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+          />
         </Button>
       </If>
       <Button
+        emphasis="quiet"
         testID="conversation-find-close"
         accessibilityLabel={tr('Close find')}
-        tooltip={textTooltip(() => shortcut(tr('Close find'), 'escape'), 'bottom')}
+        tooltip={<Tooltip content={shortcutLabel(tr('Close find'), 'escape')} placement="bottom" />}
         onPress={() => props.onClose(true)}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="close" size={14} color={C.secondary} />
+        <Icon
+          name="close"
+          size={14}
+          color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+        />
       </Button>
     </View>
   );

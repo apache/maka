@@ -19,27 +19,24 @@
 
 import { Scroll, View, type JSX, type ScrollRef } from 'nsh';
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
-import { glassInset, type Layout } from './FloatingOverlayController';
+import { floatingTargetKey, glassInset, type Layout } from './FloatingOverlayController';
 import { RelayBar } from './RelayBar';
 import type { Editor } from './voiceRelay';
 
 export function BakaFloatingPanel(props: {
-  input: FloatingSessionInput;
+  sessionId: string;
+  target(): FloatingSessionInput['target'] | null;
+  open: FloatingSessionInput['open'];
+  engage: FloatingSessionInput['engage'];
+  editNote(initial: string, targetKey?: string): Promise<string | null>;
   editor: Editor | null;
-  edit(): void;
+  edit(kind?: 'quick' | 'call'): void;
   release(note?: string | null): void;
   layout: Layout;
   conversation(input: FloatingSessionInput): JSX.Element;
   engaged: boolean;
   measure(height: number): void;
 }) {
-  const { input } = props;
-  let scroll: ScrollRef | undefined;
-  let follow = input.target.kind === 'session';
-  let height = 0;
-  const tail = () => {
-    if (follow) scroll?.scrollTo({ y: height, animated: false });
-  };
   return (
     <View
       style={{
@@ -49,30 +46,51 @@ export function BakaFloatingPanel(props: {
       }}
       onLayout={({ bounds }) => props.measure(bounds.size.height)}
     >
-      <Scroll
-        ref={(node) => {
-          scroll = node;
+      <Each of={props.target() ? [props.target()!] : []} key={floatingTargetKey}>
+        {(item) => {
+          const target = item();
+          const targetKey = floatingTargetKey(target);
+          const input: FloatingSessionInput = {
+            chrome: 'floating',
+            target,
+            open: props.open,
+            engage: props.engage,
+            editNote: (initial) => props.editNote(initial, targetKey),
+          };
+          let scroll: ScrollRef | undefined;
+          let follow = target.kind === 'session';
+          let height = 0;
+          const tail = () => {
+            if (follow) scroll?.scrollTo({ y: height, animated: false });
+          };
+          return (
+            <Scroll
+              ref={(node) => {
+                scroll = node;
+              }}
+              onLayout={tail}
+              onScroll={({ contentSize, size, offset }) => {
+                follow =
+                  target.kind === 'session' && offset.y + size.height >= contentSize.height - 1;
+              }}
+              scrollable={props.engaged}
+              style={{ flexShrink: 1 }}
+            >
+              <View
+                onLayout={({ bounds }) => {
+                  height = bounds.size.height;
+                  tail();
+                }}
+              >
+                {props.conversation(input)}
+              </View>
+            </Scroll>
+          );
         }}
-        onLayout={tail}
-        onScroll={({ contentSize, size, offset }) => {
-          follow =
-            input.target.kind === 'session' && offset.y + size.height >= contentSize.height - 1;
-        }}
-        scrollable={props.engaged}
-        style={{ flexShrink: 1 }}
-      >
-        <View
-          onLayout={({ bounds }) => {
-            height = bounds.size.height;
-            tail();
-          }}
-        >
-          {props.conversation(input)}
-        </View>
-      </Scroll>
+      </Each>
       <RelayBar
-        sessionId={input.target.sessionId}
-        open={input.open}
+        sessionId={props.sessionId}
+        open={props.open}
         editor={props.editor}
         edit={props.edit}
         release={props.release}

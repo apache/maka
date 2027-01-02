@@ -25,24 +25,17 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
-  ActionButton,
   Button,
-  C,
-  captionTextStyle,
+  FONT_SIZES,
+  ModalDialog,
+  ModalFooter,
+  ModalHeader,
   PILL,
-  quietFocusStyle,
-  radius,
-  actionActiveStyle,
-  actionFocusStyle,
-  actionHoverStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  lineWidth,
-  fontWeights,
-} from './ui';
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { SpecRenderer, type SpecPresentation } from './spec/runtime.tsx';
 import {
   createSpecRetryState,
@@ -51,49 +44,37 @@ import {
   type SpecRetryTarget,
 } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
+import {
+  renderToolSourceOverlay,
+  useSpecSourceActions,
+  type SpecSourceActions,
+} from './spec/sourceRef.tsx';
 
 export const specPresentation: SpecPresentation = {
   problem: (reason, retry) => (
-    <SpecProblem reason={reason} actions={<ActionButton label={tr('Retry')} onPress={retry} />} />
+    <SpecProblem
+      reason={reason}
+      actions={<Button size="sm" emphasis="default" label={tr('Retry')} onPress={retry} />}
+    />
   ),
   confirm: (confirmation, accept, cancel) => (
-    <ModalDialog size="alert" onCancel={cancel}>
-      <DialogHeader title={confirmation().title} detail={confirmation().message} />
-      <DialogFooter>
+    <ModalDialog size="sm" role="alertdialog" onCancel={cancel}>
+      <ModalHeader title={confirmation().title} description={confirmation().message} />
+      <ModalFooter>
         <Button
-          accessibilityLabel={confirmation().cancelLabel ?? tr('Cancel')}
+          size="sm"
+          emphasis="default"
+          label={confirmation().cancelLabel ?? tr('Cancel')}
           onPress={cancel}
-          style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-          focusStyle={controlFocusStyle()}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text }}>
-            {confirmation().cancelLabel ?? tr('Cancel')}
-          </Text>
-        </Button>
+        />
         <Button
-          accessibilityLabel={confirmation().confirmLabel ?? tr('Confirm')}
+          size="sm"
+          emphasis="primary"
+          tone={confirmation().variant === 'danger' ? 'danger' : 'neutral'}
+          label={confirmation().confirmLabel ?? tr('Confirm')}
           onPress={accept}
-          style={{
-            ...controlStyle(),
-            backgroundColor: confirmation().variant === 'danger' ? C.danger : C.action,
-          }}
-          hoverStyle={confirmation().variant === 'danger' ? { opacity: 0.9 } : actionHoverStyle()}
-          activeStyle={confirmation().variant === 'danger' ? { opacity: 0.8 } : actionActiveStyle()}
-          focusStyle={
-            confirmation().variant === 'danger' ? controlFocusStyle() : actionFocusStyle()
-          }
-        >
-          <Text
-            style={{
-              ...captionTextStyle,
-              color: confirmation().variant === 'danger' ? C.background : C.onAction,
-              fontWeight: fontWeights.medium,
-            }}
-          >
-            {confirmation().confirmLabel ?? tr('Confirm')}
-          </Text>
-        </Button>
-      </DialogFooter>
+        />
+      </ModalFooter>
     </ModalDialog>
   ),
 };
@@ -102,30 +83,46 @@ export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
 
 function SpecSource(props: { source(): string }) {
+  const theme = () => useResolvedTheme();
   return (
     <TextView
       document={{ blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }] }}
       selectable
       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
       codeBlockActions={codeBlockActions()}
-      styles={codeBlockStyles(C.text, 12)}
+      styles={codeBlockStyles(theme().colors.text, 12)}
     />
   );
 }
 
 function SpecSourceToggle(props: { source(): string }) {
+  const theme = () => useResolvedTheme();
   const shown = signal(false);
   const label = () => (shown() ? tr('Hide spec source') : tr('Show spec source'));
   return (
     <>
       <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
         <Button
+          emphasis="quiet"
           accessibilityLabel={label()}
-          style={{ padding: 4, borderRadius: radius(PILL) }}
-          focusStyle={quietFocusStyle()}
+          style={{
+            minHeight: 24,
+            paddingHorizontal: 6,
+            paddingVertical: 4,
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
+          }}
+          focusStyle={resolveFocusRingStyle(theme())}
           onPress={() => shown.set(!shown())}
         >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{label()}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().colors.muted,
+            }}
+          >
+            {label()}
+          </Text>
         </Button>
       </View>
       <If when={shown()}>
@@ -181,9 +178,10 @@ function FailedSpec(props: {
       )}
       actions={
         <If when={retry.canRetry()}>
-          <ActionButton
+          <Button
+            size="sm"
             label={tr('Ask Agent to regenerate')}
-            tone="default"
+            emphasis="default"
             icon="refresh"
             disabled={busy()}
             onPress={() => void retry.trigger()}
@@ -201,7 +199,23 @@ export function SpecView(props: {
   card?(): SpecRetryTarget | undefined;
   retrySpec?: SpecRetryControl;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
+  openFile?: SpecSourceActions['openFile'];
+  openDiff?: SpecSourceActions['openDiff'];
+  openBesideSession?: SpecSourceActions['openBesideSession'];
+  openOverlay?: SpecSourceActions['openOverlay'];
 }) {
+  const theme = () => useResolvedTheme();
+  const inheritedActions = useSpecSourceActions();
+  const sourceActions = (): SpecSourceActions => {
+    const base = inheritedActions();
+    return {
+      openFile: props.openFile ?? base?.openFile,
+      openDiff: props.openDiff ?? base?.openDiff,
+      openBesideSession: props.openBesideSession ?? base?.openBesideSession,
+      openOverlay: props.openOverlay ?? base?.openOverlay,
+      openLink: props.openLink ?? base?.openLink,
+    };
+  };
   const session = new SpecSession();
   const frame = computed(() => session.ingest(props.source(), props.streaming?.() ?? false));
   const readySpec = (): Spec | null => {
@@ -223,11 +237,21 @@ export function SpecView(props: {
           registry={specComponentRegistry}
           sessionId={props.sessionId}
           openLink={props.openLink}
+          sourceActions={sourceActions()}
+          renderToolOverlay={renderToolSourceOverlay}
         />
         <SpecSourceToggle source={props.source} />
       </If>
       <If when={frame().kind === 'loading'}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().colors.muted,
+          }}
+        >
+          {tr('Rendering interface…')}
+        </Text>
       </If>
       <If when={frame().kind === 'error'}>
         <FailedSpec

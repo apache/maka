@@ -18,6 +18,7 @@
  */
 
 use super::{Frame, Input, Media, SAMPLE_RATE, send};
+use maka_model::duplex::FcTurnState;
 use tokio::sync::mpsc::Sender;
 
 const BLOCK: usize = SAMPLE_RATE / 100;
@@ -73,16 +74,39 @@ impl Duplex {
         self.endpoint = None;
     }
 
-    pub(super) fn decision(&mut self, unit: u64, listen: bool) {
+    pub(super) fn reset_session(&mut self) {
+        self.reset();
+        self.next = 0;
+        self.decided = 0;
+        self.muted_before = 0;
+        self.clock = 0;
+        self.reply_possible_through = 0;
+        self.answering = false;
+        self.pcm_through = 0;
+    }
+
+    pub(super) fn decision(&mut self, unit: u64, state: FcTurnState) {
         if unit < self.decided {
             return;
         }
         self.decided = unit + 1;
-        self.answering = unit >= self.muted_before && !listen;
-        if self.answering {
-            self.endpoint = None;
+        let state = if unit < self.muted_before {
+            FcTurnState::Listening
         } else {
-            self.pcm_through = self.pcm_through.max(self.decided);
+            state
+        };
+        self.answering = state == FcTurnState::Speaking;
+        match state {
+            FcTurnState::Speaking => {
+                self.endpoint = None;
+            }
+            FcTurnState::TurnEnded => {
+                self.endpoint = None;
+                self.pcm_through = self.pcm_through.max(self.decided);
+            }
+            FcTurnState::Listening => {
+                self.pcm_through = self.pcm_through.max(self.decided);
+            }
         }
     }
 
@@ -165,7 +189,9 @@ impl Duplex {
         } else {
             self.tail.saturating_sub(1)
         };
-        if self.voice == Voice::Idle && self.hot >= if self.tail > 0 { 5 } else { 3 } {
+        let barge_in_guarded =
+            self.tail > 0 || self.answering || self.decided < self.reply_possible_through;
+        if self.voice == Voice::Idle && self.hot >= if barge_in_guarded { 5 } else { 3 } {
             self.voice = Voice::Talking;
             self.endpoint = None;
             self.quiet = 0;
@@ -179,13 +205,26 @@ impl Duplex {
         false
     }
 
+    #[cfg(test)]
     pub(super) fn push(
+        &mut self,
+        frame: &Frame,
+        jpeg: Option<&[u8]>,
+        queued_ms: u64,
+        input: &Sender<Input>,
+        stop: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.push_with_observer(frame, jpeg, queued_ms, input, stop, |_, _, _| {})
+    }
+
+    pub(super) fn push_with_observer(
         &mut self,
         frame: &Frame,
         jpeg: Option<&[u8]>,
         mut queued_ms: u64,
         input: &Sender<Input>,
         mut stop: impl FnMut() -> Result<(), String>,
+        mut on_block: impl FnMut(&[i16], bool, bool),
     ) -> Result<(), String> {
         for block in frame.chunks_exact(BLOCK) {
             let started = self.detect(block, queued_ms > 0);
@@ -221,11 +260,17 @@ impl Duplex {
                 }
                 self.active = false;
             }
+            let playback_active =
+                queued_ms > 0 || self.tail > 0 || self.voice == Voice::Interrupting;
             if self.voice != Voice::Idle {
-                if self.quiet < 28 && self.silent < 7 {
+                let ended = self.quiet >= 28 || self.silent >= 7;
+                if ended {
+                    self.voice = Voice::Idle;
+                }
+                on_block(block, self.voice != Voice::Idle, playback_active);
+                if !ended {
                     continue;
                 }
-                self.voice = Voice::Idle;
                 if !self.can_advance(1 + u64::from(self.active)) {
                     if !self.video {
                         self.endpoint = Some(self.next.max(self.muted_before));
@@ -243,16 +288,16 @@ impl Duplex {
                 }
                 self.endpoint = Some(self.next);
                 self.emit(vec![0; UNIT_BYTES], None, input)?;
-            } else if self.can_advance(1)
-                && self.decided == self.next
-                && !self.active
-                && self.hot == 0
-            {
-                let waiting = self.decided.saturating_sub(self.pcm_through);
-                if self.endpoint.take().is_some_and(|id| id + 1 == self.next)
-                    || (self.answering && queued_ms + waiting * 500 < 570)
+            } else {
+                on_block(block, false, playback_active);
+                if self.can_advance(1) && self.decided == self.next && !self.active && self.hot == 0
                 {
-                    self.emit(vec![0; UNIT_BYTES], None, input)?;
+                    let waiting = self.decided.saturating_sub(self.pcm_through);
+                    if self.endpoint.take().is_some_and(|id| id + 1 == self.next)
+                        || (self.answering && queued_ms + waiting * 500 < 570)
+                    {
+                        self.emit(vec![0; UNIT_BYTES], None, input)?;
+                    }
                 }
             }
         }
@@ -294,13 +339,13 @@ mod tests {
         assert_eq!(flush.audio[..2560 * 4], 0.125f32.to_le_bytes().repeat(2560));
         assert!(flush.audio[7040 * 4..].iter().all(|&b| b == 0));
         assert_eq!(take(&mut rx).audio, vec![0; 64000]);
-        d.decision(0, true);
+        d.decision(0, FcTurnState::Listening);
         feed(&mut d, &tx, 13, 0, 0);
         assert!(rx.is_empty());
-        d.decision(1, true);
+        d.decision(1, FcTurnState::Listening);
         feed(&mut d, &tx, 1, 0, 0);
         assert!(!take(&mut rx).force_listen);
-        d.decision(2, true);
+        d.decision(2, FcTurnState::Listening);
         feed(&mut d, &tx, 163, 0, 0);
         assert!(rx.is_empty());
         feed(&mut d, &tx, 1, 0, 0);
@@ -339,12 +384,12 @@ mod tests {
         let mut d = Duplex::new(false);
         feed(&mut d, &tx, 50, 0, 0);
         take(&mut rx);
-        d.decision(0, false);
+        d.decision(0, FcTurnState::Speaking);
         feed(&mut d, &tx, 1, 0, 80);
         assert!(rx.is_empty());
         feed(&mut d, &tx, 1, 0, 60);
         assert_eq!(take(&mut rx).audio, vec![0; 64000]);
-        d.decision(1, false);
+        d.decision(1, FcTurnState::Speaking);
         feed(&mut d, &tx, 48, 0, 0);
         assert!(rx.is_empty());
         d.received(1);
@@ -377,7 +422,7 @@ mod tests {
         let mut d = Duplex::new(true);
         feed(&mut d, &tx, 50, 0, 0);
         take(&mut rx);
-        d.decision(0, false);
+        d.decision(0, FcTurnState::Speaking);
         feed(&mut d, &tx, 5, 0, 0);
         assert_eq!(feed(&mut d, &tx, 5, 4096, 0), 1);
         feed(&mut d, &tx, 39, 0, 0);
@@ -409,7 +454,7 @@ mod tests {
             let mut d = Duplex::new(video);
             feed(&mut d, &tx, 50, 32, 0);
             take(&mut rx);
-            d.decision(0, false);
+            d.decision(0, FcTurnState::Speaking);
             assert_eq!(feed(&mut d, &tx, 10, 4096, 500), 1);
             feed(&mut d, &tx, 90, 1024, 0);
             let mut unit = 1;
@@ -432,7 +477,7 @@ mod tests {
             take(&mut rx);
             assert_eq!(feed(&mut d, &tx, 15, 4096, 0), 0);
             assert!(rx.is_empty());
-            d.decision(0, true);
+            d.decision(0, FcTurnState::Listening);
             feed(&mut d, &tx, 35, 4096, 0);
             let m = take(&mut rx);
             assert!(!m.force_listen);
@@ -453,7 +498,7 @@ mod tests {
                 while !rx.is_empty() {
                     let m = take(&mut rx);
                     if immediate {
-                        d.decision(sent, true);
+                        d.decision(sent, FcTurnState::Listening);
                     }
                     sent += 1;
                     speech.extend(
@@ -529,7 +574,7 @@ mod tests {
             let mut d = Duplex::new(video);
             feed(&mut d, &tx, 50, 4096, 0);
             assert!(!take(&mut rx).force_listen);
-            d.decision(0, false);
+            d.decision(0, FcTurnState::Speaking);
             assert_eq!(feed(&mut d, &tx, 50, 4096, 0), 1);
             if !video {
                 let force = take(&mut rx);
@@ -540,5 +585,74 @@ mod tests {
             assert_eq!(m.audio, 0.125f32.to_le_bytes().repeat(16000));
             assert!(rx.is_empty());
         }
+    }
+
+    #[test]
+    fn turn_eos_clears_answering_without_breaking_active_tail_barge_in() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut d = Duplex::new(false);
+        feed(&mut d, &tx, 50, 0, 0);
+        take(&mut rx);
+        d.decision(0, FcTurnState::Speaking);
+        d.received(0);
+        feed(&mut d, &tx, 50, 0, 0);
+        take(&mut rx);
+        d.decision(1, FcTurnState::TurnEnded);
+        d.received(1);
+        feed(&mut d, &tx, 10, 0, 0);
+        assert_eq!(feed(&mut d, &tx, 2, 4096, 0), 0);
+        assert_eq!(feed(&mut d, &tx, 40, 4096, 0), 0);
+        while let Ok(Input::Media(m)) = rx.try_recv() {
+            assert!(!m.force_listen);
+        }
+
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let mut d2 = Duplex::new(false);
+        feed(&mut d2, &tx2, 50, 0, 0);
+        take(&mut rx2);
+        d2.decision(0, FcTurnState::TurnEnded);
+        d2.received(0);
+        assert_eq!(feed(&mut d2, &tx2, 2, 4096, 400), 0);
+        assert_eq!(feed(&mut d2, &tx2, 1, 4096, 400), 1);
+        assert!(take(&mut rx2).force_listen);
+    }
+
+    #[test]
+    fn mid_turn_underrun_keeps_50ms_guard_against_30ms_transients() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut d = Duplex::new(false);
+        feed(&mut d, &tx, 50, 0, 0);
+        take(&mut rx);
+        d.decision(0, FcTurnState::Speaking);
+        feed(&mut d, &tx, 10, 0, 600);
+        feed(&mut d, &tx, 10, 0, 0);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed(&mut d, &tx, 2, 4096, 0), 0);
+        assert_eq!(feed(&mut d, &tx, 2, 0, 0), 0);
+        assert_eq!(feed(&mut d, &tx, 3, 4096, 0), 1);
+        assert!(take(&mut rx).force_listen);
+    }
+
+    #[test]
+    fn turn_eos_before_late_pcm_clears_endpoint_without_advancing_extra_silence_unit() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut d = Duplex::new(false);
+        feed(&mut d, &tx, 8, 4096, 0);
+        feed(&mut d, &tx, 14, 32, 0);
+        take(&mut rx);
+        take(&mut rx);
+        d.decision(0, FcTurnState::Listening);
+        // Server emits SpokenEnd(turn_eos) before async TTS PCM arrives; a quiet mic frame in
+        // between must not advance an extra u2 silence unit or open a false-barge-in window.
+        d.decision(1, FcTurnState::TurnEnded);
+        assert_eq!(feed(&mut d, &tx, 1, 0, 0), 0);
+        assert!(
+            rx.is_empty(),
+            "turn_eos before late PCM must not emit an extra lead silence unit"
+        );
+        d.received(1);
+        assert_eq!(feed(&mut d, &tx, 10, 0, 0), 0);
+        assert!(rx.is_empty());
+        assert_eq!(feed(&mut d, &tx, 3, 4096, 0), 0);
     }
 }

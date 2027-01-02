@@ -178,12 +178,148 @@ pub const QWEN3_ASR_0_6B_MERGES_SHA256: &str =
     "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5";
 pub const QWEN3_ASR_0_6B_MERGES_BYTES: u64 = 1_671_853;
 
+pub const QWEN3_ASR_0_6B_WEIGHTS_ASSET_IDS: &[&str] = &[QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID];
+
 pub const QWEN3_ASR_0_6B_ASSET_IDS: &[&str] = &[
     QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
     QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
     QWEN3_ASR_0_6B_MERGES_ASSET_ID,
     QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
 ];
+
+pub const QWEN3_ASR_1_7B_Q8_MODEL_ID: &str = "qwen3-asr-1.7b-q8";
+pub const QWEN3_ASR_1_7B_VERSION: &str = "qwen3-asr-1.7b-7278e1e7";
+pub const QWEN3_ASR_1_7B_LICENSE: &str = "Apache-2.0";
+
+pub const QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-1.7b/qwen3-asr-1.7b-q8_0.gguf";
+pub const QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-1.7b/qwen3-asr-1.7b-q8_0.gguf.sha256";
+
+pub const QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID: &str = "qwen3-asr-1.7b-weights-1";
+pub const QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-1.7b/model-00001-of-00002.safetensors";
+pub const QWEN3_ASR_1_7B_WEIGHTS_1_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/model-00001-of-00002.safetensors";
+pub const QWEN3_ASR_1_7B_WEIGHTS_1_SHA256: &str =
+    "a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6";
+pub const QWEN3_ASR_1_7B_WEIGHTS_1_BYTES: u64 = 4_220_320_824;
+
+pub const QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID: &str = "qwen3-asr-1.7b-weights-2";
+pub const QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-1.7b/model-00002-of-00002.safetensors";
+pub const QWEN3_ASR_1_7B_WEIGHTS_2_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/model-00002-of-00002.safetensors";
+pub const QWEN3_ASR_1_7B_WEIGHTS_2_SHA256: &str =
+    "6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc";
+pub const QWEN3_ASR_1_7B_WEIGHTS_2_BYTES: u64 = 478_200_688;
+
+pub const QWEN3_ASR_1_7B_CONFIG_ASSET_ID: &str = "qwen3-asr-1.7b-config";
+pub const QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH: &str = "asr/qwen3-asr-1.7b/config.json";
+pub const QWEN3_ASR_1_7B_CONFIG_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/config.json";
+pub const QWEN3_ASR_1_7B_CONFIG_SHA256: &str =
+    "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f";
+pub const QWEN3_ASR_1_7B_CONFIG_BYTES: u64 = 6_194;
+
+pub const QWEN3_ASR_1_7B_VOCAB_ASSET_ID: &str = "qwen3-asr-1.7b-vocab";
+pub const QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH: &str = "asr/qwen3-asr-1.7b/vocab.json";
+pub const QWEN3_ASR_1_7B_VOCAB_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/vocab.json";
+pub const QWEN3_ASR_1_7B_VOCAB_SHA256: &str =
+    "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910";
+pub const QWEN3_ASR_1_7B_VOCAB_BYTES: u64 = 2_776_833;
+
+pub const QWEN3_ASR_1_7B_MERGES_ASSET_ID: &str = "qwen3-asr-1.7b-merges";
+pub const QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH: &str = "asr/qwen3-asr-1.7b/merges.txt";
+pub const QWEN3_ASR_1_7B_MERGES_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/merges.txt";
+pub const QWEN3_ASR_1_7B_MERGES_SHA256: &str =
+    "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5";
+pub const QWEN3_ASR_1_7B_MERGES_BYTES: u64 = 1_671_853;
+
+pub const QWEN3_ASR_1_7B_WEIGHTS_ASSET_IDS: &[&str] = &[
+    QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+    QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+];
+
+pub const QWEN3_ASR_1_7B_ASSET_IDS: &[&str] = &[
+    QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+    QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+    QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+    QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+    QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Qwen3DerivedGgufSpec {
+    pub model_id: &'static str,
+    pub gguf_rel_path: &'static str,
+    pub gguf_sha256_rel_path: &'static str,
+    pub config_asset_id: &'static str,
+    pub vocab_asset_id: &'static str,
+    pub merges_asset_id: &'static str,
+    pub weight_asset_ids: &'static [&'static str],
+}
+
+pub(crate) const QWEN3_DERIVED_GGUF_SPECS: &[Qwen3DerivedGgufSpec] = &[
+    Qwen3DerivedGgufSpec {
+        model_id: QWEN3_ASR_0_6B_Q8_MODEL_ID,
+        gguf_rel_path: QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+        gguf_sha256_rel_path: QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
+        config_asset_id: QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+        vocab_asset_id: QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
+        merges_asset_id: QWEN3_ASR_0_6B_MERGES_ASSET_ID,
+        weight_asset_ids: QWEN3_ASR_0_6B_WEIGHTS_ASSET_IDS,
+    },
+    Qwen3DerivedGgufSpec {
+        model_id: QWEN3_ASR_1_7B_Q8_MODEL_ID,
+        gguf_rel_path: QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH,
+        gguf_sha256_rel_path: QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH,
+        config_asset_id: QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+        vocab_asset_id: QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+        merges_asset_id: QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+        weight_asset_ids: QWEN3_ASR_1_7B_WEIGHTS_ASSET_IDS,
+    },
+];
+
+pub(crate) fn qwen3_derived_gguf_spec_for_model(
+    model_id: &str,
+) -> Option<&'static Qwen3DerivedGgufSpec> {
+    QWEN3_DERIVED_GGUF_SPECS
+        .iter()
+        .find(|spec| spec.model_id == model_id)
+}
+
+pub(crate) fn qwen3_derived_gguf_spec_for_weight_asset(
+    asset_id: &str,
+) -> Option<&'static Qwen3DerivedGgufSpec> {
+    QWEN3_DERIVED_GGUF_SPECS
+        .iter()
+        .find(|spec| spec.weight_asset_ids.contains(&asset_id))
+}
+
+/// Deterministic source digest stamped into derived Q8_0 GGUF headers.
+/// Single-shard models preserve the raw shard SHA-256 directly; multi-shard models
+/// hash the colon-joined ordered shard digests.
+pub fn qwen3_combined_source_sha256(shard_shas: &[&str]) -> String {
+    if shard_shas.len() == 1 {
+        return shard_shas[0].to_ascii_lowercase();
+    }
+    let joined = shard_shas
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(":");
+    hex::encode(Sha256::digest(joined.as_bytes()))
+}
+
+pub(crate) fn qwen3_expected_source_sha256(
+    catalog: &VoiceAssetCatalog,
+    gguf_spec: &Qwen3DerivedGgufSpec,
+) -> Option<String> {
+    let mut shas = Vec::with_capacity(gguf_spec.weight_asset_ids.len());
+    for weight_id in gguf_spec.weight_asset_ids {
+        let spec = catalog.get(weight_id)?;
+        shas.push(spec.sha256.as_str());
+    }
+    Some(qwen3_combined_source_sha256(&shas))
+}
 
 pub const ONNX_RUNTIME_ASSET_ID: &str = "onnxruntime";
 pub const ONNX_RUNTIME_VERSION: &str = "1.22.0";
@@ -832,6 +968,91 @@ impl VoiceAssetSpec {
         }
     }
 
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 1.7B weights shard 1 descriptor (cross-platform: Metal GPU / CPU).
+    pub fn qwen3_asr_1_7b_weights_1() -> Self {
+        Self {
+            id: QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 1.7B Weights (Part 1)".into(),
+            version: QWEN3_ASR_1_7B_VERSION.into(),
+            license: QWEN3_ASR_1_7B_LICENSE.into(),
+            relative_path: QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_1_7B_WEIGHTS_1_URL.into(),
+            sha256: QWEN3_ASR_1_7B_WEIGHTS_1_SHA256.into(),
+            expected_bytes: QWEN3_ASR_1_7B_WEIGHTS_1_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 1.7B weights shard 2 descriptor (cross-platform: Metal GPU / CPU).
+    pub fn qwen3_asr_1_7b_weights_2() -> Self {
+        Self {
+            id: QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 1.7B Weights (Part 2)".into(),
+            version: QWEN3_ASR_1_7B_VERSION.into(),
+            license: QWEN3_ASR_1_7B_LICENSE.into(),
+            relative_path: QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_1_7B_WEIGHTS_2_URL.into(),
+            sha256: QWEN3_ASR_1_7B_WEIGHTS_2_SHA256.into(),
+            expected_bytes: QWEN3_ASR_1_7B_WEIGHTS_2_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 1.7B model config descriptor (cross-platform: Metal GPU / CPU).
+    pub fn qwen3_asr_1_7b_config() -> Self {
+        Self {
+            id: QWEN3_ASR_1_7B_CONFIG_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 1.7B Config".into(),
+            version: QWEN3_ASR_1_7B_VERSION.into(),
+            license: QWEN3_ASR_1_7B_LICENSE.into(),
+            relative_path: QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_1_7B_CONFIG_URL.into(),
+            sha256: QWEN3_ASR_1_7B_CONFIG_SHA256.into(),
+            expected_bytes: QWEN3_ASR_1_7B_CONFIG_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 1.7B vocabulary descriptor (cross-platform: Metal GPU / CPU).
+    pub fn qwen3_asr_1_7b_vocab() -> Self {
+        Self {
+            id: QWEN3_ASR_1_7B_VOCAB_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 1.7B Vocabulary".into(),
+            version: QWEN3_ASR_1_7B_VERSION.into(),
+            license: QWEN3_ASR_1_7B_LICENSE.into(),
+            relative_path: QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_1_7B_VOCAB_URL.into(),
+            sha256: QWEN3_ASR_1_7B_VOCAB_SHA256.into(),
+            expected_bytes: QWEN3_ASR_1_7B_VOCAB_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 1.7B BPE merges descriptor (cross-platform: Metal GPU / CPU).
+    pub fn qwen3_asr_1_7b_merges() -> Self {
+        Self {
+            id: QWEN3_ASR_1_7B_MERGES_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 1.7B BPE Merges".into(),
+            version: QWEN3_ASR_1_7B_VERSION.into(),
+            license: QWEN3_ASR_1_7B_LICENSE.into(),
+            relative_path: QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_1_7B_MERGES_URL.into(),
+            sha256: QWEN3_ASR_1_7B_MERGES_SHA256.into(),
+            expected_bytes: QWEN3_ASR_1_7B_MERGES_BYTES,
+            platform: None,
+            archive_extract: None,
+        }
+    }
+
     /// Build a local LLM asset spec from the single source of truth in `maka_providers::builtin_local`.
     pub fn from_builtin_local_entry(
         entry: &maka_providers::builtin_local::BuiltinLocalModelEntry,
@@ -984,6 +1205,11 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
             VoiceAssetSpec::qwen3_asr_0_6b_merges(),
             VoiceAssetSpec::qwen3_asr_0_6b_weights(),
+            VoiceAssetSpec::qwen3_asr_1_7b_config(),
+            VoiceAssetSpec::qwen3_asr_1_7b_vocab(),
+            VoiceAssetSpec::qwen3_asr_1_7b_merges(),
+            VoiceAssetSpec::qwen3_asr_1_7b_weights_1(),
+            VoiceAssetSpec::qwen3_asr_1_7b_weights_2(),
         ] {
             catalog
                 .register(spec)
@@ -1624,6 +1850,8 @@ pub struct VoiceAssetManager {
     in_flight: SharedInFlightMap,
     #[cfg(test)]
     before_commit_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    raw_verify_hash_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl VoiceAssetManager {
@@ -1639,7 +1867,18 @@ impl VoiceAssetManager {
             in_flight: new_shared_in_flight(),
             #[cfg(test)]
             before_commit_publish_hook: None,
+            #[cfg(test)]
+            raw_verify_hash_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_raw_verify_hash_counter(
+        mut self,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.raw_verify_hash_count = counter;
+        self
     }
 
     /// Share an existing in-flight reservation map across manager instances targeting
@@ -1933,12 +2172,9 @@ impl VoiceAssetManager {
     fn read_derived_gguf_sidecar_sha256(
         &self,
         canonical_root: &Path,
+        sha256_rel_path: &str,
     ) -> Result<Option<String>, AssetError> {
-        let sha_path = ensure_descendant_without_symlinks(
-            canonical_root,
-            QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
-            false,
-        )?;
+        let sha_path = ensure_descendant_without_symlinks(canonical_root, sha256_rel_path, false)?;
         match fs::symlink_metadata(&sha_path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 Err(AssetError::UnsafePath(
@@ -1960,10 +2196,49 @@ impl VoiceAssetManager {
         }
     }
 
+    /// Inspect a raw catalog file directly on disk (bypassing derived-GGUF virtualization)
+    /// and verify exact size + SHA-256 while honoring cancellation between read chunks.
+    pub(crate) fn verify_raw_asset_on_disk(
+        &self,
+        asset_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<InstalledAsset>, AssetError> {
+        if cancel.is_cancelled() {
+            return Err(AssetError::Cancelled);
+        }
+        let spec = self.spec(asset_id)?;
+        let Some(path) = self.installed_path(asset_id)? else {
+            return Ok(None);
+        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| AssetError::Io(format!("Failed reading asset metadata: {err}")))?;
+        if meta.len() != spec.expected_bytes {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        self.raw_verify_hash_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (size_bytes, sha256) = hash_file_streaming_cancellable(
+            &path,
+            spec.expected_bytes.saturating_add(1),
+            Some(cancel),
+        )?;
+        if size_bytes == spec.expected_bytes && sha256 == spec.sha256 {
+            Ok(Some(InstalledAsset {
+                asset_id: spec.id.clone(),
+                path,
+                size_bytes,
+                sha256,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Re-hash an installed asset on disk and check exact byte size and SHA-256 digest.
     pub fn verify(&self, asset_id: &str) -> Result<AssetVerification, AssetError> {
         let spec = self.spec(asset_id)?;
-        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID {
+        if let Some(gguf_spec) = qwen3_derived_gguf_spec_for_weight_asset(asset_id) {
             if !self.root_dir.exists() {
                 return Err(AssetError::Io(format!(
                     "Voice asset '{asset_id}' is not installed"
@@ -1973,7 +2248,7 @@ impl VoiceAssetManager {
                 .map_err(|err| AssetError::Io(format!("Failed resolving asset root: {err}")))?;
             let gguf_path = ensure_descendant_without_symlinks(
                 &canonical_root,
-                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+                gguf_spec.gguf_rel_path,
                 false,
             )?;
             let meta = fs::symlink_metadata(&gguf_path).map_err(|err| {
@@ -1988,14 +2263,18 @@ impl VoiceAssetManager {
                     "Refusing non-regular derived Q8_0 cache for '{asset_id}'"
                 )));
             }
+            let expected_source_sha = qwen3_expected_source_sha256(&self.catalog, gguf_spec)
+                .unwrap_or_else(|| spec.sha256.clone());
             let header_ok = crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
                 &gguf_path,
-                Some(&spec.sha256),
+                Some(&expected_source_sha),
             )
             .is_ok();
             let (size_bytes, sha256) =
                 hash_file_streaming(&gguf_path, meta.len().saturating_add(1))?;
-            let sidecar_ok = match self.read_derived_gguf_sidecar_sha256(&canonical_root)? {
+            let sidecar_ok = match self
+                .read_derived_gguf_sidecar_sha256(&canonical_root, gguf_spec.gguf_sha256_rel_path)?
+            {
                 Some(expected) => expected.len() == 64 && expected == sha256,
                 None => false,
             };
@@ -2034,7 +2313,7 @@ impl VoiceAssetManager {
         // For Qwen3-ASR weights, the locally derived Q8_0 GGUF is the single Installed
         // source of truth. Raw `model.safetensors` is strictly an install intermediate
         // and must never be reported as Installed on its own.
-        if asset_id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID {
+        if let Some(gguf_spec) = qwen3_derived_gguf_spec_for_weight_asset(asset_id) {
             if !self.root_dir.exists() {
                 return Ok(AssetInstallStatus::NotInstalled);
             }
@@ -2042,7 +2321,7 @@ impl VoiceAssetManager {
                 .map_err(|err| AssetError::Io(format!("Failed resolving asset root: {err}")))?;
             let gguf_path = ensure_descendant_without_symlinks(
                 &canonical_root,
-                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+                gguf_spec.gguf_rel_path,
                 false,
             )?;
             let meta = match fs::symlink_metadata(&gguf_path) {
@@ -2066,23 +2345,31 @@ impl VoiceAssetManager {
                     )));
                 }
             };
+            let expected_source_sha = qwen3_expected_source_sha256(&self.catalog, gguf_spec)
+                .unwrap_or_else(|| spec.sha256.clone());
             if let Err(reason) = crate::dictation::qwen3_asr::validate_qwen3_q8_gguf_header(
                 &gguf_path,
-                Some(&spec.sha256),
+                Some(&expected_source_sha),
             ) {
                 return Ok(AssetInstallStatus::Corrupted {
                     path: gguf_path,
                     reason,
                 });
             }
+            // Only attribute derived GGUF bytes to the primary weight shard so multi-shard
+            // bundle size summaries never double-count the single quantized file on disk.
+            let is_primary_shard = gguf_spec.weight_asset_ids.first() == Some(&asset_id);
             if !verify_checksum {
                 return Ok(AssetInstallStatus::Installed {
                     path: gguf_path,
-                    size_bytes: meta.len(),
+                    size_bytes: if is_primary_shard { meta.len() } else { 0 },
                     verified: false,
                 });
             }
-            let Some(expected_sha256) = self.read_derived_gguf_sidecar_sha256(&canonical_root)?
+            let Some(expected_sha256) = self.read_derived_gguf_sidecar_sha256(
+                &canonical_root,
+                gguf_spec.gguf_sha256_rel_path,
+            )?
             else {
                 return Ok(AssetInstallStatus::Corrupted {
                     path: gguf_path,
@@ -2107,7 +2394,7 @@ impl VoiceAssetManager {
             }
             return Ok(AssetInstallStatus::Installed {
                 path: gguf_path,
-                size_bytes,
+                size_bytes: if is_primary_shard { size_bytes } else { 0 },
                 verified: true,
             });
         }
@@ -2294,45 +2581,50 @@ impl VoiceAssetManager {
         };
         if self.root_dir.exists()
             && let Ok(canonical_root) = fs::canonicalize(&self.root_dir)
-            && let Ok(gguf_path) = ensure_descendant_without_symlinks(
-                &canonical_root,
-                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
-                false,
-            )
         {
-            if let Ok(meta) = fs::symlink_metadata(&gguf_path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                installed_bytes = installed_bytes.saturating_add(meta.len());
-            }
-            if let Ok(sha_path) = ensure_descendant_without_symlinks(
-                &canonical_root,
-                QWEN3_ASR_0_6B_Q8_GGUF_SHA256_RELATIVE_PATH,
-                false,
-            ) && let Ok(meta) = fs::symlink_metadata(&sha_path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                installed_bytes = installed_bytes.saturating_add(meta.len());
-            }
-            if let Some(parent) = gguf_path.parent()
-                && let Ok(entries) = fs::read_dir(parent)
-            {
-                let gguf_file_name = gguf_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("qwen3-asr-0.6b-q8_0.gguf");
-                let gguf_tmp_prefix = format!(".{gguf_file_name}.tmp.");
-                let sha_tmp_prefix = format!(".{gguf_file_name}.sha256.tmp.");
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str()
-                        && (name.starts_with(&gguf_tmp_prefix) || name.starts_with(&sha_tmp_prefix))
-                        && let Ok(meta) = fs::symlink_metadata(entry.path())
-                        && !meta.file_type().is_symlink()
-                        && meta.is_file()
-                    {
-                        staging_bytes = staging_bytes.saturating_add(meta.len());
+            for gguf_spec in QWEN3_DERIVED_GGUF_SPECS {
+                let Ok(gguf_path) = ensure_descendant_without_symlinks(
+                    &canonical_root,
+                    gguf_spec.gguf_rel_path,
+                    false,
+                ) else {
+                    continue;
+                };
+                if let Ok(meta) = fs::symlink_metadata(&gguf_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
+                    installed_bytes = installed_bytes.saturating_add(meta.len());
+                }
+                if let Ok(sha_path) = ensure_descendant_without_symlinks(
+                    &canonical_root,
+                    gguf_spec.gguf_sha256_rel_path,
+                    false,
+                ) && let Ok(meta) = fs::symlink_metadata(&sha_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
+                    installed_bytes = installed_bytes.saturating_add(meta.len());
+                }
+                if let Some(parent) = gguf_path.parent()
+                    && let Ok(entries) = fs::read_dir(parent)
+                {
+                    let gguf_file_name = gguf_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("qwen3-asr-q8_0.gguf");
+                    let gguf_tmp_prefix = format!(".{gguf_file_name}.tmp.");
+                    let sha_tmp_prefix = format!(".{gguf_file_name}.sha256.tmp.");
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str()
+                            && (name.starts_with(&gguf_tmp_prefix)
+                                || name.starts_with(&sha_tmp_prefix))
+                            && let Ok(meta) = fs::symlink_metadata(entry.path())
+                            && !meta.file_type().is_symlink()
+                            && meta.is_file()
+                        {
+                            staging_bytes = staging_bytes.saturating_add(meta.len());
+                        }
                     }
                 }
             }
@@ -2910,11 +3202,25 @@ fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), Ass
 }
 
 fn hash_file_streaming(path: &Path, max_bytes: u64) -> Result<(u64, String), AssetError> {
+    hash_file_streaming_cancellable(path, max_bytes, None)
+}
+
+fn hash_file_streaming_cancellable(
+    path: &Path,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<(u64, String), AssetError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AssetError::Cancelled);
+    }
     let mut file = open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
     let mut total = 0u64;
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AssetError::Cancelled);
+        }
         let read = file
             .read(&mut buf)
             .map_err(|err| AssetError::Io(format!("Failed reading asset: {err}")))?;
@@ -4535,5 +4841,63 @@ mod tests {
         let usage = manager.disk_usage().unwrap();
         assert_eq!(usage.installed_bytes, 2560);
         assert_eq!(usage.assets.len(), 2);
+    }
+
+    #[test]
+    fn builtin_catalog_pins_qwen3_asr_1_7b_manifest_with_valid_sha256_and_bounds() {
+        let catalog = VoiceAssetCatalog::builtin();
+        let expected_ids = [
+            (
+                QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+                QWEN3_ASR_1_7B_CONFIG_BYTES,
+                QWEN3_ASR_1_7B_CONFIG_SHA256,
+            ),
+            (
+                QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+                QWEN3_ASR_1_7B_VOCAB_BYTES,
+                QWEN3_ASR_1_7B_VOCAB_SHA256,
+            ),
+            (
+                QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+                QWEN3_ASR_1_7B_MERGES_BYTES,
+                QWEN3_ASR_1_7B_MERGES_SHA256,
+            ),
+            (
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_1_BYTES,
+                QWEN3_ASR_1_7B_WEIGHTS_1_SHA256,
+            ),
+            (
+                QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_2_BYTES,
+                QWEN3_ASR_1_7B_WEIGHTS_2_SHA256,
+            ),
+        ];
+        for (id, bytes, sha) in expected_ids {
+            let spec = catalog.get(id).expect("1.7B asset must be registered");
+            assert_eq!(spec.kind, VoiceAssetKind::AsrModel);
+            assert_eq!(spec.license, "Apache-2.0");
+            assert_eq!(spec.expected_bytes, bytes);
+            assert!(spec.expected_bytes <= MAX_VOICE_ASSET_BYTES);
+            assert_eq!(spec.sha256, sha);
+            assert_eq!(spec.sha256.len(), 64);
+            assert!(spec.download_url.starts_with(
+                "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/"
+            ));
+            assert!(spec.platform.is_none());
+        }
+
+        // Single-shard combined digest preserves raw SHA-256 for 0.6B backwards compatibility;
+        // multi-shard combined digest is a deterministic 64-char SHA-256 hex digest.
+        assert_eq!(
+            qwen3_combined_source_sha256(&[QWEN3_ASR_0_6B_WEIGHTS_SHA256]),
+            QWEN3_ASR_0_6B_WEIGHTS_SHA256
+        );
+        let combined_1_7b = qwen3_combined_source_sha256(&[
+            QWEN3_ASR_1_7B_WEIGHTS_1_SHA256,
+            QWEN3_ASR_1_7B_WEIGHTS_2_SHA256,
+        ]);
+        assert_eq!(combined_1_7b.len(), 64);
+        assert_ne!(combined_1_7b, QWEN3_ASR_1_7B_WEIGHTS_1_SHA256);
     }
 }

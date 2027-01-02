@@ -17,6 +17,13 @@
  * under the License.
  */
 use super::*;
+use std::collections::VecDeque;
+
+// Keep per-unit non-spoken decode (tool calls / thinking) within the 1s real-time audio budget
+// in both audio and omni modes, preventing playout underruns while speaking.
+const NON_SPOKEN_BUDGETS_WHILE_SPEAKING: [u32; 1] = [10];
+// Safeguard against a runaway speaking turn without turn_eos starving a completed tool result.
+const MAX_DEFERRED_TOOL_RESULT_UNITS: u8 = 8;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum InputMode {
@@ -24,6 +31,7 @@ pub enum InputMode {
     #[default]
     Omni,
 }
+
 #[derive(Default, PartialEq)]
 enum AudioState {
     #[default]
@@ -44,18 +52,61 @@ pub struct MiniCpmOmniFc {
     interrupt: tokio::sync::watch::Sender<u64>,
     mode: InputMode,
     ready: bool,
+    draining: bool,
+    drain_close_sent: bool,
     initial: String,
-    static_head: Value,
-    rolling: bool,
-    generation: u64,
     next: u64,
     muted_before: u64,
     pending: BTreeMap<u64, Vec<ActionRequest>>,
-    outstanding: BTreeMap<String, String>,
+    outstanding: BTreeSet<String>,
     returned: BTreeSet<String>,
     speech: BTreeMap<u64, Speech>,
     awaiting_receipt: BTreeSet<String>,
     committed: Option<u64>,
+    turn_open: bool,
+    last_spoken_end: Option<u64>,
+    deferred_tool_results: VecDeque<Value>,
+    deferred_slot_eos: u8,
+}
+
+fn extract_limit(v: &Value) -> Option<u32> {
+    for ptr in [
+        "/metrics/n_ctx",
+        "/metrics/context_window",
+        "/metrics/max_context_tokens",
+        "/config/n_ctx",
+        "/config/context_window",
+        "/config/max_context_tokens",
+        "/diagnostic/n_ctx",
+        "/diagnostic/context_window",
+        "/diagnostic/max_context_tokens",
+        "/diagnostic/limit_tokens",
+        "/n_ctx",
+        "/context_window",
+        "/max_context_tokens",
+    ] {
+        if let Some(limit) = positive_u32(v.pointer(ptr)) {
+            return Some(limit);
+        }
+    }
+    None
+}
+
+fn extract_usage(v: &Value) -> Option<LifecycleSignal> {
+    let used = v
+        .pointer("/metrics/kv_cache_length")
+        .or_else(|| v.get("kv_cache_length"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let limit = extract_limit(v);
+    if used.is_some() || limit.is_some() {
+        Some(LifecycleSignal::ContextUsage {
+            used_tokens: used.unwrap_or(0),
+            limit_tokens: limit,
+        })
+    } else {
+        None
+    }
 }
 
 impl MiniCpmOmniFc {
@@ -65,9 +116,68 @@ impl MiniCpmOmniFc {
             ..Default::default()
         }
     }
+
     fn id(&self, unit: u64) -> String {
-        format!("fc:{}:{unit}", self.generation)
+        format!("fc:{unit}")
     }
+
+    fn in_flight_units_settled(&self) -> bool {
+        self.committed.map_or(0, |v| v + 1) >= self.next
+    }
+
+    fn flush_deferred_tool_results(&mut self, out: &mut Batch) {
+        self.deferred_slot_eos = 0;
+        out.send.extend(self.deferred_tool_results.drain(..));
+    }
+
+    fn flush_confirmed_speech_for_drain(&mut self, out: &mut Batch) {
+        // First settle any already-completed turn prefix cleanly.
+        self.settle(out, None);
+        // Only finalize a contiguous prefix covered by at least one confirmed Played segment.
+        // A TextOnly slot may share synthesized PCM with a later Queued unit, so trailing
+        // TextOnly slots not covered by a later Played segment have no playout proof.
+        let mut confirmed_count = 0usize;
+        for (i, segment) in self.speech.values().enumerate() {
+            match segment.audio {
+                AudioState::Played => confirmed_count = i + 1,
+                AudioState::TextOnly => {}
+                AudioState::Queued => break,
+            }
+        }
+        if confirmed_count > 0 {
+            let first = *self.speech.first_key_value().unwrap().0;
+            let mut text = String::new();
+            for _ in 0..confirmed_count {
+                text.push_str(&self.speech.pop_first().unwrap().1.text);
+            }
+            if !text.is_empty() {
+                out.events
+                    .push(Event::Transcript(TranscriptEvent::Finalized {
+                        id: self.id(first),
+                        start_ms: None,
+                        speaker: CallSpeaker::Baka,
+                        text,
+                        interrupted: true,
+                    }));
+            }
+        }
+        self.speech.clear();
+    }
+
+    fn maybe_finish_drain(&mut self, out: &mut Batch) {
+        // Once all already-submitted units are committed, no further response.unit.started can arrive
+        // because draining stops sending new units. Flush only confirmed speech, send session.close,
+        // and wait for the server to release the single slot and close the WebSocket (EOF).
+        if self.draining && !self.drain_close_sent && self.in_flight_units_settled() {
+            let frame = self.close();
+            self.drain_close_sent = true;
+            self.flush_confirmed_speech_for_drain(out);
+            if let Some(frame) = frame {
+                out.send.push(frame);
+            }
+        }
+    }
+
     fn settle(&mut self, out: &mut Batch, interruption: Option<u64>) {
         let mut count = 0;
         let mut complete = false;
@@ -110,6 +220,7 @@ impl MiniCpmOmniFc {
             }));
     }
 }
+
 impl RealtimeModelAdapter for MiniCpmOmniFc {
     fn capabilities(&self) -> RealtimeCapabilities {
         RealtimeCapabilities {
@@ -123,9 +234,17 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             unit_samples: Some(16000),
             context: ContextSupport::StandaloneEvent,
             user_endpoint: false,
+            emits_user_transcript: RealtimeProtocol::Minicpm.emits_user_transcript(),
+            user_text: true,
             silence_interval: None,
+            window: WindowSpec {
+                policy: WindowPolicy::ClientRoll,
+                max_session_age: None,
+            },
+            session_relative_clock: false,
         }
     }
+
     fn open(&mut self, mut setup: Setup) -> Result<Value, String> {
         if setup.tools.is_empty() {
             return Err("FC duplex requires tools".into());
@@ -137,29 +256,52 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             ..Self::default()
         };
         setup.tools.sort_by(|a, b| a.name.cmp(&b.name));
-        let tools=setup.tools.iter().map(|t|json!({
-            "type":"function",
-            "function":{"name":t.name,"description":t.description,"parameters":t.input_schema}
-        })).collect::<Vec<_>>();
-        self.static_head = json!({
+        let tools = setup
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type":"function",
+                    "function":{"name":t.name,"description":t.description,"parameters":t.input_schema}
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
             "type":"session.init",
             "payload":{
                 "mode":"full_duplex","fc_duplex":true,"input_mode":match self.mode { InputMode::Audio=>"audio",InputMode::Omni=>"omni"},
                 "use_tts":true,"generate_audio":true,
                 "system":{"segments":[{"kind":"text","text":setup.system}],"tools":tools},
-                "config":{"decoding_policy":"constrained_decoding"}
+                "config":{
+                    "decoding_policy":"constrained_decoding",
+                    "unit_policy":{"non_spoken_budgets_while_speaking":NON_SPOKEN_BUDGETS_WHILE_SPEAKING}
+                }
             }
-        });
-        Ok(self.static_head.clone())
+        }))
     }
+
     fn ready(&self) -> bool {
         self.ready
     }
+
     fn close(&self) -> Option<Value> {
-        Some(json!({"type":"session.close"}))
+        (!self.drain_close_sent).then(|| json!({"type":"session.close"}))
     }
+
+    fn begin_drain(&mut self) -> Result<Batch, String> {
+        let mut out = Batch::default();
+        self.draining = true;
+        self.ready = false;
+        self.turn_open = false;
+        // Draining stops new input.append units, so deferred tool results cannot be consumed on this socket.
+        self.deferred_slot_eos = 0;
+        self.deferred_tool_results.clear();
+        self.maybe_finish_drain(&mut out);
+        Ok(out)
+    }
+
     fn push_media(&mut self, media: Media) -> Result<Batch, String> {
-        if !self.ready || media.audio.len() != 64000 {
+        if !self.ready || self.draining || media.audio.len() != 64000 {
             return Err("invalid FC audio unit".into());
         }
         let unit = self.next;
@@ -175,53 +317,49 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         let mut out = Batch::send(json!({"type":"input.append","input":input}));
         if media.force_listen {
             self.muted_before = self.next;
+            self.turn_open = false;
             self.settle(&mut out, Some(unit));
             self.speech.clear();
+            self.flush_deferred_tool_results(&mut out);
         }
         Ok(out)
     }
+
     fn append_context(&mut self, context: Context) -> Result<Batch, String> {
-        if !self.ready {
-            return Err("FC session not created".into());
+        if self.drain_close_sent || (!self.ready && !self.draining) {
+            return Err("FC session not accepting context".into());
         }
         match context {
-            Context::RollWindow(bootstrap) => {
-                if !self.outstanding.is_empty()
-                    || !self.awaiting_receipt.is_empty()
-                    || !self.speech.is_empty()
-                    || self.committed.map_or(0, |v| v + 1) != self.next
-                {
-                    return Err("finish current FC unit and tools before rotating".into());
-                }
-                self.rolling = true;
-                self.ready = false;
-                self.initial = bootstrap_text(&bootstrap);
-                Ok(Batch::send(self.close().expect("FC session close")))
-            }
-            Context::Background(text) => Ok(Batch::send(
+            Context::Background(text) if !self.draining => Ok(Batch::send(
                 json!({"type":"input.standalone_event","event_id":uuid::Uuid::new_v4(),"content":text}),
             )),
+            Context::UserText(text) if !self.draining => Ok(Batch::send(
+                json!({"type":"input.standalone_event","event_id":uuid::Uuid::new_v4(),"content":format!("User (typed): {text}")}),
+            )),
             Context::ToolResult { id, text, .. } => {
-                let id = self
-                    .outstanding
-                    .remove(&id)
-                    .ok_or("unknown or already returned tool")?;
+                if !self.outstanding.remove(&id) {
+                    return Err("unknown or already returned tool".into());
+                }
                 self.returned.insert(id.clone());
                 self.awaiting_receipt.insert(id.clone());
-                Ok(Batch::send(
-                    json!({"type":"input.tool_result","tool_call_id":id,"content":text}),
-                ))
+                let frame = json!({"type":"input.tool_result","tool_call_id":id,"content":text});
+                if self.turn_open && !self.draining {
+                    self.deferred_tool_results.push_back(frame);
+                    Ok(Batch::default())
+                } else {
+                    Ok(Batch::send(frame))
+                }
             }
             _ => Err("unsupported FC context".into()),
         }
     }
+
     fn report_playout(&mut self, playout: Playout) -> Batch {
         let mut out = Batch::default();
         let Output::Fc { generation, unit } = playout.output else {
             return out;
         };
-        if generation != self.generation || unit >= self.next || playout.state == Playback::Progress
-        {
+        if generation != 0 || unit >= self.next || playout.state == Playback::Progress {
             return out;
         }
         let interrupted = playout.state == Playback::Interrupted;
@@ -240,16 +378,27 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         }
         out
     }
+
     fn receive(&mut self, v: Value) -> Result<Batch, String> {
         let mut out = Batch::default();
         match field(&v, "type")? {
             "session.created" => {
-                self.ready = true;
-                if !self.initial.is_empty() {
-                    let text = std::mem::take(&mut self.initial);
-                    out = self.append_context(Context::Background(text))?;
+                if !self.draining {
+                    self.ready = true;
+                    if !self.initial.is_empty() {
+                        let text = std::mem::take(&mut self.initial);
+                        out = self.append_context(Context::Background(text))?;
+                    }
+                    out.events.push(Event::ActivityHint(ActivityHint::Ready));
                 }
-                out.events.push(Event::ActivityHint(ActivityHint::Ready));
+                if let Some(usage) = extract_usage(&v) {
+                    out.signals.push(usage);
+                }
+            }
+            "response.unit.metrics" => {
+                if let Some(usage) = extract_usage(&v) {
+                    out.signals.push(usage);
+                }
             }
             "response.unit.started" => {
                 let unit = number(&v, "unit_index")?;
@@ -281,11 +430,17 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                         standalone_events: receipts("standalone_events")?,
                         tool_events,
                     }));
+                self.maybe_finish_drain(&mut out);
             }
             "response.spoken.delta" => {
                 let unit = number(&v, "unit_index")?;
                 if unit < self.muted_before {
                     return Ok(out);
+                }
+                if self.last_spoken_end.is_none_or(|end| unit > end)
+                    && self.committed.is_none_or(|last| unit > last)
+                {
+                    self.turn_open = true;
                 }
                 if v["audio"].is_string() {
                     if number(&v, "sample_rate")? != 24000 {
@@ -294,7 +449,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                     self.speech.entry(unit).or_default().audio = AudioState::Queued;
                     out.events.push(Event::BakaAudio {
                         output: Output::Fc {
-                            generation: self.generation,
+                            generation: 0,
                             unit,
                         },
                         bytes: audio(&v, "audio", 4)?,
@@ -320,15 +475,34 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             "response.spoken.end" => {
                 let reason = field(&v, "reason")?;
                 let unit = number(&v, "unit_index")?;
-                if reason == "turn_eos" && unit >= self.muted_before {
+                self.last_spoken_end = Some(self.last_spoken_end.map_or(unit, |end| end.max(unit)));
+                let state = if unit < self.muted_before {
+                    FcTurnState::Listening
+                } else {
+                    match reason {
+                        "slot_eos" | "tts_pad" => FcTurnState::Speaking,
+                        "turn_eos" => FcTurnState::TurnEnded,
+                        _ => FcTurnState::Listening,
+                    }
+                };
+                if state == FcTurnState::TurnEnded {
                     // FC can send the tail PCM after turn_eos, with no text in that unit.
                     self.speech.entry(unit).or_default().ends_turn = true;
                     self.settle(&mut out, None);
                 }
+                self.turn_open = state == FcTurnState::Speaking;
+                if !self.turn_open {
+                    self.flush_deferred_tool_results(&mut out);
+                } else if !self.deferred_tool_results.is_empty() {
+                    self.deferred_slot_eos = self.deferred_slot_eos.saturating_add(1);
+                    if self.deferred_slot_eos >= MAX_DEFERRED_TOOL_RESULT_UNITS {
+                        self.flush_deferred_tool_results(&mut out);
+                    }
+                }
                 out.events
                     .push(Event::ActivityHint(ActivityHint::FcDecision {
                         unit,
-                        listen: reason == "listen",
+                        state,
                     }));
             }
             "response.tool_call.done" => {
@@ -348,6 +522,7 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 if !call["arguments"].is_object() {
                     return Err("missing FC tool arguments".into());
                 }
+                // Never drop tool calls emitted by units that were already submitted before draining.
                 if self.committed.is_none_or(|last| unit > last) {
                     self.pending
                         .entry(unit)
@@ -366,12 +541,15 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                     return Ok(out);
                 }
                 self.committed = Some(unit);
+                if let Some(usage) = extract_usage(&v) {
+                    out.signals.push(usage);
+                }
                 if self.speech.contains_key(&unit) {
                     out.events
                         .push(Event::ActivityHint(ActivityHint::AwaitPlayout {
                             id: self.id(unit),
                             output: Output::Fc {
-                                generation: self.generation,
+                                generation: 0,
                                 unit,
                             },
                         }));
@@ -384,38 +562,48 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                         arguments,
                     } = call
                         && !self.returned.contains(&id)
+                        && self.outstanding.insert(id.clone())
                     {
-                        let scoped = if self.generation == 0 {
-                            id.clone()
-                        } else {
-                            format!("{}:{id}", self.generation)
-                        };
-                        if self.outstanding.insert(scoped.clone(), id).is_none() {
-                            out.events.push(Event::Action(ActionRequest::ToolCall {
-                                interrupt,
-                                id: scoped,
-                                name,
-                                arguments,
-                            }));
-                        }
+                        out.events.push(Event::Action(ActionRequest::ToolCall {
+                            interrupt,
+                            id,
+                            name,
+                            arguments,
+                        }));
                     }
                 }
+                self.maybe_finish_drain(&mut out);
             }
-            "session.closed" if self.rolling => {
-                *self = Self {
-                    mode: self.mode,
-                    static_head: std::mem::take(&mut self.static_head),
-                    initial: std::mem::take(&mut self.initial),
-                    generation: self.generation + 1,
-                    interrupt: self.interrupt.clone(),
-                    ..Default::default()
-                };
-                out.wait_for_eof = true;
-                out.reconnect = Some(self.static_head.clone());
+            "session.closed" => {
+                self.ready = false;
+                self.drain_close_sent = true;
+                let reason = v["reason"].as_str().unwrap_or("");
+                let violation = v.pointer("/diagnostic/violation").and_then(Value::as_str);
+                let wire_limit_tokens = extract_limit(&v);
+                if reason == "context_full" || violation == Some("context_full") {
+                    // Preserve overflow classification and authoritative wire limit even during draining,
+                    // and wait for server WS EOF so the single GPU slot is released before reconnecting.
+                    self.flush_confirmed_speech_for_drain(&mut out);
+                    out.events.push(Event::StopAudio);
+                    out.signals.push(LifecycleSignal::Recoverable {
+                        recovery: RecoveryMode::Rebuild,
+                        reason: "context_full".into(),
+                        wire_limit_tokens,
+                        wait_for_eof: true,
+                    });
+                } else if self.draining {
+                    if let Some(limit_tokens) = wire_limit_tokens {
+                        out.signals.push(LifecycleSignal::ContextUsage {
+                            used_tokens: 0,
+                            limit_tokens: Some(limit_tokens),
+                        });
+                    }
+                    self.flush_confirmed_speech_for_drain(&mut out);
+                } else {
+                    out.events
+                        .push(Event::Closed(field(&v, "reason")?.to_owned()));
+                }
             }
-            "session.closed" => out
-                .events
-                .push(Event::Closed(field(&v, "reason")?.to_owned())),
             "response.warning" => out
                 .events
                 .push(Event::ActivityHint(ActivityHint::Status(v.to_string()))),

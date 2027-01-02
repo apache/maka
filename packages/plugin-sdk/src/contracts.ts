@@ -13026,6 +13026,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'work_interaction_support',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'work_update',
                       },
                       update: {
@@ -13846,7 +13857,14 @@ export const contracts: {
                     type: ['string', 'null'],
                   },
                   interaction: {
-                    type: ['string', 'null'],
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/WorkInteraction',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -13899,6 +13917,19 @@ export const contracts: {
                   'waiting',
                   'failed',
                   'updatedAt',
+                ],
+              },
+              WorkInteraction: {
+                anyOf: [
+                  {
+                    type: 'string',
+                  },
+                  {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                 ],
               },
               WorkUserProgress: {
@@ -31015,6 +31046,33 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
+                  },
                 ],
               },
               PermissionBasis: {
@@ -31739,6 +31797,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -31920,6 +31982,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -44403,6 +44483,7 @@ export const contracts: {
                   'form',
                   'client_capability',
                   'system_permission',
+                  'human_handover',
                 ],
               },
             },
@@ -46651,6 +46732,11 @@ export const contracts: {
                     type: ['string', 'null'],
                   },
                   sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSnapshot: {
+                    description:
+                      'Complete source text for outbox-backed messages whose quoted excerpt may be partial.\nThe Host fills this from the canonical Baka outbox before persisting the user input.',
                     type: ['string', 'null'],
                   },
                   source: {
@@ -49448,13 +49534,33 @@ export const contracts: {
             title: 'RealtimeStart',
             type: 'object',
             properties: {
+              mode: {
+                $ref: '#/$defs/RealtimeCallMode',
+                default: 'realtime',
+              },
               backend: {
-                $ref: '#/$defs/RealtimeProtocol',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RealtimeProtocol',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               connectionId: {
                 type: ['string', 'null'],
               },
               model: {
+                type: ['string', 'null'],
+              },
+              endpoint: {
+                type: ['string', 'null'],
+              },
+              voice: {
+                type: ['string', 'null'],
+              },
+              locale: {
                 type: ['string', 'null'],
               },
               screen: {
@@ -49465,8 +49571,12 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['backend', 'screen', 'test'],
+            required: ['screen', 'test'],
             $defs: {
+              RealtimeCallMode: {
+                type: 'string',
+                enum: ['realtime', 'cascade'],
+              },
               RealtimeProtocol: {
                 type: 'string',
                 enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
@@ -49487,6 +49597,14 @@ export const contracts: {
                   id: {
                     type: 'string',
                     format: 'uuid',
+                  },
+                  sidecarUserTranscript: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  userText: {
+                    type: 'boolean',
+                    default: false,
                   },
                 },
                 additionalProperties: false,
@@ -49514,6 +49632,26 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'speakClause',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  output: {
+                    $ref: '#/$defs/Output',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id', 'output', 'text'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'stopAudio',
                   },
                 },
@@ -49532,12 +49670,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
-                  listen: {
-                    type: 'boolean',
+                  state: {
+                    $ref: '#/$defs/FcTurnState',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'unit', 'listen'],
+                required: ['kind', 'unit', 'state'],
               },
               {
                 type: 'object',
@@ -49623,6 +49761,10 @@ export const contracts: {
                   },
                 ],
               },
+              FcTurnState: {
+                type: 'string',
+                enum: ['speaking', 'turn_ended', 'listening'],
+              },
             },
           },
           resources: {},
@@ -49663,6 +49805,9 @@ export const contracts: {
                   },
                   name: {
                     type: 'string',
+                  },
+                  baseUrl: {
+                    type: ['string', 'null'],
                   },
                 },
                 required: ['connectionId', 'name'],
@@ -49745,6 +49890,104 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'userSpeechStarted',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userSpeechAudio',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      audio: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId', 'audio'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userSpeechFailed',
+                      },
+                      turnId: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'userUtterance',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      startMs: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text', 'startMs'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cancelSpeech',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'text'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'interrupt',
                       },
                     },
@@ -49798,6 +50041,9 @@ export const contracts: {
                   },
                   state: {
                     $ref: '#/$defs/Playback',
+                  },
+                  aligned_prefix: {
+                    type: ['string', 'null'],
                   },
                 },
                 required: ['output', 'from_ms', 'through_ms', 'state'],
@@ -51301,6 +51547,28 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_confirm',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_cancel',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               Decision: {
@@ -51772,6 +52040,33 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
+                  },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
                   },
                 ],
               },
@@ -52497,6 +52792,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -52678,6 +52977,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -63879,6 +64196,11 @@ export const contracts: {
                   sourceTurnId: {
                     type: ['string', 'null'],
                   },
+                  sourceSnapshot: {
+                    description:
+                      'Complete source text for outbox-backed messages whose quoted excerpt may be partial.\nThe Host fills this from the canonical Baka outbox before persisting the user input.',
+                    type: ['string', 'null'],
+                  },
                   source: {
                     anyOf: [
                       {
@@ -70970,6 +71292,33 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
+                  },
                 ],
               },
               PermissionBasis: {
@@ -71694,6 +72043,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -71875,6 +72228,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -74523,6 +74894,139 @@ export const contracts: {
           },
           resources: {},
         },
+        setReplyStarred: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSetReplyStarred',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              position: {
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              starred: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'position', 'starred'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'boolean',
+            type: 'boolean',
+          },
+          resources: {},
+        },
         setSystemPrompt: {
           mode: 'mutation',
           input: {
@@ -77047,6 +77551,190 @@ export const contracts: {
           },
           resources: {},
         },
+        starredReplies: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentStarredReplies',
+            type: 'object',
+            properties: {
+              replies: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentStarredReply',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['replies'],
+            $defs: {
+              AgentStarredReply: {
+                type: 'object',
+                properties: {
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  order: {
+                    $ref: '#/$defs/HistoryOrder',
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  importedTurn: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  label: {
+                    type: 'string',
+                    maxLength: 96,
+                  },
+                },
+                additionalProperties: false,
+                required: ['position', 'order', 'importedTurn', 'label'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              HistoryOrder: {
+                description:
+                  'Lexicographic tree order: original marker sequences followed by the leaf\nsequence/ordinal. This is presentation order, never a fabricated Root sequence.',
+                type: 'object',
+                properties: {
+                  path: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'uint64',
+                      minimum: 0,
+                    },
+                  },
+                  itemIndex: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['path', 'itemIndex'],
+              },
+            },
+          },
+          resources: {},
+        },
         stop: {
           mode: 'mutation',
           input: {
@@ -78289,9 +78977,19 @@ export const contracts: {
                         type: 'string',
                         const: 'opened',
                       },
+                      backend: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentRunBackend',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                     },
-                    required: ['kind'],
                     additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     type: 'object',
@@ -78652,6 +79350,12 @@ export const contracts: {
                     required: ['kind', 'failed'],
                   },
                 ],
+              },
+              AgentRunBackend: {
+                description:
+                  'Execution kind frozen at admission, independent of the next-turn preference.',
+                type: 'string',
+                enum: ['model', 'executor'],
               },
               StepId: {
                 type: 'string',
@@ -79294,6 +79998,7 @@ export const contracts: {
                   'form',
                   'client_capability',
                   'system_permission',
+                  'human_handover',
                 ],
               },
             },
@@ -83598,6 +84303,190 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchStarredReplies: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentStarredReplies',
+            type: 'object',
+            properties: {
+              replies: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentStarredReply',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['replies'],
+            $defs: {
+              AgentStarredReply: {
+                type: 'object',
+                properties: {
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  order: {
+                    $ref: '#/$defs/HistoryOrder',
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  importedTurn: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  label: {
+                    type: 'string',
+                    maxLength: 96,
+                  },
+                },
+                additionalProperties: false,
+                required: ['position', 'order', 'importedTurn', 'label'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              HistoryOrder: {
+                description:
+                  'Lexicographic tree order: original marker sequences followed by the leaf\nsequence/ordinal. This is presentation order, never a fabricated Root sequence.',
+                type: 'object',
+                properties: {
+                  path: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'uint64',
+                      minimum: 0,
+                    },
+                  },
+                  itemIndex: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['path', 'itemIndex'],
               },
             },
           },
@@ -89650,6 +90539,63 @@ export const contracts: {
           },
           resources: {},
         },
+        handover: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ref: {
+                type: 'string',
+              },
+              reason: {
+                type: ['string', 'null'],
+                minLength: 1,
+              },
+              timeoutMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+              },
+            },
+            required: ['ref'],
+            title: 'WorkspaceProcessHandover',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'completed',
+                  },
+                  value: true,
+                },
+                required: ['kind', 'value'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  message: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'message'],
+              },
+            ],
+            title: 'WorkspaceProcessResult',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         health: {
           mode: 'mutation',
           input: {
@@ -91197,6 +92143,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -91350,12 +92299,57 @@ export const contracts: {
                 },
                 required: ['x', 'y', 'visible'],
               },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
+              },
             },
           },
           resources: {},
         },
         control: {
-          mode: 'mutation',
+          mode: 'query',
           input: {
             type: 'object',
             additionalProperties: false,
@@ -91861,6 +92855,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -92013,6 +93010,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -92215,6 +93257,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -92367,6 +93412,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -93320,6 +94410,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -93472,6 +94565,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -93687,6 +94825,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -93839,6 +94980,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -94041,6 +95227,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -94193,6 +95382,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -94425,6 +95659,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -94577,6 +95814,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -97032,6 +98314,9 @@ export const contracts: {
                   usageLimits: {
                     type: 'boolean',
                   },
+                  discovery: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -97043,6 +98328,7 @@ export const contracts: {
                   'enabled',
                   'enabledModelCount',
                   'usageLimits',
+                  'discovery',
                 ],
               },
               ConnectionVersionBasis: {
@@ -100326,6 +101612,12 @@ export const contracts: {
                       $ref: '#/$defs/SettingsProviderAuthenticationSummary',
                     },
                   },
+                  realtime: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RealtimeProtocol',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['customEndpoint', 'identity', 'label', 'authentication'],
@@ -100363,6 +101655,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['label', 'interactive'],
+              },
+              RealtimeProtocol: {
+                type: 'string',
+                enum: ['openai_live', 'openai_realtime', 'gemini_live', 'minicpm'],
               },
             },
           },
@@ -121187,6 +122483,12 @@ export const contracts: {
                   $ref: '#/$defs/ComputerElement',
                 },
               },
+              windows: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ComputerWindowSummary',
+                },
+              },
               frame: {
                 anyOf: [
                   {
@@ -121267,7 +122569,7 @@ export const contracts: {
                         maxItems: 4,
                       },
                     },
-                    required: ['role', 'name', 'point'],
+                    required: ['role', 'point'],
                   },
                   {
                     type: 'object',
@@ -121286,6 +122588,22 @@ export const contracts: {
                     required: ['role', 'name', 'type'],
                   },
                 ],
+              },
+              ComputerWindowSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  app: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'app'],
               },
               ComputerFrame: {
                 type: 'object',
@@ -121840,6 +123158,12 @@ export const contracts: {
                   $ref: '#/$defs/ComputerElement',
                 },
               },
+              windows: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/ComputerWindowSummary',
+                },
+              },
               frame: {
                 anyOf: [
                   {
@@ -121920,7 +123244,7 @@ export const contracts: {
                         maxItems: 4,
                       },
                     },
-                    required: ['role', 'name', 'point'],
+                    required: ['role', 'point'],
                   },
                   {
                     type: 'object',
@@ -121939,6 +123263,22 @@ export const contracts: {
                     required: ['role', 'name', 'type'],
                   },
                 ],
+              },
+              ComputerWindowSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  app: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'app'],
               },
               ComputerFrame: {
                 type: 'object',
@@ -123580,6 +124920,17 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'connection'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'empty',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
               },
               {
                 type: 'object',

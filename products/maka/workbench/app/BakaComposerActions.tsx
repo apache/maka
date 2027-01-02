@@ -18,7 +18,20 @@
  */
 
 import { computed, platform, Text, View } from 'nsh';
-import { Tooltip } from 'nsh/base';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  layeredColor,
+  lookRadius,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { deriveBakaChoiceViewportStrip } from './bakaChoicesCore';
 import { BakaWorkerPills } from './BakaWorkerPills';
 import type { BakaWorkerPillItem } from './bakaWorkerPillsCore';
@@ -33,23 +46,8 @@ import {
   promptTemplatePreview,
 } from './promptTemplatesCore';
 import { CARD_GAP } from './sideCardLayout';
-import {
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  filledActiveStyle,
-  filledHoverStyle,
-  fontWeights,
-  isTouchIdiom,
-  lineWidth,
-  PILL,
-  quietFocusStyle,
-  radius,
-  richTooltipStyle,
-  singleLineText,
-  tooltipMotionProps,
-  tooltipTextStyle,
-} from './ui';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 export function BakaComposerActions(props: {
   pinnedTemplates?: () => readonly PromptTemplate[];
@@ -92,7 +90,42 @@ export function BakaComposerActions(props: {
       ? `${label} · ${tr('bakaChoice.pendingCount', { count: state.openCount })}`
       : label;
   };
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const pillBackdrops = () => {
+    const t = theme();
+    const fill = t.colors.raised;
+    const hover = layeredColor(fill, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(fill, t.colors.text, 'press', t.dark, t.highContrast);
+    return { fill, hover, press, all: [fill, hover, press] as const };
+  };
+  const pillFg = (role: 'text' | 'secondary' | 'accentText') => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors[role], pillBackdrops().all, t);
+  };
+  const tooltipTextBase = () => ({
+    fontSize: FONT_SIZES.small,
+    lineHeight: 16,
+    color: theme().surfaces.floating.foregrounds.text,
+    numberOfLines: 4,
+  });
+  const tooltipSecondaryColor = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.secondary,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
+  const tooltipMutedColor = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.muted,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
+  const tooltipWarningColor = () => resolveSurfaceStatusForeground(theme(), 'floating', 'warning');
 
   return (
     <>
@@ -166,40 +199,50 @@ export function BakaComposerActions(props: {
                   }}
                   tooltip={
                     <Tooltip
+                      rich
                       placement="top"
-                      {...tooltipMotionProps('top')}
-                      style={richTooltipStyle()}
-                    >
-                      <Text
-                        style={{
-                          ...tooltipTextStyle(),
-                          ...singleLineText,
-                          fontWeight: fontWeights.medium,
-                        }}
-                      >
-                        {heading()}
-                      </Text>
-                      <Text style={{ ...tooltipTextStyle(), color: C.secondary, numberOfLines: 2 }}>
-                        {promptTemplatePreview(template().content, 120)}
-                      </Text>
-                      <If when={state().blockMessage}>
-                        <Text style={{ ...tooltipTextStyle(), color: C.warning }}>
-                          {state().blockMessage}
-                        </Text>
-                      </If>
-                      <If when={hint()}>
-                        <Text style={{ ...tooltipTextStyle(), color: C.muted }}>{hint()}</Text>
-                      </If>
-                    </Tooltip>
+                      content={
+                        <View style={{ gap: 4 }}>
+                          <Text
+                            style={{
+                              ...tooltipTextBase(),
+                              ...SINGLE_LINE_TEXT,
+                              fontWeight: FONT_WEIGHTS.medium,
+                            }}
+                          >
+                            {heading()}
+                          </Text>
+                          <Text
+                            style={{
+                              ...tooltipTextBase(),
+                              color: tooltipSecondaryColor(),
+                              numberOfLines: 2,
+                            }}
+                          >
+                            {promptTemplatePreview(template().content, 120)}
+                          </Text>
+                          <If when={state().blockMessage}>
+                            <Text style={{ ...tooltipTextBase(), color: tooltipWarningColor() }}>
+                              {state().blockMessage}
+                            </Text>
+                          </If>
+                          <If when={hint()}>
+                            <Text style={{ ...tooltipTextBase(), color: tooltipMutedColor() }}>
+                              {hint()}
+                            </Text>
+                          </If>
+                        </View>
+                      }
+                    />
                   }
                   style={{
-                    height: terminal ? undefined : isTouchIdiom() ? 36 : 28,
-                    paddingHorizontal: terminal ? 6 : 10,
-                    paddingVertical: terminal ? 2 : 0,
-                    borderRadius: radius(terminal ? 6 : PILL),
-                    backgroundColor: C.cardRaised,
-                    borderWidth: lineWidth(),
-                    borderColor: terminal ? C.line : C.lineSoft,
+                    height: theme().terminal ? undefined : isTouch() ? 36 : 28,
+                    paddingHorizontal: theme().terminal ? 6 : 10,
+                    paddingVertical: theme().terminal ? 2 : 0,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                    backgroundColor: pillBackdrops().fill,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().terminal ? theme().colors.line : theme().colors.lineSoft,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
@@ -208,29 +251,30 @@ export function BakaComposerActions(props: {
                     minWidth: 0,
                     cursor: state().disabled ? 'default' : 'pointer',
                   }}
-                  hoverStyle={filledHoverStyle(C.cardRaised)}
-                  activeStyle={filledActiveStyle(C.cardRaised)}
-                  focusStyle={quietFocusStyle()}
-                  disabledStyle={controlDisabledStyle}
+                  hoverStyle={{ backgroundColor: pillBackdrops().hover }}
+                  activeStyle={{ backgroundColor: pillBackdrops().press }}
+                  focusStyle={resolveFocusRingStyle(theme())}
+                  disabledStyle={resolveDisabledStyle(theme())}
                 >
                   <Icon
                     name="snippet"
                     size={12}
-                    color={state().sendBlocked ? C.secondary : C.accentText}
+                    color={state().sendBlocked ? pillFg('secondary') : pillFg('accentText')}
                   />
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      ...singleLineText,
-                      fontWeight: fontWeights.medium,
-                      color: state().sendBlocked ? C.secondary : C.text,
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: theme().terminal ? 16 : 20,
+                      ...SINGLE_LINE_TEXT,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      color: state().sendBlocked ? pillFg('secondary') : pillFg('text'),
                       flexShrink: 1,
                       minWidth: 0,
                     }}
                   >
                     {label()}
                   </Text>
-                  <Icon name={send() ? 'send' : 'edit'} size={10} color={C.secondary} />
+                  <Icon name={send() ? 'send' : 'edit'} size={10} color={pillFg('secondary')} />
                 </View>
               );
             }}

@@ -230,7 +230,7 @@ impl SourceTree {
             return Ok(false);
         }
         history
-            .query_hot(HasRunToolUpdate(
+            .query_explicit_thaw_required(HasRunToolUpdate(
                 history.namespace.clone(),
                 run,
                 after,
@@ -312,7 +312,7 @@ impl SourceTree {
         )
         .await?;
         history
-            .query_hot(BuildTree(HistoryDataSource::Live {
+            .query_explicit_thaw_required(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
                 cut: cut.clone(),
             }))
@@ -597,7 +597,7 @@ impl SourceTree {
         let rows = match &section.source {
             HistoryDataSource::Live { history, cut } => {
                 if !history
-                    .query_hot(queries::EventExists(
+                    .query_explicit_thaw_required(queries::EventExists(
                         history.namespace.clone(),
                         cut.clone(),
                         sequence,

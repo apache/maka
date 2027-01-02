@@ -44,25 +44,18 @@ import { formatCount } from '../numberFormat';
 import { renderText, type UiText } from '../text';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  isDark,
-  lineWidth,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-} from '../ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveSelectedRowStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   buildWebPdfShellHtml,
   createPdfRangeBridge,
@@ -136,29 +129,41 @@ function ToolbarIconButton(props: {
   active?: boolean;
   onPress: () => void;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
+      emphasis="quiet"
+      selected={props.active}
       accessibilityLabel={props.label}
-      tooltip={textTooltip(() => props.label)}
+      tooltip={<Tooltip content={props.label} />}
       disabled={props.disabled}
       style={{
         width: 26,
         height: 26,
-        borderRadius: radius(6),
+        minHeight: 26,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.active ? stateLayer('selected') : 'transparent',
+        backgroundColor: props.active
+          ? resolveSelectedRowStyle(theme(), 'panel').backgroundColor
+          : 'transparent',
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
       onPress={props.onPress}
     >
       <Icon
         name={props.icon}
         size={14}
-        color={props.disabled ? C.muted : props.active ? C.accentText : C.secondary}
+        color={
+          props.disabled
+            ? theme().surfaces.panel.foregrounds.muted
+            : props.active
+              ? theme().surfaces.panel.foregrounds.accentText
+              : resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor
+        }
       />
     </Button>
   );
@@ -166,14 +171,16 @@ function ToolbarIconButton(props: {
 
 function ExternalPathLabel(props: { path?: string }) {
   if (!props.path) return null;
+  const theme = () => useResolvedTheme();
   const fullPath = props.path;
   return (
     <Text
-      tooltip={textTooltip(() => fullPath)}
+      tooltip={<Tooltip content={fullPath} />}
       style={{
-        ...codeTextStyle,
-        fontSize: fontSizes.caption,
-        color: C.muted,
+        fontFamily: 'monospace',
+        fontSize: FONT_SIZES.caption,
+        lineHeight: theme().terminal ? 16 : 20,
+        color: theme().surfaces.panel.foregrounds.muted,
         flex: 1,
         minWidth: 0,
         numberOfLines: 1,
@@ -186,18 +193,30 @@ function ExternalPathLabel(props: { path?: string }) {
 }
 
 function PdfFileActions(props: { model: PdfViewerModel }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   return (
     <Each of={fileActionItems(props.model)} key={(item) => item.id}>
       {(item) => (
         <Button
+          emphasis="default"
           accessibilityLabel={item().label}
-          style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-          hoverStyle={controlHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={controlFocusStyle()}
+          style={[
+            resolveControlStyle(theme(), { touch: isTouch() }),
+            { paddingHorizontal: 10, paddingVertical: 5 },
+          ]}
+          focusStyle={resolveControlFocusStyle(theme())}
           onPress={() => item().onSelect()}
         >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{item().label}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: theme().surfaces.panel.foregrounds.text,
+            }}
+          >
+            {item().label}
+          </Text>
         </Button>
       )}
     </Each>
@@ -209,6 +228,16 @@ function PdfSummaryCard(props: {
   pdf: () => PdfFileView;
   reason: 'terminal' | 'unavailable';
 }) {
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const versionLabel = () => {
     const ver = parsePdfHeaderVersion(props.pdf().initialChunkBase64);
     return ver ? `PDF ${ver}` : 'PDF';
@@ -231,20 +260,20 @@ function PdfSummaryCard(props: {
         <View
           style={{
             borderWidth: 1,
-            borderColor: C.line,
-            borderRadius: radius(8),
-            backgroundColor: C.card,
+            borderColor: theme().colors.line,
+            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+            backgroundColor: theme().surfaces.inline.background,
             padding: 14,
             gap: 10,
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Icon name="file" size={16} color={C.accentText} />
+            <Icon name="file" size={16} color={theme().surfaces.inline.foregrounds.accentText} />
             <Text
               style={{
-                ...bodyTextStyle,
-                color: C.text,
-                fontWeight: fontWeights.medium,
+                ...bodyStyle(),
+                color: theme().surfaces.inline.foregrounds.text,
+                fontWeight: FONT_WEIGHTS.medium,
                 flex: 1,
                 minWidth: 0,
               }}
@@ -253,10 +282,14 @@ function PdfSummaryCard(props: {
             </Text>
           </View>
           <View style={{ gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{ ...captionStyle(), color: theme().surfaces.inline.foregrounds.secondary }}
+            >
               {tr('Format: {format}', { format: versionLabel() })}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{ ...captionStyle(), color: theme().surfaces.inline.foregrounds.secondary }}
+            >
               {tr('Size: {size}', { size: sizeLabel() })}
             </Text>
             <If when={Boolean(props.model.externalPath)}>
@@ -265,7 +298,7 @@ function PdfSummaryCard(props: {
               </View>
             </If>
           </View>
-          <Text style={{ ...bodyTextStyle, color: C.muted }}>
+          <Text style={{ ...bodyStyle(), color: theme().surfaces.inline.foregrounds.muted }}>
             {props.reason === 'terminal'
               ? tr(
                   'Graphical PDF preview is unavailable in terminal mode. Open this file in Maka Desktop, Web, or an external PDF viewer.',
@@ -275,14 +308,18 @@ function PdfSummaryCard(props: {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <If when={props.reason === 'terminal'}>
               <Button
+                emphasis="default"
                 accessibilityLabel={tr('Reload PDF')}
-                style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                hoverStyle={controlHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={controlFocusStyle()}
+                style={[
+                  resolveControlStyle(theme(), { touch: isTouch() }),
+                  { paddingHorizontal: 10, paddingVertical: 5 },
+                ]}
+                focusStyle={resolveControlFocusStyle(theme())}
                 onPress={() => props.model.refresh()}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
+                <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.text }}>
+                  {tr('Reload')}
+                </Text>
               </Button>
             </If>
             <PdfFileActions model={props.model} />
@@ -377,15 +414,29 @@ export function PdfViewer(props: {
     () => webViewRef?.focus(),
   );
 
-  const currentThemePalette = () => ({
-    background: C.background,
-    surface: C.surface,
-    text: C.text,
-    muted: C.muted,
-    border: C.line,
-    accent: C.accent,
-    isDark: isDark(),
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
   });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
+  const currentThemePalette = () => {
+    const t = theme();
+    return {
+      background: t.surfaces.panel.background,
+      surface: t.surfaces.group.background,
+      text: t.surfaces.panel.foregrounds.text,
+      muted: t.surfaces.panel.foregrounds.muted,
+      border: t.colors.line,
+      accent: t.colors.accent,
+      isDark: t.dark,
+    };
+  };
 
   const disposeBridge = () => {
     const prev = activeBridge;
@@ -746,8 +797,8 @@ export function PdfViewer(props: {
               alignItems: 'center',
               gap: 4,
               paddingBottom: 4,
-              borderBottomWidth: lineWidth(),
-              borderBottomColor: C.lineSoft,
+              borderBottomWidth: theme().geometry.lineWidth,
+              borderBottomColor: theme().colors.lineSoft,
               flexWrap: 'wrap',
             }}
           >
@@ -768,16 +819,22 @@ export function PdfViewer(props: {
                   width: 44,
                   height: 24,
                   paddingHorizontal: 6,
-                  borderRadius: radius(5),
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: C.surface,
-                  color: C.text,
-                  fontSize: fontSizes.caption,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 5),
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
+                  backgroundColor: theme().surfaces.group.background,
+                  color: theme().surfaces.group.foregrounds.text,
+                  fontSize: FONT_SIZES.caption,
                   textAlign: 'center',
                 }}
               />
-              <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 2 }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.panel.foregrounds.muted,
+                  paddingHorizontal: 2,
+                }}
+              >
                 {pageCount() > 0 ? `/ ${formatCount(pageCount())}` : '/ —'}
               </Text>
               <ToolbarIconButton
@@ -790,9 +847,9 @@ export function PdfViewer(props: {
 
             <View
               style={{
-                width: lineWidth(),
+                width: theme().geometry.lineWidth,
                 height: 16,
-                backgroundColor: C.lineSoft,
+                backgroundColor: theme().colors.lineSoft,
                 marginHorizontal: 4,
               }}
             />
@@ -805,28 +862,35 @@ export function PdfViewer(props: {
                 onPress={() => applyZoom('custom', stepZoom(scale(), 'out'))}
               />
               <Button
+                emphasis="quiet"
+                selected={zoomMode() === 'fit-width'}
                 accessibilityLabel={tr('Fit to width')}
-                tooltip={textTooltip(() => tr('Fit to width'))}
+                tooltip={<Tooltip content={tr('Fit to width')} />}
                 disabled={!canNavigate()}
                 style={{
                   height: 24,
+                  minHeight: 24,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 5),
                   alignItems: 'center',
                   justifyContent: 'center',
                   backgroundColor:
-                    zoomMode() === 'fit-width' ? stateLayer('selected') : 'transparent',
+                    zoomMode() === 'fit-width'
+                      ? resolveSelectedRowStyle(theme(), 'panel').backgroundColor
+                      : 'transparent',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusStyle={resolveFocusRingStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
                 onPress={() => applyZoom('fit-width')}
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: zoomMode() === 'fit-width' ? C.accentText : C.secondary,
+                    ...captionStyle(),
+                    color:
+                      zoomMode() === 'fit-width'
+                        ? theme().surfaces.panel.foregrounds.accentText
+                        : theme().surfaces.panel.foregrounds.secondary,
                   }}
                 >
                   {zoomMode() === 'fit-width' ? tr('Fit width') : zoomPercent()}
@@ -839,30 +903,44 @@ export function PdfViewer(props: {
                 onPress={() => applyZoom('custom', stepZoom(scale(), 'in'))}
               />
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr('Actual size')}
-                tooltip={textTooltip(() => tr('Actual size (100%)'))}
+                tooltip={<Tooltip content={tr('Actual size (100%)')} />}
                 disabled={!canNavigate()}
                 style={{
                   height: 24,
+                  minHeight: 24,
                   paddingHorizontal: 6,
-                  borderRadius: radius(5),
+                  paddingVertical: 0,
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 5),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusStyle={resolveFocusRingStyle(theme())}
+                disabledStyle={resolveDisabledStyle(theme())}
                 onPress={() => applyZoom('custom', 1.0)}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>100%</Text>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: theme().surfaces.panel.foregrounds.secondary,
+                  }}
+                >
+                  100%
+                </Text>
               </Button>
             </View>
 
             {ask.toolbar()}
 
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Text style={{ ...captionTextStyle, color: C.muted, paddingRight: 4 }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.panel.foregrounds.muted,
+                  paddingRight: 4,
+                }}
+              >
                 {formatByteSize(props.pdf().totalBytes)}
               </Text>
               {props.askButton}
@@ -900,13 +978,13 @@ export function PdfViewer(props: {
                 gap: 6,
                 paddingHorizontal: 8,
                 paddingVertical: 5,
-                borderRadius: radius(8),
-                backgroundColor: C.card,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                backgroundColor: theme().surfaces.inline.background,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
               }}
             >
-              <Icon name="search" size={13} color={C.muted} />
+              <Icon name="search" size={13} color={theme().surfaces.inline.foregrounds.muted} />
               <Input
                 ref={(node) => {
                   findInputRef = node ?? undefined;
@@ -927,12 +1005,16 @@ export function PdfViewer(props: {
                   flex: 1,
                   minWidth: 100,
                   height: 24,
-                  color: C.text,
-                  fontSize: fontSizes.caption,
+                  color: theme().surfaces.inline.foregrounds.text,
+                  fontSize: FONT_SIZES.caption,
                 }}
               />
               <If when={Boolean(searchSummary())}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{searchSummary()}</Text>
+                <Text
+                  style={{ ...captionStyle(), color: theme().surfaces.inline.foregrounds.muted }}
+                >
+                  {searchSummary()}
+                </Text>
               </If>
               <ToolbarIconButton
                 icon="up"
@@ -973,11 +1055,11 @@ export function PdfViewer(props: {
             style={{
               flex: 1,
               minHeight: 0,
-              borderRadius: radius(8),
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
               overflow: 'hidden',
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              backgroundColor: C.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
+              backgroundColor: theme().surfaces.panel.background,
               position: 'relative',
             }}
           >
@@ -1037,12 +1119,21 @@ export function PdfViewer(props: {
                         left: 0,
                         alignItems: 'center',
                         justifyContent: 'center',
-                        backgroundColor: C.background,
+                        backgroundColor: theme().surfaces.panel.background,
                         gap: 8,
                       }}
                     >
-                      <Icon name="file" size={20} color={C.muted} />
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      <Icon
+                        name="file"
+                        size={20}
+                        color={theme().surfaces.panel.foregrounds.muted}
+                      />
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: theme().surfaces.panel.foregrounds.secondary,
+                        }}
+                      >
                         {tr('Loading PDF preview…')}
                       </Text>
                     </View>
@@ -1064,18 +1155,22 @@ export function PdfViewer(props: {
                   style={{
                     width: 36,
                     height: 36,
-                    borderRadius: radius(8),
-                    backgroundColor: C.card,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                    backgroundColor: theme().surfaces.inline.background,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name={errorCopy(activeError()!).icon} size={18} color={C.secondary} />
+                  <Icon
+                    name={errorCopy(activeError()!).icon}
+                    size={18}
+                    color={theme().surfaces.inline.foregrounds.secondary}
+                  />
                 </View>
                 <Text
                   style={{
-                    ...bodyTextStyle,
-                    color: C.secondary,
+                    ...bodyStyle(),
+                    color: theme().surfaces.panel.foregrounds.secondary,
                     textAlign: 'center',
                     maxWidth: 360,
                   }}
@@ -1092,14 +1187,23 @@ export function PdfViewer(props: {
                   }}
                 >
                   <Button
+                    emphasis="default"
                     accessibilityLabel={tr('Reload PDF')}
-                    style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                    hoverStyle={controlHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={controlFocusStyle()}
+                    style={[
+                      resolveControlStyle(theme(), { touch: isTouch() }),
+                      { paddingHorizontal: 10, paddingVertical: 5 },
+                    ]}
+                    focusStyle={resolveControlFocusStyle(theme())}
                     onPress={reloadViewer}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
+                    <Text
+                      style={{
+                        ...captionStyle(),
+                        color: theme().surfaces.panel.foregrounds.text,
+                      }}
+                    >
+                      {tr('Reload')}
+                    </Text>
                   </Button>
                   <PdfFileActions model={model} />
                 </View>

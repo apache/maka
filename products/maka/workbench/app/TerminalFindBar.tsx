@@ -24,16 +24,17 @@ import { tr } from './locale';
 import { terminalShortcut } from './terminalLayout';
 import {
   Button,
-  C,
-  captionTextStyle,
-  floatingStyle,
+  floatingSurfaceStyle,
+  FONT_SIZES,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  shortcut,
-  textTooltip,
-} from './ui';
+  resolveButtonRecipe,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 
 export function TerminalFindBar(props: {
   active(): boolean;
@@ -87,13 +88,16 @@ export function TerminalFindBar(props: {
     );
   });
 
+  const theme = () => useResolvedTheme();
+  const fg = () => theme().surfaces.floating.foregrounds;
+  const navDisabled = () => !hasQuery() || props.count() === 0;
   return (
     <View
       testID="terminal-find-bar"
       onFocusIn={() => barFocused.set(true)}
       onFocusOut={() => barFocused.set(false)}
       style={{
-        ...floatingStyle(),
+        ...floatingSurfaceStyle(theme()),
         position: 'absolute',
         top: 8,
         right: 10,
@@ -107,7 +111,7 @@ export function TerminalFindBar(props: {
         gap: 4,
       }}
     >
-      <Icon name="search" size={14} color={C.muted} />
+      <Icon name="search" size={14} color={fg().muted} />
       <Input
         ref={(node) => {
           inputRef = node;
@@ -130,15 +134,19 @@ export function TerminalFindBar(props: {
           backgroundColor: 'transparent',
           borderWidth: 0,
           padding: 0,
-          color: C.text,
-          fontSize: captionTextStyle.fontSize,
+          color: fg().text,
+          fontSize: FONT_SIZES.secondary,
         }}
       />
       <If when={hasQuery()}>
         <Text
           style={{
-            ...captionTextStyle,
-            color: props.count() === 0 ? C.danger : C.muted,
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color:
+              props.count() === 0
+                ? resolveSurfaceStatusForeground(theme(), 'floating', 'danger')
+                : fg().muted,
             fontVariant: ['tabular-nums'],
             flexShrink: 0,
           }}
@@ -146,60 +154,94 @@ export function TerminalFindBar(props: {
           {counter()}
         </Text>
       </If>
-      <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 2 }} />
+      <View
+        style={{
+          width: 1,
+          height: 14,
+          backgroundColor: theme().colors.lineSoft,
+          marginHorizontal: 2,
+        }}
+      />
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Previous match')}
-        tooltip={textTooltip(() => shortcut(tr('Previous match'), 'shift+mod+g'), 'bottom')}
-        disabled={!hasQuery() || props.count() === 0}
+        tooltip={
+          <Tooltip
+            content={shortcutLabel(tr('Previous match'), 'shift+mod+g')}
+            placement="bottom"
+          />
+        }
+        disabled={navDisabled()}
         onPress={() => props.onStep(true)}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="up" size={14} color={C.secondary} />
+        <Icon
+          name="up"
+          size={14}
+          color={
+            resolveButtonRecipe(theme(), { emphasis: 'quiet', disabled: navDisabled() }).iconColor
+          }
+        />
       </Button>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Next match')}
-        tooltip={textTooltip(() => shortcut(tr('Next match'), 'mod+g'), 'bottom')}
-        disabled={!hasQuery() || props.count() === 0}
+        tooltip={<Tooltip content={shortcutLabel(tr('Next match'), 'mod+g')} placement="bottom" />}
+        disabled={navDisabled()}
         onPress={() => props.onStep(false)}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="down" size={14} color={C.secondary} />
+        <Icon
+          name="down"
+          size={14}
+          color={
+            resolveButtonRecipe(theme(), { emphasis: 'quiet', disabled: navDisabled() }).iconColor
+          }
+        />
       </Button>
       <Button
+        emphasis="quiet"
         testID="terminal-find-close"
         accessibilityLabel={tr('Close find')}
-        tooltip={textTooltip(() => shortcut(tr('Close find'), 'escape'), 'bottom')}
+        tooltip={<Tooltip content={shortcutLabel(tr('Close find'), 'escape')} placement="bottom" />}
         onPress={() => props.onClose(ownsFocus())}
         style={{
           width: 24,
           height: 24,
+          minHeight: 24,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           borderRadius: PILL,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="close" size={13} color={C.muted} />
+        <Icon
+          name="close"
+          size={13}
+          color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+        />
       </Button>
     </View>
   );

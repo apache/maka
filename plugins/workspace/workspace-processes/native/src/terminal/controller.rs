@@ -28,12 +28,121 @@ use uuid::Uuid;
 
 const MAX_RAW_INPUT_BYTES: usize = 32 * 1024;
 
+enum Replay {
+    Digest {
+        sequence: u64,
+        digest: [u8; 32],
+        receipt: ControlReceipt,
+    },
+    Redacted {
+        sequence: u64,
+    },
+}
+
+impl Replay {
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Digest { sequence, .. } | Self::Redacted { sequence } => *sequence,
+        }
+    }
+}
+
+fn new_replay_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    key
+}
+
+fn control_digest(key: &[u8; 32], input: &Control) -> [u8; 32] {
+    let mut hasher = maka_agent_authority::interaction_wait::KeyedHasher::new(key);
+    hasher.update(&input.sequence.to_le_bytes());
+    match input.size {
+        Some(size) => {
+            hasher.update(&[1]);
+            hasher.update(&size.cols().to_le_bytes());
+            hasher.update(&size.rows().to_le_bytes());
+        }
+        None => hasher.update(&[0]),
+    }
+    match &input.input {
+        Some(raw) => {
+            hasher.update(&[1]);
+            hasher.update(raw.as_bytes());
+        }
+        None => hasher.update(&[0]),
+    }
+    hasher.update(&(input.actions.len() as u64).to_le_bytes());
+    for action in &input.actions {
+        use maka_plugin_core::terminal::input::InputAction;
+        match action {
+            InputAction::Text(text) => {
+                hasher.update(&[1]);
+                hasher.update(text.as_bytes());
+            }
+            InputAction::Paste(text) => {
+                hasher.update(&[2]);
+                hasher.update(text.as_bytes());
+            }
+            InputAction::Key { key, modifiers } => {
+                hasher.update(&[3]);
+                hasher.update(format!("{key:?}:{modifiers:?}").as_bytes());
+            }
+            InputAction::Mouse(mouse) => {
+                hasher.update(&[4]);
+                hasher.update(format!("{mouse:?}").as_bytes());
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: each element reference is valid, aligned, and exclusively borrowed.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn zeroize_string(text: &mut String) {
+    // SAFETY: overwriting with NUL bytes preserves valid UTF-8 before clearing.
+    unsafe { zeroize_bytes(text.as_bytes_mut()) };
+    text.clear();
+}
+
+fn zeroize_control(input: &mut Control) {
+    if let Some(raw) = &mut input.input {
+        zeroize_string(raw);
+    }
+    input.input = None;
+    for action in &mut input.actions {
+        match action {
+            maka_plugin_core::terminal::input::InputAction::Text(text)
+            | maka_plugin_core::terminal::input::InputAction::Paste(text) => zeroize_string(text),
+            _ => {}
+        }
+    }
+    input.actions.clear();
+}
+
+fn is_secret_observation(record: &ShellObservation) -> bool {
+    record.secret_input || record.awaiting_input.is_some()
+}
+
 pub(in super::super) struct Lease {
     pub controller: Controller,
     pub cancellation: CancellationToken,
     caller: Caller,
     handle: ShellHandle,
-    replay: Option<(Control, ControlReceipt)>,
+    replay_key: [u8; 32],
+    replay: Option<Replay>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.replay_key);
+    }
 }
 struct Release {
     state: Arc<Mutex<Vec<Lease>>>,
@@ -77,6 +186,19 @@ fn matches(lease: &Lease, controller: &Controller, caller: &Caller) -> bool {
         && lease.caller == *caller
 }
 impl Processes {
+    pub(in super::super) fn has_active_controller(
+        &self,
+        session_id: &str,
+        reference: &str,
+    ) -> bool {
+        let state = self.controllers.lock().unwrap();
+        state.iter().any(|lease| {
+            lease.controller.target.session_id == session_id
+                && lease.controller.target.reference == reference
+                && !lease.cancellation.is_cancelled()
+        })
+    }
+
     async fn terminal_authorize(
         &self,
         target: &Target,
@@ -159,6 +281,7 @@ impl Processes {
                 cancellation: cancellation.clone(),
                 caller,
                 handle: handle.clone(),
+                replay_key: new_replay_key(),
                 replay: None,
             });
         }
@@ -215,7 +338,7 @@ impl Processes {
     }
     pub(super) async fn terminal_control(
         &self,
-        input: Control,
+        mut input: Control,
         context: &Context,
     ) -> Result<ControlReceipt, ToolError> {
         let caller = caller(context)?;
@@ -259,48 +382,67 @@ impl Processes {
             _ = context.scope().cancellation.cancelled() => return Err(failed("Terminal input cancelled before admission")),
             guard = gate.lock() => guard,
         };
-        self.terminal_authorize(&input.controller.target, &handle, context)
+        let authorized = self
+            .terminal_authorize(&input.controller.target, &handle, context)
             .await?;
-        cancelled(&context.scope().cancellation)?;
+        let pre_secret = is_secret_observation(&authorized);
+        if context.scope().cancellation.is_cancelled() {
+            zeroize_control(&mut input);
+            return Err(failed("Operation cancelled"));
+        }
         if self.drain.is_cancelled() {
+            zeroize_control(&mut input);
             return Err(failed("Process owner is draining"));
         }
-        let pending = {
+        let (pending, digest) = {
             let state = self.controllers.lock().unwrap();
-            let lease = state
-                .iter()
-                .find(|lease| {
-                    matches(lease, &input.controller, caller) && !lease.cancellation.is_cancelled()
-                })
-                .ok_or_else(|| failed("Terminal controller subscription ended"))?;
-            if let Some((previous, result)) = &lease.replay
-                && previous.sequence == input.sequence
+            let Some(lease) = state.iter().find(|lease| {
+                matches(lease, &input.controller, caller) && !lease.cancellation.is_cancelled()
+            }) else {
+                zeroize_control(&mut input);
+                return Err(failed("Terminal controller subscription ended"));
+            };
+            let digest = control_digest(&lease.replay_key, &input);
+            if let Some(previous) = &lease.replay
+                && previous.sequence() == input.sequence
             {
-                return if *previous == input {
-                    Ok(result.clone())
-                } else {
-                    Err(failed(
+                zeroize_control(&mut input);
+                return match previous {
+                    Replay::Digest {
+                        digest: previous_digest,
+                        receipt,
+                        ..
+                    } if *previous_digest == digest => Ok(receipt.clone()),
+                    Replay::Digest { .. } => Err(failed(
                         "Controller sequence was retried with different input",
-                    ))
+                    )),
+                    Replay::Redacted { .. } => {
+                        Err(failed("Secret terminal input cannot be retried"))
+                    }
                 };
             }
             let next_sequence = lease
                 .replay
                 .as_ref()
-                .map_or(1, |(previous, _)| previous.sequence + 1);
+                .map_or(1, |previous| previous.sequence() + 1);
             if input.sequence != next_sequence {
+                zeroize_control(&mut input);
                 return Err(failed("Controller sequence is out of order"));
             }
-            let data = if let Some(raw) = &input.input {
-                ControlInput::Raw(raw.clone())
+            let data = if let Some(raw) = input.input.take() {
+                ControlInput::Raw(raw)
             } else if input.actions.is_empty() {
                 ControlInput::Raw(String::new())
             } else {
-                ControlInput::Interactive(input.actions.clone())
+                ControlInput::Interactive(std::mem::take(&mut input.actions))
             };
+            zeroize_control(&mut input);
             // Synchronous acceptance while the exact lease is still live. Its
             // later cancellation closes new admission, not this accepted effect.
-            handle.enqueue_control(data, input.size, CancellationToken::new())
+            (
+                handle.enqueue_control(data, input.size, CancellationToken::new()),
+                digest,
+            )
         };
         let result = match pending {
             Ok(receipt) => receipt.await,
@@ -308,6 +450,8 @@ impl Processes {
         };
         match result {
             Ok(result) => {
+                let redact =
+                    pre_secret || result.secret_input || is_secret_observation(&result.record);
                 let receipt = ControlReceipt {
                     controller_id: input.controller.controller_id,
                     sequence: input.sequence,
@@ -325,7 +469,17 @@ impl Processes {
                     if input.sequence == MAX_SEQUENCE {
                         lease.cancellation.cancel();
                     }
-                    lease.replay = Some((input, receipt.clone()));
+                    lease.replay = Some(if redact {
+                        Replay::Redacted {
+                            sequence: input.sequence,
+                        }
+                    } else {
+                        Replay::Digest {
+                            sequence: input.sequence,
+                            digest,
+                            receipt: receipt.clone(),
+                        }
+                    });
                 }
                 Ok(receipt)
             }

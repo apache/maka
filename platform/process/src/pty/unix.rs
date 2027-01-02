@@ -193,6 +193,15 @@ impl PtyChild {
         self.group.pid().as_raw_nonzero().get() as u32
     }
 
+    pub fn input_mode(&self) -> Option<super::PtyInputMode> {
+        let termios = rustix::termios::tcgetattr(self.master.get_ref()).ok()?;
+        let local = termios.local_modes;
+        Some(super::PtyInputMode {
+            echo: local.contains(rustix::termios::LocalModes::ECHO),
+            canonical: local.contains(rustix::termios::LocalModes::ICANON),
+        })
+    }
+
     /// Keep the root unreaped while terminating its owned group and the
     /// terminal's current foreground job. Output drain is still a separate fence.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {

@@ -631,9 +631,13 @@ export declare class ApplicationHost {
   authorizeDictationMicrophone(): Promise<void>;
   dictationMicrophones(): (unknown)[];
   realtimeCapabilities(): unknown;
+  realtimeCascadeSupported(): boolean;
+  realtimeTtsVoices(): (unknown)[];
+  resolveRealtimeEndpoint(input: unknown): string;
   startRealtime(input: unknown): Promise<void>;
   stopRealtime(): Promise<void>;
   muteRealtime(muted: boolean): void;
+  sendRealtimeText(text: string): Promise<void>;
   nextRealtime(): Promise<unknown>;
   legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;

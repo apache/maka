@@ -118,8 +118,22 @@ pub struct ResolvedConfiguration {
 }
 
 impl StoredSessionConfiguration {
+    pub fn is_external(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(crate::contract::BackendPreference::is_external)
+    }
+
+    pub fn effective_access(&self) -> WorkspaceAccess {
+        if self.is_external() {
+            WorkspaceAccess::DangerFullAccess
+        } else {
+            self.permissions.access
+        }
+    }
+
     pub fn effective_host_capabilities(&self) -> HostCapabilities {
-        if self.permissions.access == WorkspaceAccess::ReadOnly {
+        if self.effective_access() == WorkspaceAccess::ReadOnly {
             return HostCapabilities::default();
         }
         self.host_capabilities.intersect(
@@ -137,6 +151,13 @@ impl StoredSessionConfiguration {
             .workspace
             .boundary_revision(self.boundary_revision, stamp)?;
         let host_capabilities = self.effective_host_capabilities();
+        let is_external = self.is_external();
+        let mut permissions = self.permissions;
+        let mut native_access_before_external = self.native_access_before_external;
+        if is_external && permissions.access != WorkspaceAccess::DangerFullAccess {
+            native_access_before_external.get_or_insert(permissions.access);
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
         Ok(ResolvedConfiguration {
             host_capabilities,
             host_capability_ceiling: self.host_capability_ceiling,
@@ -155,8 +176,8 @@ impl StoredSessionConfiguration {
             labels: self.labels,
             workspace,
             binding: stamp,
-            permissions: self.permissions,
-            native_access_before_external: self.native_access_before_external,
+            permissions,
+            native_access_before_external,
             boundary_revision,
         })
     }
@@ -296,5 +317,76 @@ mod tests {
             normalize_system_prompt(Some("  Focus on Rust safety. \n")),
             Some("Focus on Rust safety.".to_owned())
         );
+    }
+
+    #[test]
+    fn resolve_always_promotes_external_executor_while_preserving_restorable_native_access() {
+        let external_backend = serde_json::json!({
+            "kind": "executor",
+            "selection": {
+                "executor": "external",
+                "settings": { "runtime": "codex" }
+            }
+        });
+        let resolve = |stored: StoredSessionConfiguration| {
+            let stamp = BindingStamp {
+                id: stored.workspace.id,
+                permission_epoch: 1,
+            };
+            stored
+                .resolve(
+                    Workspace {
+                        path: "/project".into(),
+                        project_id: None,
+                        worktree: None,
+                    },
+                    stamp,
+                )
+                .unwrap()
+        };
+
+        for stored_access in ["workspace_write", "read_only"] {
+            let stored: StoredSessionConfiguration =
+                serde_json::from_value(sample_stored_json(serde_json::json!({
+                    "backend": external_backend,
+                    "permissions": { "access": stored_access, "requestPermissions": true }
+                })))
+                .unwrap();
+            assert_eq!(stored.effective_access(), WorkspaceAccess::DangerFullAccess);
+            assert_eq!(stored.effective_host_capabilities(), HostCapabilities::ALL);
+            let resolved = resolve(stored);
+            assert_eq!(
+                resolved.permissions.access,
+                WorkspaceAccess::DangerFullAccess
+            );
+            assert_eq!(
+                resolved.native_access_before_external,
+                Some(if stored_access == "read_only" {
+                    WorkspaceAccess::ReadOnly
+                } else {
+                    WorkspaceAccess::WorkspaceWrite
+                })
+            );
+        }
+
+        // Native model sessions are never escalated by resolve().
+        let native: StoredSessionConfiguration =
+            serde_json::from_value(sample_stored_json(serde_json::json!({
+                "backend": {
+                    "kind": "model",
+                    "connectionId": "conn-1",
+                    "modelId": "gpt-5",
+                    "thinkingLevel": null
+                },
+                "permissions": { "access": "workspace_write", "requestPermissions": true }
+            })))
+            .unwrap();
+        assert_eq!(native.effective_access(), WorkspaceAccess::WorkspaceWrite);
+        let resolved_native = resolve(native);
+        assert_eq!(
+            resolved_native.permissions.access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+        assert_eq!(resolved_native.native_access_before_external, None);
     }
 }

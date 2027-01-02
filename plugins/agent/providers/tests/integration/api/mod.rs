@@ -512,42 +512,50 @@ fn configuration_admission_checks_provider_constraints() {
 
 #[tokio::test]
 async fn public_provider_binding_preserves_protocol_contracts_and_explicit_policy() {
-    for name in ["ollama", "localai", "modelbest"] {
+    for name in [
+        "ollama",
+        "localai",
+        "modelbest",
+        "openai-compatible",
+        "openai",
+    ] {
         let binding = binding(name);
-        assert!(binding.descriptor().anonymous);
+        assert!(
+            binding.descriptor().anonymous,
+            "{name} should allow optional API key"
+        );
         let connection = request(&binding, "custom", ModelOverride::default()).connection;
-        let credentials = binding
-            .authorize(connection, None, "session".into())
+        let keyless = binding
+            .authorize(connection.clone(), None, "session".into())
             .await
             .unwrap();
         assert!(
-            matches!(credentials, maka_agent_ports::model::Credentials::RequestHeaders(headers) if headers.is_empty())
+            matches!(keyless, maka_agent_ports::model::Credentials::RequestHeaders(headers) if headers.is_empty()),
+            "{name} keyless authorize should send no auth headers"
+        );
+        let keyed = binding
+            .authorize(
+                connection,
+                Some(maka_agent_facts::provider::Credential {
+                    secret: "sk-test".into(),
+                    refresh_at: None,
+                }),
+                "session".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(keyed, maka_agent_ports::model::Credentials::ApiKey(ref key) if key == "sk-test"),
+            "{name} keyed authorize should preserve API key"
         );
     }
-    let relay = binding("openai-compatible");
-    assert!(!relay.descriptor().anonymous);
-    assert!(
-        relay
-            .authorize(
-                request(&relay, "custom", ModelOverride::default()).connection,
-                None,
-                "session".into()
-            )
-            .await
-            .is_err()
-    );
-    let required = binding("openai");
-    assert!(!required.descriptor().anonymous);
-    assert!(
-        required
-            .authorize(
-                request(&required, "custom", ModelOverride::default()).connection,
-                None,
-                "session".into()
-            )
-            .await
-            .is_err()
-    );
+    assert!(!binding("modelbest").descriptor().discovery);
+    assert!(!binding("deepgram").descriptor().discovery);
+    assert!(!binding("volcengine-speech").descriptor().discovery);
+    assert!(binding("openai").descriptor().discovery);
+    assert!(binding("openai-compatible").descriptor().discovery);
+    assert!(binding("volcengine-agent-plan").descriptor().discovery);
+    assert!(binding("volcengine-ark").descriptor().discovery);
     for (name, summary) in [
         ("deepseek", false),
         ("moonshot-global", true),

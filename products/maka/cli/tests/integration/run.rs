@@ -710,7 +710,7 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
     })
     .await;
 
-    let root = env.init_root("root-serve", &mock.base_url(), "workspace-write");
+    let root = env.init_root("root-serve", &mock.base_url(), "read-only");
     let (mut serve_child, drain) = spawn_serve_host(&env, &root);
 
     let mut ok_cmd = env.maka_command();
@@ -808,6 +808,7 @@ const [log, release] = process.argv.slice(1);
 fs.appendFileSync(log, 'started\n');
 let tools = ['grow', 'shrink', 'spoil', 'extra'];
 let spoiled = false;
+let disconnect = false;
 const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
 const change = (next) => {
   tools = next;
@@ -823,6 +824,10 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
     const serverInfo = { name: 'changing', version: '1' };
     send({ id, result: { protocolVersion, capabilities, serverInfo } });
   } else if (method === 'tools/list') {
+    if (disconnect) {
+      fs.appendFileSync(log, 'disconnected\n');
+      process.exit(0);
+    }
     fs.appendFileSync(log, `${spoiled ? 'refused' : 'listed'} ${tools}\n`);
     if (spoiled) return send({ id, error: { code: -32603, message: 'spoiled' } });
     send({ id, result: { tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })) } });
@@ -830,6 +835,11 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
     const text = `${params.name} answered`;
     const answer = () => send({ id, result: { content: [{ type: 'text', text }] } });
     if (params.name === 'grow') change([...tools, 'grown']);
+    if (params.name === 'extra') {
+      fs.appendFileSync(log, 'called extra\n');
+      disconnect = true;
+      change(tools);
+    }
     if (params.name === 'spoil') {
       spoiled = true;
       change(tools);
@@ -854,7 +864,7 @@ struct ChangingMcpHost {
     log: PathBuf,
     release: PathBuf,
     serve: (Child, std::thread::JoinHandle<()>),
-    _mock: MockAiServer,
+    mock: MockAiServer,
 }
 
 impl ChangingMcpHost {
@@ -882,6 +892,10 @@ impl ChangingMcpHost {
             plan.with_usage(Usage::new(100, 20)).finish(finish)
         })
         .await;
+        Self::with_mock(mock)
+    }
+
+    fn with_mock(mock: MockAiServer) -> Self {
         let mut env = TestEnv::new();
         let log = env.base_dir().join("mcp-log.txt");
         let release = env.base_dir().join("mcp-release");
@@ -898,7 +912,7 @@ impl ChangingMcpHost {
             log,
             release,
             serve,
-            _mock: mock,
+            mock,
         }
     }
 
@@ -988,6 +1002,79 @@ async fn run_goes_on_when_a_later_run_reconnects_the_mcp_server() {
          refused grow,shrink,spoil\nstarted\nlisted grow,shrink,spoil,extra\n"
     );
     host.release(first).await;
+    host.stop();
+}
+
+#[tokio::test]
+async fn run_survives_mcp_transport_loss_without_acquiring_the_replacement() {
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("test-model")],
+            ..Default::default()
+        })
+        .interactive(4)
+        .start()
+        .await
+        .unwrap();
+    let mut host = ChangingMcpHost::with_mock(mock);
+
+    type PendingRun = (tokio::task::JoinHandle<Output>, maka_mock_ai::TurnHandle);
+
+    async fn start(host: &mut ChangingMcpHost, prompt: &str) -> PendingRun {
+        let run = tokio::spawn(host.call(prompt));
+        let turn = tokio::time::timeout(Duration::from_secs(15), host.mock.next_turn())
+            .await
+            .expect("first model request did not arrive")
+            .expect("model server closed");
+        (run, turn)
+    }
+
+    async fn complete(
+        host: &mut ChangingMcpHost,
+        (mut run, turn): PendingRun,
+        code: &str,
+        expected: &str,
+    ) {
+        turn.reply_tool_call("step", "exec", json!({"code": code}));
+        let next = tokio::select! {
+            next = host.mock.next_turn() => next.unwrap(),
+            output = &mut run => panic!("{code} ended before the next model request: {:?}", output.unwrap()),
+        };
+        let result = next
+            .request
+            .messages
+            .iter()
+            .rfind(|message| matches!(message.role, NormalizedRole::Tool))
+            .unwrap();
+        assert!(result.text.contains(expected), "{}", result.text);
+        next.reply_text("done");
+        assert_eq!(text_stdout(&run.await.unwrap()), "done\n");
+    }
+
+    let local = start(&mut host, "local").await;
+    let stale = start(&mut host, "stale").await;
+    for tool in ["extra", "grow"] {
+        let run = start(&mut host, tool).await;
+        complete(
+            &mut host,
+            run,
+            &format!("text(await tools.mcp__changing__{tool}({{}}));"),
+            &format!("{tool} answered"),
+        )
+        .await;
+    }
+    let listing = "started\nlisted grow,shrink,spoil,extra\n";
+    let expected = format!("{listing}called extra\ndisconnected\n{listing}");
+    assert_eq!(host.log(), expected);
+    complete(&mut host, local, "text('local result');", "local result").await;
+    complete(
+        &mut host,
+        stale,
+        "text(await tools.mcp__changing__extra({}));",
+        "tool is unavailable",
+    )
+    .await;
+    assert_eq!(host.log(), expected);
     host.stop();
 }
 

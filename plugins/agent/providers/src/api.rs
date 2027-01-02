@@ -285,11 +285,9 @@ impl ApiProvider {
             configuration_schema: self.configuration_schema()?,
             configuration_defaults: self.configuration_defaults(),
             authentication,
-            anonymous: matches!(
-                self.facts.auth_kind,
-                AuthKind::None | AuthKind::OptionalApiKey
-            ),
-            discovery: true,
+            anonymous: true,
+            discovery: self.facts.supports_model_discovery
+                || !self.facts.fallback_models.is_empty(),
             usage_authentication: usage::authentication(self.id),
         })
         .map(Arc::new)
@@ -488,13 +486,9 @@ impl Provider for ApiProvider {
         Box::pin(async move {
             self.configuration(&connection.configuration)?;
             if self.id == "commandcode" {
-                return authentication::authorize_commandcode(
-                    self.facts.auth_kind,
-                    credential,
-                    &session_id,
-                );
+                return authentication::authorize_commandcode(credential, &session_id);
             }
-            authentication::authorize(self.facts.auth_kind, credential)
+            authentication::authorize(credential)
         })
     }
 
@@ -650,10 +644,20 @@ mod tests {
                     == Some(max_session.as_str())
         ));
 
-        let missing_auth = commandcode
+        let keyless_auth = commandcode
             .authorize(connection.clone(), None, maka_session.clone())
-            .await;
-        assert!(matches!(missing_auth, Err(Error::AuthenticationRequired)));
+            .await
+            .unwrap();
+        let Credentials::RequestHeaders(keyless_headers) = keyless_auth else {
+            panic!("expected keyless Command Code authorize to return RequestHeaders");
+        };
+        assert!(!keyless_headers.contains_key("authorization"));
+        assert_eq!(
+            keyless_headers
+                .get("commandcode-session-id")
+                .map(String::as_str),
+            Some(maka_session.as_str())
+        );
 
         let overlong = "x".repeat(257);
         for invalid in [

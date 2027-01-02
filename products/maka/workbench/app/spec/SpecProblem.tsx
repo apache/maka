@@ -19,7 +19,13 @@
 
 import { signal, Text, View, type JSX } from 'nsh';
 import { tr } from '../locale';
-import { ActionButton, C, captionTextStyle, radius } from '../ui';
+import {
+  Button,
+  FONT_SIZES,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function SpecProblem(props: {
   title?: string;
@@ -27,31 +33,44 @@ export function SpecProblem(props: {
   actions?: JSX.Element;
   source?(): JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const expanded = signal(false);
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View
       style={{
-        backgroundColor: C.card,
-        borderRadius: radius(12),
+        backgroundColor: theme().surfaces.group.background,
+        borderRadius: resolveThemeNominalRadius(theme(), 12),
         width: '100%',
         minWidth: 0,
         padding: 12,
         gap: 8,
       }}
     >
-      <Text style={{ ...captionTextStyle, color: C.text }}>
+      <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.text }}>
         {props.title ?? tr('Could not display this interface.')}
       </Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
         {props.actions}
-        <ActionButton
-          tone="quiet"
+        <Button
+          size="sm"
+          surface="group"
+          emphasis="quiet"
           label={expanded() ? tr('Hide error details') : tr('Show error details')}
           onPress={() => expanded.set(!expanded())}
         />
       </View>
       <If when={expanded()}>
-        <Text style={{ ...captionTextStyle, color: C.danger, userSelect: 'text' }}>
+        <Text
+          style={{
+            ...captionStyle(),
+            color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+            userSelect: 'text',
+          }}
+        >
           {props.reason}
         </Text>
         {props.source?.()}

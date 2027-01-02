@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { cleanup, platform, signal, Text, View } from 'nsh';
+import { cleanup, signal, Text, View } from 'nsh';
+import { FONT_SIZES, resolveDividerColor, useResolvedTheme } from '@maka-agent/ui';
 import { formatDuration } from './duration';
 import { tr } from './locale';
-import { C, captionTextStyle } from './ui';
 
 type CompactionDividerProps =
   | { state: 'running'; startedAt: () => number }
@@ -49,12 +49,16 @@ export function CompactionDivider(props: CompactionDividerProps) {
 
 /** A quiet line across the conversation for something the Host did, not a message. */
 export function NoteDivider(props: { label: string }) {
+  const theme = () => useResolvedTheme();
   // The terminal draws a border as a line of cells; the desktop paints no
   // zero-height border, so there the line is a filled point.
-  const lineStyle = () =>
-    platform.idiom === 'terminal'
-      ? { flex: 1, borderTopWidth: 1, borderTopColor: C.line }
-      : { flex: 1, height: 1, backgroundColor: C.line };
+  const lineStyle = () => {
+    const t = theme();
+    const color = resolveDividerColor(t, { surface: 'panel', strong: true });
+    return t.terminal
+      ? { flex: 1, borderTopWidth: 1, borderTopColor: color }
+      : { flex: 1, height: 1, backgroundColor: color };
+  };
   return (
     <View
       style={{
@@ -69,7 +73,12 @@ export function NoteDivider(props: { label: string }) {
       <View style={lineStyle()} />
       <Text
         style={[
-          { color: C.muted, ...captionTextStyle, flexShrink: 1 },
+          {
+            color: theme().surfaces.panel.foregrounds.muted,
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            flexShrink: 1,
+          },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
         ]}
       >

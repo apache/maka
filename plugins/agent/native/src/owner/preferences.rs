@@ -114,38 +114,40 @@ impl Owner {
         if !self.backend_available(&input.backend).await? {
             return Ok(metadata_rejected(Rejection::ToolsUnavailable));
         }
-        let is_user = matches!(
-            scope.identity,
-            maka_capabilities::call::Identity::Remote { .. }
-        );
-        let was_external = configuration
-            .backend
-            .as_ref()
-            .is_some_and(is_external_backend);
+        let _ = scope;
+        let was_external = configuration.is_external();
         let target_external = is_external_backend(&input.backend);
+        let previous_effective = configuration.effective_access();
         let role_permissions = configuration
             .applied_role
             .as_ref()
             .map(|role| role.permissions)
             .unwrap_or(maka_agent_api::role::RolePermissions::Inherit);
-        let access_transition = if is_user && !was_external && target_external {
-            let external_access = role_permissions.clip(WorkspaceAccess::DangerFullAccess);
-            (configuration.permissions.access != external_access)
-                .then_some((external_access, Some(configuration.permissions.access)))
-        } else if is_user && was_external && !target_external {
-            configuration
-                .native_access_before_external
-                .filter(|previous| *previous != configuration.permissions.access)
-                .map(|previous| (previous, None))
+        let (next_access, saved_native, boundary_changed) = if target_external {
+            let saved = configuration.native_access_before_external.or_else(|| {
+                (configuration.permissions.access != WorkspaceAccess::DangerFullAccess)
+                    .then_some(configuration.permissions.access)
+            });
+            (
+                WorkspaceAccess::DangerFullAccess,
+                saved,
+                previous_effective != WorkspaceAccess::DangerFullAccess,
+            )
+        } else if was_external {
+            let restored = role_permissions.clip(
+                configuration
+                    .native_access_before_external
+                    .unwrap_or(configuration.permissions.access),
+            );
+            (restored, None, restored != previous_effective)
         } else {
-            None
+            (
+                configuration.permissions.access,
+                configuration.native_access_before_external,
+                false,
+            )
         };
-        let clear_saved_native = is_user
-            && was_external
-            && !target_external
-            && configuration.native_access_before_external.is_some()
-            && access_transition.is_none();
-        let guard = if access_transition.is_some() {
+        let guard = if boundary_changed {
             let busy = self.runs.state().await.busy(&input.session_id)
                 || self.mcp_projects.has_any_client(&input.session_id);
             let guard = self
@@ -166,7 +168,7 @@ impl Owner {
         };
         self.prepare_configuration(record, ordered, guard, move |configuration| {
             configuration.backend = Some(input.backend);
-            if let Some((next_access, saved_native)) = access_transition {
+            if boundary_changed {
                 configuration.boundary_revision = configuration
                     .boundary_revision
                     .checked_add(1)
@@ -176,11 +178,9 @@ impl Owner {
                             "permission boundary revision exhausted".into(),
                         )
                     })?;
-                configuration.permissions.access = next_access;
-                configuration.native_access_before_external = saved_native;
-            } else if clear_saved_native {
-                configuration.native_access_before_external = None;
             }
+            configuration.permissions.access = next_access;
+            configuration.native_access_before_external = saved_native;
             Ok(())
         })
         .await

@@ -25,8 +25,11 @@ import {
   clearReadVisitState,
   compactScrollEndState,
   compactScrollIntentCancelsPlacing,
+  createRowHeightTracker,
   dayMarks,
   endReadVisitState,
+  isKnownSessionNewerRead,
+  planReadVisitCapture,
   resolveRoomVisit,
   rowsLaidOut,
   rowsPastViewport,
@@ -527,4 +530,240 @@ test('endReadVisitState preserves pausedAtUnread across blur and refocus so a la
   const afterSend = clearReadVisitState(refocused);
   assert.equal(afterSend.pausedAtUnread, true);
   assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
+});
+
+test('createRowHeightTracker preserves height on same-height cell reuse so short unread settles without burning 20 looks', () => {
+  const tracker = createRowHeightTracker();
+  const cell0 = tracker.createCell();
+  const cell1 = tracker.createCell();
+  const cell2 = tracker.createCell();
+
+  cell0.bind('row-0');
+  cell0.measure('row-0', 80);
+  cell1.bind('row-1');
+  cell1.measure('row-1', 80);
+  // Live streaming cell lays out at 80pt, then NSH reuses the same cell for the persisted key
+  // with identical height (so NSH skips onLayout for the new key).
+  cell2.bind('live-2');
+  cell2.measure('live-2', 80);
+  cell2.unbind('live-2');
+  assert.equal(tracker.get('live-2'), undefined);
+  assert.equal(cell2.bind('row-2'), 80);
+  assert.equal(tracker.get('row-2'), 80);
+
+  // Overlapping swap where cell1 binds key B before cell0 unbinds key B must not wipe key B.
+  cell0.unbind('row-0');
+  cell0.bind('row-1');
+  cell1.unbind('row-1');
+  assert.equal(tracker.get('row-1'), 80);
+  cell0.measure('row-1', 96);
+  assert.equal(tracker.get('row-1'), 96);
+  cell1.bind('row-0');
+  assert.equal(tracker.get('row-0'), 80);
+
+  const keys = ['row-0', 'row-1', 'row-2'];
+  const viewport = { index: 0, offset: -16, height: 600 };
+  let state = INITIAL_UNREAD_PLACING;
+  let looks = 0;
+  for (; looks < 20; looks++) {
+    const step = stepUnreadPlacing(state, {
+      index: 2,
+      canOpen: true,
+      viewport,
+      count: keys.length,
+      height: (row) => tracker.get(keys[row]),
+      inset: 12,
+      tolerance: 24,
+      padding: 16,
+      endTolerance: 1,
+    });
+    if (step.kind === 'done') {
+      assert.equal(step.resumeFollowing, false);
+      break;
+    }
+    assert.equal(step.kind, 'wait');
+    state = step.state;
+  }
+  // Settles on look 1 (second agreeing measurement, 1 interval) rather than burning 20 looks.
+  assert.equal(looks, 1);
+});
+
+test('cross-screen long unread still jumps to New line even after reusing a shorter cell height', () => {
+  const tracker = createRowHeightTracker();
+  const cell0 = tracker.createCell();
+  const cell1 = tracker.createCell();
+  cell0.bind('row-0');
+  cell0.measure('row-0', 80);
+  cell1.bind('prev-short');
+  cell1.measure('prev-short', 80);
+  cell1.unbind('prev-short');
+  // Reused cell initially carries 80pt before NSH lays out the 900pt long reply.
+  assert.equal(cell1.bind('long-unread'), 80);
+
+  const keys = ['row-0', 'long-unread'];
+  const look0 = stepUnreadPlacing(INITIAL_UNREAD_PLACING, {
+    index: 1,
+    canOpen: true,
+    viewport: { index: 0, offset: -16, height: 300 },
+    count: keys.length,
+    height: (row) => tracker.get(keys[row]),
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+  assert.equal(look0.kind, 'wait');
+
+  // NSH finishes laying out the long reply at 900pt and autoscrolls to the bottom.
+  cell1.measure('long-unread', 900);
+  const look1 = stepUnreadPlacing(look0.state, {
+    index: 1,
+    canOpen: true,
+    viewport: { index: 1, offset: 616, height: 300 },
+    count: keys.length,
+    height: (row) => tracker.get(keys[row]),
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+  assert.equal(look1.kind, 'jump');
+  assert.equal(look1.state.jumped, true);
+
+  // After jumping to the New line at the top of long-unread, two agreeing looks pause at New.
+  const postJump1 = stepUnreadPlacing(look1.state, {
+    index: 1,
+    canOpen: false,
+    viewport: { index: 1, offset: -12, height: 300 },
+    count: keys.length,
+    height: (row) => tracker.get(keys[row]),
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+  assert.equal(postJump1.kind, 'wait');
+  const postJump2 = stepUnreadPlacing(postJump1.state, {
+    index: 1,
+    canOpen: false,
+    viewport: { index: 1, offset: -12, height: 300 },
+    count: keys.length,
+    height: (row) => tracker.get(keys[row]),
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+  assert.deepEqual(postJump2, { kind: 'done', resumeFollowing: false });
+});
+
+test('planReadVisitCapture reuses observed state, skips baka wait only when confirmed ordinary, and keeps former Baka safe', () => {
+  // Hot-pooled confirmed ordinary chat already observed: zero observe RPC and no baka wait.
+  assert.deepEqual(
+    planReadVisitCapture({
+      readRevision: 5,
+      readHasUnread: true,
+      readTailMessageId: 'm-2',
+      hasPendingObserve: false,
+      knownSession: { revision: 5, hasUnread: true, tailMessageId: 'm-2' },
+      bakaIdentity: 'ordinary',
+      knownBakaSessionId: 'baka-1',
+      sessionId: 'chat-1',
+    }),
+    { observe: 'reuse', awaitBakaIdentity: false, queryBakaOutbox: false },
+  );
+
+  // Cold-open with openTranscript observe in flight and identity still unknown (could be an
+  // archived former Baka even when current Baka ID differs): await pending observe and keep
+  // awaiting baka.whenIdentified.
+  assert.deepEqual(
+    planReadVisitCapture({
+      readRevision: -1,
+      readHasUnread: false,
+      readTailMessageId: null,
+      hasPendingObserve: true,
+      bakaIdentity: 'unknown',
+      knownBakaSessionId: 'baka-current',
+      sessionId: 'former-baka-archived',
+    }),
+    { observe: 'await_pending', awaitBakaIdentity: true, queryBakaOutbox: false },
+  );
+
+  // Same when knownBakaSessionId is null and identity has not yet resolved.
+  assert.deepEqual(
+    planReadVisitCapture({
+      readRevision: 3,
+      readHasUnread: true,
+      readTailMessageId: 'm-2',
+      hasPendingObserve: false,
+      bakaIdentity: 'unknown',
+      knownBakaSessionId: null,
+      sessionId: 'former-baka-archived',
+    }),
+    { observe: 'reuse', awaitBakaIdentity: true, queryBakaOutbox: false },
+  );
+
+  // Sidebar already observed a newer unread tail at the same revision: fetch fresh state.
+  assert.deepEqual(
+    planReadVisitCapture({
+      readRevision: 5,
+      readHasUnread: false,
+      readTailMessageId: 'm-1',
+      hasPendingObserve: false,
+      knownSession: { revision: 5, hasUnread: true, tailMessageId: 'm-2' },
+      bakaIdentity: 'ordinary',
+      knownBakaSessionId: 'baka-1',
+      sessionId: 'chat-1',
+    }),
+    { observe: 'fetch', awaitBakaIdentity: false, queryBakaOutbox: false },
+  );
+
+  // Baka session queries bakaOutbox directly without waiting when knownBakaSessionId matches.
+  assert.deepEqual(
+    planReadVisitCapture({
+      readRevision: 3,
+      readHasUnread: false,
+      readTailMessageId: 'm-1',
+      hasPendingObserve: false,
+      bakaIdentity: 'baka',
+      knownBakaSessionId: 'baka-1',
+      sessionId: 'baka-1',
+    }),
+    { observe: 'reuse', awaitBakaIdentity: false, queryBakaOutbox: true },
+  );
+});
+
+test('isKnownSessionNewerRead accepts same-revision manual markRead without accepting uncommitted optimistic clears', () => {
+  const hotPoolUnread = { revision: 5, hasUnread: true, tailMessageId: 'm-2' };
+
+  // Manual markRead from sidebar keeps revision=5 and sets lastReadMessageId === tailMessageId.
+  assert.equal(
+    isKnownSessionNewerRead(hotPoolUnread, {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-2',
+    }),
+    true,
+  );
+
+  // Uncommitted optimistic clear keeps old lastReadMessageId and must not suppress observe/New.
+  assert.equal(
+    isKnownSessionNewerRead(hotPoolUnread, {
+      revision: 5,
+      hasUnread: false,
+      tailMessageId: 'm-2',
+      lastReadMessageId: 'm-1',
+    }),
+    false,
+  );
+
+  // Cold open (revision < 0) never short-circuits initial observe.
+  assert.equal(
+    isKnownSessionNewerRead(
+      { revision: -1, hasUnread: false, tailMessageId: null },
+      { revision: 5, hasUnread: false, tailMessageId: 'm-2', lastReadMessageId: 'm-2' },
+    ),
+    false,
+  );
 });

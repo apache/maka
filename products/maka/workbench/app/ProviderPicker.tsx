@@ -19,6 +19,8 @@
 
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, type InputRef } from 'nsh';
 import type { SettingsProviderSummary } from '../../../../packages/plugin-sdk/src/index';
+import type { RealtimeBackendId } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { protocols } from './bakaRealtime';
 import { sameValue } from '../../../../plugins/shared/value';
 import { BrandIcon } from './BrandIcon';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
@@ -86,10 +88,22 @@ export function ProviderPicker(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
   modelShares?: ModelShareSettingsOwner;
+  realtimeBackend?: () => RealtimeBackendId | null;
 }) {
   const o = props.owner;
   let input: InputRef | undefined;
   const searchFocused = signal(false);
+  const showAll = signal(false);
+  const realtimeBackend = () => props.realtimeBackend?.() ?? null;
+  effect(() => {
+    realtimeBackend();
+    showAll.set(false);
+  });
+  effect(() => {
+    if (realtimeBackend() && o.providerNext() !== null && !o.loading() && !o.error()) {
+      void o.loadProviders(true);
+    }
+  });
   effect(() => {
     if (!searchFocused()) return;
     return keymap.bind('escape', () => !dis() && (o.providerQuery() ? clear() : o.back()), {
@@ -108,6 +122,15 @@ export function ProviderPicker(props: {
   );
   const q = () => o.providerQuery().trim();
   const ext = () => props.externalAgents?.runtimeOptions() ?? [];
+  const realtimeFiltered = computed(() => {
+    const backend = realtimeBackend();
+    if (!backend || showAll()) return null;
+    const matched = o.providers().filter((item) => item.realtime?.includes(backend));
+    const entries = groupCatalogSections(matched, currentLocale(), []).flatMap(
+      (section) => section.entries,
+    );
+    return { backend, entries };
+  });
   const secs = computed(() => groupCatalogSections(o.providers(), currentLocale(), ext()));
   const hits = computed(() =>
     q() ? searchCatalogEntries(o.providers(), o.providerQuery(), currentLocale(), ext()) : [],
@@ -159,7 +182,7 @@ export function ProviderPicker(props: {
       <If when={!o.loading() && !!o.error() && !has()}>
         <SettingsProblem message={o.error()} retry={() => void retry()} />
       </If>
-      <If when={props.modelShares && !q()}>
+      <If when={props.modelShares && !q() && !realtimeFiltered()}>
         <SettingsSection>
           <SettingsRow
             label={tr('Add shared models')}
@@ -222,7 +245,36 @@ export function ProviderPicker(props: {
           );
         }}
       </If>
-      <If when={!q() && has()}>
+      <If when={!q() && has() && !!realtimeFiltered()}>
+        {() => {
+          const filtered = () => realtimeFiltered()!;
+          return (
+            <>
+              <SettingsSection
+                title={tr('Compatible with {protocol}', {
+                  protocol: protocols[filtered().backend].title,
+                })}
+              >
+                <Each of={filtered().entries} key={(e) => e.id}>
+                  {(e) => row(() => ({ e: e(), t: e().defaultProvider }))}
+                </Each>
+                <If when={!filtered().entries.length && o.loading()}>
+                  <SettingsRow label={tr('Loading providers…')} tone="muted" />
+                </If>
+              </SettingsSection>
+              <SettingsSection>
+                <SettingsRow
+                  label={tr('Show all providers')}
+                  tone="muted"
+                  disabled={dis()}
+                  onPress={() => showAll.set(true)}
+                />
+              </SettingsSection>
+            </>
+          );
+        }}
+      </If>
+      <If when={!q() && has() && !realtimeFiltered()}>
         <Each of={secs()} key={(s) => s.id}>
           {(s) => (
             <SettingsAnchor id={s().id === 'popular' ? 'external-agents' : `catalog-${s().id}`}>

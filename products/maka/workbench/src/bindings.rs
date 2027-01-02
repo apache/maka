@@ -38,7 +38,7 @@ mod permission_window;
 mod plugins;
 mod quick_tools;
 mod realtime;
-pub use realtime::DeviceSession;
+pub use realtime::{CascadeDevice, CascadeMicFrame, DeviceSession, UserSpeech, cascade};
 mod remote_access;
 mod resources;
 mod roots;
@@ -328,6 +328,7 @@ impl ApplicationClient {
         self.read(owner, |client| {
             let (endpoint, method, input) = (endpoint.clone(), method.clone(), input.clone());
             async move {
+                require_terminal_control_for_client(&client, &endpoint, &method).await?;
                 let kind = video::subscription_kind(owner, &client, &endpoint, &method).await?;
                 Ok((client.subscribe(&endpoint, &method, input).await?, kind))
             }
@@ -804,6 +805,31 @@ fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(
     Ok(())
 }
 
+fn require_terminal_control_if_needed(
+    endpoint: &str,
+    method: &str,
+    actual: &Contract,
+) -> Result<(), String> {
+    if endpoint == "terminal" && matches!(method, "acquire" | "control") {
+        // Gate both acquire and control against the live-only Query contract before any keystrokes
+        // can reach an older Host whose Mutation control would persist them to SQLite.
+        require_contract("terminal", "control", actual)?;
+    }
+    Ok(())
+}
+
+async fn require_terminal_control_for_client(
+    client: &Client,
+    endpoint: &str,
+    method: &str,
+) -> Result<(), String> {
+    if endpoint == "terminal" && matches!(method, "acquire" | "control") {
+        let contract = client.describe("terminal").await?.contract;
+        require_terminal_control_if_needed(endpoint, method, &contract)?;
+    }
+    Ok(())
+}
+
 #[class]
 impl ApplicationHost {
     pub async fn choose_app_icon(this: Instance<Self>) -> Result<Option<String>, String> {
@@ -1216,11 +1242,12 @@ impl ApplicationHost {
         }
         drop(this);
         execute(owner.clone(), async move {
-            owner
-                .fleet
-                .root(&root_id)?
-                .query(&endpoint, &method, input)
-                .await
+            let root = owner.fleet.root(&root_id)?;
+            if endpoint == "terminal" && method == "control" {
+                let client = root.application().await?;
+                require_terminal_control_for_client(&client, &endpoint, &method).await?;
+            }
+            root.query(&endpoint, &method, input).await
         })
         .await
     }
@@ -1321,11 +1348,12 @@ impl ApplicationHost {
                     .await?;
                 (subscription.into(), kind.video().cloned())
             } else {
-                let subscription = owner
-                    .fleet
-                    .root(&root_id)?
-                    .subscribe(&endpoint, &method, input)
-                    .await?;
+                let root = owner.fleet.root(&root_id)?;
+                if endpoint == "terminal" && method == "acquire" {
+                    let client = root.application().await?;
+                    require_terminal_control_for_client(&client, &endpoint, &method).await?;
+                }
+                let subscription = root.subscribe(&endpoint, &method, input).await?;
                 let video = (endpoint == AGENT && method == "roomSpaceConnect")
                     .then_some(RoomVideo::Remote);
                 (subscription, video)
@@ -1631,6 +1659,18 @@ impl ApplicationHost {
         realtime::capabilities()
     }
 
+    pub fn realtime_cascade_supported(&self) -> bool {
+        realtime::cascade_supported()
+    }
+
+    pub fn realtime_tts_voices(&self) -> Vec<serde_json::Value> {
+        realtime::tts_voices()
+    }
+
+    pub fn resolve_realtime_endpoint(&self, input: JsonValue) -> Result<String, String> {
+        realtime::resolve_endpoint(input)
+    }
+
     pub async fn start_realtime(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
         let owner = this.with(realtime::desktop)?;
         realtime::start(&owner, input)
@@ -1645,6 +1685,15 @@ impl ApplicationHost {
 
     pub fn mute_realtime(&self, muted: bool) -> Result<(), String> {
         realtime::desktop(self)?.realtime.mute(muted)
+    }
+
+    pub async fn send_realtime_text(this: Instance<Self>, text: String) -> Result<(), String> {
+        let owner = this.with(realtime::desktop)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.realtime.send_text(&owner, text).await
+        })
+        .await
     }
 
     pub async fn next_realtime(this: Instance<Self>) -> Result<JsonValue, String> {
@@ -2501,7 +2550,10 @@ impl ApplicationHost {
                     let endpoint = endpoint.clone();
                     let method = method.clone();
                     let input = input.clone();
-                    async move { client.query(&endpoint, &method, input).await }
+                    async move {
+                        require_terminal_control_for_client(&client, &endpoint, &method).await?;
+                        client.query(&endpoint, &method, input).await
+                    }
                 })
                 .await
         })
@@ -3472,5 +3524,50 @@ mod tests {
             require_file_to_open(&sock_path),
             Err("open_path_unsupported".to_owned())
         );
+    }
+
+    #[test]
+    fn legacy_mutation_terminal_control_contract_blocks_acquire_and_control_before_input() {
+        use super::require_terminal_control_if_needed;
+        use maka_plugin_core::contract::{Interface, MethodMode};
+
+        let current = maka_workspace_api::terminal::contract();
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "acquire", &current),
+            Ok(())
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "control", &current),
+            Ok(())
+        );
+
+        let mut legacy = current.clone();
+        let Interface::Service { methods } = &mut legacy.interface else {
+            panic!("terminal contract must be a service");
+        };
+        methods
+            .get_mut("control")
+            .expect("terminal.control descriptor")
+            .mode = MethodMode::Mutation;
+
+        let expected_err = Err(
+            "Host terminal.control has an incompatible method contract; update this Host to use this feature"
+                .to_owned(),
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "acquire", &legacy),
+            expected_err
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "control", &legacy),
+            expected_err
+        );
+        // Read-only terminal inspection on an older Host remains permitted.
+        for readonly_method in ["list", "read", "watch", "watchOutput"] {
+            assert_eq!(
+                require_terminal_control_if_needed("terminal", readonly_method, &legacy),
+                Ok(())
+            );
+        }
     }
 }

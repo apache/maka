@@ -128,6 +128,7 @@ const ICONS = [
   'settings',
   'shield',
   'smart_toy',
+  'star',
   'sticky_note_2',
   'stop',
   'tag',

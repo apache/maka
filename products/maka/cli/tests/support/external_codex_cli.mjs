@@ -1019,7 +1019,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (turn || params.threadId !== thread) throw Error('Duplicate or wrong turn');
         const text = params.input.find((part) => part.type === 'text').text;
         job = submittedJob(text);
-        if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait', 'Baka-sleep'].includes(job.label))
+        if (
+          !['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait', 'Baka-sleep', 'Baka-sleep-empty'].includes(
+            job.label,
+          )
+        )
           throw Error('Unknown test scenario');
         turn = randomUUID();
         await reply(id, { turn: { id: turn } });
@@ -1050,6 +1054,19 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           });
           await record('slept', { text: result.content[0].text });
           return terminal('completed');
+        }
+        if (job.label === 'Baka-sleep-empty') {
+          await initializeTools();
+          const result = await callTool('sleep', {
+            reply: { messageId: 'baka-codex-sleep-empty', messages: [{ text: 'All done.' }] },
+          });
+          await record('slept', { text: result.content[0].text });
+          await event('item/started', {
+            threadId: thread,
+            turnId: turn,
+            item: { type: 'agentMessage', id: 'msg-empty-' + turn, text: '' },
+          });
+          return;
         }
         return;
       }

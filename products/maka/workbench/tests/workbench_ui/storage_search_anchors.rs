@@ -119,3 +119,17 @@ fn storage_page_keeps_unknown_anchor_ids_unhighlighted() {
         );
     }
 }
+
+#[test]
+fn storage_show_more_recovers_a_conversation_that_moved_to_the_front() {
+    let mut app = start_fixture();
+    app.wait_for("text:Categories").unwrap();
+    app.send_host_event("open-sessions", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:rows:50:true").unwrap();
+    app.send_host_event("move-last-and-append", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:/rows:.*:false/").unwrap();
+    assert!(app.screen().shows("rows:51:false"));
+    assert!(app.screen().shows("session-50"));
+}

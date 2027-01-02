@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host, Output } from './host';
+import type { AgentSession, RoomAgentPicker } from '../../../../packages/plugin-sdk/src/index.js';
+import { rejectsExcludeScheduled } from './catalogStatus.ts';
+import type { Host, Input, Output } from './host';
 import { roomResult } from './roomMessage.ts';
 import { performSessionAction } from './sessionLifecycleErrors.ts';
 
@@ -55,4 +56,58 @@ export async function changeRoomMember(
         },
   });
   return roomResult<Output<'agent', 'roomManage'>>(reply);
+}
+
+/** Conversations a person can bring into a Room: the checks of a plan are not offered. */
+export async function searchRoomAgents(
+  list: (input: Input<'agent', 'list'>) => Promise<Output<'agent', 'list'>>,
+  query: string,
+  picker?: RoomAgentPicker,
+) {
+  const input = {
+    kind: 'agent',
+    filter: 'all',
+    scope: { kind: 'all' },
+    position: { kind: 'start' },
+    titleQuery: query,
+  } satisfies Input<'agent', 'list'>;
+  let excludeScheduled = true;
+  let page: Output<'agent', 'list'>;
+  try {
+    page = await list({ ...input, excludeScheduled });
+  } catch (reason) {
+    if (!rejectsExcludeScheduled(reason)) throw reason;
+    if (picker && !picker.current()) return [];
+    excludeScheduled = false;
+    page = await list(input);
+  }
+  if (!picker) return page.sessions;
+
+  const sessions: AgentSession[] = [];
+  // The Host returns up to 32 agents per page. Allow for the roster plus four
+  // pages of potentially private results, without scanning an entire catalog per keystroke.
+  const maxPages = Math.ceil(picker.excluded.size / 32) + 4;
+  const cursors = new Set<string>();
+  while (picker.current()) {
+    for (const session of page.sessions) {
+      if (!session.archived && !session.incognito && !picker.excluded.has(session.id)) {
+        sessions.push(session);
+        if (sessions.length === picker.limit) return sessions;
+      }
+    }
+    if (
+      !page.after ||
+      !page.sessions.length ||
+      cursors.has(page.after) ||
+      cursors.size + 1 >= maxPages
+    )
+      break;
+    cursors.add(page.after);
+    page = await list({
+      ...input,
+      ...(excludeScheduled && { excludeScheduled }),
+      position: { kind: 'after', cursor: page.after, revision: page.revision },
+    });
+  }
+  return sessions;
 }

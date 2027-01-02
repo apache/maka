@@ -400,6 +400,21 @@ struct Lift {
     alpha: f32,
 }
 
+/// A controlled value update deferred during an IME composition, together with
+/// any `SetSelection` command sent in the same batch.
+struct PendingValue {
+    text: String,
+    count: u32,
+    selection: Option<(u32, u32)>,
+}
+
+/// Outcome of applying a controlled `InputValue` to a native input.
+pub(crate) enum ValueResult {
+    Applied,
+    Stale,
+    Deferred,
+}
+
 /// AppKit can reveal the next line before the input has its new height.
 #[derive(Clone, Copy)]
 enum InsertionScroll {
@@ -473,13 +488,16 @@ pub(crate) struct InputState {
     composition: RefCell<Option<(usize, String)>>,
     #[cfg(feature = "terminal")]
     terminal_original: RefCell<Option<NSRange>>,
-    /// A value from JS (text, count) that came during a composition,
-    /// applied when it ends.
-    pending_value: RefCell<Option<(String, u32)>>,
+    /// A value from JS (text, count, optional same-batch selection) that came
+    /// during a composition, applied when it ends unless superseded by user edits.
+    pending_value: RefCell<Option<PendingValue>>,
     /// A locale or kern update arrived during an IME composition and is deferred until
     /// the composition ends so storage/typing attributes are not rewritten over
     /// marked text.
     pending_locale: Cell<bool>,
+    /// Text-view styling (font, color, paragraph, inset, or animated color)
+    /// changed during an IME composition and is deferred until composition ends.
+    pending_style: Cell<bool>,
     /// A field placeholder update arrived during an IME composition; deferred
     /// so `setPlaceholderAttributedString` does not restart editing and commit
     /// marked text.
@@ -664,15 +682,21 @@ impl Ctx {
         let composing = marked.is_some();
         *input.composition.borrow_mut() = marked.clone();
         if !composing {
-            if let Some((value, count)) = input.pending_value.take() {
+            let mut paired_selection = None;
+            if let Some(pending) = input.pending_value.take() {
                 // Only if JS saw every edit (a commit that changed the text was
-                // reported before).
+                // reported before). If the value is stale, drop its paired
+                // selection with it so the caret stays where the commit left it.
                 let seen = input.editor.borrow().text() == *input.known.borrow();
-                if seen {
-                    input.apply_value(&value, count);
+                if seen && pending.count >= input.count.get() {
+                    input.apply_value(&pending.text, pending.count);
+                    paired_selection = pending.selection;
                 }
             }
-            if input.pending_locale.replace(false) {
+            if input.pending_style.replace(false) {
+                input.pending_locale.set(false);
+                input.flush_pending_style();
+            } else if input.pending_locale.replace(false) {
                 let config = input.config.borrow();
                 let locale = config.locale;
                 let spacing = input_kern(&config.style);
@@ -681,6 +705,12 @@ impl Ctx {
                 input.editor.borrow().apply_spacing(spacing, &color, locale);
             }
             input.flush_pending_placeholder_if_empty();
+            if let Some((start, end)) = input.pending_selection.take().or(paired_selection) {
+                if !input.editor.borrow().select(start, end) {
+                    input.pending_selection.set(Some((start, end)));
+                }
+                input.cx.caret_later();
+            }
         }
         // The core measures what the input shows meanwhile (the marked text
         // is in the editor's text), so a composition that wraps a line
@@ -4218,6 +4248,72 @@ impl InputState {
         self.placeholder.setHidden(!shown);
     }
 
+    /// Reapplies text styling deferred while an IME composition was active.
+    fn flush_pending_style(&self) {
+        let config = self.config.borrow().clone();
+        let editor = self.editor.borrow().clone();
+        let font = crate::text::ns_font(&config.style);
+        let color = self.text_color();
+        let align = alignment(config.align);
+        let direction = if config.rtl {
+            NSWritingDirection::RightToLeft
+        } else {
+            NSWritingDirection::Natural
+        };
+        match &editor {
+            Editor::Line { field, .. } => {
+                field.setTextColor(Some(&color));
+                match field.currentEditor() {
+                    Some(ed) => ed.setTextColor(Some(&color)),
+                    None => {
+                        apply_field_text(field, &color, input_kern(&config.style), config.locale)
+                    }
+                }
+                editor.apply_spacing(input_kern(&config.style), &color, config.locale);
+            }
+            Editor::Area {
+                view: text,
+                storage,
+                ..
+            } => {
+                let line =
+                    LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
+                let style = paragraph(line, align, direction);
+                if self.undo_manager.borrow().is_some()
+                    && text.defaultParagraphStyle().as_deref() != Some(&*style)
+                {
+                    storage.setDelegate(Some(ProtocolObject::from_ref(&*self.delegate)));
+                }
+                if text.font().as_deref() != Some(&*font) {
+                    text.setFont(Some(&font));
+                }
+                if text.textColor().as_deref() != Some(&*color) {
+                    text.setTextColor(Some(&color));
+                }
+                if text.alignment() != align {
+                    text.setAlignment(align);
+                }
+                if text.baseWritingDirection() != direction {
+                    text.setBaseWritingDirection(direction);
+                }
+                let paragraph_applied = apply_paragraph(text, storage, &style);
+                apply_kern(text, Some(storage), input_kern(&config.style));
+                let locale_applied = apply_text_locale(text, Some(storage), config.locale);
+                self.pending_locale.set(!locale_applied);
+                if !paragraph_applied {
+                    self.pending_style.set(true);
+                }
+                if (text.textContainerInset().height - line.inset).abs() > 1e-6 {
+                    text.setTextContainerInset(CGSize::new(0.0, line.inset));
+                }
+                if editor.focused() {
+                    let _ = self.style_editor();
+                    reveal_caret_later(text);
+                }
+            }
+        }
+    }
+
     /// Applies a deferred field placeholder update once the editor is no
     /// longer composing and has no visible text (so `setPlaceholderAttributedString`
     /// never interrupts an active edit or commits IME marked text).
@@ -4536,6 +4632,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             terminal_original: RefCell::new(None),
             pending_value: RefCell::new(None),
             pending_locale: Cell::new(false),
+            pending_style: Cell::new(false),
             pending_placeholder: Cell::new(false),
             editing: Cell::new(false),
             insertion_scroll: Cell::new(InsertionScroll::Native),
@@ -4870,9 +4967,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let became_readonly = input.config.borrow().editable && !config.editable;
-    let became_editable = !input.config.borrow().editable && config.editable;
-    let smoothing = input.config.borrow().style.font_smoothing != config.style.font_smoothing;
+    let old = input.config.borrow().clone();
+    let became_readonly = old.editable && !config.editable;
+    let became_editable = !old.editable && config.editable;
+    let smoothing = old.style.font_smoothing != config.style.font_smoothing;
     let swap = match &*input.editor.borrow() {
         Editor::Line { secure, .. } => config.multiline || *secure != config.secure,
         Editor::Area { .. } => !config.multiline,
@@ -4972,60 +5070,136 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view: text,
             storage,
         } => {
+            let initial = swap || !input.configured.get();
+            let composing = text.hasMarkedText() && !became_readonly;
             let line = LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
             let style = paragraph(line, align, direction);
-            // Ordinary typing needs no storage delegate until an undo record
-            // can contain a paragraph style older than the current one.
-            if input.undo_manager.borrow().is_some()
-                && text.defaultParagraphStyle().as_deref() != Some(&*style)
-            {
-                storage.setDelegate(Some(ProtocolObject::from_ref(&*input.delegate)));
+            if initial || old.scrollbar_visible != config.scrollbar_visible {
+                // A built-in bar of the app's takes the indicator's place; the
+                // text still scrolls with the wheel, the keys and the caret.
+                scroller.setHasVerticalScroller(config.scrollbar_visible);
             }
-            // A built-in bar of the app's takes the indicator's place; the
-            // text still scrolls with the wheel, the keys and the caret.
-            scroller.setHasVerticalScroller(config.scrollbar_visible);
-            text.setFont(Some(&font));
-            text.setTextColor(Some(&color));
-            text.setAlignment(align);
-            text.setBaseWritingDirection(direction);
-            text.setEditable(config.editable);
-            text.setSelectable(true);
+            if initial || old.editable != config.editable {
+                text.setEditable(config.editable);
+            }
+            if initial {
+                text.setSelectable(true);
+            }
             // Never in a password shown as plain text.
+            let old_correct = old.auto_correct && !old.visible_password();
             let correct = config.auto_correct && !config.visible_password();
-            text.setContinuousSpellCheckingEnabled(correct);
-            text.setAutomaticSpellingCorrectionEnabled(correct);
-            // Smart quotes, dashes and text replacement are the system's
-            // corrections too: off with `autoCorrect`, else the user's
-            // settings (Keyboard › Text Input), so typed code stays as typed.
-            text.setAutomaticQuoteSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
-            );
-            text.setAutomaticDashSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
-            );
-            text.setAutomaticTextReplacementEnabled(
-                correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
-            );
-            apply_paragraph(text, storage, &style);
-            apply_kern(text, Some(storage), input_kern(&config.style));
-            let applied = apply_text_locale(text, Some(storage), config.locale);
-            input.pending_locale.set(!applied);
-            // The space above the first line and below the last.
-            text.setTextContainerInset(CGSize::new(0.0, line.inset));
-            let label = &input.placeholder;
-            let placeholder_color = placeholder_color(config);
-            label.setFont(Some(&font));
-            label.setTextColor(Some(&placeholder_color));
-            label.setAlignment(align);
-            label.setBaseWritingDirection(direction);
-            let hint = attributed_text(
-                &NSString::from_str(&config.placeholder),
-                &font,
-                &placeholder_color,
-                input_kern(&config.style),
-                config.locale,
-            );
-            label.setAttributedStringValue(&hint);
+            if initial || old_correct != correct {
+                text.setContinuousSpellCheckingEnabled(correct);
+                text.setAutomaticSpellingCorrectionEnabled(correct);
+                // Smart quotes, dashes and text replacement are the system's
+                // corrections too: off with `autoCorrect`, else the user's
+                // settings (Keyboard › Text Input), so typed code stays as typed.
+                text.setAutomaticQuoteSubstitutionEnabled(
+                    correct && NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
+                );
+                text.setAutomaticDashSubstitutionEnabled(
+                    correct && NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
+                );
+                text.setAutomaticTextReplacementEnabled(
+                    correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
+                );
+            }
+            let font_changed = initial || text.font().as_deref() != Some(&*font);
+            let color_changed = initial || text.textColor().as_deref() != Some(&*color);
+            let align_changed = initial || old.align != config.align;
+            let direction_changed = initial || old.rtl != config.rtl;
+            let paragraph_changed = initial
+                || font_changed
+                || align_changed
+                || direction_changed
+                || old.style.line_height != config.style.line_height
+                || text.defaultParagraphStyle().as_deref() != Some(&*style);
+            let kern_changed = initial || input_kern(&old.style) != input_kern(&config.style);
+            let locale_changed = initial || old.locale != config.locale;
+            let inset_changed =
+                initial || (text.textContainerInset().height - line.inset).abs() > 1e-6;
+            let text_style_changed = font_changed
+                || color_changed
+                || align_changed
+                || direction_changed
+                || paragraph_changed
+                || kern_changed
+                || locale_changed
+                || inset_changed;
+            if composing {
+                if text_style_changed {
+                    input.pending_style.set(true);
+                }
+            } else {
+                // Ordinary typing needs no storage delegate until an undo record
+                // can contain a paragraph style older than the current one.
+                if paragraph_changed
+                    && input.undo_manager.borrow().is_some()
+                    && text.defaultParagraphStyle().as_deref() != Some(&*style)
+                {
+                    storage.setDelegate(Some(ProtocolObject::from_ref(&*input.delegate)));
+                }
+                if font_changed {
+                    text.setFont(Some(&font));
+                }
+                if color_changed {
+                    text.setTextColor(Some(&color));
+                }
+                if align_changed {
+                    text.setAlignment(align);
+                }
+                if direction_changed {
+                    text.setBaseWritingDirection(direction);
+                }
+                if paragraph_changed {
+                    let applied = apply_paragraph(text, storage, &style);
+                    if !applied {
+                        input.pending_style.set(true);
+                    }
+                }
+                if kern_changed {
+                    apply_kern(text, Some(storage), input_kern(&config.style));
+                }
+                if locale_changed {
+                    let applied = apply_text_locale(text, Some(storage), config.locale);
+                    input.pending_locale.set(!applied);
+                }
+                if inset_changed {
+                    // The space above the first line and below the last.
+                    text.setTextContainerInset(CGSize::new(0.0, line.inset));
+                }
+            }
+            let placeholder_changed = initial
+                || old.placeholder != config.placeholder
+                || old.placeholder_color != config.placeholder_color
+                || (config.placeholder_color.is_none() && old.style.color != config.style.color)
+                || font_changed
+                || align_changed
+                || direction_changed
+                || kern_changed
+                || locale_changed;
+            if placeholder_changed {
+                let label = &input.placeholder;
+                let placeholder_color = placeholder_color(config);
+                label.setFont(Some(&font));
+                label.setTextColor(Some(&placeholder_color));
+                label.setAlignment(align);
+                label.setBaseWritingDirection(direction);
+                let hint = attributed_text(
+                    &NSString::from_str(&config.placeholder),
+                    &font,
+                    &placeholder_color,
+                    input_kern(&config.style),
+                    config.locale,
+                );
+                if initial
+                    || !label
+                        .attributedStringValue()
+                        .isEqualToAttributedString(&hint)
+                {
+                    label.setAttributedStringValue(&hint);
+                }
+            }
         }
     }
     *input.config.borrow_mut() = config.clone();
@@ -5054,11 +5228,38 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         input.redraw_glyphs();
     }
     if editor.focused() {
-        let _ = input.style_editor();
-        // A new font or paragraph style lays the text out again from
-        // estimates: keep the line being edited in view.
-        if let Editor::Area { view, .. } = &editor {
-            reveal_caret_later(view);
+        match &editor {
+            Editor::Area { view, .. } => {
+                let initial = swap || !input.configured.get();
+                let chrome_changed = initial
+                    || old.caret_hidden != config.caret_hidden
+                    || old.caret_color != config.caret_color
+                    || old.selection_color != config.selection_color
+                    || old.style.color != config.style.color
+                    || input_kern(&old.style) != input_kern(&config.style)
+                    || old.locale != config.locale;
+                let metrics_changed = initial
+                    || old.style != config.style
+                    || old.align != config.align
+                    || old.rtl != config.rtl;
+                if view.hasMarkedText() && !became_readonly {
+                    if chrome_changed || metrics_changed {
+                        input.pending_style.set(true);
+                    }
+                } else {
+                    if chrome_changed {
+                        let _ = input.style_editor();
+                    }
+                    // A new font or paragraph style lays the text out again from
+                    // estimates: keep the line being edited in view.
+                    if metrics_changed {
+                        reveal_caret_later(view);
+                    }
+                }
+            }
+            Editor::Line { .. } => {
+                let _ = input.style_editor();
+            }
         }
     }
     input.update_placeholder();
@@ -5341,17 +5542,30 @@ fn apply_storage_kern(storage: &NSTextStorage, range: NSRange, spacing: Option<P
 /// empty view or at index 0 (with no preceding character to inherit from)
 /// otherwise falls back to `typingAttributes` and resets the paragraph's line
 /// height to AppKit's default.
-fn apply_paragraph(text: &NSTextView, storage: &NSTextStorage, style: &NSParagraphStyle) {
-    text.setDefaultParagraphStyle(Some(style));
-    let typing = NSMutableDictionary::dictionaryWithDictionary(&text.typingAttributes());
-    // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit attribute
-    // key taking an `NSParagraphStyle`, and the resulting dictionary stays
-    // valid typing attributes for the text view.
-    unsafe {
-        typing.insert(NSParagraphStyleAttributeName, style);
-        text.setTypingAttributes(&typing);
+fn apply_paragraph(text: &NSTextView, storage: &NSTextStorage, style: &NSParagraphStyle) -> bool {
+    // Rewriting typing attributes or text storage while marked text is active
+    // breaks AppKit IME composition.
+    if text.hasMarkedText() && text.markedRange().length > 0 {
+        return false;
+    }
+    if text.defaultParagraphStyle().as_deref() != Some(style) {
+        text.setDefaultParagraphStyle(Some(style));
+    }
+    let current = text
+        .typingAttributes()
+        .objectForKey(unsafe { NSParagraphStyleAttributeName });
+    if !style.isEqual(current.as_deref()) {
+        let typing = NSMutableDictionary::dictionaryWithDictionary(&text.typingAttributes());
+        // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit attribute
+        // key taking an `NSParagraphStyle`, and the resulting dictionary stays
+        // valid typing attributes for the text view.
+        unsafe {
+            typing.insert(NSParagraphStyleAttributeName, style);
+            text.setTypingAttributes(&typing);
+        }
     }
     apply_storage_paragraph(storage, NSRange::new(0, storage.length()), style);
+    true
 }
 
 fn apply_storage_paragraph(storage: &NSTextStorage, range: NSRange, style: &NSParagraphStyle) {
@@ -6412,21 +6626,29 @@ pub(crate) fn current_text(view: &NshView) -> Option<String> {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`;
-/// during a composition it waits for the composition to end. True when it
-/// is dropped as stale now: a selection JS set with it is stale too.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
+/// during a composition it waits for the composition to end. Reports whether it
+/// was applied, dropped as stale, or deferred for active IME composition.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> ValueResult {
     let Some(input) = view.state().input.clone() else {
-        return false;
+        return ValueResult::Applied;
     };
     let editor = input.editor.borrow().clone();
     if input.composition.borrow().is_some() || editor.marked_text().is_some() {
-        *input.pending_value.borrow_mut() = Some((text.to_owned(), count));
-        return false;
+        *input.pending_value.borrow_mut() = Some(PendingValue {
+            text: text.to_owned(),
+            count,
+            selection: None,
+        });
+        return ValueResult::Deferred;
     }
     *input.pending_value.borrow_mut() = None;
     let stale = count < input.count.get();
     input.apply_value(text, count);
-    stale
+    if stale {
+        ValueResult::Stale
+    } else {
+        ValueResult::Applied
+    }
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -6445,7 +6667,16 @@ pub(crate) fn animated(view: &NshView) {
         Editor::Line { field, .. } => {
             field.setTextColor(Some(&color));
             match field.currentEditor() {
-                Some(editor) => editor.setTextColor(Some(&color)),
+                Some(editor) => {
+                    if editor
+                        .downcast_ref::<NSTextView>()
+                        .is_some_and(|text| text.hasMarkedText())
+                    {
+                        input.pending_style.set(true);
+                    } else {
+                        editor.setTextColor(Some(&color));
+                    }
+                }
                 None => {
                     let config = input.config.borrow();
                     let spacing = input_kern(&config.style);
@@ -6455,7 +6686,13 @@ pub(crate) fn animated(view: &NshView) {
                 }
             }
         }
-        Editor::Area { view, .. } => view.setTextColor(Some(&color)),
+        Editor::Area { view, .. } => {
+            if view.hasMarkedText() {
+                input.pending_style.set(true);
+            } else {
+                view.setTextColor(Some(&color));
+            }
+        }
     }
 }
 
@@ -6994,12 +7231,38 @@ pub(crate) fn paste(view: &NshView) {
     let _: () = unsafe { msg_send![&*editor, paste: None::<&AnyObject>] };
 }
 
+/// `setSelection` paired with a deferred `InputValue` from the same batch.
+pub(crate) fn set_selection_for_pending_value(view: &NshView, start: u32, end: u32) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    if let Some(pending) = input.pending_value.borrow_mut().as_mut() {
+        pending.selection = Some((start, end));
+        input.pending_selection.set(None);
+        return;
+    }
+    set_selection(view, start, end);
+}
+
 /// `setSelection` (UTF-16 offsets).
 pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let selected = input.editor.borrow().select(start, end);
+    let editor = input.editor.borrow();
+    let composing = editor
+        .editing()
+        .and_then(|ed| ed.downcast::<NSTextView>().ok())
+        .is_some_and(|text| text.hasMarkedText())
+        || input.composition.borrow().is_some();
+    if composing {
+        if let Some(pending) = input.pending_value.borrow_mut().as_mut() {
+            pending.selection = None;
+        }
+        input.pending_selection.set(Some((start, end)));
+        return;
+    }
+    let selected = editor.select(start, end);
     if !selected {
         // A field only has a selection while it is edited.
         input.pending_selection.set(Some((start, end)));

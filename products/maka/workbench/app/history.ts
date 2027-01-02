@@ -204,6 +204,25 @@ export function activityMessage(origin: MessageOrigin | null | undefined): boole
   );
 }
 
+export function hidesActivityPreview(origin: MessageOrigin | null | undefined): boolean {
+  return (
+    origin?.kind === 'work_facts_delta' ||
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery'
+  );
+}
+
+export function isInternalControlOrigin(origin: MessageOrigin | null | undefined): boolean {
+  return (
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery' ||
+    origin?.kind === 'work_facts_delta' ||
+    origin?.kind === 'baka_worker' ||
+    origin?.kind === 'discovery_report' ||
+    origin?.kind === 'goal'
+  );
+}
+
 type ChatRow = Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position' | 'work'>;
 
 function chatInput(row: ChatRow) {
@@ -794,10 +813,10 @@ export class HistoryRows {
         }
         const old = previous === undefined ? -1 : turn.indexOf(previous);
         if (old >= 0) turn[old] = row;
+        else if (!turn.length || compareRows(row, turn[turn.length - 1]) >= 0) turn.push(row);
         else {
           const before = turn.findIndex((item) => compareRows(row, item) < 0);
-          if (before < 0) turn.push(row);
-          else turn.splice(before, 0, row);
+          turn.splice(before, 0, row);
         }
       }
       if (previous?.tool?.call && !previous.tool.result) {

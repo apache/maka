@@ -1,7 +1,7 @@
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
 Fork: https://github.com/maka-agent/cua
-Revision: d42de2981c901a03ab57480902072101b13885e0
+Revision: 8ae6e4dd73d9afac6183806d8508193c0e2089b9
 The pinned fork tracks upstream Cua Driver 0.79.1, retains Maka's active
 browser-extension, cursor-overlay, and desktop adaptations, and omits the
 optional LGPL-2.1-or-later KDE keystate Wayland protocol.

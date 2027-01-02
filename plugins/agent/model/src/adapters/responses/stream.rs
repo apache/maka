@@ -137,7 +137,10 @@ async fn emit(
             result = sender.emit(event.into()) => result?,
         }
     }
-    Ok(())
+    match decoder.take_stopped() {
+        Some(error) => Err(failure(error, quota_scope)),
+        None => Ok(()),
+    }
 }
 #[allow(clippy::too_many_arguments)]
 async fn prepare_missing_file_retry(
@@ -682,6 +685,15 @@ fn failure(error: super::Error, quota_scope: QuotaScope) -> ModelError {
             )
             .with_retained_output(retained_output_safe),
         ),
+        Error::Withheld {
+            reason,
+            replay_safe,
+        } => ModelError::Provider(ProviderFailure::new(
+            ProviderFailureReason::Withheld,
+            super::super::error::withheld(&reason, reason == "content_filter"),
+            replay_safe,
+            None,
+        )),
         Error::Provider {
             error,
             headers,

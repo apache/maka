@@ -20,7 +20,14 @@
 use maka_agent_facts::tools::ToolError;
 use maka_plugin_core::shell_run::PipeStream;
 use maka_process::{Command, PipeEvent, PipeResult, ProcessOutcome, ShellExecutor, Termination};
+#[cfg(unix)]
+use rustix::{
+    fs::{Mode, OFlags, open},
+    io::{Errno, write},
+    process::{Pid, Signal, kill_process, test_kill_process},
+};
 use std::{path::Path, time::Duration};
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 fn shell(cwd: &Path, posix: &str, powershell: &str) -> Command {
@@ -124,66 +131,55 @@ async fn finish_observed(
     .unwrap()
 }
 
-#[tokio::test]
-async fn foreground_shell_times_out_like_observe() {
-    let cwd = tempfile::tempdir().unwrap();
-    let command = || shell(cwd.path(), "exec sleep 300", "Start-Sleep -Seconds 300");
+#[cfg_attr(unix, tokio::test(start_paused = true))]
+#[cfg_attr(windows, tokio::test)]
+async fn foreground_shell_interrupts_started_processes_like_observe() {
+    let probes: [_; 4] = std::array::from_fn(|_| Probe(tempfile::tempdir().unwrap()));
+    let source = probe_source(QUIET, "", "exec sleep 15");
+    let ready = probes.each_ref().map(|probe| probe.0.path().join("pid"));
+    let powershell = "Set-Content pid started; Start-Sleep -Seconds 300";
+    let [timed, observed_timed, cancelled, observed_cancelled] = probes
+        .each_ref()
+        .map(|probe| shell(probe.0.path(), &source, powershell));
     let token = CancellationToken::new();
-    let timeout_ms = Some(10);
-    let (foreground, observed) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (timed, observed_timed, cancelled, observed_cancelled, ()) = timeout(LIMIT, async {
         tokio::join!(
-            command().run_shell(timeout_ms, token.clone()),
-            finish_observed(command(), timeout_ms, token),
-        )
-    })
-    .await
-    .expect("shell timeout and cleanup must be bounded");
-    for output in [foreground.unwrap(), observed] {
-        assert!(matches!(
-            output.outcome,
-            ProcessOutcome::Interrupted {
-                reason: Termination::Timeout,
-                ..
-            }
-        ));
-    }
-}
-
-#[tokio::test]
-async fn foreground_shell_cancels_a_started_process_like_observe() {
-    let foreground_dir = tempfile::tempdir().unwrap();
-    let observed_dir = tempfile::tempdir().unwrap();
-    let ready = [&foreground_dir, &observed_dir].map(|dir| dir.path().join("ready"));
-    let cancellation = CancellationToken::new();
-    let command = |cwd| {
-        shell(
-            cwd,
-            ": > ready; exec sleep 300",
-            "Set-Content ready started; Start-Sleep -Seconds 300",
-        )
-    };
-    let (foreground, observed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(
-            command(foreground_dir.path()).run_shell(None, cancellation.clone()),
-            finish_observed(command(observed_dir.path()), None, cancellation.clone()),
+            timed.run_shell(Some(10), CancellationToken::new()),
+            finish_observed(observed_timed, Some(10), CancellationToken::new()),
+            cancelled.run_shell(None, token.clone()),
+            finish_observed(observed_cancelled, None, token.clone()),
             async {
-                while !ready.iter().all(|path| path.exists()) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                let first = if cfg!(unix) { 0 } else { 2 };
+                let start = std::time::Instant::now();
+                while !ready[first..].iter().all(|path| path.exists()) {
+                    assert!(start.elapsed() < LIMIT, "processes did not start");
+                    #[cfg(unix)]
+                    tokio::task::yield_now().await;
+                    #[cfg(windows)]
+                    sleep(Duration::from_millis(10)).await;
                 }
-                cancellation.cancel();
+                #[cfg(unix)]
+                tokio::time::resume();
+                token.cancel();
             },
         )
     })
     .await
-    .expect("both shells must start and cancellation cleanup must be bounded");
-    for output in [foreground.unwrap(), observed] {
-        assert!(matches!(
-            output.outcome,
-            ProcessOutcome::Interrupted {
-                reason: Termination::Cancelled,
-                ..
-            }
-        ));
+    .expect("interruption and cleanup must be bounded");
+    for (output, cancel) in [
+        (timed.unwrap(), false),
+        (observed_timed, false),
+        (cancelled.unwrap(), true),
+        (observed_cancelled, true),
+    ] {
+        let ProcessOutcome::Interrupted { reason, .. } = output.outcome else {
+            panic!("expected interruption, got {:?}", output.outcome);
+        };
+        assert_eq!(matches!(reason, Termination::Cancelled), cancel);
+    }
+    #[cfg(unix)]
+    for probe in &probes {
+        probe.assert_stopped();
     }
 }
 
@@ -193,26 +189,26 @@ async fn foreground_shell_tool_result_includes_duration_ms() {
     use maka_process::SHELL_NAME;
     use serde_json::json;
 
-    let cwd = tempfile::tempdir().unwrap();
-    let executor = ShellExecutor::new(cwd.path(), maka_sandbox::Sandbox::Disabled).unwrap();
-    let command = if cfg!(windows) {
-        "[Console]::Write('ok')"
+    let probe = Probe(tempfile::tempdir().unwrap());
+    let executor = ShellExecutor::new(probe.0.path(), maka_sandbox::Sandbox::Disabled).unwrap();
+    let command = if cfg!(unix) {
+        probe_source(QUIET, ">/dev/null 2>&1", "printf 'ok'")
     } else {
-        "printf 'ok'"
+        "[Console]::Write('ok')".into()
     };
-    let result = executor
-        .invoke(
-            SHELL_NAME.into(),
-            json!({ "command": command, "login": false }),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let run = executor.invoke(
+        SHELL_NAME.into(),
+        json!({ "command": command, "login": false }),
+        CancellationToken::new(),
+    );
+    let result = timeout(LIMIT, run).await.unwrap().unwrap();
     assert_eq!(result["kind"], "terminal");
     assert_eq!(result["status"], "completed");
     assert_eq!(result["exitCode"], 0);
     assert!(result["durationMs"].as_u64().is_some(), "{result}");
     assert_eq!(result["output"]["stdout"], "ok");
+    #[cfg(unix)]
+    probe.release().await;
 }
 
 #[test]
@@ -233,4 +229,112 @@ fn shell_command_validation_matches_the_executor() {
     let long = "x".repeat(70 * 1024);
     maka_process::validate_command(&long).unwrap();
     executor.command_pipes(&long).unwrap();
+}
+
+const LIMIT: Duration = Duration::from_secs(30);
+const QUIET: &str = "mv pid.tmp pid && read line <> gate && : > reply";
+struct Probe(tempfile::TempDir);
+
+fn probe_source(body: &str, redirect: &str, root: &str) -> String {
+    format!(
+        "mkfifo gate || exit 1; /usr/bin/perl -e 'alarm 15; exec @ARGV' /bin/sh -c \
+         'trap \"\" TERM; echo $$ > pid.tmp && {body}' {redirect} &\n\
+         while [ ! -s pid ]; do sleep 0.01; done; {root}"
+    )
+}
+
+#[cfg(unix)]
+impl Probe {
+    fn pid(&self) -> Option<Pid> {
+        let pid = std::fs::read_to_string(self.0.path().join("pid")).ok()?;
+        Pid::from_raw(pid.trim().parse().unwrap())
+    }
+
+    fn assert_stopped(&self) {
+        assert_eq!(test_kill_process(self.pid().unwrap()), Err(Errno::SRCH));
+    }
+
+    async fn release(&self) {
+        let path = self.0.path().join("gate");
+        let gate = open(path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap();
+        assert_eq!(write(&gate, b"go\n").unwrap(), 3);
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        while !self.0.path().join("reply").exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "descendant did not respond"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid() {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_exit_preserves_descendants_only_for_unmanaged_foreground() {
+    use maka_sandbox::Sandbox;
+    enum Wait {
+        Foreground,
+        Observed,
+        Owned,
+    }
+    use Wait::*;
+
+    #[cfg(target_os = "macos")]
+    let seatbelt = Sandbox::Managed {
+        filesystem: maka_sandbox::filesystem::Policy::uniform(
+            maka_sandbox::filesystem::Access::Write,
+        ),
+        network: maka_sandbox::Network::Denied,
+    };
+    let flood = r#"exec /usr/bin/perl -e "syswrite(STDOUT, q{x} x 8192) && rename(q{pid.tmp}, q{pid}) or die \$!;
+        while (syswrite STDOUT, q{x} x 8192) {}""#;
+    for (body, sandbox, wait) in [
+        (QUIET, Sandbox::Disabled, Foreground),
+        (flood, Sandbox::Disabled, Foreground),
+        (QUIET, Sandbox::Disabled, Observed),
+        (QUIET, Sandbox::Disabled, Owned),
+        #[cfg(target_os = "macos")]
+        (QUIET, seatbelt, Foreground),
+    ] {
+        let probe = Probe(tempfile::tempdir().unwrap());
+        let source = probe_source(body, "", "exit 7");
+        let command = shell(probe.0.path(), &source, "")
+            .sandbox(&sandbox)
+            .unwrap();
+        let token = CancellationToken::new();
+        let output = timeout(LIMIT, async {
+            match wait {
+                Foreground => command.run_shell(None, token).await.unwrap(),
+                Observed => finish_observed(command, Some(5000), token).await,
+                Owned => command.run_owned_shell(None, token).await.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(output.outcome, ProcessOutcome::Exited(status) if status.code() == Some(7))
+        );
+        if matches!(wait, Foreground) && matches!(sandbox, Sandbox::Disabled) {
+            let duration = if body == QUIET { 150..1900 } else { 2000..8000 };
+            assert!(duration.contains(&output.duration_ms));
+            assert!(!output.stdout_eof && output.stdout_truncated && output.stderr_truncated);
+            if body == QUIET {
+                probe.release().await;
+            } else {
+                assert_eq!(output.stdout.len(), 65_536);
+            }
+        } else {
+            probe.assert_stopped();
+        }
+    }
 }

@@ -146,8 +146,11 @@ const nshStub = [
 
 const stubSources: Record<string, string> = {
   nsh: nshStub,
-  'nsh/base':
+  'nsh/base': [
     "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet'; export const Dialog = 'Dialog';",
+    "export const NavStack = 'NavStack'; export const NavPage = 'NavPage';",
+    "export function createNavStack() { throw new Error('Unexpected navigation stack in new chat form'); }",
+  ].join('\n'),
   'nsh-system-controls': "export const SegmentedControl = 'SegmentedControl';",
   '../../bridge':
     'export class MutationRejected extends Error {} export const hasAgentEndpoint = () => true;',

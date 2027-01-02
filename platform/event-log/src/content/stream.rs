@@ -314,6 +314,37 @@ pub fn prepare_stream(
         });
     }
 
+    prepare_large_stream(digest, size, reader, false)?
+        .ok_or_else(|| StoreError::InvalidTransition("missing staged payload".into()))
+}
+
+pub fn write_seekable_if_smaller(
+    digest: &str,
+    bytes: u64,
+    reader: &mut dyn Read,
+    writer: &mut impl Write,
+) -> Result<Option<u64>, StoreError> {
+    let size = validate_stream_header(digest, bytes)?;
+    let Some(prepared) = prepare_large_stream(digest, size, reader, true)? else {
+        return Ok(None);
+    };
+    let PreparedPayload::Staged { mut sink, .. } = prepared.payload else {
+        return Err(StoreError::InvalidTransition(
+            "missing seekable stream".into(),
+        ));
+    };
+    let len = sink.copy_to_writer(writer)?;
+    Ok(Some(len))
+}
+
+fn prepare_large_stream(
+    digest: &str,
+    size: i32,
+    reader: &mut dyn Read,
+    skip_raw: bool,
+) -> Result<Option<PreparedStreamContent>, StoreError> {
+    let length = size as usize;
+    let bytes = length as u64;
     let num_frames = length.div_ceil(SEEKABLE_FRAME_BYTES);
     let table_body_len = num_frames
         .checked_mul(SEEK_ENTRY_SIZE)
@@ -325,6 +356,13 @@ pub fn prepare_stream(
         .checked_add(table_body_len)
         .ok_or_else(|| StoreError::InvalidTransition("seekable footer length overflow".into()))?;
 
+    let mut archive_compressor = if skip_raw {
+        let mut compressor = zstd::bulk::Compressor::new(super::ZSTD_LEVEL)?;
+        compressor.include_checksum(true)?;
+        Some(compressor)
+    } else {
+        None
+    };
     let mut hash = Sha256::new();
     let mut chunk_buf = vec![0_u8; SEEKABLE_FRAME_BYTES];
     let mut staged = StagingSink::new();
@@ -334,7 +372,10 @@ pub fn prepare_stream(
         let take = chunk_buf.len().min(remaining);
         reader.read_exact(&mut chunk_buf[..take])?;
         hash.update(&chunk_buf[..take]);
-        let frame = with_compressor(|compressor| compressor.compress(&chunk_buf[..take]))?;
+        let frame = match &mut archive_compressor {
+            Some(compressor) => compressor.compress(&chunk_buf[..take])?,
+            None => with_compressor(|compressor| compressor.compress(&chunk_buf[..take]))?,
+        };
         let comp_size = u32::try_from(frame.len()).map_err(|_| {
             StoreError::InvalidTransition("compressed seekable frame exceeds u32".into())
         })?;
@@ -376,7 +417,7 @@ pub fn prepare_stream(
         footer.push(0);
         footer.extend_from_slice(&SEEKABLE_FOOTER_MAGIC.to_le_bytes());
         staged.write_all(&footer)?;
-        return Ok(PreparedStreamContent {
+        return Ok(Some(PreparedStreamContent {
             digest: digest.to_owned(),
             size,
             payload: PreparedPayload::Staged {
@@ -384,7 +425,10 @@ pub fn prepare_stream(
                 encoding: ENCODING_ZSTD_SEEKABLE,
                 logical_bytes: Some(i64::from(size)),
             },
-        });
+        }));
+    }
+    if skip_raw {
+        return Ok(None);
     }
 
     // Incompressible stream: materialize raw bytes into a staged sink outside the write lock
@@ -409,7 +453,7 @@ pub fn prepare_stream(
         }
         raw_sink.write_all(&dec_buf[..dec_len])?;
     }
-    Ok(PreparedStreamContent {
+    Ok(Some(PreparedStreamContent {
         digest: digest.to_owned(),
         size,
         payload: PreparedPayload::Staged {
@@ -417,7 +461,7 @@ pub fn prepare_stream(
             encoding: ENCODING_RAW,
             logical_bytes: None,
         },
-    })
+    }))
 }
 
 /// Insert an already-prepared `PreparedStreamContent` inside the caller's transaction,

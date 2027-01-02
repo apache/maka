@@ -805,9 +805,9 @@ async fn compaction_summary_and_context_compact_runs_never_leak_into_predictions
                 if tools_after_last_user(&request) > 0 {
                     return Some(
                         TurnPlan::new()
-                            .push_text("done")
+                            .push_tool_call(format!("{id}-sleep"), "sleep", json!({}))
                             .with_usage(Usage::new(final_input_tokens, 1_000))
-                            .finish(FinishReason::Stop),
+                            .finish(FinishReason::ToolCalls),
                     );
                 }
                 Some(
@@ -1283,11 +1283,23 @@ async fn realtime_external_baka_trims_without_inference() {
         .await
         .unwrap();
     let first = call
-        .project("window", 16384, CallBoundary::Open)
+        .project(
+            "window",
+            CallBoundary::Open {
+                effective_limit_tokens: Some(16_384),
+            },
+            &[],
+        )
         .await
         .unwrap();
     let second = call
-        .project("window", 16384, CallBoundary::Window { used: 13000 })
+        .project(
+            "window",
+            CallBoundary::Prewarm {
+                effective_limit_tokens: Some(16_384),
+            },
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(first.bootstrap, second.bootstrap);

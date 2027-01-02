@@ -22,6 +22,7 @@ import {
   effect,
   inputAction,
   keymap,
+  platform,
   signal,
   Scroll,
   Text,
@@ -29,6 +30,20 @@ import {
   type ViewRef,
 } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
+import {
+  Button,
+  DisclosureChevron,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  IconButton,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSecondaryTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import type { SystemPermissionGrant } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import {
   createComputerPermissionSetup,
@@ -43,17 +58,6 @@ import { LoadingIndicator, LoadingState } from './Loading';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader } from './ModalDialog';
 import { errorText, renderText } from './text';
-import {
-  ActionButton,
-  captionTextStyle,
-  C,
-  Disclosure,
-  fontWeights,
-  IconButton,
-  inputTextStyle,
-  lineWidth,
-  radius,
-} from './ui';
 
 // The native factory owns the trusted application URL; no path crosses from the UI.
 const PermissionApplication = nativeComponent<
@@ -79,13 +83,30 @@ export const systemPermissionName = (grant: SystemPermissionDisplayGrant) => {
   }
 };
 
+function useInputTextStyle() {
+  const theme = () => useResolvedTheme();
+  const touch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  return () => ({
+    fontSize: touch() ? 16 : FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : touch() ? 22 : 20,
+  });
+}
+
 export function PermissionDragRow(props: {
   application: string;
   onError(): void;
   onStart(): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const inputStyle = useInputTextStyle();
   const instruction = tr('permissionGuide.drag', { application: props.application });
   const toggle = tr('permissionGuide.listed');
+  const cardSecondary = () =>
+    resolveReadableToneForeground(
+      theme().colors.secondary,
+      theme().surfaces.group.background,
+      theme(),
+    );
   return (
     <View
       class="flex-row items-center gap-2"
@@ -94,20 +115,28 @@ export function PermissionDragRow(props: {
         paddingLeft: 68,
         paddingRight: 12,
         paddingVertical: 8,
-        backgroundColor: C.card,
-        borderRadius: radius(10),
-        borderWidth: lineWidth(),
-        borderColor: C.line,
+        backgroundColor: theme().surfaces.group.background,
+        borderRadius: resolveThemeNominalRadius(theme(), 10),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.line,
       }}
-      hoverStyle={{ borderColor: C.accent }}
+      hoverStyle={{ borderColor: theme().colors.accent }}
     >
       <View class="flex-1 gap-1">
-        <Text style={{ ...inputTextStyle, color: C.text, fontWeight: fontWeights.semibold }}>
+        <Text
+          style={{
+            ...inputStyle(),
+            color: theme().colors.text,
+            fontWeight: FONT_WEIGHTS.semibold,
+          }}
+        >
           {instruction}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggle}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: cardSecondary() }}>
+          {toggle}
+        </Text>
       </View>
-      <Text style={{ color: C.secondary, fontSize: 20 }}>⠿</Text>
+      <Text style={{ color: cardSecondary(), fontSize: 20 }}>⠿</Text>
       <PermissionApplication
         style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, cursor: 'grab' }}
         accessibilityLabel={instruction + ' ' + toggle}
@@ -132,6 +161,8 @@ export function ComputerPermissionSetup(props: {
   onClose?: () => Promise<void> | void;
   onOutcome?: (outcome: NonNullable<ComputerPermissionStatus['outcome']>) => void;
 }) {
+  const theme = () => useResolvedTheme();
+  const inputStyle = useInputTextStyle();
   const model = signal<PermissionSetupState>({
     status: null,
     actions: [],
@@ -166,6 +197,22 @@ export function ComputerPermissionSetup(props: {
       }),
     );
   }
+  const hostBg = () =>
+    inWindow ? theme().surfaces.floating.background : theme().surfaces.sheet.background;
+  const hostTone = (role: 'secondary' | 'muted' | 'danger' | 'success') => {
+    const t = theme();
+    const bg = hostBg();
+    return resolveReadableToneForeground(t.colors[role], bg, t);
+  };
+  const helpLabelColor = () => {
+    const t = theme();
+    const bg = hostBg();
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [bg, resolveOpaqueLayer(t.states.hover, bg), resolveOpaqueLayer(t.states.press, bg)],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const request = () => props.request;
   const canRequest = () => !props.remote && status()?.requestable === true;
   const settled = () => !!status()?.outcome;
@@ -214,7 +261,7 @@ export function ComputerPermissionSetup(props: {
       </If>
       <If when={status()}>
         <If when={awaitingSwitch() && !showApplicationDrag()}>
-          <Text style={{ ...inputTextStyle, color: C.secondary }}>
+          <Text style={{ ...inputStyle(), color: hostTone('secondary') }}>
             {tr('permissionSetup.turnOn', { application: request().application })}
           </Text>
         </If>
@@ -229,13 +276,22 @@ export function ComputerPermissionSetup(props: {
               }}
             />
             <If when={dragFailed()}>
-              <Text role="alert" style={{ ...captionTextStyle, color: C.danger }}>
+              <Text
+                role="alert"
+                style={{ ...resolveSecondaryTextStyle(theme()), color: hostTone('danger') }}
+              >
                 {tr('permissionSetup.dragFailed')}
               </Text>
             </If>
           </View>
         </If>
-        <View style={{ backgroundColor: C.card, borderRadius: radius(8), paddingHorizontal: 12 }}>
+        <View
+          style={{
+            backgroundColor: theme().surfaces.group.background,
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            paddingHorizontal: 12,
+          }}
+        >
           <Each of={grants()} key={(grant) => grant}>
             {(grant, index) => (
               <PermissionRow
@@ -259,7 +315,7 @@ export function ComputerPermissionSetup(props: {
         </View>
         <If when={!settled()}>
           <If when={props.remote || status()?.requestable === false}>
-            <Text style={{ ...inputTextStyle, color: C.secondary }}>
+            <Text style={{ ...inputStyle(), color: hostTone('secondary') }}>
               {props.remote
                 ? props.remoteComputer
                   ? tr('Grant access to {application} in System Settings on {computer}.', {
@@ -274,36 +330,50 @@ export function ComputerPermissionSetup(props: {
           </If>
           <If when={!next()}>
             <View class="flex-row items-center gap-2">
-              <Icon name="check" color={C.success} />
-              <Text style={{ ...inputTextStyle, color: C.secondary, flex: 1 }}>
+              <Icon name="check" color={hostTone('success')} />
+              <Text style={{ ...inputStyle(), color: hostTone('secondary'), flex: 1 }}>
                 {tr('permissionSetup.verifying')}
               </Text>
             </View>
           </If>
           <If when={awaitingSwitch()}>
             <View class="gap-2">
-              <Disclosure
-                label={tr('permissionSetup.help')}
-                open={help()}
+              <Button
+                emphasis="quiet"
+                expanded={help()}
+                accessibilityLabel={tr('permissionSetup.help')}
                 onPress={() => help.set(!help())}
+                style={{
+                  alignSelf: 'flex-start',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  minHeight: 28,
+                  paddingHorizontal: 4,
+                  paddingVertical: 2,
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
+                }}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Text style={{ ...inputTextStyle, color: C.secondary }}>
+                <DisclosureChevron open={help()} size={12} />
+                <Text style={{ ...inputStyle(), color: helpLabelColor() }}>
                   {tr('permissionSetup.help')}
                 </Text>
-              </Disclosure>
+              </Button>
               <If when={help()}>
                 <If when={model().actions.includes('reveal_application')}>
-                  <Text style={{ ...inputTextStyle, color: C.secondary }}>
+                  <Text style={{ ...inputStyle(), color: hostTone('secondary') }}>
                     {tr('permissionSetup.helpBody')}
                   </Text>
-                  <ActionButton
+                  <Button
+                    emphasis="default"
                     label={tr('permissionSetup.finder')}
                     style={{ alignSelf: 'flex-start' }}
                     disabled={busy()}
                     onPress={() => void controller.open('reveal_application')}
                   />
                 </If>
-                <Text style={{ ...inputTextStyle, color: C.secondary }}>
+                <Text style={{ ...inputStyle(), color: hostTone('secondary') }}>
                   {tr('permissionSetup.restartHint')}
                 </Text>
               </If>
@@ -313,7 +383,7 @@ export function ComputerPermissionSetup(props: {
       </If>
       <If when={model().error || closeError()}>
         <View class="gap-2">
-          <Text role="alert" style={{ ...inputTextStyle, color: C.danger }}>
+          <Text role="alert" style={{ ...inputStyle(), color: hostTone('danger') }}>
             {renderText(
               errorText(
                 closeError() ?? model().error,
@@ -322,7 +392,8 @@ export function ComputerPermissionSetup(props: {
             )}
           </Text>
           <If when={!status()}>
-            <ActionButton
+            <Button
+              emphasis="default"
               label={tr('Retry')}
               style={{ alignSelf: 'flex-start' }}
               disabled={busy()}
@@ -336,7 +407,7 @@ export function ComputerPermissionSetup(props: {
   return (
     <View
       class={inWindow ? 'flex-1 min-h-0 gap-4 p-4' : 'gap-4'}
-      style={inWindow ? { backgroundColor: C.floating } : undefined}
+      style={inWindow ? { backgroundColor: theme().surfaces.floating.background } : undefined}
     >
       <View class="flex-row items-start gap-2" style={{ flexShrink: 0 }}>
         <View class="flex-1 min-w-0">
@@ -360,7 +431,7 @@ export function ComputerPermissionSetup(props: {
         </View>
         <If when={!settled() && props.onClose}>
           <IconButton
-            compact
+            size="sm"
             icon="close"
             label={tr('permissionSetup.close')}
             onPress={() => void close()}
@@ -370,35 +441,35 @@ export function ComputerPermissionSetup(props: {
       {inWindow ? <Scroll class="flex-1 min-h-0">{content}</Scroll> : content}
       <View class="gap-2" style={{ flexShrink: 0 }}>
         <If when={!settled() && inWindow}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text style={{ ...resolveSecondaryTextStyle(theme()), color: hostTone('muted') }}>
             {tr('permissionSetup.closeHint')}
           </Text>
         </If>
         <DialogFooter>
           <If when={!settled()}>
-            <ActionButton
+            <Button
+              emphasis="quiet"
               label={
                 model().operation === 'cancelling'
                   ? tr('permissionSetup.cancelling')
                   : tr('permissionSetup.cancel')
               }
-              tone="quiet"
               disabled={model().operation === 'cancelling'}
               onPress={() => void controller.cancel()}
             />
           </If>
           <If when={!settled() && canRequest() && next()}>
-            <ActionButton
+            <Button
               ref={(node) => {
                 primary = node;
               }}
+              emphasis="primary"
               label={tr(
                 model().attempted.includes(next()!)
                   ? 'permissionSetup.openSettings'
                   : 'permissionSetup.enable',
                 { permission: systemPermissionName(next()!) },
               )}
-              tone="primary"
               style={{ maxWidth: '100%' }}
               disabled={
                 busy() ||
@@ -411,10 +482,10 @@ export function ComputerPermissionSetup(props: {
             />
           </If>
           <If when={settled() && props.onClose}>
-            <ActionButton
+            <Button
               autoFocus
+              emphasis="primary"
               label={tr('permissionSetup.done')}
-              tone="primary"
               onPress={() => void close()}
             />
           </If>
@@ -432,31 +503,60 @@ function PermissionRow(props: {
   active: boolean;
   busy: boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const inputStyle = useInputTextStyle();
+  const cardTone = (role: 'muted' | 'secondary' | 'success') =>
+    resolveReadableToneForeground(theme().colors[role], theme().surfaces.group.background, theme());
   return (
     <View
       class="flex-row gap-3 py-2"
       style={
-        props.index > 0 ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft } : undefined
+        props.index > 0
+          ? { borderTopWidth: theme().geometry.lineWidth, borderTopColor: theme().colors.lineSoft }
+          : undefined
       }
     >
       <View class="w-4 h-5 items-center justify-center" accessibilityElementsHidden>
         <If
           when={props.ready}
-          else={<Text style={{ ...captionTextStyle, color: C.muted }}>{props.index + 1}</Text>}
+          else={
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: cardTone('muted'),
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              {props.index + 1}
+            </Text>
+          }
         >
-          <Icon name="check" color={C.success} />
+          <Icon name="check" color={cardTone('success')} />
         </If>
       </View>
       <View class="flex-1 min-w-0 gap-1">
-        <Text style={{ ...inputTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        <Text
+          style={{
+            ...inputStyle(),
+            color: theme().colors.text,
+            fontWeight: FONT_WEIGHTS.medium,
+          }}
+        >
           {props.name}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.purpose}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: cardTone('secondary') }}>
+          {props.purpose}
+        </Text>
         <View class="flex-row items-center gap-2">
           <If when={props.busy}>
             <LoadingIndicator />
           </If>
-          <Text style={{ ...captionTextStyle, color: props.ready ? C.success : C.muted }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: props.ready ? cardTone('success') : cardTone('muted'),
+            }}
+          >
             {props.ready
               ? tr('permissionSetup.ready')
               : props.busy

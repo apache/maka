@@ -27,9 +27,15 @@ import {
   View,
   type ViewStyle,
 } from 'nsh';
+import {
+  darkBackground,
+  lookRadius,
+  resolveReadableToneAcross,
+  sidebarSelectedUsesSheet,
+  type SurfaceLevel,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon } from './Icon';
-import { darkBackground } from './look';
-import { C, radius, sidebarSelectedUsesSheet } from './ui';
 
 /**
  * What a sidebar row tells by shape: `blocked` stopped until the person answers, `asking` has a
@@ -39,13 +45,13 @@ export type SidebarStatusKind = 'working' | 'blocked' | 'asking' | 'failed' | 'u
 
 export const SIDEBAR_MARK_SLOT = 20;
 export const SIDEBAR_MARK_GAP = 8;
+export const SIDEBAR_STATUS_SLOT = 16;
 export const SIDEBAR_SPIN_MS = 1600;
 
-const MARK = 16;
+const MARK = SIDEBAR_STATUS_SLOT;
 const bubble =
   'M5 1.8h6a3.7 3.7 0 0 1 3.7 3.7v2.7a3.7 3.7 0 0 1-3.7 3.7H7.8l-3 2.7c-.5.4-1.1.1-1.1-.5v-2.5A3.7 3.7 0 0 1 1.3 8.2V5.5A3.7 3.7 0 0 1 5 1.8z';
 const question = 'M6.4 5.4a1.65 1.65 0 1 1 2.3 1.5c-.5.2-.7.45-.7.9';
-const roomTail = 'M3.2 13v8.3c0 .7.8 1 1.3.5L9.5 17z';
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -92,8 +98,12 @@ export function assignIdentityColors(
 }
 
 /** What a row's mark lies on: a selected row can be a light sheet on a dark sidebar. */
-const markGround = (selected: boolean) =>
-  selected && sidebarSelectedUsesSheet() ? C.sheet : C.chrome;
+const markGround = (selected: boolean) => {
+  const t = useResolvedTheme();
+  return selected && sidebarSelectedUsesSheet(t)
+    ? t.surfaces.sheet.background
+    : t.surfaces.canvas.background;
+};
 
 /** Never the orange that means the person is waited for. */
 export function identityColor(colors: IdentityColors, id: string, selected = false): string {
@@ -108,7 +118,12 @@ function dotAt(cx: CanvasRenderingContext2D, x: number, y: number, r: number) {
   cx.fill();
 }
 
-function drawMark(cx: CanvasRenderingContext2D, kind: SidebarStatusKind, color: string) {
+function drawMark(
+  cx: CanvasRenderingContext2D,
+  kind: SidebarStatusKind,
+  color: string,
+  cutout: string,
+) {
   cx.lineCap = 'round';
   cx.lineJoin = 'round';
   cx.fillStyle = color;
@@ -126,12 +141,12 @@ function drawMark(cx: CanvasRenderingContext2D, kind: SidebarStatusKind, color: 
       cx.stroke();
       return;
     case 'unread':
-      cx.fill(path(bubble));
+      dotAt(cx, 8, 8, 4);
       return;
     case 'blocked':
       cx.fill(path(bubble));
-      cx.strokeStyle = C.chrome;
-      cx.fillStyle = C.chrome;
+      cx.strokeStyle = cutout;
+      cx.fillStyle = cutout;
       cx.lineWidth = 1.35;
       cx.stroke(path(question));
       dotAt(cx, 8, 9.7, 0.85);
@@ -170,23 +185,33 @@ const glyphs: Record<SidebarStatusKind, string> = {
 
 export function SidebarStatusMark(props: {
   kind(): SidebarStatusKind;
-  /** The color of what the row belongs to; `blocked`, `asking` and `failed` keep their own. */
-  color?: () => string;
   size?: number;
   spin?: () => boolean;
   visible?: () => boolean;
+  surface?: SurfaceLevel;
+  selected?: () => boolean;
   testID?: string;
 }) {
+  const theme = () => useResolvedTheme();
   const size = props.size ?? MARK;
+  const surfaceSpec = () => {
+    const t = theme();
+    const level = props.surface ?? 'canvas';
+    if (level === 'canvas' && props.selected?.() && sidebarSelectedUsesSheet(t)) {
+      return t.surfaces.sheet;
+    }
+    return t.surfaces[level];
+  };
   const color = () => {
+    const t = theme();
+    const spec = surfaceSpec();
     switch (props.kind()) {
-      case 'working':
       case 'unread':
-        return props.color?.() ?? C.accent;
+        return resolveReadableToneAcross(t.colors.accent, [spec.background], t);
       case 'blocked':
-        return C.warning;
+        return resolveReadableToneAcross(t.colors.warning, [spec.background], t);
       default:
-        return C.secondary;
+        return spec.foregrounds.secondary;
     }
   };
   const spinning = () =>
@@ -222,12 +247,12 @@ export function SidebarStatusMark(props: {
             style={[{ width: size, height: size }, { pointerEvents: 'none' }]}
             draw={(cx) => {
               cx.scale(size / MARK, size / MARK);
-              drawMark(cx, props.kind(), color());
+              drawMark(cx, props.kind(), color(), surfaceSpec().background);
             }}
           />
         }
       >
-        <Icon name="check" size={size} color={C.muted} />
+        <Icon name="check" size={size} color={surfaceSpec().foregrounds.muted} />
       </If>
     </View>
   );
@@ -259,23 +284,19 @@ const WORKING_SEAT = 2;
 const WORKING_RING = 3.5;
 const GLOBE_RING = 7.8;
 
-/**
- * A room's own tile: quiet when read, filled with its color as a bubble when something is new.
- * While an Agent works, a ring stays around its dot; a Room that waits for the person shows
- * only that.
- */
+/** A room's own tile. While an Agent works, a ring stays around its dot. */
 export function SidebarRoomTile(props: {
   /** How many Agents are inside, or null for a Room on another computer. */
   agents(): number | null;
   color(): string;
   unread(): boolean;
   selected(): boolean;
-  kind(): 'working' | 'blocked' | null;
+  working(): boolean;
   visible(): boolean;
 }) {
-  const working = () => props.kind() === 'working';
+  const theme = () => useResolvedTheme();
+  const working = props.working;
   const ground = () => markGround(props.selected());
-  const ink = () => (props.unread() ? ground() : props.color());
   const seats = () => {
     const agents = props.agents();
     if (agents === null) return [];
@@ -292,33 +313,29 @@ export function SidebarRoomTile(props: {
     return (
       <Text
         accessibilityElementsHidden
-        style={{
-          color:
-            props.kind() === 'blocked' ? C.warning : props.unread() ? C.accentText : C.secondary,
-        }}
+        style={{ color: props.unread() ? theme().colors.accentText : theme().colors.secondary }}
       >
-        {props.kind() === 'blocked' ? '?' : '#'}
+        #
       </Text>
     );
-  const tile = () => (
-    <>
+  return (
+    <View style={{ width: SIDEBAR_MARK_SLOT, height: SIDEBAR_MARK_SLOT, flexShrink: 0 }}>
       <Canvas
         accessibilityElementsHidden
         style={[
-          { position: 'absolute', left: 0, top: 0, width: 20, height: 24 },
+          { position: 'absolute', left: 0, top: 0, width: 20, height: 20 },
           { pointerEvents: 'none' },
         ]}
         draw={(cx) => {
-          const full = props.unread();
+          const t = theme();
           cx.fillStyle = props.color();
-          if (full) cx.fill(path(roomTail));
-          else cx.globalAlpha = darkBackground(ground()) ? 0.2 : 0.14;
+          cx.globalAlpha = darkBackground(ground()) ? 0.2 : 0.14;
           cx.beginPath();
-          cx.roundRect(0, 0, 20, 20, radius(6));
+          cx.roundRect(0, 0, 20, 20, t.terminal ? 0 : lookRadius(t.look, 6));
           cx.fill();
           cx.globalAlpha = 1;
-          cx.fillStyle = ink();
-          cx.strokeStyle = ink();
+          cx.fillStyle = props.color();
+          cx.strokeStyle = props.color();
           const dots = seats();
           dots.forEach(([x, y], index) => {
             if (!working() || index > 0) dotAt(cx, x, y, SEAT);
@@ -339,7 +356,7 @@ export function SidebarRoomTile(props: {
       />
       <If when={props.agents() === null}>
         <View style={{ position: 'absolute', left: 4, top: 4, ...pulse() }}>
-          <Icon name="globe" size={12} color={ink()} />
+          <Icon name="globe" size={12} color={props.color()} />
         </View>
       </If>
       <If when={working() ? seats()[0] : undefined}>
@@ -353,26 +370,11 @@ export function SidebarRoomTile(props: {
               width: WORKING_SEAT * 2,
               height: WORKING_SEAT * 2,
               borderRadius: WORKING_SEAT,
-              backgroundColor: ink(),
+              backgroundColor: props.color(),
               ...pulse(),
             }}
           />
         )}
-      </If>
-    </>
-  );
-  return (
-    <View
-      style={{
-        width: SIDEBAR_MARK_SLOT,
-        height: SIDEBAR_MARK_SLOT,
-        flexShrink: 0,
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <If when={props.kind() === 'blocked'} else={tile()}>
-        <SidebarStatusMark kind={() => 'blocked'} />
       </If>
     </View>
   );

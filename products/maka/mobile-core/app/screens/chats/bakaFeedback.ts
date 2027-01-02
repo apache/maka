@@ -28,6 +28,27 @@ export function disconnected(value: Feedback) {
   return value === 'offline' || value === 'error';
 }
 
+export function connectionAnnouncements(announce: (message: string) => void) {
+  let previous: string | undefined;
+  let wasOnline: boolean | undefined;
+  return (online: boolean, message: string | undefined) => {
+    const notify = online ? wasOnline === false : message !== previous;
+    previous = message;
+    wasOnline = online;
+    if (notify && message) announce(message);
+  };
+}
+
+export function bakaReconnectPrimary(
+  feedback: Feedback,
+  online: boolean,
+  hasDraft: boolean,
+  retryAvailable: boolean,
+) {
+  if (online || hasDraft || (!connecting(feedback) && !disconnected(feedback))) return;
+  return retryAvailable ? 'reconnect' : 'reconnecting';
+}
+
 // NavStack replaces the cold page as soon as the conversation is usable.
 export function connectionFeedback(
   show: (value: Feedback) => void,

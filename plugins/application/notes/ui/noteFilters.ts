@@ -329,6 +329,7 @@ export function upsertWorkspaceMarkdownEntry<T extends { readonly label: string 
 
 interface WorkspaceCacheSlot<T extends { readonly label: string }> {
   fetchedAt: number;
+  expiry?: ReturnType<typeof setTimeout>;
   files: T[];
   inflight?: Promise<T[]>;
   pendingUpdates?: Map<string, T>;
@@ -345,9 +346,21 @@ export function createWorkspaceMarkdownCache<T extends { readonly label: string 
 ) {
   const entries = new Map<string, WorkspaceCacheSlot<T>>();
 
+  const remove = (id: string) => {
+    const slot = entries.get(id);
+    if (slot?.expiry !== undefined) clearTimeout(slot.expiry);
+    entries.delete(id);
+  };
+
   const invalidate = (sessionId?: string | null) => {
-    if (sessionId) entries.delete(sessionId);
-    else entries.clear();
+    if (sessionId) remove(sessionId);
+    else for (const id of entries.keys()) remove(id);
+  };
+
+  // Start the TTL only after a scan settles. A save must not extend it.
+  const cacheFiles = (id: string, files: T[]) => {
+    const expiry = setTimeout(() => entries.delete(id), ttlMs);
+    entries.set(id, { fetchedAt: nowFn(), files, expiry });
   };
 
   const getOrScan = async (sessionId: string, scan: () => Promise<T[]>): Promise<T[]> => {
@@ -359,9 +372,10 @@ export function createWorkspaceMarkdownCache<T extends { readonly label: string 
     if (existing?.inflight) {
       return existing.inflight;
     }
+    if (existing) remove(sessionId);
     const slot: WorkspaceCacheSlot<T> = {
       fetchedAt: now,
-      files: existing?.files ?? [],
+      files: [],
       pendingUpdates: new Map(),
     };
     const inflight = scan().then(
@@ -373,7 +387,7 @@ export function createWorkspaceMarkdownCache<T extends { readonly label: string 
           }
         }
         if (entries.get(sessionId) === slot) {
-          entries.set(sessionId, { fetchedAt: nowFn(), files: merged });
+          cacheFiles(sessionId, merged);
         }
         return merged;
       },

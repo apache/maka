@@ -36,7 +36,15 @@ import { FadingText } from './Loading';
 import { currentDaySnapshot } from './localDayClock';
 import { currentLocale, tr } from './locale';
 import { formatDayDividerLabel, type DayDividerLabel } from './messageTimeCore.ts';
-import { C, captionTextStyle, durations, easeOut, radius, stateLayer } from './ui';
+import {
+  FONT_SIZES,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const DAY_DIVIDER_EASE = [0.16, 1, 0.3, 1] as const;
 
 /** Today: the time, with the full form on hover. Other days: date, weekday and time. */
 export function dayLabel(at: number): DayLabel {
@@ -52,21 +60,27 @@ export function dayLabel(at: number): DayLabel {
 export type DayLabel = DayDividerLabel;
 
 export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
+  const theme = () => useResolvedTheme();
   const hovered = signal(false);
   const layer = createAnimatedValue(0);
   let row: ViewRef | undefined;
   const setHover = (on: boolean) => {
     if (untracked(hovered) === on) return;
-    const still = platform.idiom === 'terminal' || reduceMotion();
+    const t = theme();
+    const still = t.terminal || t.reducedMotion || reduceMotion();
     // The chip widens to the full date around its center instead of jumping.
     if (!still)
-      row?.animateLayout({ type: 'bezier', bezier: [...easeOut], duration: durations.base });
+      row?.animateLayout({
+        type: 'bezier',
+        bezier: [...DAY_DIVIDER_EASE],
+        duration: t.motion.hoverOut,
+      });
     hovered.set(on);
     if (still) layer.set(on ? 1 : 0);
     else
       void layer.timing(on ? 1 : 0, {
-        duration: durations.fast,
-        easing: Easing.bezier(...easeOut),
+        duration: t.motion.release,
+        easing: Easing.bezier(...DAY_DIVIDER_EASE),
       });
   };
   const hover = (on: boolean) => {
@@ -79,6 +93,16 @@ export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
     }
   });
   cleanup(() => layer.stop());
+  const chipFg = () => {
+    const t = theme();
+    const panelBg = t.surfaces.panel.background;
+    const restBg = resolveOpaqueLayer(t.states.quiet, panelBg);
+    const hoverBg = resolveOpaqueLayer(t.states.hover, restBg);
+    return resolveReadableToneAcross(t.colors.muted, [restBg, hoverBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   return (
     <View
       ref={(view) => {
@@ -92,8 +116,8 @@ export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
         style={{
           paddingHorizontal: 10,
           paddingVertical: 3,
-          borderRadius: radius(8),
-          backgroundColor: stateLayer('quiet'),
+          borderRadius: theme().terminal ? 0 : resolveThemeNominalRadius(theme(), 8),
+          backgroundColor: theme().states.quiet,
           overflow: 'hidden',
         }}
       >
@@ -105,7 +129,7 @@ export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
               right: 0,
               top: 0,
               bottom: 0,
-              backgroundColor: stateLayer('hover'),
+              backgroundColor: theme().states.hover,
               opacity: layer,
             },
             { pointerEvents: 'none' },
@@ -113,39 +137,61 @@ export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
         />
         <FadingText
           text={(hovered() ? null : props.label().short) ?? props.label().long}
-          style={captionTextStyle}
-          color={C.muted}
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            fontVariant: ['tabular-nums'],
+          }}
+          color={chipFg()}
         />
       </View>
     </View>
   );
 }
 
-const wave: CanvasProps['draw'] = (cx, { width, height }) => {
-  const mid = height / 2;
-  cx.lineWidth = 1;
-  cx.strokeStyle = C.accent;
-  cx.beginPath();
-  cx.moveTo(0, mid);
-  for (let x = 0; x <= width; x += 1) cx.lineTo(x, mid + Math.sin((x / 8) * Math.PI) * 1.5);
-  cx.stroke();
-};
-
 /** Marks where the messages that were unread when this visit began start. */
 export function NewDivider() {
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   if (platform.idiom === 'terminal') {
-    const line = { flex: 1, borderTopWidth: 1, borderTopColor: C.accent };
+    const accentFg = () => {
+      const t = theme();
+      return resolveReadableToneAcross(t.colors.accentText, [t.surfaces.panel.background], {
+        dark: t.dark,
+        highContrast: t.highContrast,
+      });
+    };
+    const lineStyle = () => ({
+      flex: 1,
+      borderTopWidth: 1,
+      borderTopColor: theme().colors.accent,
+    });
     return (
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 1, paddingVertical: 1 }}>
-        <View style={line} />
-        <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('New messages divider')}</Text>
-        <View style={line} />
+        <View style={lineStyle()} />
+        <Text style={{ ...captionStyle(), color: accentFg() }}>{tr('New messages divider')}</Text>
+        <View style={lineStyle()} />
       </View>
     );
   }
+  const wave: CanvasProps['draw'] = (cx, { width, height }) => {
+    const mid = height / 2;
+    cx.lineWidth = 1;
+    cx.strokeStyle = theme().colors.accent;
+    cx.beginPath();
+    cx.moveTo(0, mid);
+    for (let x = 0; x <= width; x += 1) cx.lineTo(x, mid + Math.sin((x / 8) * Math.PI) * 1.5);
+    cx.stroke();
+  };
   const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
   if (!reduceMotion())
-    void shown.timing(1, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
+    void shown.timing(1, {
+      duration: theme().motion.panelEnter,
+      easing: Easing.bezier(...DAY_DIVIDER_EASE),
+    });
   cleanup(() => shown.stop());
   return (
     <View
@@ -159,7 +205,9 @@ export function NewDivider() {
       }}
     >
       <Canvas accessibilityElementsHidden style={{ flex: 1, height: 6 }} draw={wave} />
-      <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('New messages divider')}</Text>
+      <Text style={{ ...captionStyle(), color: theme().colors.secondary }}>
+        {tr('New messages divider')}
+      </Text>
       <Canvas accessibilityElementsHidden style={{ flex: 1, height: 6 }} draw={wave} />
     </View>
   );

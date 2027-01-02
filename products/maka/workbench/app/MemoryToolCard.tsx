@@ -42,19 +42,29 @@ import {
 import { manageMemoryLabels } from './toolSessionActivity';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  layered,
+  FONT_SIZES,
+  layeredColor,
   PILL,
-  quietFocusStyle,
-  radius,
-} from './ui';
+  resolveFocusRingStyle,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 
 const LIST_PREVIEW_LIMIT = 8;
 
+function memoryAccentFg(theme: ResolvedTheme): string {
+  return resolveReadableToneAcross(
+    theme.colors.accentText,
+    [theme.surfaces.sheet.background, theme.surfaces.panel.background],
+    { dark: theme.dark, highContrast: theme.highContrast },
+  );
+}
+
 function MemoryPinnedTag() {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
@@ -64,8 +74,17 @@ function MemoryPinnedTag() {
         flexShrink: 0,
       }}
     >
-      <Icon name="pin" size={11} color={C.accentText} />
-      <Text style={[{ ...captionTextStyle, color: C.accentText }, { userSelect: 'none' }]}>
+      <Icon name="pin" size={11} color={memoryAccentFg(theme())} />
+      <Text
+        style={[
+          {
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: memoryAccentFg(theme()),
+          },
+          { userSelect: 'none' },
+        ]}
+      >
         {tr('Pinned')}
       </Text>
     </View>
@@ -73,10 +92,18 @@ function MemoryPinnedTag() {
 }
 
 function MetaDot() {
+  const theme = () => useResolvedTheme();
   return (
     <Text
       accessibilityElementsHidden
-      style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}
+      style={[
+        {
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: theme().colors.muted,
+        },
+        { userSelect: 'none' },
+      ]}
     >
       ·
     </Text>
@@ -89,6 +116,15 @@ function MemoryListItem(props: {
   isLast: boolean;
   labels: ManageMemoryLabels;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 22,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const expiry = () => formatMemoryExpiry(props.entry.expiresAt, null, props.labels);
   const sourceLabel = () =>
     props.entry.source === 'user' ? tr('Added by you') : tr('Saved by Baka');
@@ -105,13 +141,17 @@ function MemoryListItem(props: {
           paddingBottom: props.isLast ? 0 : 8,
         }}
       >
-        <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+        <Text style={[{ ...bodyStyle(), color: theme().colors.text }, { userSelect: 'text' }]}>
           {props.entry.content}
         </Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
           <Text
             style={[
-              { ...codeTextStyle, fontSize: captionTextStyle.fontSize, color: C.muted },
+              {
+                fontFamily: 'monospace',
+                ...captionStyle(),
+                color: theme().colors.muted,
+              },
               { userSelect: 'text' },
             ]}
           >
@@ -122,14 +162,21 @@ function MemoryListItem(props: {
             <MemoryPinnedTag />
           </If>
           <MetaDot />
-          <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+          <Text
+            style={[{ ...captionStyle(), color: theme().colors.muted }, { userSelect: 'none' }]}
+          >
             {sourceLabel()}
           </Text>
           <If when={expiry() !== null}>
             <MetaDot />
             <Text
               style={[
-                { ...captionTextStyle, color: expiry()!.expired ? C.warning : C.muted },
+                {
+                  ...captionStyle(),
+                  color: expiry()!.expired
+                    ? resolveSurfaceStatusForeground(theme(), 'sheet', 'warning')
+                    : theme().colors.muted,
+                },
                 { userSelect: 'none' },
               ]}
             >
@@ -200,6 +247,25 @@ export function MemoryToolCard(props: {
   const visibleEntries = () =>
     showAllEntries() ? entries() : entries().slice(0, LIST_PREVIEW_LIMIT);
   const hiddenEntryCount = () => Math.max(0, entries().length - LIST_PREVIEW_LIMIT);
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 22,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const showMorePillFg = () => {
+    const t = theme();
+    const bg = t.surfaces.inline.background;
+    const hoverBg = layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast);
+    const pressBg = layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const canRenderStructured = () =>
     args() !== null || result() !== null || failureMessage() !== null;
 
@@ -211,7 +277,7 @@ export function MemoryToolCard(props: {
           when={ready()}
           else={
             <If when={showLoading()}>
-              <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+              <LoadingIndicator label={tr('Reading details…')} color={theme().colors.muted} />
             </If>
           }
         >
@@ -251,9 +317,9 @@ export function MemoryToolCard(props: {
                       <Text
                         style={[
                           {
-                            ...codeTextStyle,
-                            fontSize: captionTextStyle.fontSize,
-                            color: C.muted,
+                            fontFamily: 'monospace',
+                            ...captionStyle(),
+                            color: theme().colors.muted,
                           },
                           { userSelect: 'text' },
                         ]}
@@ -272,7 +338,10 @@ export function MemoryToolCard(props: {
                         <MetaDot />
                       </If>
                       <Text
-                        style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}
+                        style={[
+                          { ...captionStyle(), color: theme().colors.muted },
+                          { userSelect: 'none' },
+                        ]}
                       >
                         {tr('Unpinned')}
                       </Text>
@@ -283,7 +352,12 @@ export function MemoryToolCard(props: {
                       </If>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: expiry()!.expired ? C.warning : C.muted },
+                          {
+                            ...captionStyle(),
+                            color: expiry()!.expired
+                              ? resolveSurfaceStatusForeground(theme(), 'sheet', 'warning')
+                              : theme().colors.muted,
+                          },
                           { userSelect: 'none' },
                         ]}
                       >
@@ -293,7 +367,9 @@ export function MemoryToolCard(props: {
                   </View>
                 </If>
                 <If when={!!args()?.content}>
-                  <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                  <Text
+                    style={[{ ...bodyStyle(), color: theme().colors.text }, { userSelect: 'text' }]}
+                  >
                     {args()!.content!}
                   </Text>
                 </If>
@@ -309,16 +385,21 @@ export function MemoryToolCard(props: {
                     minWidth: 0,
                   }}
                 >
-                  <Text style={[{ ...bodyTextStyle, color: C.secondary }, { userSelect: 'none' }]}>
+                  <Text
+                    style={[
+                      { ...bodyStyle(), color: theme().colors.secondary },
+                      { userSelect: 'none' },
+                    ]}
+                  >
                     {confirmed() ? tr('Memory deleted') : tr('Delete memory')}
                   </Text>
                   <If when={displayId() !== ''}>
                     <Text
                       style={[
                         {
-                          ...codeTextStyle,
-                          fontSize: captionTextStyle.fontSize,
-                          color: C.muted,
+                          fontFamily: 'monospace',
+                          ...captionStyle(),
+                          color: theme().colors.muted,
                         },
                         { userSelect: 'text' },
                       ]}
@@ -342,7 +423,10 @@ export function MemoryToolCard(props: {
                   >
                     <If when={!!args()?.query}>
                       <Text
-                        style={[{ ...captionTextStyle, color: C.text }, { userSelect: 'text' }]}
+                        style={[
+                          { ...captionStyle(), color: theme().colors.text },
+                          { userSelect: 'text' },
+                        ]}
                       >
                         {args()!.query!}
                       </Text>
@@ -353,7 +437,7 @@ export function MemoryToolCard(props: {
                       </If>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.accentText },
+                          { ...captionStyle(), color: memoryAccentFg(theme()) },
                           { userSelect: 'none' },
                         ]}
                       >
@@ -365,7 +449,14 @@ export function MemoryToolCard(props: {
                         <MetaDot />
                       </If>
                       <Text
-                        style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}
+                        style={[
+                          {
+                            ...captionStyle(),
+                            color: theme().colors.muted,
+                            fontVariant: ['tabular-nums'],
+                          },
+                          { userSelect: 'none' },
+                        ]}
                       >
                         {countsText()}
                       </Text>
@@ -378,7 +469,10 @@ export function MemoryToolCard(props: {
                     when={entries().length > 0}
                     else={
                       <Text
-                        style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}
+                        style={[
+                          { ...captionStyle(), color: theme().colors.muted },
+                          { userSelect: 'none' },
+                        ]}
                       >
                         {args()?.query || args()?.pinnedOnly
                           ? tr('No matching memories found.')
@@ -399,6 +493,7 @@ export function MemoryToolCard(props: {
                       </Each>
                       <If when={hiddenEntryCount() > 0}>
                         <Button
+                          emphasis="bare"
                           accessibilityLabel={
                             showAllEntries()
                               ? tr('Show fewer')
@@ -409,21 +504,44 @@ export function MemoryToolCard(props: {
                             alignSelf: 'flex-start',
                             flexDirection: 'row',
                             alignItems: 'center',
+                            justifyContent: 'flex-start',
                             gap: 6,
                             minHeight: 28,
                             paddingHorizontal: 10,
                             paddingVertical: 4,
-                            borderRadius: radius(PILL),
-                            backgroundColor: C.cardRaised,
+                            borderRadius: theme().terminal
+                              ? 0
+                              : resolveThemeNominalRadius(theme(), PILL),
+                            backgroundColor: theme().surfaces.inline.background,
                             marginTop: 8,
                           }}
-                          hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
-                          activeStyle={{ backgroundColor: layered(C.cardRaised, 'press') }}
-                          focusStyle={quietFocusStyle()}
+                          hoverStyle={{
+                            backgroundColor: layeredColor(
+                              theme().surfaces.inline.background,
+                              theme().colors.text,
+                              'hover',
+                              theme().dark,
+                              theme().highContrast,
+                            ),
+                          }}
+                          activeStyle={{
+                            backgroundColor: layeredColor(
+                              theme().surfaces.inline.background,
+                              theme().colors.text,
+                              'press',
+                              theme().dark,
+                              theme().highContrast,
+                            ),
+                          }}
+                          focusStyle={resolveFocusRingStyle(theme())}
                         >
                           <Text
                             style={[
-                              { ...captionTextStyle, color: C.secondary },
+                              {
+                                ...captionStyle(),
+                                color: showMorePillFg(),
+                                fontVariant: ['tabular-nums'],
+                              },
                               { userSelect: 'none' },
                             ]}
                           >
@@ -440,7 +558,16 @@ export function MemoryToolCard(props: {
 
               <If when={countsText() !== '' && args()?.action !== 'list' && !result()?.entries}>
                 <ToolFieldDivider />
-                <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                <Text
+                  style={[
+                    {
+                      ...captionStyle(),
+                      color: theme().colors.muted,
+                      fontVariant: ['tabular-nums'],
+                    },
+                    { userSelect: 'none' },
+                  ]}
+                >
                   {countsText()}
                 </Text>
               </If>
@@ -449,7 +576,15 @@ export function MemoryToolCard(props: {
                 <If when={args() !== null}>
                   <ToolFieldDivider />
                 </If>
-                <Text style={[{ ...bodyTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+                <Text
+                  style={[
+                    {
+                      ...bodyStyle(),
+                      color: resolveSurfaceStatusForeground(theme(), 'sheet', 'danger'),
+                    },
+                    { userSelect: 'text' },
+                  ]}
+                >
                   {failureMessage()!}
                 </Text>
               </If>

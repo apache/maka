@@ -205,10 +205,16 @@ fn drop_evicted_models_off_executor(evicted: Vec<CachedModel>) {
     if evicted.is_empty() {
         return;
     }
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || drop(evicted));
-    } else {
+    let release = move || {
+        for entry in &evicted {
+            entry.model.clear_prefix_cache();
+        }
         drop(evicted);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(release);
+    } else {
+        release();
     }
 }
 
@@ -530,8 +536,12 @@ impl LocalModelRuntime {
                     self.load_invocations.fetch_add(1, Ordering::SeqCst);
 
                     let load_result = tokio::task::spawn_blocking(move || {
-                        // Release evicted VRAM/RAM buffers on the blocking thread BEFORE
-                        // allocating the new GGUF weights so peak memory never holds both tiers.
+                        // Release evicted VRAM/RAM buffers (including warm prefix KV caches) on the
+                        // blocking thread BEFORE allocating the new GGUF weights so peak memory
+                        // never holds both tiers.
+                        for entry in &pre_evicted {
+                            entry.model.clear_prefix_cache();
+                        }
                         drop(pre_evicted);
                         #[cfg(test)]
                         if !load_delay.is_zero() {

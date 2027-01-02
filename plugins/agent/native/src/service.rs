@@ -527,6 +527,18 @@ impl Handler for Agent {
             "historyLandmarks" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::landmarks(&owner, context.scope(), decode(input)?).await?)
             }),
+            "starredReplies" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionRead = decode(input)?;
+                encode(history::stars::read(&owner, context.scope(), &input.session_id).await?)
+            }),
+            "watchStarredReplies" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionRead = decode(input)?;
+                history::stars::watch(&owner, &context, input.session_id).await
+            }),
+            "setReplyStarred" => handler_rpc(&mut args, |owner, input, context| async move {
+                let change = history::stars::set(&owner, context.scope(), decode(input)?).await?;
+                context.complete_change(Value::Bool(true), change)
+            }),
             "historyPrompt" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::prompt(&owner, context.scope(), decode(input)?).await?)
             }),
@@ -901,9 +913,6 @@ impl Handler for Agent {
                 loop {
                     configuration.borrow_and_update();
                     remote.borrow_and_update();
-                    if let Some(changes) = changes.as_mut() {
-                        changes.borrow_and_update();
-                    }
                     context
                         .emit(encode(
                             owner
@@ -943,15 +952,7 @@ impl Handler for Agent {
                                 }
                             }
                         }
-                        result = async {
-                            match changes.as_mut() {
-                                Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            result?;
-                            CatalogRead::Snapshot
-                        }
+                        result = changes.changed() => result.map_err(|_| "agent_model_observation_closed")?,
                     };
                 }
             }),
@@ -1895,6 +1896,9 @@ fn encode<T: Serialize>(value: T) -> Result<Value, String> {
 impl maka_host_runtime::application::NativeOwner for Agent {
     fn activated(&self) {
         self.0.activated();
+    }
+    fn try_reconfigure(&self, next: &Value) -> bool {
+        self.0.try_reconfigure(next)
     }
     fn retiring(&self) {
         self.0.retiring();
