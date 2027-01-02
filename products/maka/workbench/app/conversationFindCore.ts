@@ -216,6 +216,7 @@ function findCaseInsensitiveFallback(
   haystack: string,
   needles: string[],
 ): FindTextRange[] {
+  if (!needles.some((needle) => haystack.includes(needle))) return [];
   let perCodePointLower = '';
   const unitStartToOriginal: number[] = [];
   const unitEndToOriginal: number[] = [];

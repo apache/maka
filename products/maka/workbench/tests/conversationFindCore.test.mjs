@@ -841,3 +841,9 @@ test('collectHydratedRowTailPages accumulates multi-page tail chunks for a singl
   assert.equal(capped.kind, 'ok');
   assert.equal(capFetches, 2);
 });
+
+test('expanded lowercase text keeps a later matching term when the first term misses', () => {
+  const text = 'İ😀 ΟΣ';
+  assert.deepEqual(findQueryRanges(text, 'absent missing', 'terms'), []);
+  assert.deepEqual(findQueryRanges(text, 'absent ος', 'terms'), [{ start: 4, end: 6 }]);
+});
