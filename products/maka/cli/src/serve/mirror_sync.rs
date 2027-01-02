@@ -1308,6 +1308,7 @@ async fn approvals(
                 InteractionRequest::SystemPermission { application, .. } => {
                     format!("System permissions for {application}")
                 }
+                InteractionRequest::HumanHandover { reason, .. } => reason.clone(),
                 InteractionRequest::Question { .. } | InteractionRequest::Form { .. } => {
                     return None;
                 }

@@ -67,6 +67,7 @@ impl Owner {
                         | InteractionRequest::Form { tool_use_id, .. }
                         | InteractionRequest::ClientCapability { tool_use_id, .. }
                         | InteractionRequest::SystemPermission { tool_use_id, .. }
+                        | InteractionRequest::HumanHandover { tool_use_id, .. }
                         | InteractionRequest::SessionApproval { tool_use_id, .. } => {
                             Some(tool_use_id.clone())
                         }
@@ -90,6 +91,7 @@ impl Owner {
                         InteractionRequest::SystemPermission { .. } => {
                             InteractionKind::SystemPermission
                         }
+                        InteractionRequest::HumanHandover { .. } => InteractionKind::HumanHandover,
                     },
                 })
                 .collect(),
@@ -188,6 +190,7 @@ impl Owner {
                     | InteractionRequest::Permissions { .. }
                     | InteractionRequest::Form { .. }
                     | InteractionRequest::SystemPermission { .. }
+                    | InteractionRequest::HumanHandover { .. }
                     | InteractionRequest::SessionApproval { .. }
             )
         {
@@ -201,6 +204,8 @@ impl Owner {
                 | InteractionAnswer::Form { .. }
                 | InteractionAnswer::ClientCapability { .. }
                 | InteractionAnswer::SystemPermissionCancel {}
+                | InteractionAnswer::HumanHandoverConfirm {}
+                | InteractionAnswer::HumanHandoverCancel {}
                 | InteractionAnswer::SessionApproval { .. }
         ) || input.answer.validate_for_request(&record.request).is_err()
         {

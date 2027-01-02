@@ -4240,6 +4240,13 @@ export type AgentSessionReadOutput_InteractionRequest =
        */
       application: string;
       applicationLocation?: AgentSessionReadOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'human_handover';
+      toolUseId: string;
+      processRef: string;
+      reason: string;
+      promptKind: AgentSessionReadOutput_HumanHandoverPromptKind;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4385,6 +4392,10 @@ export type AgentSessionReadOutput_GrantScope =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentSessionReadOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentSessionReadOutput_HumanHandoverPromptKind =
+  | 'secret_prompt'
+  | 'suspected_prompt'
+  | 'explicit_handover';
 export type AgentSessionReadOutput_InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4439,6 +4450,10 @@ export type AgentSessionReadOutput_InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'human_handover_completed';
       committedAt: number;
     }
   | {
@@ -10279,7 +10294,7 @@ export interface ServiceMethods {
       output: Runtime.TerminalOutcome_TerminalLeaseUpdate;
     };
     control: {
-      mode: 'mutation';
+      mode: 'query';
       input: Runtime.TerminalControl;
       output: Runtime.TerminalOutcome_TerminalControlReceipt;
     };

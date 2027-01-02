@@ -25,7 +25,7 @@ use crate::ProjectionError;
 use maka_plugin_core::shell_run::ShellOutcome;
 use maka_plugin_core::shell_run::ShellOutput as StoredOutput;
 use maka_plugin_core::shell_run::ShellState;
-use maka_plugin_core::shell_run::{ShellObservation, ShellRun};
+use maka_plugin_core::shell_run::{AwaitingInput, ShellObservation, ShellRun};
 use maka_plugin_core::terminal::TerminalScreen;
 use std::sync::Arc;
 
@@ -35,11 +35,22 @@ const FIELD_MARKER: &str = "[runtime resource field truncated]";
 const RECOVERY: &str = "If the command is safe to re-run, redirect its output to a file (e.g. `cmd > out.txt 2>&1`) then use Read on that file for the omitted portion. If re-running could repeat side effects, do not. Otherwise work from the kept output above.";
 
 pub fn local_update(record: ShellRun) -> Result<ResourceUpdate, ProjectionError> {
-    project(record, true, None)
+    project(record, true, None, None)
 }
 
 pub fn local_observation(observation: ShellObservation) -> Result<ResourceUpdate, ProjectionError> {
-    project((*observation.record).clone(), true, observation.preview)
+    let awaiting_input = observation
+        .record
+        .state
+        .active()
+        .then_some(observation.awaiting_input)
+        .flatten();
+    project(
+        (*observation.record).clone(),
+        true,
+        observation.preview,
+        awaiting_input,
+    )
 }
 
 pub fn local_state(record: ShellRun) -> Result<ShellSnapshot, ProjectionError> {
@@ -48,13 +59,14 @@ pub fn local_state(record: ShellRun) -> Result<ShellSnapshot, ProjectionError> {
 
 /// The same canonical ownership/source envelope without terminal output.
 pub fn local_metadata(record: ShellRun) -> Result<ResourceUpdate, ProjectionError> {
-    project(record, false, None)
+    project(record, false, None, None)
 }
 
 fn project(
     record: ShellRun,
     include_output: bool,
     preview: Option<Arc<TerminalScreen>>,
+    awaiting_input: Option<AwaitingInput>,
 ) -> Result<ResourceUpdate, ProjectionError> {
     record
         .validate_metadata()
@@ -99,6 +111,7 @@ fn project(
         failure_message,
         revision: record.revision,
         output: include_output.then(|| model_output(record.output, preview)),
+        awaiting_input,
     };
     bound(&mut result)?;
     Ok(ResourceUpdate {

@@ -5272,6 +5272,9 @@ export function createConversationUi(
                         requestId={entry().requestId}
                         control={control}
                         openBeside={shell()?.openBeside}
+                        openTerminal={(processRef) =>
+                          void previewTerminal(owner.sessionId, processRef, () => true)
+                        }
                         focusComposer={focusComposer}
                         confirming={() =>
                           connectionLost() ||

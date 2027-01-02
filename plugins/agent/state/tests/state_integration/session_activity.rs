@@ -1769,3 +1769,168 @@ async fn remote_answer_pages_drain_the_binding_index_without_prioritizing_latest
     assert_eq!(page(10).await.len(), 6);
     root.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn human_handover_interaction_drives_waiting_and_needs_you_catalog_and_clears_on_complete_or_timeout()
+ {
+    use maka_agent_facts::interaction::{
+        ClosureReason, HumanHandoverPromptKind, InteractionOutcome, InteractionRecord,
+        InteractionRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let owner: RunOwner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    root.create_session(
+        "s_handover",
+        "s_handover",
+        &json!({"title": "Handover"}),
+        100,
+    )
+    .await
+    .unwrap();
+    let (spec, input) = material(
+        &owner,
+        "s_handover",
+        Trigger::Message {
+            message_id: "m_handover".into(),
+        },
+    );
+    let admission = Admission::new(spec, UnixMillis(100), vec![input]);
+    let run = admission.run();
+    store.admit(admission).await.unwrap();
+    let execution = ExecutionIdentity {
+        session_id: "s_handover".into(),
+        turn_id: "t_handover".into(),
+        run_id: run,
+    };
+    let claim = store.claim(run).await.unwrap();
+    let establish = |req_id: &str, at: u64| {
+        let store = store.clone();
+        let execution = execution.clone();
+        let claim = claim.clone();
+        let req_id = req_id.to_owned();
+        async move {
+            let head = store.frontier(run).await.unwrap();
+            let record = InteractionRecord {
+                execution,
+                request_id: req_id,
+                created_at: at,
+                request: InteractionRequest::HumanHandover {
+                    tool_use_id: "tu_pty".into(),
+                    process_ref: "maka://runtime/background-tasks/pty_1".into(),
+                    reason: "Enter sudo password".into(),
+                    prompt_kind: HumanHandoverPromptKind::SecretPrompt,
+                },
+                outcome: None,
+            };
+            store
+                .interactions()
+                .establish(&claim, (&head).into(), record, None, vec![])
+                .await
+                .unwrap();
+        }
+    };
+
+    use maka_agent_state::session_catalog::ActivityFilter;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let needs_you_filter = || Filter {
+        base: CatalogFilter {
+            roots_only: true,
+            archived_only: false,
+            include_archived: false,
+        },
+        activity: ActivityFilter::NeedsYou,
+        room: None,
+        side: SideQuestions::Hidden,
+        exclude_incognito: false,
+        grouped_only: false,
+        exclude_scheduled: false,
+    };
+
+    // 1. Open HumanHandover -> session appears in NeedsYou with Status::Waiting.
+    establish("req_handover_complete", 110).await;
+    let needs_you = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(needs_you.pending_session_count, 1);
+    assert_eq!(needs_you.sessions.len(), 1);
+    assert_eq!(needs_you.sessions[0].metadata.id, "s_handover");
+    assert_eq!(
+        needs_you.sessions[0].status.pending_interaction_since,
+        Some(110)
+    );
+
+    // 2. Completing HumanHandover removes it from NeedsYou.
+    store
+        .interactions()
+        .commit_outcome(
+            "s_handover",
+            "req_handover_complete",
+            InteractionOutcome::HumanHandoverCompleted { committed_at: 120 },
+        )
+        .await
+        .unwrap();
+    let after_complete = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_complete.pending_session_count, 0);
+    assert!(after_complete.sessions.is_empty());
+
+    // 3. Soft-timeout ClosureReason::TimedOut also cleanly exits NeedsYou.
+    establish("req_handover_timeout", 130).await;
+    let needs_you_again = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(needs_you_again.sessions.len(), 1);
+    store
+        .interactions()
+        .commit_outcome(
+            "s_handover",
+            "req_handover_timeout",
+            InteractionOutcome::Closure {
+                reason: ClosureReason::TimedOut,
+                committed_at: 140,
+            },
+        )
+        .await
+        .unwrap();
+    let after_timeout = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_timeout.pending_session_count, 0);
+    assert!(after_timeout.sessions.is_empty());
+    root.close().await.unwrap();
+}

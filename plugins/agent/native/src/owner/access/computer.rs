@@ -443,9 +443,70 @@ impl NativeCallAccess for BoundCall {
                 .await
         })
     }
+    fn human_handover_completed<'a>(
+        &'a self,
+        request: &'a str,
+    ) -> BoxFuture<'a, Result<InteractionRecord, ToolError>> {
+        Box::pin(async move {
+            self.commit_human_handover(
+                request,
+                InteractionOutcome::HumanHandoverCompleted {
+                    committed_at: now(),
+                },
+            )
+            .await
+        })
+    }
+    fn human_handover_timed_out<'a>(
+        &'a self,
+        request: &'a str,
+    ) -> BoxFuture<'a, Result<InteractionRecord, ToolError>> {
+        Box::pin(async move {
+            self.commit_human_handover(
+                request,
+                InteractionOutcome::Closure {
+                    reason: maka_agent_facts::interaction::ClosureReason::TimedOut,
+                    committed_at: now(),
+                },
+            )
+            .await
+        })
+    }
 }
 
 impl BoundCall {
+    async fn commit_human_handover(
+        &self,
+        request: &str,
+        outcome: InteractionOutcome,
+    ) -> Result<InteractionRecord, ToolError> {
+        let record = self
+            .read(request)
+            .await
+            .map_err(ToolError::Persistence)?
+            .ok_or_else(|| ToolError::Failed("Human handover request missing".into()))?;
+        let InteractionRequest::HumanHandover { tool_use_id, .. } = &record.request else {
+            return Err(ToolError::Failed("Not a human handover request".into()));
+        };
+        if *tool_use_id != self.call.tool_use_id() {
+            return Err(ToolError::Failed(
+                "Human handover observation differs from original request".into(),
+            ));
+        }
+        let closed = self
+            .access
+            .owner()
+            .map_err(ToolError::Failed)?
+            .durable
+            .interactions()
+            .commit_outcome(&self.call.execution.session_id, request, outcome)
+            .await
+            .map_err(|e| ToolError::Persistence(e.to_string()))?;
+        if let Some(p) = self.access.worker_progress() {
+            p.interaction(&closed);
+        }
+        Ok(closed)
+    }
     pub(crate) async fn read_external_history_page(
         &self,
         task_id: &str,
