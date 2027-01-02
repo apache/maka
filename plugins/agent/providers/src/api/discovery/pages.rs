@@ -17,15 +17,17 @@
  * under the License.
  */
 
-use super::{InventoryClient, append, invalid, names, normalize, rows, strip_suffix};
+use super::{InventoryClient, append, invalid, inventory, names, normalize, rows, strip_suffix};
 use crate::catalog::token_limit;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use maka_agent_facts::configuration::ModelCapabilities;
-use maka_agent_facts::configuration::ModelInfo;
+use maka_agent_facts::configuration::{ApiProtocol, ModelCapabilities, ModelInfo};
 use maka_agent_ports::provider::Error;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 use url::Url;
+
+const FIREWORKS_INFERENCE_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn cohere(
     client: &InventoryClient,
@@ -100,11 +102,15 @@ pub(super) async fn cloudflare(
 
 pub(super) async fn fireworks(
     client: &InventoryClient,
+    provider: &str,
+    wire: ApiProtocol,
     mut base: Url,
     accounts_path: &str,
     public_account: &str,
     query: &BTreeMap<String, String>,
 ) -> Result<Vec<ModelInfo>, Error> {
+    let mut inference_url = base.clone();
+    append(&mut inference_url, "models");
     strip_suffix(&mut base, "/inference/v1");
     let mut accounts_url = base.clone();
     append(&mut accounts_url, accounts_path.trim_start_matches('/'));
@@ -170,7 +176,25 @@ pub(super) async fn fireworks(
             models.push(model);
         }
     }
+    match fireworks_inference_models(client, provider, wire, inference_url).await {
+        Ok(supplement) => models.extend(supplement),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => {}
+    }
     normalize(models)
+}
+
+async fn fireworks_inference_models(
+    client: &InventoryClient,
+    provider: &str,
+    wire: ApiProtocol,
+    url: Url,
+) -> Result<Vec<ModelInfo>, Error> {
+    let root = client
+        .get_within(url, FIREWORKS_INFERENCE_CATALOG_TIMEOUT)
+        .await?;
+    let raw = rows(&root, "data")?;
+    inventory::from_rows(provider, wire, raw.iter()).map_err(|_| invalid())
 }
 
 #[derive(Clone, Copy)]

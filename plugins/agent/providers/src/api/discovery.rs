@@ -32,6 +32,7 @@ use maka_agent_ports::provider::Error;
 use maka_capabilities::http;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use url::Url;
 
 mod pages;
@@ -198,7 +199,18 @@ pub(super) async fn discover(
             accounts_path,
             public_account,
             query,
-        } => pages::fireworks(&client, base, accounts_path, public_account, query).await,
+        } => {
+            pages::fireworks(
+                &client,
+                provider.id,
+                provider.facts.runtime_adapter.wire()?,
+                base,
+                accounts_path,
+                public_account,
+                query,
+            )
+            .await
+        }
         ModelDiscovery::Fallback { .. } => unreachable!("handled before authentication"),
     }
 }
@@ -210,8 +222,39 @@ struct InventoryClient {
 
 impl InventoryClient {
     async fn get(&self, url: Url) -> Result<Value, Error> {
+        self.get_with_context(&self.context, url).await
+    }
+
+    async fn get_within(&self, url: Url, timeout: Duration) -> Result<Value, Error> {
+        if self.context.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let cancellation = self.context.cancellation.child_token();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let context = Context {
+            cancellation: cancellation.clone(),
+            ..self.context.clone()
+        };
+        let request = self.get_with_context(&context, url);
+        tokio::pin!(request);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut request => result,
+            _ = tokio::time::sleep(timeout) => {
+                cancellation.cancel();
+                let _ = request.await;
+                Err(Error::Transport("model inventory request timed out".into()))
+            }
+        };
+        if self.context.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        outcome
+    }
+
+    async fn get_with_context(&self, context: &Context, url: Url) -> Result<Value, Error> {
         let bytes = effects::send(
-            &self.context,
+            context,
             http::Request {
                 url: url.into(),
                 method: maka_plugin_core::http::Method::Get,

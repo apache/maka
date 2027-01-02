@@ -453,6 +453,531 @@ async fn openrouter_discovery_requests_text_and_image_modalities() {
     );
 }
 
+fn fireworks_account_route(
+    url: &str,
+) -> Option<Result<(u16, Vec<u8>), maka_agent_ports::model::Error>> {
+    match url {
+        "https://api.fireworks.ai/v1/accounts?pageSize=200" => Some(Ok((
+            200,
+            serde_json::to_vec(&json!({
+                "accounts": [{"name": "accounts/acme"}]
+            }))
+            .unwrap(),
+        ))),
+        "https://api.fireworks.ai/v1/accounts/acme/models?filter=supports_serverless%3Dtrue&pageSize=200" => {
+            Some(Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "models": [{
+                        "name": "accounts/acme/models/custom-ft",
+                        "displayName": "Acme FT"
+                    }]
+                }))
+                .unwrap(),
+            )))
+        }
+        "https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200" => {
+            Some(Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "models": [{
+                        "name": "accounts/fireworks/models/deepseek-v4p1-flash",
+                        "displayName": "DeepSeek V4.1 Flash",
+                        "contextLength": 1_000_000,
+                        "supportsImageInput": false,
+                        "supportsTools": true
+                    }]
+                }))
+                .unwrap(),
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn fireworks_discovery_supplements_account_models_with_inference_catalog() {
+    use super::RoutedTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::model::Error as ModelError;
+    use maka_agent_ports::provider::{Context, Discovery, Error};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let provider = binding("fireworks-ai");
+    let connection = Connection {
+        id: "conn-fireworks".into(),
+        revision: 1,
+        configuration: provider.configure(json!({})).unwrap(),
+    };
+    let credential = Some(Credential {
+        secret: "fw-test-key".into(),
+        refresh_at: None,
+    });
+
+    let transport = Arc::new(RoutedTransport::new(move |req| {
+        if let Some(response) = fireworks_account_route(&req.url) {
+            return response;
+        }
+        if req.url == "https://api.fireworks.ai/inference/v1/models" {
+            return Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "accounts/fireworks/models/deepseek-v4p1-flash",
+                            "object": "model",
+                            "display_name": "Inference Name Should Not Replace Account Metadata",
+                            "context_length": 12_345
+                        },
+                        {
+                            "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+                            "object": "model",
+                            "context_length": 131_072
+                        }
+                    ]
+                }))
+                .unwrap(),
+            ));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    let discovery = || Discovery {
+        connection: connection.clone(),
+        credential: credential.clone(),
+        request_headers: Default::default(),
+    };
+    let discovered = provider
+        .discover(
+            discovery(),
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let [custom, base, router] = discovered.as_slice() else {
+        panic!("unexpected Fireworks inventory: {discovered:?}");
+    };
+    assert_eq!(custom.id, "accounts/acme/models/custom-ft");
+    assert_eq!(custom.display_name.as_deref(), Some("Acme FT"));
+    assert_eq!(base.id, "accounts/fireworks/models/deepseek-v4p1-flash");
+    assert_eq!(base.display_name.as_deref(), Some("DeepSeek V4.1 Flash"));
+    assert_eq!(base.context_window, Some(1_000_000));
+    let base_caps = base.capabilities.unwrap();
+    assert_eq!(base_caps.vision, Some(false));
+    assert_eq!(base_caps.function_calling, Some(true));
+    assert_eq!(
+        router.id,
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    );
+    assert_eq!(router.context_window, Some(131_072));
+    {
+        let requests = transport.requests.lock().unwrap();
+        let urls: Vec<_> = requests.iter().map(|req| req.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://api.fireworks.ai/v1/accounts?pageSize=200",
+                "https://api.fireworks.ai/v1/accounts/acme/models?filter=supports_serverless%3Dtrue&pageSize=200",
+                "https://api.fireworks.ai/v1/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200",
+                "https://api.fireworks.ai/inference/v1/models",
+            ]
+        );
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .headers
+                .iter()
+                .any(|(name, value)| name == "authorization" && value == "Bearer fw-test-key")
+        );
+    }
+    let prepared = provider
+        .prepare(Resolve {
+            service_tier: None,
+            connection: connection.clone(),
+            model: router.clone(),
+            overrides: None,
+            thinking_level: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.info.id, router.id);
+
+    for unavailable in [
+        Ok((403, Vec::new())),
+        Ok((404, Vec::new())),
+        Ok((200, b"<html>proxy error</html>".to_vec())),
+        Err(ModelError::Adapter("inference catalog unreachable".into())),
+    ] {
+        let transport = Arc::new(RoutedTransport::new(move |req| {
+            if let Some(response) = fireworks_account_route(&req.url) {
+                return response;
+            }
+            if req.url == "https://api.fireworks.ai/inference/v1/models" {
+                return match &unavailable {
+                    Ok((status, body)) => Ok((*status, body.clone())),
+                    Err(_) => Err(ModelError::Adapter("inference catalog unreachable".into())),
+                };
+            }
+            panic!("unexpected Fireworks discovery URL: {}", req.url);
+        }));
+        let fallback = provider
+            .discover(
+                discovery(),
+                Context {
+                    transport,
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<_> = fallback.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "accounts/acme/models/custom-ft",
+                "accounts/fireworks/models/deepseek-v4p1-flash",
+            ]
+        );
+    }
+
+    let cancellation = CancellationToken::new();
+    let cancel_on_inference = cancellation.clone();
+    let cancelled_transport = Arc::new(RoutedTransport::new(move |req| {
+        if let Some(response) = fireworks_account_route(&req.url) {
+            return response;
+        }
+        if req.url == "https://api.fireworks.ai/inference/v1/models" {
+            cancel_on_inference.cancel();
+            return Err(ModelError::Adapter("cancelled".into()));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    assert!(matches!(
+        provider
+            .discover(
+                discovery(),
+                Context {
+                    transport: cancelled_transport,
+                    cancellation,
+                    interaction: None,
+                },
+            )
+            .await,
+        Err(Error::Cancelled)
+    ));
+
+    let failed_accounts = Arc::new(RoutedTransport::new(|req| {
+        if req.url == "https://api.fireworks.ai/v1/accounts?pageSize=200" {
+            return Ok((401, Vec::new()));
+        }
+        panic!("unexpected Fireworks discovery URL: {}", req.url);
+    }));
+    assert!(matches!(
+        provider
+            .discover(
+                discovery(),
+                Context {
+                    transport: failed_accounts.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await,
+        Err(Error::Http(401))
+    ));
+    assert_eq!(failed_accounts.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fireworks_discovery_bounds_stalled_inference_catalog_while_preserving_cancellation() {
+    use super::Body;
+    use futures_util::future::BoxFuture;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::model::{Connect, Error as ModelError, Socket, TextStream, Transport};
+    use maka_agent_ports::provider::{Context, Discovery, Error};
+    use maka_capabilities::http;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Copy)]
+    enum InferenceBehavior {
+        DelayedSuccess(Duration),
+        StallHeaders,
+        StallBody,
+    }
+
+    struct StalledBody {
+        entered: Arc<Notify>,
+        cancelled: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl http::Body for StalledBody {
+        fn next(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, http::Error>> {
+            let entered = self.entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+
+        fn close(&self) -> BoxFuture<'_, Result<(), http::Error>> {
+            let closed = self.closed.clone();
+            Box::pin(async move {
+                closed.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    struct StallingTransport {
+        behavior: InferenceBehavior,
+        entered: Arc<Notify>,
+        request_cancelled: Arc<AtomicBool>,
+        body_cancelled: Arc<AtomicBool>,
+        body_closed: Arc<AtomicBool>,
+    }
+
+    impl Transport for StallingTransport {
+        fn identity(&self) -> u64 {
+            1
+        }
+
+        fn request(
+            &self,
+            request: http::Request,
+            cancellation: CancellationToken,
+        ) -> BoxFuture<'_, Result<http::Response, ModelError>> {
+            let url = request.url;
+            if let Some(outcome) = fireworks_account_route(&url) {
+                return Box::pin(async move {
+                    let (status, payload) = outcome?;
+                    Ok(http::Response {
+                        head: http::Head {
+                            status,
+                            url,
+                            headers: vec![],
+                        },
+                        body: Arc::new(Body(Mutex::new(Some(payload)))),
+                    })
+                });
+            }
+            assert_eq!(url, "https://api.fireworks.ai/inference/v1/models");
+            let behavior = self.behavior;
+            let entered = self.entered.clone();
+            let request_cancelled = self.request_cancelled.clone();
+            let body_cancelled = self.body_cancelled.clone();
+            let body_closed = self.body_closed.clone();
+            Box::pin(async move {
+                match behavior {
+                    InferenceBehavior::DelayedSuccess(delay) => {
+                        tokio::time::sleep(delay).await;
+                        let payload = serde_json::to_vec(&json!({
+                            "object": "list",
+                            "data": [{
+                                "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+                                "object": "model"
+                            }]
+                        }))
+                        .unwrap();
+                        Ok(http::Response {
+                            head: http::Head {
+                                status: 200,
+                                url,
+                                headers: vec![],
+                            },
+                            body: Arc::new(Body(Mutex::new(Some(payload)))),
+                        })
+                    }
+                    InferenceBehavior::StallHeaders => {
+                        entered.notify_one();
+                        cancellation.cancelled().await;
+                        request_cancelled.store(true, Ordering::SeqCst);
+                        Err(ModelError::Cancelled)
+                    }
+                    InferenceBehavior::StallBody => Ok(http::Response {
+                        head: http::Head {
+                            status: 200,
+                            url,
+                            headers: vec![],
+                        },
+                        body: Arc::new(StalledBody {
+                            entered,
+                            cancelled: body_cancelled,
+                            closed: body_closed,
+                        }),
+                    }),
+                }
+            })
+        }
+
+        fn connect(&self, _: Connect) -> BoxFuture<'_, Result<Arc<dyn Socket>, ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+        }
+
+        fn send_text(
+            &self,
+            _: Arc<dyn Socket>,
+            _: TextStream,
+        ) -> BoxFuture<'_, Result<(), ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+        }
+    }
+
+    let provider = binding("fireworks-ai");
+    let connection = Connection {
+        id: "conn-fireworks".into(),
+        revision: 1,
+        configuration: provider.configure(json!({})).unwrap(),
+    };
+    let credential = Some(Credential {
+        secret: "fw-test-key".into(),
+        refresh_at: None,
+    });
+    let discovery = || Discovery {
+        connection: connection.clone(),
+        credential: credential.clone(),
+        request_headers: Default::default(),
+    };
+    let expected_account_ids = [
+        "accounts/acme/models/custom-ft",
+        "accounts/fireworks/models/deepseek-v4p1-flash",
+    ];
+
+    let delayed = Arc::new(StallingTransport {
+        behavior: InferenceBehavior::DelayedSuccess(Duration::from_secs(1)),
+        entered: Arc::new(Notify::new()),
+        request_cancelled: Arc::new(AtomicBool::new(false)),
+        body_cancelled: Arc::new(AtomicBool::new(false)),
+        body_closed: Arc::new(AtomicBool::new(false)),
+    });
+    let discovered = provider
+        .discover(
+            discovery(),
+            Context {
+                transport: delayed,
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = discovered.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "accounts/acme/models/custom-ft",
+            "accounts/fireworks/models/deepseek-v4p1-flash",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        ]
+    );
+
+    for behavior in [
+        InferenceBehavior::StallHeaders,
+        InferenceBehavior::StallBody,
+    ] {
+        let request_cancelled = Arc::new(AtomicBool::new(false));
+        let body_cancelled = Arc::new(AtomicBool::new(false));
+        let body_closed = Arc::new(AtomicBool::new(false));
+        let transport = Arc::new(StallingTransport {
+            behavior,
+            entered: Arc::new(Notify::new()),
+            request_cancelled: request_cancelled.clone(),
+            body_cancelled: body_cancelled.clone(),
+            body_closed: body_closed.clone(),
+        });
+        let cancellation = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let fallback = provider
+            .discover(
+                discovery(),
+                Context {
+                    transport,
+                    cancellation: cancellation.clone(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed > Duration::ZERO && elapsed <= Duration::from_secs(15));
+        assert!(!cancellation.is_cancelled());
+        let ids: Vec<_> = fallback.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, expected_account_ids);
+        match behavior {
+            InferenceBehavior::StallHeaders => {
+                assert!(request_cancelled.load(Ordering::SeqCst));
+            }
+            InferenceBehavior::StallBody => {
+                assert!(body_cancelled.load(Ordering::SeqCst));
+                assert!(body_closed.load(Ordering::SeqCst));
+            }
+            InferenceBehavior::DelayedSuccess(_) => unreachable!(),
+        }
+    }
+
+    for behavior in [
+        InferenceBehavior::StallHeaders,
+        InferenceBehavior::StallBody,
+    ] {
+        let entered = Arc::new(Notify::new());
+        let request_cancelled = Arc::new(AtomicBool::new(false));
+        let body_cancelled = Arc::new(AtomicBool::new(false));
+        let body_closed = Arc::new(AtomicBool::new(false));
+        let transport = Arc::new(StallingTransport {
+            behavior,
+            entered: entered.clone(),
+            request_cancelled: request_cancelled.clone(),
+            body_cancelled: body_cancelled.clone(),
+            body_closed: body_closed.clone(),
+        });
+        let cancellation = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            provider.discover(
+                discovery(),
+                Context {
+                    transport,
+                    cancellation: cancellation.clone(),
+                    interaction: None,
+                },
+            ),
+            async {
+                entered.notified().await;
+                cancellation.cancel();
+            }
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        match behavior {
+            InferenceBehavior::StallHeaders => {
+                assert!(request_cancelled.load(Ordering::SeqCst));
+            }
+            InferenceBehavior::StallBody => {
+                assert!(body_cancelled.load(Ordering::SeqCst));
+                assert!(body_closed.load(Ordering::SeqCst));
+            }
+            InferenceBehavior::DelayedSuccess(_) => unreachable!(),
+        }
+    }
+}
+
 fn snapshot() -> std::sync::Arc<maka_providers::catalog::Snapshot> {
     std::sync::Arc::new(maka_providers::catalog::Snapshot::bundled().unwrap())
 }

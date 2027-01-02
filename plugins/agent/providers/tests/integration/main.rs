@@ -69,6 +69,63 @@ impl Transport for DiscoveryTransport {
     }
 }
 
+type RouteHandler = Box<dyn Fn(&http::Request) -> Result<(u16, Vec<u8>), ModelError> + Send + Sync>;
+
+struct RoutedTransport {
+    requests: Mutex<Vec<http::Request>>,
+    handler: RouteHandler,
+}
+
+impl RoutedTransport {
+    fn new(
+        handler: impl Fn(&http::Request) -> Result<(u16, Vec<u8>), ModelError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            requests: Mutex::new(vec![]),
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl Transport for RoutedTransport {
+    fn identity(&self) -> u64 {
+        1
+    }
+
+    fn request(
+        &self,
+        request: http::Request,
+        _cancellation: CancellationToken,
+    ) -> BoxFuture<'_, Result<http::Response, ModelError>> {
+        let url = request.url.clone();
+        let outcome = (self.handler)(&request);
+        self.requests.lock().unwrap().push(request);
+        Box::pin(async move {
+            let (status, payload) = outcome?;
+            Ok(http::Response {
+                head: http::Head {
+                    status,
+                    url,
+                    headers: vec![],
+                },
+                body: Arc::new(Body(Mutex::new(Some(payload)))),
+            })
+        })
+    }
+
+    fn connect(&self, _: Connect) -> BoxFuture<'_, Result<Arc<dyn Socket>, ModelError>> {
+        Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+    }
+
+    fn send_text(
+        &self,
+        _: Arc<dyn Socket>,
+        _: TextStream,
+    ) -> BoxFuture<'_, Result<(), ModelError>> {
+        Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+    }
+}
+
 struct Body(Mutex<Option<Vec<u8>>>);
 
 impl http::Body for Body {
