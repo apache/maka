@@ -119,40 +119,107 @@ pub async fn list(
             database_page(views, &view, &root, database, query, hash, Some(key)).await
         }
         None => {
-            let latest = view
-                .with_reader(|reader| {
-                    let mut latest: Option<(u64, String)> = None;
-                    reader.visit_directory("", Symlinks::Reject, |entry| {
-                        if matches!(entry.kind, Kind::File)
-                            && let Some(number) = generation(&entry.name)
-                        {
-                            let candidate = (number, entry.name);
-                            if latest.as_ref().is_none_or(|old| &candidate > old) {
-                                latest = Some(candidate);
-                            }
-                        }
-                        Ok::<_, Error>(())
-                    })?;
-                    Ok::<_, Error>(latest.map(|(_, name)| name))
-                })
-                .await??;
-            if let Some(database) = latest {
+            if let Some(database) = latest_database(&view).await? {
                 match database_page(views, &view, &root, database, query.clone(), hash, None).await
                 {
                     Ok(page) => return Ok(page),
                     // Source failure may choose a complete rollout scan, never
-                    // a stale lower generation. Revocation is not source failure.
-                    Err(
-                        error @ (Error::Database(DatabaseError::Denied | DatabaseError::Cancelled)
-                        | Error::Read(ReadError::Retired)
-                        | Error::Remote(_)),
-                    ) => return Err(error),
+                    // a stale lower generation.
+                    Err(error) if revoked(&error) => return Err(error),
                     Err(_) => {}
                 }
             }
             filesystem(&view, query).await
         }
     }
+}
+
+async fn latest_database(view: &ReadDirectory) -> Result<Option<String>, Error> {
+    view.with_reader(|reader| {
+        let mut latest: Option<(u64, String)> = None;
+        reader.visit_directory("", Symlinks::Reject, |entry| {
+            if matches!(entry.kind, Kind::File)
+                && let Some(number) = generation(&entry.name)
+            {
+                let candidate = (number, entry.name);
+                if latest.as_ref().is_none_or(|old| &candidate > old) {
+                    latest = Some(candidate);
+                }
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok::<_, Error>(latest.map(|(_, name)| name))
+    })
+    .await?
+}
+
+/// Revocation is not source failure.
+fn revoked(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Database(DatabaseError::Denied | DatabaseError::Cancelled)
+            | Error::Read(ReadError::Retired)
+            | Error::Remote(_)
+    )
+}
+
+/// Replaces the title found in a rollout with the name that the user gave the thread. Only the
+/// database has it.
+pub(crate) async fn apply_name(
+    views: &(impl crate::access::ReadSource + ?Sized),
+    view: &ReadDirectory,
+    root: &str,
+    id: &str,
+    entry_title: &mut String,
+) -> Result<(), Error> {
+    match name(views, view, root, id).await {
+        Ok(name) => {
+            if let Some(name) = name {
+                *entry_title = name;
+            }
+            Ok(())
+        }
+        Err(error) if revoked(&error) => Err(error),
+        Err(_) => Ok(()),
+    }
+}
+
+async fn name(
+    views: &(impl crate::access::ReadSource + ?Sized),
+    view: &ReadDirectory,
+    root: &str,
+    id: &str,
+) -> Result<Option<String>, Error> {
+    let Some(database) = latest_database(view).await? else {
+        return Ok(None);
+    };
+    let columns = ["name", "title", "first_user_message", "history_mode"];
+    let table = threads(views, view, root, &database, &columns, Some(id)).await?;
+    let Some(row) = table.rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let [name, label, first, mode]: [Option<String>; 4] = row
+        .into_iter()
+        .map(|cell| match cell {
+            Cell::Text(text) => Some(title(&text)).filter(|text| !text.is_empty()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| Error::Invalid("invalid Codex catalog row"))?;
+    // Codex once kept names in `title`, which otherwise has the first prompt. It shows the title
+    // of a paginated thread nowhere.
+    let label = label.filter(|label| {
+        mode.as_deref() != Some("paginated") && Some(label.as_str()) != first.as_deref()
+    });
+    Ok([name, label]
+        .into_iter()
+        .flatten()
+        .find(|name| !placeholder(name)))
+}
+
+fn placeholder(title: &str) -> bool {
+    title.eq_ignore_ascii_case("Imported session")
 }
 
 async fn filesystem(view: &ReadDirectory, query: Query) -> Result<Page, Error> {
@@ -169,23 +236,23 @@ async fn filesystem(view: &ReadDirectory, query: Query) -> Result<Page, Error> {
     Ok(result)
 }
 
-async fn database_page(
+/// Reads `wanted` columns of every thread, or only of the thread `id`.
+async fn threads(
     views: &(impl crate::access::ReadSource + ?Sized),
     view: &ReadDirectory,
     root: &str,
-    database: String,
-    query: Query,
-    hash: String,
-    after: Option<Key>,
-) -> Result<Page, Error> {
+    database: &str,
+    wanted: &[&str],
+    id: Option<&str>,
+) -> Result<Table, Error> {
     view.file_info(OpenFile {
-        path: database.clone(),
+        path: database.to_owned(),
         symlinks: Symlinks::Reject,
     })
     .await?;
     // This path derives from the explicit request, not ReadDirectory::location.
     let path = Path::new(root)
-        .join(&database)
+        .join(database)
         .to_str()
         .ok_or(Error::Invalid("source path is not UTF-8"))?
         .to_owned();
@@ -216,7 +283,7 @@ async fn database_page(
             "Codex threads lack identity or rollout path",
         ));
     }
-    let selected = COLUMNS
+    let selected = wanted
         .iter()
         .map(|column| {
             if columns.contains(*column) {
@@ -227,21 +294,38 @@ async fn database_page(
         })
         .collect::<Vec<_>>()
         .join(",");
+    let (filter, parameters) = match id {
+        Some(id) => (" WHERE id = ?1", vec![Cell::Text(id.to_owned())]),
+        None => ("", Vec::new()),
+    };
     // Read only bounded index metadata, not messages or a copy of the database.
-    // Rust owns timestamp normalization and key ordering together, including
-    // numeric strings and ISO timestamps in dynamically typed source columns.
     let table = one(views
         .query_database(Read {
             path,
             queries: vec![Statement {
-                sql: format!("SELECT {selected} FROM threads"),
-                parameters: vec![],
+                sql: format!("SELECT {selected} FROM threads{filter}"),
+                parameters,
             }],
         })
         .await?)?;
-    if table.columns != COLUMNS {
+    if table.columns != wanted {
         return Err(Error::Invalid("unexpected Codex catalog columns"));
     }
+    Ok(table)
+}
+
+async fn database_page(
+    views: &(impl crate::access::ReadSource + ?Sized),
+    view: &ReadDirectory,
+    root: &str,
+    database: String,
+    query: Query,
+    hash: String,
+    after: Option<Key>,
+) -> Result<Page, Error> {
+    // Rust owns timestamp normalization and key ordering together, including
+    // numeric strings and ISO timestamps in dynamically typed source columns.
+    let table = threads(views, view, root, &database, &COLUMNS, None).await?;
     let location = view.location();
     let selected_root = Path::new(root).to_owned();
     view.with_reader(move |reader| {
@@ -388,7 +472,7 @@ fn entry(row: Vec<Cell>, root: &Path, selected_root: &Path) -> Result<Option<(Ke
                 None
             }
         })
-        .find(|text| !text.is_empty() && !text.eq_ignore_ascii_case("Imported session"))
+        .find(|text| !text.is_empty() && !placeholder(text))
         .unwrap_or_else(|| id.clone());
     let observed = epoch(&updated_ms).or_else(|| epoch(&updated));
     let key = Key {

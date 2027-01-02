@@ -25,6 +25,7 @@ mod database;
 mod summary;
 use crate::{Error, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
+pub(crate) use codex::apply_name as apply_codex_name;
 pub use codex::list as codex;
 pub use database::opencode;
 use maka_capabilities::filesystem::FileRevision;

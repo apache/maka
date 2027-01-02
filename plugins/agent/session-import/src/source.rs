@@ -189,7 +189,7 @@ impl Source {
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;
-        let result = match format {
+        let mut result = match format {
             catalog::Format::DeepseekHarness => {
                 crate::deepseek_harness::read_exact(&dir, &file, selection, sink).await
             }
@@ -216,6 +216,19 @@ impl Source {
                 crate::antigravity::read_exact(views, &file, &selection.session_id, sink).await
             }
         };
+        if format == catalog::Format::Codex
+            && let Ok(transcript) = &mut result
+            && let Err(error) = catalog::apply_codex_name(
+                views,
+                &dir,
+                root,
+                &selection.session_id,
+                &mut transcript.title,
+            )
+            .await
+        {
+            result = Err(error);
+        }
         match (result, file.close().await) {
             (Err(primary), Err(cleanup)) => Err(Error::Cleanup {
                 primary: Box::new(primary),
@@ -256,7 +269,7 @@ impl Source {
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;
-        let result = match format {
+        let mut result = match format {
             catalog::Format::DeepseekHarness => {
                 crate::deepseek_harness::read(&file, selection).await
             }
@@ -281,6 +294,19 @@ impl Source {
                 crate::antigravity::read(&file, &selection.session_id).await
             }
         };
+        if format == catalog::Format::Codex
+            && let Ok(transcript) = &mut result
+            && let Err(error) = catalog::apply_codex_name(
+                views,
+                &dir,
+                root,
+                &selection.session_id,
+                &mut transcript.title,
+            )
+            .await
+        {
+            result = Err(error);
+        }
         file.close().await?;
         result
     }
