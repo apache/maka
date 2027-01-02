@@ -1107,14 +1107,15 @@ pub(super) async fn desktop_room_default_responder_switches_routes_and_renders()
             .to_path_buf();
         let preview_entry = fixture.directory.path().join("guest-default-preview.tsx");
         let workbench_app = repo_root.join("products/maka/workbench/app");
+        let maka_ui = repo_root.join("packages/maka-ui/src/index.ts");
         let preview_tsx = format!(
             r#"import {{ mount, View }} from 'nsh';
 import {{ Window }} from 'nsh/desktop';
 import {{ HostProvider }} from '{app}/host';
 import {{ currentLocale }} from '{app}/locale';
 import {{ installWorkbenchLocaleCatalog }} from '{app}/localeCatalog';
+import {{ useResolvedTheme }} from '{ui}';
 import {{ RoomComposer }} from '{app}/RoomComposer';
-import {{ C }} from '{app}/ui';
 
 function Preview() {{
   installWorkbenchLocaleCatalog();
@@ -1142,7 +1143,7 @@ function Preview() {{
   }};
   return (
     <HostProvider value={{host}}>
-      <View style={{{{ flex: 1, backgroundColor: C.background, justifyContent: 'flex-end', padding: 24 }}}}>
+      <View style={{{{ flex: 1, backgroundColor: useResolvedTheme().colors.background, justifyContent: 'flex-end', padding: 24 }}}}>
         <RoomComposer
           guest={{guest}}
           sessionId={{guest.sessionId}}
@@ -1165,6 +1166,7 @@ function Preview() {{
 mount(() => (<Window id="main" title="Guest Room"><Preview /></Window>));
 "#,
             app = workbench_app.to_string_lossy().replace('\\', "/"),
+            ui = maka_ui.to_string_lossy().replace('\\', "/"),
         );
         std::fs::write(&preview_entry, preview_tsx).unwrap();
         let out_dir = fixture.directory.path().join("guest-default-preview-out");

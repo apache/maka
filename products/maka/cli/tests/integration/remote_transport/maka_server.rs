@@ -364,6 +364,9 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
             Err(maka_remote_client::RemoteClientError::LocalAccessBlocked)));
         drop(member_directory.connect(&identity, beta_entry).await.unwrap());
+        // Release ServerConnection's pooled PeerEndpoint for this same DeviceIdentity so it
+        // does not preempt the standalone relay-only `peers` endpoint on iroh-relay.
+        server_connection.close_endpoints().await;
         let mut still_connected = connection_b.connect_client().await.unwrap();
         read_logs(&mut still_connected).await;
         let device_history = agent_call(&still_connected, "history", history.clone()).await.unwrap();
@@ -439,6 +442,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert!(matches!(cleared, Response::ServerDeviceAccessSet(Ok(()))));
         wait_for_grant(socket, epoch, &peer_id).await;
         drop(member_directory.connect(&identity, alpha_entry).await.unwrap());
+        server_connection.close_endpoints().await;
         let restored = connect(&peers, peer_a).await;
 
         let database = server_sandbox.directory.path().join("server/server.sqlite");
@@ -499,6 +503,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert_revoked(&peers, peer_b).await;
         assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
             Err(maka_remote_client::RemoteClientError::PeerAccessRevoked)));
+        server_connection.close_endpoints().await;
         assert!(rejection(client.directory(&rejoined.device_token).await).contains("401"));
         peers.close().await;
 
