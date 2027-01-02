@@ -441,6 +441,8 @@ test('probeDefaultImportSources incrementally discovers newly supported tools wi
     '/Users/test/.local/share/opencode',
     '/Users/test/.gemini/antigravity',
     '/Users/test/.dsh',
+    '/Users/test/Library/Application Support/Maka/workspaces/default',
+    '/Users/test/.config/Maka/workspaces/default',
   ]);
 
   const parsed = parseProbedImportTools(
@@ -518,7 +520,14 @@ test('probeDefaultImportSources discovers Claude Desktop alongside existing Clau
   // Existing users who already probed all previous tools still discover Claude Desktop once.
   const result = await probeDefaultImportSources(client, revision, () => true, {
     existingSources: saved,
-    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity', 'deepseek_harness']),
+    skipTools: new Set([
+      'claude_code',
+      'codex',
+      'open_code',
+      'antigravity',
+      'deepseek_harness',
+      'maka02',
+    ]),
   });
   assert.equal(result.probed, true);
   assert.equal(result.sources.length, 2);
@@ -630,7 +639,14 @@ test('probeDefaultImportSources discovers Windows MSIX Claude Desktop package pa
 
   const result = await probeDefaultImportSources(client, revision, () => true, {
     existingSources: saved,
-    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity', 'deepseek_harness']),
+    skipTools: new Set([
+      'claude_code',
+      'codex',
+      'open_code',
+      'antigravity',
+      'deepseek_harness',
+      'maka02',
+    ]),
   });
   assert.equal(result.probed, true);
   assert.equal(result.sources.length, 2);

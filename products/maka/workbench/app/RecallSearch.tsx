@@ -1248,7 +1248,7 @@ export function RecallSearch(props: {
                 emphasis="subtle"
                 surface="floating"
                 accessibilityLabel={tr(
-                  'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                  'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, Antigravity, or Maka 0.2…',
                 )}
                 disabled={opening()}
                 onPress={() => props.onImport?.()}
@@ -1277,7 +1277,7 @@ export function RecallSearch(props: {
                   ]}
                 >
                   {tr(
-                    'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+                    'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, Antigravity, or Maka 0.2…',
                   )}
                 </Text>
               </Button>

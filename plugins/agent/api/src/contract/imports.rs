@@ -48,6 +48,10 @@ pub enum ImportLocation {
         #[schemars(length(min = 1))]
         path: String,
     },
+    Maka02 {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 impl ImportLocation {
     /// The directory the source is read from, as the caller named it.
@@ -57,7 +61,8 @@ impl ImportLocation {
             | Self::ClaudeCode { path }
             | Self::OpenCode { path, .. }
             | Self::Antigravity { path }
-            | Self::DeepseekHarness { path } => path,
+            | Self::DeepseekHarness { path }
+            | Self::Maka02 { path } => path,
         }
     }
 }

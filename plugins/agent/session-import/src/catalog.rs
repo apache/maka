@@ -22,6 +22,7 @@
 mod claude_desktop;
 mod codex;
 mod database;
+mod maka02;
 mod summary;
 use crate::{Error, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
@@ -34,6 +35,7 @@ use maka_capabilities::filesystem::ReadError;
 use maka_capabilities::filesystem::Reader;
 use maka_capabilities::filesystem::Symlinks;
 use maka_capabilities::filesystem::entries::Kind;
+pub(crate) use maka02::list as maka02;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -199,7 +201,7 @@ pub(crate) async fn list_with_cache(
     cache: Option<Arc<SummaryCache>>,
 ) -> Result<Page, Error> {
     let query = prepare(query)?;
-    let hash = query_hash(view, format, &query)?;
+    let hash = query_hash(format, view.location(), &query)?;
     let after = query
         .cursor
         .as_ref()
@@ -223,10 +225,14 @@ pub(crate) async fn list_with_cache(
         .await?
 }
 
-fn query_hash(view: &ReadDirectory, format: Format, query: &Query) -> Result<String, Error> {
+fn query_hash(
+    source: impl Serialize,
+    location: impl Serialize,
+    query: &Query,
+) -> Result<String, Error> {
     let encoded = serde_json::to_vec(&(
-        format,
-        view.location(),
+        source,
+        location,
         &query.cwd,
         &query.text,
         query.include_archived,

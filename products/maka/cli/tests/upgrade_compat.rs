@@ -3970,7 +3970,11 @@ async fn seed_import_sources(client: &Client, home: &Path) -> Value {
         Attachments::new(),
     )
     .await;
-    for (kind, folder) in [("codex", ".codex"), ("deepseek_harness", ".dsh")] {
+    for (kind, folder) in [
+        ("codex", ".codex"),
+        ("deepseek_harness", ".dsh"),
+        ("maka02", "maka-0.2"),
+    ] {
         let path = home.join(folder);
         tokio::fs::create_dir_all(&path).await.unwrap();
         page = call(
@@ -3988,6 +3992,7 @@ async fn seed_import_sources(client: &Client, home: &Path) -> Value {
     }
     assert_eq!(page["sources"][0]["location"]["kind"], "codex");
     assert_eq!(page["sources"][1]["location"]["kind"], "deepseek_harness");
+    assert_eq!(page["sources"][2]["location"]["kind"], "maka02");
     let path = home.join("opencode");
     fs::create_dir_all(&path).unwrap();
     let saved = call(

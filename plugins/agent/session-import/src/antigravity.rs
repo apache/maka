@@ -27,7 +27,7 @@ pub(crate) use wire::extract_user_request;
 
 use crate::{
     Error, Fingerprint, Transcript, jsonl,
-    transcript::{Records, identity, title},
+    transcript::{Records, identity, title, tool_name},
 };
 use maka_agent_facts::import::{Content, Record, Source};
 use maka_capabilities::filesystem::PinnedFile;
@@ -150,11 +150,7 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
                                 })?;
                             }
                             for (idx, call) in row.tool_calls.into_iter().enumerate() {
-                                let name = if identity(&call.name).is_ok() {
-                                    call.name
-                                } else {
-                                    "tool".into()
-                                };
+                                let name = tool_name(call.name);
                                 let call_id = format!("{source}:call:{idx}");
                                 pending_calls.push_back(call_id.clone());
                                 records.push(Record {

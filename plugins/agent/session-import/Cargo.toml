@@ -34,6 +34,7 @@ maka-sandbox.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
 dunce = "1.0.5"
+regex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
@@ -45,6 +46,8 @@ zstd.workspace = true
 
 [dev-dependencies]
 maka-capabilities = { workspace = true, features = ["test-support"] }
+# The maka binary enables this through rolldown; tests must decode the same way.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

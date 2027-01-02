@@ -41,6 +41,7 @@ pub enum Location {
     OpenCode { database: String },
     Antigravity { root: String },
     DeepseekHarness { root: String },
+    Maka02 { root: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +94,8 @@ impl Source {
             Location::Codex { root }
             | Location::ClaudeCode { root }
             | Location::Antigravity { root }
-            | Location::DeepseekHarness { root } => root,
+            | Location::DeepseekHarness { root }
+            | Location::Maka02 { root } => root,
             Location::OpenCode { database } => database,
         };
         if path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
@@ -149,6 +151,7 @@ impl Source {
                 )
                 .await
             }
+            Location::Maka02 { root } => catalog::maka02(views, root, query).await,
         }
     }
 
@@ -186,6 +189,12 @@ impl Source {
                     ));
                 }
                 (root, catalog::Format::Antigravity)
+            }
+            Location::Maka02 { root } => {
+                if selection.path != crate::maka02::DATABASE {
+                    return Err(Error::Invalid("selected database has changed"));
+                }
+                return crate::maka02::read_exact(views, root, &selection.session_id, sink).await;
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;
@@ -253,6 +262,9 @@ impl Source {
                     ));
                 }
                 (root, catalog::Format::Antigravity)
+            }
+            Location::Maka02 { .. } => {
+                return Err(Error::Unsupported("Maka 0.2 needs an exact read".into()));
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;

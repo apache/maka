@@ -117,7 +117,7 @@ impl Owner {
                             })?;
                         reader.validate(self).await?;
                         if preview::digest(&transcript.fingerprint)? != selection.digest
-                            || self.import_sources().await?.revision != selection.source.revision
+                            || self.import_sources().await?.revision() != selection.source.revision
                         {
                             return Err(Failure::Changed);
                         }

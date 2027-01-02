@@ -3706,6 +3706,10 @@ export type AgentImportLocation =
   | {
       kind: 'deepseek_harness';
       path: string;
+    }
+  | {
+      kind: 'maka02';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =
