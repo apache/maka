@@ -24,9 +24,30 @@ import {
   filterLaunchpadPulls,
   isInvalidExplicitPrQuery,
   parseLaunchpadPrNumber,
+  readLaunchpadFiles,
 } from '../app/stage/launchpadCore.ts';
 import { beginRoomSearch, resolveRoomSearchSuccess } from '../app/roomMessage.ts';
 import { mergeCollapsedDiffPaths } from '../app/workingChanges.ts';
+
+test('Launchpad takes the first eight files across candidate batches, skipping directories', async () => {
+  const dir = { kind: 'directory' };
+  const files = Array.from({ length: 9 }, (_, path) => ({ kind: 'file', path }));
+  const batches = [[dir], [files[0], dir], files.slice(1)];
+  let reads = 0;
+  const next = async () => {
+    const entries = batches[reads++];
+    return entries ? { entries } : null;
+  };
+  assert.deepEqual(await readLaunchpadFiles({ next }, () => true), files.slice(0, 8));
+  assert.equal(reads, 3);
+  reads = 0;
+  assert.deepEqual(await readLaunchpadFiles({ next }, () => reads < 2), [files[0]]);
+  assert.equal(reads, 2);
+  batches.pop();
+  reads = 0;
+  assert.deepEqual(await readLaunchpadFiles({ next }, () => true), [files[0]]);
+  assert.equal(reads, 3);
+});
 
 test('Launchpad instant search drops stale async results on query change and matches visible Enter order', () => {
   const oldFile = { path: 'old.txt' };
