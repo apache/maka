@@ -195,10 +195,8 @@ pub(super) enum BackgroundGrant {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ExecutorApproval {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) allow_baka_memory: bool,
     pub(super) language: Language,
     pub(super) target: ScheduledTarget,
     pub(super) selection: maka_agent_facts::executor::Selection,
@@ -920,25 +918,7 @@ impl Owner {
             if is_discovery && matches!(change, ScheduleChange::Resume { .. }) {
                 return Err("scheduler_user_approval_required".into());
             }
-            let session = plan
-                .task
-                .effect
-                .target()
-                .map(|target| &target.session_id)
-                .ok_or_else(|| "scheduler_execution_unavailable".to_string())?;
-            let allow_baka_memory = match (change, previous) {
-                (ScheduleChange::Create { .. }, None) => self.is_baka_memory_session(session),
-                (
-                    _,
-                    Some(Approval::Execution {
-                        approval: BackgroundGrant::Executor(grant),
-                    }),
-                ) => grant.allow_baka_memory && grant.target.session_id == *session,
-                _ => false,
-            };
-            let authorized = self
-                .approve_schedule(plan, sandbox_ceiling, allow_baka_memory)
-                .await?;
+            let authorized = self.approve_schedule(plan, sandbox_ceiling).await?;
             if let Approval::Discovery { tools, .. } = &authorized {
                 match expected_tools {
                     Some(expected) if expected != tools.names.as_slice() => {

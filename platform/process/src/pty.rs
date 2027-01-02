@@ -30,3 +30,9 @@ pub use unix::{PtyChild, PtyIo, spawn};
 pub use windows::{PtyChild, PtyIo, spawn};
 
 pub use crate::Command as PtyCommand;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PtyInputMode {
+    pub echo: bool,
+    pub canonical: bool,
+}

@@ -20,15 +20,13 @@
 import { inputAction, Scroll, Text, View } from 'nsh';
 import { InlineCallout } from './Feedback';
 import {
-  ActionButton,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  fontWeights,
-  lineWidth,
-  sheetStyle,
-  singleLineText,
-} from './ui';
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveSurfaceStatusForeground,
+  Surface,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { tr } from './locale';
 import type { ComposerProjectMcp as Owner } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
@@ -39,6 +37,12 @@ import type { ComposerProjectMcp as Owner } from '../../../../packages/plugin-sd
  */
 export function ProjectMcp(props: { owner: Owner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const resuming = () => Boolean(owner.resuming?.());
   const pendingAction = () =>
     owner.pendingAction ? owner.pendingAction() : owner.pending() ? 'trust' : null;
@@ -46,7 +50,7 @@ export function ProjectMcp(props: { owner: Owner }) {
     <Each of={owner.proposal() ? [owner.proposal()!] : []} key={(proposal) => proposal.revision}>
       {(proposal) => (
         <View style={{ paddingBottom: 8 }}>
-          <View style={sheetStyle(12)}>
+          <Surface level="sheet" bordered radius={12}>
             <View
               style={{
                 flexDirection: 'row',
@@ -56,15 +60,15 @@ export function ProjectMcp(props: { owner: Owner }) {
                 paddingHorizontal: 14,
                 paddingTop: 11,
                 paddingBottom: 9,
-                borderBottomWidth: lineWidth(),
-                borderBottomColor: C.lineSoft,
+                borderBottomWidth: theme().geometry.lineWidth,
+                borderBottomColor: theme().colors.lineSoft,
               }}
             >
               <Text
                 style={{
-                  ...bodyTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...bodyStyle(),
+                  color: theme().surfaces.sheet.foregrounds.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                   flexShrink: 0,
                 }}
               >
@@ -73,13 +77,14 @@ export function ProjectMcp(props: { owner: Owner }) {
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    color: C.muted,
+                    ...captionStyle(),
+                    color: theme().surfaces.sheet.foregrounds.muted,
                     flexShrink: 1,
                     minWidth: 0,
                     textAlign: 'right',
+                    numberOfLines: 1,
+                    textOverflow: 'ellipsis',
                   },
-                  singleLineText,
                   { userSelect: 'text' },
                 ]}
               >
@@ -98,9 +103,9 @@ export function ProjectMcp(props: { owner: Owner }) {
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            color: C.text,
-                            fontWeight: fontWeights.medium,
+                            ...captionStyle(),
+                            color: theme().surfaces.sheet.foregrounds.text,
+                            fontWeight: FONT_WEIGHTS.medium,
                             flexShrink: 0,
                           },
                           { userSelect: 'text' },
@@ -110,7 +115,12 @@ export function ProjectMcp(props: { owner: Owner }) {
                       </Text>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                          {
+                            ...captionStyle(),
+                            color: theme().surfaces.sheet.foregrounds.secondary,
+                            flex: 1,
+                            minWidth: 0,
+                          },
                           { userSelect: 'text' },
                         ]}
                       >
@@ -118,17 +128,32 @@ export function ProjectMcp(props: { owner: Owner }) {
                       </Text>
                     </View>
                     <If when={server().environment.length > 0}>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: theme().surfaces.sheet.foregrounds.muted,
+                        }}
+                      >
                         {tr('Environment variables')}: {server().environment.join(', ')}
                       </Text>
                     </If>
                     <If when={server().headers.length > 0}>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: theme().surfaces.sheet.foregrounds.muted,
+                        }}
+                      >
                         {tr('HTTP headers')}: {server().headers.join(', ')}
                       </Text>
                     </If>
                     <If when={server().readOnlyTools.length > 0}>
-                      <Text style={{ ...captionTextStyle, color: C.warning }}>
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: resolveSurfaceStatusForeground(theme(), 'sheet', 'warning'),
+                        }}
+                      >
                         {tr('Tools declared read-only')}: {server().readOnlyTools.join(', ')}
                       </Text>
                     </If>
@@ -136,7 +161,9 @@ export function ProjectMcp(props: { owner: Owner }) {
                 )}
               </Each>
               <If when={proposal().disabled.length > 0}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text
+                  style={{ ...captionStyle(), color: theme().surfaces.sheet.foregrounds.muted }}
+                >
                   {tr('Disabled servers')}: {proposal().disabled.join(', ')}
                 </Text>
               </If>
@@ -156,11 +183,18 @@ export function ProjectMcp(props: { owner: Owner }) {
                 paddingHorizontal: 14,
                 paddingTop: 9,
                 paddingBottom: 11,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.muted, flex: 1, minWidth: 180 }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.sheet.foregrounds.muted,
+                  flex: 1,
+                  minWidth: 180,
+                }}
+              >
                 {tr(
                   'Runs outside the sandbox with your user permissions. Saved until this file changes.',
                 )}
@@ -174,20 +208,20 @@ export function ProjectMcp(props: { owner: Owner }) {
                   flexShrink: 0,
                 }}
               >
-                <ActionButton
-                  tone="default"
-                  fill={C.card}
+                <Button
+                  emphasis="default"
+                  fill={theme().surfaces.sheet.background}
                   label={resuming() ? tr('Skip & continue') : tr("Don't load")}
                   loading={pendingAction() === 'decline'}
                   disabled={owner.pending() && pendingAction() !== 'decline'}
                   onPress={inputAction(owner.decline, proposal().revision)}
                   style={{
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
                   }}
                 />
-                <ActionButton
-                  tone="primary"
+                <Button
+                  emphasis="primary"
                   label={resuming() ? tr('Trust & continue') : tr('Trust configuration')}
                   loading={pendingAction() === 'trust'}
                   disabled={owner.pending() && pendingAction() !== 'trust'}
@@ -195,7 +229,7 @@ export function ProjectMcp(props: { owner: Owner }) {
                 />
               </View>
             </View>
-          </View>
+          </Surface>
         </View>
       )}
     </Each>

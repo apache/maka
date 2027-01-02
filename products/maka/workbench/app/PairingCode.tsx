@@ -20,7 +20,7 @@
 import { Canvas, Text, View } from 'nsh';
 import { computePairingCodeLayout } from './remoteAccessCore';
 import { SettingsButton } from './SettingsPage';
-import { C, captionTextStyle, fontWeights, lineWidth, radius } from './ui';
+import { FONT_SIZES, FONT_WEIGHTS, lookRadius, useResolvedTheme } from '@maka-agent/ui';
 
 export function PairingCode(props: {
   grid: Uint8Array[] | null | undefined;
@@ -38,6 +38,7 @@ export function PairingCode(props: {
     const grid = code();
     return grid && grid.length > 0 ? computePairingCodeLayout(grid.length, minSize()) : null;
   };
+  const theme = () => useResolvedTheme();
   const boxSize = () => layout()?.canvasSize ?? minSize();
   const shown = () => Boolean(code() || props.loading);
 
@@ -49,10 +50,10 @@ export function PairingCode(props: {
           height: boxSize(),
           flexShrink: 0,
           alignSelf: props.centered === false ? 'flex-start' : 'center',
-          borderRadius: radius(12),
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
-          backgroundColor: code() && !props.expired ? '#ffffff' : C.card,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
+          backgroundColor: code() && !props.expired ? '#ffffff' : theme().surfaces.group.background,
           overflow: 'hidden',
           alignItems: 'center',
           justifyContent: 'center',
@@ -114,9 +115,10 @@ export function PairingCode(props: {
             <If when={props.expiredLabel}>
               <Text
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: C.text,
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: theme().surfaces.group.foregrounds.text,
                   textAlign: 'center',
                 }}
               >

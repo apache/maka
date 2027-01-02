@@ -22,6 +22,7 @@ mod control;
 mod handle;
 mod output;
 mod pipes;
+mod prompt;
 pub mod request;
 pub mod stdin;
 mod terminal;
@@ -30,6 +31,7 @@ pub use control::Input as ControlInput;
 pub use control::{ControlError, ControlErrorKind, WriteReceipt};
 pub use handle::{ShellHandle, StopReceipt};
 pub use output::{PtyStream, PtyStreamEvent};
+pub use worker::PromptTiming;
 
 use maka_event_log::StoreError;
 use maka_event_log::root_store::RootStore;
@@ -38,7 +40,10 @@ use maka_plugin_core::terminal::TerminalSize;
 use maka_process::pty::PtyCommand;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -73,18 +78,25 @@ pub struct ShellResources {
     active: Active,
     workers: TaskTracker,
     shutdown: CancellationToken,
-    host_drain: CancellationToken,
+    cleanup_unconfirmed: Arc<AtomicBool>,
+    prompt_timing: PromptTiming,
 }
 
 impl ShellResources {
-    pub fn new(log: Arc<RootStore>, host_drain: CancellationToken) -> Self {
+    pub fn new(log: Arc<RootStore>, shutdown: CancellationToken) -> Self {
         Self {
             log,
             active: Arc::default(),
             workers: TaskTracker::new(),
-            shutdown: host_drain.child_token(),
-            host_drain,
+            shutdown,
+            cleanup_unconfirmed: Arc::default(),
+            prompt_timing: PromptTiming::default(),
         }
+    }
+
+    pub fn with_prompt_timing(mut self, prompt_timing: PromptTiming) -> Self {
+        self.prompt_timing = prompt_timing;
+        self
     }
 
     /// Acceptance transfers lifetime ownership, not just the caller's future.
@@ -126,6 +138,8 @@ impl ShellResources {
         }
         let (commands, receiver) = mpsc::channel(8);
         let (updates, snapshot) = watch::channel(None);
+        let (handover_tx, handover_rx) = watch::channel(handle::HandoverState::default());
+        let prompt_timing = self.prompt_timing;
         let cancellation = self.shutdown.child_token();
         let stop = Arc::default();
         let handle = ShellHandle {
@@ -136,6 +150,7 @@ impl ShellResources {
             pty: Some(handle::PtyControl {
                 commands,
                 output: output.clone(),
+                handover: handover_tx,
             }),
         };
         let owner = Residency {
@@ -144,7 +159,7 @@ impl ShellResources {
             _tracked: self.workers.token(),
         };
         let log = self.log.clone();
-        let host_drain = self.host_drain.clone();
+        let cleanup_unconfirmed = self.cleanup_unconfirmed.clone();
         active.insert(key, handle.clone());
         // Release the map before spawn: failure drops Residency on this thread.
         drop(active);
@@ -162,15 +177,19 @@ impl ShellResources {
                             record: Arc::new(record),
                             commands: receiver,
                             updates: updates.clone(),
+                            handover: handover_rx,
                             cancellation,
                             stop,
-                            host_drain: host_drain.clone(),
+                            cleanup_unconfirmed: cleanup_unconfirmed.clone(),
                             persistence_failed: false,
                             output: output.clone(),
+                            timing: prompt_timing,
+                            secret_input: false,
+                            suspected_prompt: None,
                         }
                         .run(command, size)
                         .await;
-                        finish_work(lease, &result);
+                        finish_work(lease, &result, &cleanup_unconfirmed);
                         result
                     })
                 }));
@@ -180,7 +199,7 @@ impl ShellResources {
                         updates.send_replace(Some(Err(Arc::new(error))));
                     }
                     Err(_) => {
-                        host_drain.cancel();
+                        cleanup_unconfirmed.store(true, Ordering::Relaxed);
                         updates.send_replace(Some(Err(Arc::new(ShellError::Rejected(
                             "PTY worker panicked; outcome unknown",
                         )))));
@@ -250,7 +269,7 @@ impl ShellResources {
             _tracked: self.workers.token(),
         };
         let log = self.log.clone();
-        let drain = self.host_drain.clone();
+        let cleanup_unconfirmed = self.cleanup_unconfirmed.clone();
         active.insert(key, handle.clone());
         drop(active);
         scheduler.spawn(async move {
@@ -263,11 +282,11 @@ impl ShellResources {
                     process,
                     &updates,
                     &cancellation,
-                    &drain,
+                    &cleanup_unconfirmed,
                     &stop,
                 )
                 .await;
-                finish_work(lease, &result);
+                finish_work(lease, &result, &cleanup_unconfirmed);
                 result
             })
             .catch_unwind()
@@ -276,7 +295,7 @@ impl ShellResources {
                 Ok(Ok(())) => return,
                 Ok(Err(error)) => error,
                 Err(_) => {
-                    drain.cancel();
+                    cleanup_unconfirmed.store(true, Ordering::Relaxed);
                     ShellError::Rejected("pipe worker panicked; outcome unknown")
                 }
             };
@@ -287,6 +306,10 @@ impl ShellResources {
 
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap().len()
+    }
+
+    pub fn cleanup_unconfirmed(&self) -> bool {
+        self.cleanup_unconfirmed.load(Ordering::Relaxed)
     }
 
     pub async fn shutdown(&self) {
@@ -316,7 +339,11 @@ impl Drop for Residency {
     }
 }
 
-fn finish_work(lease: maka_event_log::root_store::SessionWorkLease, result: &Result<()>) {
+fn finish_work(
+    lease: maka_event_log::root_store::SessionWorkLease,
+    result: &Result<()>,
+    cleanup_unconfirmed: &AtomicBool,
+) {
     if matches!(
         result,
         Err(ShellError::Process(
@@ -324,6 +351,7 @@ fn finish_work(lease: maka_event_log::root_store::SessionWorkLease, result: &Res
                 | maka_agent_facts::tools::ToolError::OperationCleanupUnconfirmed { .. }
         ))
     ) {
+        cleanup_unconfirmed.store(true, Ordering::Relaxed);
         lease.retain_unconfirmed(());
     } else {
         lease.finish();

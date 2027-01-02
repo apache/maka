@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   keymap,
+  openUrl,
   platform,
   Scroll,
   signal,
@@ -30,6 +31,7 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import type { RichEditorRef } from 'nsh/base';
 import {
   command,
   createRichEditor,
@@ -53,18 +55,21 @@ import { settingsValue } from '../../../../products/maka/workbench/app/settingsO
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
-  bodyTextStyle,
   Button,
-  C,
-  captionTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontWeights,
-  lineWidth,
-  radius,
-  stateLayer,
-  textTooltip,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import { buildNotesEditorStyles, NOTES_EDITOR_CLASSES } from './editorTheme';
 import {
@@ -77,7 +82,28 @@ import {
   shiftHunksAfterRevert,
   type NoteDiffHunk,
 } from './noteDiff';
-import { renderNotesBubbleMenu } from './NotesBubbleMenu';
+import {
+  renderNotesBubbleMenu,
+  type ActiveCaretLink,
+  type WikiSuggestionItem,
+} from './NotesBubbleMenu';
+import {
+  buildWikiSuggestionInsertText,
+  computeCollectionBacklinks,
+  createNoteLinkIndex,
+  extractNoteLinks,
+  findExternalLinkInSpans,
+  findInlineNoteLinkAtPos,
+  mergeHostAndLocalBacklinks,
+  noteLinkDecorationSignature,
+  planCreateNoteFromLinkTarget,
+  resolveNoteLinkWithIndex,
+  resolvePersonalUriTarget,
+  scanDocLinks,
+  stableLinkChipKey,
+  type ExternalLinkSpan,
+  type InlineNoteLinkSpan,
+} from './noteLinks';
 import { NotesOutlinePanel } from './NotesOutlinePanel';
 import { NotesReviewBar } from './NotesReviewBar';
 import {
@@ -86,17 +112,16 @@ import {
   extractDocumentTitle,
   extractFrontmatterStatus,
   extractOutline,
-  extractWikiLinks,
   findTextRangesInDoc,
   formatTimestamp,
   hydrateLiveBlocks,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
+  restoreNoteAssetUris,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
   updateFrontmatterStatus,
-  updateFrontmatterTags,
   type DiffSummary,
   type DocumentStats,
   type OutlineHeading,
@@ -115,6 +140,10 @@ import {
   currentDaySnapshot,
   useLocalDayClock,
 } from '../../../../products/maka/workbench/app/localDayClock';
+import {
+  readingPlace,
+  type ReadingPlace,
+} from '../../../../products/maka/workbench/app/readingPlace';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
@@ -131,11 +160,13 @@ import {
   NotesDocList,
   NotesFullscreenSidebar,
   type NotesDocListProps,
+  type OutgoingLinkItem,
   type TreeEdit,
 } from './NotesSidebar';
 import { NotesTasksView } from './NotesTasksView';
 import {
   createNotesDocSession,
+  docKeyOf,
   renamedNoteId,
   type LoadedDoc,
   type NotesSessionSnapshot,
@@ -144,7 +175,6 @@ import {
 import {
   formatNoteUri,
   listWorkspaceMarkdownFiles,
-  parseNoteUri,
   updateWorkspaceMarkdownCacheEntry,
   upsertWorkspaceMarkdownEntry,
   VIDEO_ASSET_EXT_RE,
@@ -176,6 +206,110 @@ function parentPathOf(path: WorkspacePath): WorkspacePath | null {
   }
 }
 
+export type NoteLinkChipKind = 'resolved' | 'ambiguous' | 'missing';
+
+export interface NoteLinkChipLook {
+  readonly backgroundColor: string;
+  readonly borderColor: string;
+  readonly borderWidth: number;
+  readonly borderRadius: number;
+  readonly iconColor: string;
+}
+
+export function resolveNoteLinkChipLook(
+  theme: ResolvedTheme,
+  kind: NoteLinkChipKind,
+): NoteLinkChipLook {
+  const panelBg = theme.surfaces.panel.background;
+  const accent = theme.surfaces.panel.foregrounds.accentText;
+  const warn = resolveSurfaceStatusForeground(theme, 'panel', 'warning');
+  const borderRadius = theme.terminal ? 0 : lookRadius(theme.look, 4);
+  const borderWidth = theme.geometry.lineWidth;
+  if (kind === 'resolved') {
+    const backgroundColor = theme.states.selected;
+    const chipBg = resolveOpaqueLayer(backgroundColor, panelBg);
+    return {
+      backgroundColor,
+      borderColor: theme.dark ? `${accent}66` : theme.colors.line,
+      borderWidth,
+      borderRadius,
+      iconColor: resolveReadableToneForeground(accent, chipBg, theme),
+    };
+  }
+  if (kind === 'ambiguous') {
+    const backgroundColor = `${warn}24`;
+    const chipBg = resolveOpaqueLayer(backgroundColor, panelBg);
+    return {
+      backgroundColor,
+      borderColor: `${warn}66`,
+      borderWidth,
+      borderRadius,
+      iconColor: resolveReadableToneForeground(warn, chipBg, theme),
+    };
+  }
+  const backgroundColor = theme.surfaces.group.background;
+  const baseMissing = theme.dark
+    ? theme.surfaces.group.foregrounds.secondary
+    : theme.surfaces.group.foregrounds.muted;
+  return {
+    backgroundColor,
+    borderColor: theme.colors.lineSoft,
+    borderWidth,
+    borderRadius,
+    iconColor: resolveReadableToneForeground(baseMissing, backgroundColor, theme),
+  };
+}
+
+export function NotesInlineLinkChip(props: {
+  readonly kind: NoteLinkChipKind;
+  readonly canCreate?: boolean;
+  readonly label: string;
+  readonly testID?: string;
+  onPress(): void;
+}) {
+  const look = () => resolveNoteLinkChipLook(useResolvedTheme(), props.kind);
+  return (
+    <Button
+      emphasis="quiet"
+      surface="panel"
+      size="sm"
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      tooltip={<Tooltip content={props.label} />}
+      onPress={props.onPress}
+      style={{
+        minHeight: 0,
+        paddingVertical: 0,
+        height: 16,
+        minWidth: 16,
+        paddingHorizontal: 4,
+        marginLeft: 3,
+        transform: [{ translateY: 2.5 }],
+        borderRadius: look().borderRadius,
+        backgroundColor: look().backgroundColor,
+        borderWidth: look().borderWidth,
+        borderColor: look().borderColor,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon
+        name={
+          props.kind === 'resolved'
+            ? 'right'
+            : props.kind === 'ambiguous'
+              ? 'info'
+              : props.canCreate
+                ? 'plus'
+                : 'info'
+        }
+        size={10}
+        color={look().iconColor}
+      />
+    </Button>
+  );
+}
+
 export function NotesStageView(props: {
   stageProps: StageViewProps<NotesRouteParams, JSX.Element>;
   host: Host;
@@ -191,6 +325,29 @@ export function NotesStageView(props: {
     loading: false,
     openError: null,
   });
+  // A note opens where it was last read, also after its tab was left.
+  let editorView: RichEditorRef | undefined;
+  let place: ReadingPlace | null = null;
+  let returning: { x: number; y: number } | undefined;
+  const shownNote = computed(() => {
+    const target = sessionState().doc?.target;
+    return target ? docKeyOf(target) : null;
+  });
+  effect(() => {
+    const note = shownNote();
+    place = note === null ? null : readingPlace(store, note);
+    returning = place?.start();
+  });
+  // The first frames lay out only a part of the note, too short to scroll that far.
+  const returnTo = async (to: { x: number; y: number }) => {
+    for (let frame = 0; frame < 20 && alive && returning === to; frame++) {
+      editorView?.setScrollOffset(to);
+      await new Promise(requestAnimationFrame);
+      const at = await editorView?.scrollOffset();
+      if (at && Math.abs(at.y - to.y) < 1) break;
+    }
+    if (returning === to) returning = undefined;
+  };
   const docMode = computed<'personal' | 'workspace'>(() =>
     sessionState().doc?.target.kind === 'workspace' ? 'workspace' : 'personal',
   );
@@ -270,6 +427,18 @@ export function NotesStageView(props: {
   const slashIndex = signal(0);
   const wikiQuery = signal<string | null>(null);
   const wikiIndex = signal(0);
+  const inlineNoteLinks = signal<readonly InlineNoteLinkSpan[]>([]);
+  const externalLinksInDoc = signal<readonly ExternalLinkSpan[]>([]);
+  const activeCaretLink = signal<ActiveCaretLink | null>(null);
+  const hostBacklinkIds = signal<readonly string[] | null>(null);
+  const expandedAmbiguousKey = signal<string | null>(null);
+  const pendingUriDisambiguation = signal<{
+    target: string;
+    candidates: readonly CollectionDocSummary[];
+  } | null>(null);
+  let lastLinkDecoSignature = '';
+  let backlinksReqSeq = 0;
+  let lastBacklinksTargetId: string | null = null;
 
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
@@ -342,49 +511,101 @@ export function NotesStageView(props: {
   });
 
   const collectionItems = computed<readonly CollectionDocSummary[]>(() => {
-    const personal: CollectionDocSummary[] = store.notes().map((note) => ({
-      key: `note:${note.id}`,
-      scope: 'personal',
-      title: note.title,
-      subtitle: tr('Personal note'),
-      links: note.links,
-      personalId: note.id,
-    }));
+    const personal: CollectionDocSummary[] = store.notes().map((note) => {
+      const slash = note.id.lastIndexOf('/');
+      return {
+        key: `note:${note.id}`,
+        scope: 'personal',
+        title: note.title,
+        subtitle: slash > 0 ? note.id.slice(0, slash) : tr('Personal note'),
+        links: note.links,
+        ...(note.linkRefs !== undefined ? { linkRefs: note.linkRefs } : {}),
+        personalId: note.id,
+      };
+    });
     const ws: CollectionDocSummary[] = workspaceDocs().map((file) => ({
       key: `ws:${file.label}`,
       scope: 'workspace',
       title: file.title,
       subtitle: file.label,
       links: file.links,
+      linkRefs: file.linkRefs,
       workspacePath: file.path,
       workspaceLabel: file.label,
     }));
     return [...ws, ...personal];
   });
 
-  const currentOutgoingLinks = computed<readonly string[]>(() => {
+  const noteLinkIndex = computed(() => createNoteLinkIndex(collectionItems()));
+
+  const backlinksVisible = computed(
+    () => stageProps.active() && (linksPopoverOpen() || (stageProps.fullscreen() && sidebarOpen())),
+  );
+
+  const currentOutgoingLinks = computed<readonly OutgoingLinkItem[]>(() => {
     editorTick();
-    return extractWikiLinks(diskText());
+    const index = noteLinkIndex();
+    const extracted = extractNoteLinks(diskText());
+    const out: OutgoingLinkItem[] = [];
+    const seen = new Set<string>();
+    for (const link of extracted) {
+      const dedupKey = `${link.syntax}:${link.target.toLowerCase()}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const resolution = resolveNoteLinkWithIndex(index, link.target, link.syntax);
+      if (resolution.kind === 'resolved') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: resolution.item.title,
+          subtitle: resolution.item.personalId ?? resolution.item.subtitle,
+          status: 'resolved',
+          resolvedItem: resolution.item,
+        });
+      } else if (resolution.kind === 'ambiguous') {
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: tr('{count} matches', { count: resolution.candidates.length }),
+          status: 'ambiguous',
+          candidates: resolution.candidates,
+        });
+      } else {
+        const linkKind = link.syntax === 'note_uri' ? 'note-uri' : 'wikilink';
+        const canCreate = planCreateNoteFromLinkTarget(link.target, undefined, linkKind) !== null;
+        out.push({
+          key: dedupKey,
+          target: link.target,
+          displayTitle: link.target,
+          subtitle: canCreate ? tr('Create note') : undefined,
+          status: 'missing',
+          canCreate,
+        });
+      }
+    }
+    return out;
   });
 
   const currentBacklinks = computed<readonly CollectionDocSummary[]>(() => {
-    const title = currentTitle().trim().toLowerCase();
-    const wsLabel = workspaceTarget()?.title?.trim().toLowerCase();
-    const wsStem = wsLabel
-      ?.replace(/\.(md|markdown|mdx)$/i, '')
-      .split('/')
-      .at(-1);
-    if (!title) return [];
-    return collectionItems().filter((item) => {
-      if (docMode() === 'personal' && item.personalId === activePersonalId()) return false;
-      if (docMode() === 'workspace' && item.workspaceLabel === workspaceTarget()?.title) {
-        return false;
-      }
-      return item.links.some((link) => {
-        const l = link.toLowerCase();
-        return l === title || (wsLabel && l === wsLabel) || (wsStem && l === wsStem);
-      });
-    });
+    const items = collectionItems();
+    const index = noteLinkIndex();
+    const mode = docMode();
+    const hostIds = mode === 'personal' ? hostBacklinkIds() : null;
+    const local = computeCollectionBacklinks(
+      {
+        scope: mode,
+        personalId: mode === 'personal' ? activePersonalId() : null,
+        title: currentTitle().trim(),
+        workspaceLabel: mode === 'workspace' ? (workspaceTarget()?.title ?? null) : null,
+      },
+      items,
+      {
+        scopeFilter: hostIds !== null ? 'workspace' : 'all',
+        index,
+      },
+    );
+    return mergeHostAndLocalBacklinks(hostIds, local, items, index);
   });
 
   const filteredSlashItems = computed(() => {
@@ -400,20 +621,31 @@ export function NotesStageView(props: {
     );
   });
 
-  const filteredWikiItems = computed<
-    readonly { title: string; subtitle: string; isNew?: boolean }[]
-  >(() => {
+  const filteredWikiItems = computed<readonly WikiSuggestionItem[]>(() => {
     const raw = (wikiQuery() ?? '').trim();
     const q = raw.toLowerCase();
-    const matches = collectionItems()
+    const matches: WikiSuggestionItem[] = collectionItems()
       .filter(
         (item) =>
-          !q || item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q),
+          !q ||
+          item.title.toLowerCase().includes(q) ||
+          item.subtitle.toLowerCase().includes(q) ||
+          (item.personalId?.toLowerCase().includes(q) ?? false),
       )
       .slice(0, 8)
-      .map((item) => ({ title: item.title, subtitle: item.subtitle }));
+      .map((item) => ({
+        key: item.key,
+        title: item.title,
+        subtitle: item.personalId ?? item.subtitle,
+        scope: item.scope,
+        personalId: item.personalId,
+        workspaceLabel: item.workspaceLabel,
+      }));
     if (raw && !matches.some((m) => m.title.toLowerCase() === q)) {
-      return [...matches, { title: raw, subtitle: tr('Insert link'), isNew: true }];
+      return [
+        ...matches,
+        { key: `new:${raw.toLowerCase()}`, title: raw, subtitle: tr('Insert link'), isNew: true },
+      ];
     }
     return matches;
   });
@@ -670,17 +902,6 @@ export function NotesStageView(props: {
     }
   };
 
-  /** Map runtime display/playback URLs back to canonical note-asset://<id> before saving. */
-  const dehydrateNoteAssets = (markdown: string): string => {
-    let out = markdown;
-    for (const [runtimeUrl, assetUri] of runtimeUrlToAssetUri.entries()) {
-      if (out.includes(runtimeUrl)) {
-        out = out.split(runtimeUrl).join(assetUri);
-      }
-    }
-    return out;
-  };
-
   const revokeBlobUrls = (urls: Iterable<string>) => {
     if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
     for (const blobUrl of urls) URL.revokeObjectURL(blobUrl);
@@ -700,7 +921,7 @@ export function NotesStageView(props: {
     const urlMap = new Map<string, string>();
     const blobUrls: string[] = [];
     if (matches.length === 0) return { markdown, urlMap, blobUrls };
-    let out = markdown;
+    const resolvedUrls = new Map<string, string>();
     const uniqueUris = new Set(matches.map((m) => m[0]));
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
@@ -714,11 +935,15 @@ export function NotesStageView(props: {
         if (resolved) {
           if (resolved.startsWith('blob:')) blobUrls.push(resolved);
           urlMap.set(resolved, assetUri);
-          out = out.split(assetUri).join(resolved);
+          resolvedUrls.set(assetUri, resolved);
         }
       }),
     );
-    return { markdown: out, urlMap, blobUrls };
+    return {
+      markdown: markdown.replace(NOTE_ASSET_URI_RE, (uri) => resolvedUrls.get(uri) ?? uri),
+      urlMap,
+      blobUrls,
+    };
   };
 
   const publishMetaAndContext = () => {
@@ -758,8 +983,8 @@ export function NotesStageView(props: {
     backend: {
       vault: () => store.vault(),
       readPersonal: (id) => store.readNote(id),
-      createPersonal: async (title, content, folder) => {
-        const created = await store.createNote(title, content, folder);
+      createPersonal: async (title, content, folder, explicitId) => {
+        const created = await store.createNote(title, content, folder, explicitId);
         return {
           id: created.id,
           content: created.content ?? content,
@@ -911,6 +1136,9 @@ export function NotesStageView(props: {
           sourceMode.set(false);
           outline.set(extractOutline(settledDoc));
           docStats.set(countDocumentStats(settledDoc));
+          pendingUriDisambiguation.set(null);
+          lastLinkDecoSignature = '';
+          paintNoteLinkDecorations(settledDoc);
           if (findOpen() && findQuery().trim()) {
             const nextMatches = findTextRangesInDoc(settledDoc, findQuery());
             findMatches.set(nextMatches);
@@ -938,6 +1166,18 @@ export function NotesStageView(props: {
           propertiesExpanded.set(false);
           sourceMode.set(false);
           outline.set([]);
+          inlineNoteLinks.set([]);
+          externalLinksInDoc.set([]);
+          activeCaretLink.set(null);
+          expandedAmbiguousKey.set(null);
+          lastBacklinksTargetId = null;
+          hostBacklinkIds.set(null);
+          lastLinkDecoSignature = '';
+          try {
+            editor.setDecorations('notes-links', []);
+          } catch {
+            // Non-fatal during teardown.
+          }
           editorTick.set(editorTick() + 1);
         } finally {
           suppressChange = false;
@@ -946,7 +1186,10 @@ export function NotesStageView(props: {
       getDocNode: () => editor.getJSON() as RichDocNode,
       getDocJson: () => JSON.stringify(editor.getJSON()),
       serializeBody: () =>
-        dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
+        restoreNoteAssetUris(
+          serializeDocToMarkdown(editor.getJSON() as RichDocNode),
+          runtimeUrlToAssetUri,
+        ),
       paintHighlights: paintReviewDecorations,
       onExternalApplied: (doc, beforeText, afterText) => {
         const ownRename = doc.version === localRenameRevision;
@@ -1005,11 +1248,15 @@ export function NotesStageView(props: {
     stageMode.set('doc');
     return docSession.openPersonal(id);
   };
-  const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
+  const createNewPersonalNote = async (
+    title = tr('Untitled'),
+    folder?: string,
+    explicitId?: string,
+  ) => {
     modeSwitchSeq += 1;
     switcherOpen.set(false);
     stageMode.set('doc');
-    const ok = await docSession.createPersonal(title, folder);
+    const ok = await docSession.createPersonal(title, folder, explicitId);
     if (ok && alive) {
       editor.focus();
     }
@@ -1123,6 +1370,7 @@ export function NotesStageView(props: {
   const openCollectionItem = (item: CollectionDocSummary) => {
     switcherOpen.set(false);
     linksPopoverOpen.set(false);
+    pendingUriDisambiguation.set(null);
     if (item.scope === 'personal' && item.personalId) {
       void openPersonalNote(item.personalId);
     } else if (
@@ -1140,18 +1388,163 @@ export function NotesStageView(props: {
     }
   };
 
-  const openOrCreateWikiLink = (targetName: string) => {
-    const lower = targetName.trim().toLowerCase();
-    const match = collectionItems().find(
-      (item) =>
-        item.title.toLowerCase() === lower ||
-        (item.workspaceLabel?.toLowerCase().endsWith(`${lower}.md`) ?? false) ||
-        item.workspaceLabel?.toLowerCase() === lower,
-    );
-    if (match) {
-      openCollectionItem(match);
+  const createNoteFromLinkTarget = (
+    target: string,
+    preferredLabel?: string,
+    kind: 'wikilink' | 'note-uri' = 'wikilink',
+  ) => {
+    const plan = planCreateNoteFromLinkTarget(target, preferredLabel, kind);
+    if (!plan) return;
+    void createNewPersonalNote(plan.title, plan.folder, plan.explicitId);
+  };
+
+  const activateInlineNoteLink = (span: InlineNoteLinkSpan) => {
+    const index = untracked(noteLinkIndex);
+    const resolution = resolveNoteLinkWithIndex(index, span.target, span.syntax);
+    if (resolution.kind === 'resolved') {
+      activeCaretLink.set(null);
+      openCollectionItem(resolution.item);
+    } else if (resolution.kind === 'ambiguous') {
+      editor.run(command('setTextSelection', { position: span.from }));
+      editor.focus();
+      activeCaretLink.set({
+        kind: 'note-ambiguous',
+        span,
+        candidates: resolution.candidates,
+      });
     } else {
-      void createNewPersonalNote(targetName.trim());
+      const preferredLabel = span.label !== span.target ? span.label : undefined;
+      const plan = planCreateNoteFromLinkTarget(span.target, preferredLabel, span.kind);
+      if (!plan) {
+        editor.run(command('setTextSelection', { position: span.from }));
+        editor.focus();
+        activeCaretLink.set({ kind: 'note-missing', span, canCreate: false });
+        return;
+      }
+      activeCaretLink.set(null);
+      void createNewPersonalNote(plan.title, plan.folder, plan.explicitId);
+    }
+  };
+
+  const openOutgoingLink = (entry: OutgoingLinkItem) => {
+    if (entry.status === 'resolved' && entry.resolvedItem) {
+      expandedAmbiguousKey.set(null);
+      openCollectionItem(entry.resolvedItem);
+      return;
+    }
+    if (entry.status === 'ambiguous') {
+      expandedAmbiguousKey.set(expandedAmbiguousKey() === entry.key ? null : entry.key);
+      if (!stageProps.fullscreen() && !linksPopoverOpen()) {
+        linksPopoverOpen.set(true);
+      }
+      return;
+    }
+    if (entry.canCreate === false) return;
+    linksPopoverOpen.set(false);
+    expandedAmbiguousKey.set(null);
+    const linkKind = entry.key.startsWith('note_uri:') ? 'note-uri' : 'wikilink';
+    createNoteFromLinkTarget(entry.target, undefined, linkKind);
+  };
+
+  const paintNoteLinkDecorations = (docNode?: RichDocNode) => {
+    try {
+      const doc = docNode ?? (editor.getJSON() as RichDocNode);
+      const scanned = scanDocLinks(doc);
+      const spans = scanned.noteLinks;
+      inlineNoteLinks.set(spans);
+      externalLinksInDoc.set(scanned.externalLinks);
+      const index = untracked(noteLinkIndex);
+      const resolutions = spans.map((span) =>
+        resolveNoteLinkWithIndex(index, span.target, span.syntax),
+      );
+      const canCreateFlags = spans.map((span, idx) =>
+        resolutions[idx]!.kind === 'missing'
+          ? planCreateNoteFromLinkTarget(
+              span.target,
+              span.label !== span.target ? span.label : undefined,
+              span.kind,
+            ) !== null
+          : false,
+      );
+      const stateKeys = resolutions.map((res, idx) =>
+        res.kind === 'resolved'
+          ? `resolved:${res.item.key}`
+          : res.kind === 'ambiguous'
+            ? `ambiguous:${res.candidates.map((c) => c.key).join(',')}`
+            : canCreateFlags[idx]
+              ? 'missing:create'
+              : 'missing:invalid',
+      );
+      const t = useResolvedTheme();
+      const dark = t.dark;
+      const accent = t.surfaces.panel.foregrounds.accentText;
+      const warn = resolveSurfaceStatusForeground(t, 'panel', 'warning');
+      const muted = t.surfaces.panel.foregrounds.muted;
+      const sig = `${dark ? 'd' : 'l'}|${accent}|${warn}|${muted}|${noteLinkDecorationSignature(spans, stateKeys)}`;
+      if (sig === lastLinkDecoSignature) return;
+      lastLinkDecoSignature = sig;
+      if (spans.length === 0) {
+        editor.setDecorations('notes-links', []);
+        return;
+      }
+      const occurrenceCounts = new Map<string, number>();
+      const decorations = spans.flatMap((span, idx) => {
+        const res = resolutions[idx]!;
+        const stateKey = stateKeys[idx]!;
+        const canCreate = canCreateFlags[idx]!;
+        const occKey = `${span.kind}:${span.target.toLowerCase()}`;
+        const occ = occurrenceCounts.get(occKey) ?? 0;
+        occurrenceCounts.set(occKey, occ + 1);
+        const chipKey = stableLinkChipKey(span, occ, stateKey);
+        const entries: Parameters<typeof editor.setDecorations>[1] = [];
+        if (span.kind === 'wikilink') {
+          const textColor =
+            res.kind === 'resolved' ? accent : res.kind === 'ambiguous' ? warn : muted;
+          entries.push({
+            from: span.from,
+            to: span.to,
+            kind: 'inline',
+            attrs: {
+              style: `color: ${textColor}; text-decoration: underline;`,
+            },
+          });
+        } else if (res.kind !== 'resolved') {
+          const textColor = res.kind === 'ambiguous' ? warn : muted;
+          entries.push({
+            from: span.from,
+            to: span.to,
+            kind: 'inline',
+            attrs: {
+              style: `color: ${textColor};`,
+            },
+          });
+        }
+        const label =
+          res.kind === 'resolved'
+            ? tr('Open linked page {title}', { title: res.item.title })
+            : res.kind === 'ambiguous'
+              ? tr('Multiple pages match {target}', { target: span.target })
+              : tr('Page not found: {title}', { title: span.target });
+        entries.push({
+          from: span.to,
+          kind: 'view',
+          side: 1,
+          spec: { key: chipKey },
+          view: () => (
+            <NotesInlineLinkChip
+              kind={res.kind}
+              canCreate={canCreate}
+              label={label}
+              testID={`notes-inline-link-chip-${idx}`}
+              onPress={() => activateInlineNoteLink(span)}
+            />
+          ),
+        });
+        return entries;
+      });
+      editor.setDecorations('notes-links', decorations);
+    } catch {
+      // Non-fatal while editor is initializing or tearing down.
     }
   };
 
@@ -1317,8 +1710,21 @@ export function NotesStageView(props: {
     editor.focus();
   };
 
-  const runWikiItem = (item: { title: string; isNew?: boolean }) => {
-    editor.run(replaceSuggestion(`[[${item.title}]] `, 'wikilink'));
+  const runWikiItem = (item: WikiSuggestionItem) => {
+    const token = item.isNew
+      ? `[[${item.title}]]`
+      : buildWikiSuggestionInsertText(
+          {
+            key: item.key,
+            scope: item.scope,
+            title: item.title,
+            personalId: item.personalId,
+            workspaceLabel: item.workspaceLabel,
+          },
+          untracked(collectionItems),
+          untracked(noteLinkIndex),
+        );
+    editor.run(replaceSuggestion(`${token} `, 'wikilink'));
     editor.run(setSuggestionOpen(false, 'wikilink'));
     wikiQuery.set(null);
     editor.focus();
@@ -1847,10 +2253,78 @@ export function NotesStageView(props: {
     }
   };
 
+  const sameCaretLink = (a: ActiveCaretLink | null, b: ActiveCaretLink | null): boolean => {
+    if (a === b) return true;
+    if (!a || !b || a.kind !== b.kind) return false;
+    if (a.span.from !== b.span.from || a.span.to !== b.span.to) return false;
+    if (a.kind === 'external' && b.kind === 'external') {
+      return a.span.href === b.span.href;
+    }
+    if (a.kind === 'note-resolved' && b.kind === 'note-resolved') {
+      return (
+        a.span.target === b.span.target &&
+        a.item.key === b.item.key &&
+        a.item.title === b.item.title
+      );
+    }
+    if (a.kind === 'note-missing' && b.kind === 'note-missing') {
+      return a.span.target === b.span.target && a.canCreate === b.canCreate;
+    }
+    if (a.kind === 'note-ambiguous' && b.kind === 'note-ambiguous') {
+      return (
+        a.span.target === b.span.target &&
+        a.candidates.length === b.candidates.length &&
+        a.candidates.every((c, idx) => c.key === b.candidates[idx]?.key)
+      );
+    }
+    return false;
+  };
+
+  const syncCaretLink = (pos: number, empty: boolean) => {
+    const prev = untracked(activeCaretLink);
+    let next: ActiveCaretLink | null = null;
+    if (empty) {
+      const noteSpan = findInlineNoteLinkAtPos(untracked(inlineNoteLinks), pos);
+      if (noteSpan) {
+        const resolution = resolveNoteLinkWithIndex(
+          untracked(noteLinkIndex),
+          noteSpan.target,
+          noteSpan.syntax,
+        );
+        if (resolution.kind === 'resolved') {
+          next = { kind: 'note-resolved', span: noteSpan, item: resolution.item };
+        } else if (resolution.kind === 'ambiguous') {
+          next = {
+            kind: 'note-ambiguous',
+            span: noteSpan,
+            candidates: resolution.candidates,
+          };
+        } else {
+          const canCreate =
+            planCreateNoteFromLinkTarget(
+              noteSpan.target,
+              noteSpan.label !== noteSpan.target ? noteSpan.label : undefined,
+              noteSpan.kind,
+            ) !== null;
+          next = { kind: 'note-missing', span: noteSpan, canCreate };
+        }
+      } else {
+        const extSpan = findExternalLinkInSpans(untracked(externalLinksInDoc), pos);
+        if (extSpan) {
+          next = { kind: 'external', span: extSpan };
+        }
+      }
+    }
+    if (!sameCaretLink(prev, next)) {
+      activeCaretLink.set(next);
+    }
+  };
+
   const syncSelectionState = () => {
     const { from, empty } = readSelectionBounds(editor.selection);
     selectionNonEmpty.set(!empty);
     selectionTick.set(untracked(selectionTick) + 1);
+    syncCaretLink(from, empty);
     const headings = untracked(outline);
     if (headings.length > 0) {
       let currentPos: number | null = headings[0]!.pos;
@@ -1948,6 +2422,7 @@ export function NotesStageView(props: {
     if (docSession.loading) return;
     outline.set(extractOutline(currentDoc));
     docStats.set(countDocumentStats(currentDoc));
+    paintNoteLinkDecorations(currentDoc);
     editorTick.set(editorTick() + 1);
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
@@ -2011,11 +2486,27 @@ export function NotesStageView(props: {
           stageProps.stage.close();
         }
       } else if (decision.kind === 'personal-uri') {
-        const id = parseNoteUri(decision.uri);
-        void openPersonalNote(id || undefined);
+        const resolved = resolvePersonalUriTarget(decision.uri, untracked(collectionItems));
+        if (resolved.kind === 'personal') {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote(resolved.id);
+        } else if (resolved.kind === 'missing') {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote(resolved.target);
+        } else if (resolved.kind === 'ambiguous') {
+          pendingUriDisambiguation.set({
+            target: decision.uri,
+            candidates: resolved.candidates,
+          });
+        } else {
+          pendingUriDisambiguation.set(null);
+          void openPersonalNote();
+        }
       } else if (decision.kind === 'personal-id') {
+        pendingUriDisambiguation.set(null);
         void openPersonalNote(decision.noteId);
       } else if (decision.kind === 'default-personal') {
+        pendingUriDisambiguation.set(null);
         void openPersonalNote();
       }
     });
@@ -2042,6 +2533,60 @@ export function NotesStageView(props: {
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') return;
     tasksSync.onNotesChanged(store.notes());
+  });
+
+  // Sync authoritative Host backlinks index only while a backlinks panel is visible.
+  effect(() => {
+    const visible = backlinksVisible();
+    const mode = docMode();
+    const id = activePersonalId();
+    if (mode !== 'personal' || !id) {
+      backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
+      hostBacklinkIds.set(null);
+      return;
+    }
+    if (id !== lastBacklinksTargetId) {
+      lastBacklinksTargetId = id;
+      hostBacklinkIds.set(null);
+    }
+    if (!visible) {
+      backlinksReqSeq += 1;
+      lastBacklinksTargetId = null;
+      hostBacklinkIds.set(null);
+      return;
+    }
+    // Subscribe to personal vault list revisions so edits/moves refresh backlinks live.
+    const _revisions = store
+      .notes()
+      .map((n) => `${n.id}:${n.revision}`)
+      .join('|');
+    void _revisions;
+    const seq = ++backlinksReqSeq;
+    void store
+      .getBacklinks(id)
+      .then((out) => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set((out?.backlinks ?? []).map((entry) => entry.note.id));
+      })
+      .catch(() => {
+        if (!alive || seq !== backlinksReqSeq) return;
+        hostBacklinkIds.set(null);
+      });
+  });
+
+  // Refresh inline link chips and active caret link bar when the note catalog or theme changes.
+  effect(() => {
+    void collectionItems();
+    void useResolvedTheme();
+    if (stageMode() !== 'doc' || sourceMode() || !docSession.current) return;
+    paintNoteLinkDecorations();
+    try {
+      const { from, empty } = readSelectionBounds(editor.selection);
+      syncCaretLink(from, empty);
+    } catch {
+      // Editor may not be mounted yet.
+    }
   });
 
   effect(() => {
@@ -2119,6 +2664,33 @@ export function NotesStageView(props: {
       wikiQuery,
       wikiIndex,
       onRunWikiItem: runWikiItem,
+      activeCaretLink,
+      onOpenCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current) return;
+        if (current.kind === 'external') {
+          openUrl(current.span.href);
+          return;
+        }
+        if (current.kind === 'note-resolved') {
+          activeCaretLink.set(null);
+          openCollectionItem(current.item);
+        }
+      },
+      onCreateCaretLink: () => {
+        const current = untracked(activeCaretLink);
+        if (!current || current.kind !== 'note-missing' || !current.canCreate) return;
+        activeCaretLink.set(null);
+        createNoteFromLinkTarget(
+          current.span.target,
+          current.span.label !== current.span.target ? current.span.label : undefined,
+          current.span.kind,
+        );
+      },
+      onSelectAmbiguousCandidate: (item) => {
+        activeCaretLink.set(null);
+        openCollectionItem(item);
+      },
       selectionNonEmpty,
       selectionTick,
       linkEditing,
@@ -2203,16 +2775,42 @@ export function NotesStageView(props: {
   };
 
   const totalLinksCount = () => currentOutgoingLinks().length + currentBacklinks().length;
+  const theme = () => useResolvedTheme();
+  const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
+  const caption = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const body = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
+  });
+  const pFg = () => theme().surfaces.panel.foregrounds;
+  const gFg = () => theme().surfaces.group.foregrounds;
+  const fFg = () => theme().surfaces.floating.foregrounds;
+  const primaryPanelBtn = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'panel' });
+  const primaryGroupBtn = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'primary', size: 'sm', surface: 'group' });
+  const selectedQuietBtn = (surface: 'panel' | 'group' | 'floating') =>
+    resolveButtonRecipe(theme(), { emphasis: 'quiet', size: 'sm', surface, selected: true });
+  const dangerFloatingBtn = () =>
+    resolveButtonRecipe(theme(), {
+      emphasis: 'primary',
+      tone: 'danger',
+      size: 'sm',
+      surface: 'floating',
+    });
 
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.panel }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}>
       {/* Clean Minimal Header Bar */}
       <View
         style={{
           height: 36,
           paddingHorizontal: 10,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 4,
@@ -2240,22 +2838,33 @@ export function NotesStageView(props: {
               align="start"
               offset={6}
               margin={8}
-              {...dropdownMotionProps('bottom', 'start')}
+              {...dropdownMotionConfig(theme(), 'bottom', 'start')}
               style={{ flexShrink: 1, minWidth: 0 }}
-              popupStyle={{ ...floatingStyle(), width: 280, maxHeight: 360, padding: 8 }}
+              popupStyle={{
+                ...resolveFloatingSurfaceStyle(theme()),
+                width: 280,
+                maxHeight: 360,
+                padding: 8,
+              }}
               trigger={
                 <Button
+                  emphasis="quiet"
+                  surface="panel"
+                  size="sm"
+                  selected={switcherOpen()}
                   accessibilityLabel={tr('Switch document')}
                   style={{
+                    minHeight: 0,
                     height: 26,
                     paddingHorizontal: 6,
-                    borderRadius: radius(6),
+                    paddingVertical: 0,
+                    borderRadius: r(6),
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 4,
                     flexShrink: 1,
                     minWidth: 0,
-                    backgroundColor: switcherOpen() ? stateLayer('selected') : 'transparent',
                   }}
                 >
                   <Icon
@@ -2267,14 +2876,20 @@ export function NotesStageView(props: {
                           : 'note'
                     }
                     size={14}
-                    color={stageMode() === 'tasks' ? C.accentText : C.secondary}
+                    color={
+                      switcherOpen()
+                        ? selectedQuietBtn('panel').iconColor
+                        : stageMode() === 'tasks'
+                          ? pFg().accentText
+                          : pFg().secondary
+                    }
                   />
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: C.text,
-                        fontWeight: fontWeights.medium,
+                        ...caption(),
+                        color: pFg().text,
+                        fontWeight: FONT_WEIGHTS.medium,
                         flexShrink: 1,
                       },
                       { numberOfLines: 1 },
@@ -2282,7 +2897,7 @@ export function NotesStageView(props: {
                   >
                     {stageMode() === 'tasks' ? tr('Tasks') : currentTitle()}
                   </Text>
-                  <Icon name="down" size={12} color={C.muted} />
+                  <Icon name="down" size={12} color={pFg().muted} />
                 </Button>
               }
             >
@@ -2291,14 +2906,20 @@ export function NotesStageView(props: {
           }
         >
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
             accessibilityLabel={tr('Toggle sidebar')}
             onPress={() => sidebarOpen.set(!sidebarOpen())}
             style={{
+              minHeight: 0,
               height: 26,
               paddingHorizontal: 6,
-              borderRadius: radius(6),
+              paddingVertical: 0,
+              borderRadius: r(6),
               flexDirection: 'row',
               alignItems: 'center',
+              justifyContent: 'flex-start',
               gap: 4,
               flexShrink: 1,
               minWidth: 0,
@@ -2313,14 +2934,14 @@ export function NotesStageView(props: {
                     : 'note'
               }
               size={14}
-              color={stageMode() === 'tasks' ? C.accentText : C.secondary}
+              color={stageMode() === 'tasks' ? pFg().accentText : pFg().secondary}
             />
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...caption(),
+                  color: pFg().text,
+                  fontWeight: FONT_WEIGHTS.medium,
                   flexShrink: 1,
                 },
                 { numberOfLines: 1 },
@@ -2335,8 +2956,12 @@ export function NotesStageView(props: {
 
         <If when={!(stageProps.fullscreen() && sidebarOpen())}>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
+            selected={stageMode() === 'tasks'}
             accessibilityLabel={tr('Tasks')}
-            tooltip={textTooltip(() => tr('Tasks'))}
+            tooltip={<Tooltip content={tr('Tasks')} />}
             onPress={() => {
               if (stageMode() === 'tasks') {
                 modeSwitchSeq += 1;
@@ -2346,11 +2971,12 @@ export function NotesStageView(props: {
               }
             }}
             style={{
+              minHeight: 0,
               height: 24,
               minWidth: 24,
               paddingHorizontal: visibleOpenTaskCount() > 0 ? 6 : 4,
-              borderRadius: radius(6),
-              backgroundColor: stageMode() === 'tasks' ? stateLayer('selected') : 'transparent',
+              paddingVertical: 0,
+              borderRadius: r(6),
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'center',
@@ -2360,14 +2986,19 @@ export function NotesStageView(props: {
             <Icon
               name="statusSuccess"
               size={13}
-              color={stageMode() === 'tasks' ? C.accentText : C.secondary}
+              color={
+                stageMode() === 'tasks' ? selectedQuietBtn('panel').iconColor : pFg().secondary
+              }
             />
             <If when={visibleOpenTaskCount() > 0}>
               <Text
                 style={{
-                  ...captionTextStyle,
+                  ...caption(),
                   fontSize: 10,
-                  color: stageMode() === 'tasks' ? C.accentText : C.muted,
+                  color:
+                    stageMode() === 'tasks'
+                      ? selectedQuietBtn('panel').foregroundColor
+                      : pFg().muted,
                 }}
               >
                 {String(visibleOpenTaskCount())}
@@ -2393,24 +3024,50 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), width: 260, maxHeight: 320, padding: 8 }}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+            popupStyle={{
+              ...resolveFloatingSurfaceStyle(theme()),
+              width: 260,
+              maxHeight: 320,
+              padding: 8,
+            }}
             trigger={
               <Button
+                emphasis={linksPopoverOpen() ? 'quiet' : 'subtle'}
+                surface="panel"
+                size="sm"
+                selected={linksPopoverOpen()}
                 accessibilityLabel={tr('Linked pages & backlinks')}
-                tooltip={textTooltip(() => tr('Linked pages & backlinks'))}
+                tooltip={<Tooltip content={tr('Linked pages & backlinks')} />}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 7,
-                  borderRadius: radius(6),
-                  backgroundColor: linksPopoverOpen() ? stateLayer('selected') : C.card,
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'center',
                   gap: 3,
                 }}
               >
-                <Icon name="link" size={11} color={C.accentText} />
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{totalLinksCount()}</Text>
+                <Icon
+                  name="link"
+                  size={11}
+                  color={
+                    linksPopoverOpen() ? selectedQuietBtn('panel').iconColor : pFg().accentText
+                  }
+                />
+                <Text
+                  style={{
+                    ...caption(),
+                    color: linksPopoverOpen()
+                      ? selectedQuietBtn('panel').foregroundColor
+                      : pFg().secondary,
+                  }}
+                >
+                  {totalLinksCount()}
+                </Text>
               </Button>
             }
           >
@@ -2419,42 +3076,133 @@ export function NotesStageView(props: {
                 <View style={{ gap: 2 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.muted,
-                      fontWeight: fontWeights.medium,
+                      ...caption(),
+                      color: fFg().muted,
+                      fontWeight: FONT_WEIGHTS.medium,
                       paddingHorizontal: 6,
                       paddingVertical: 2,
                     }}
                   >
                     {tr('Linked Pages')}
                   </Text>
-                  <Each of={currentOutgoingLinks()} key={(t) => t}>
-                    {(target) => (
-                      <Button
-                        accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                        onPress={() => {
-                          linksPopoverOpen.set(false);
-                          openOrCreateWikiLink(target());
-                        }}
-                        style={{
-                          minHeight: 28,
-                          paddingHorizontal: 6,
-                          borderRadius: radius(6),
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Icon name="right" size={11} color={C.accentText} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
+                  <Each of={currentOutgoingLinks()} key={(entry) => entry.key}>
+                    {(entry) => (
+                      <View style={{ gap: 2 }}>
+                        <Button
+                          emphasis="quiet"
+                          surface="floating"
+                          size="sm"
+                          disabled={entry().status === 'missing' && entry().canCreate === false}
+                          accessibilityLabel={
+                            entry().status === 'missing'
+                              ? entry().canCreate === false
+                                ? tr('Page not found: {title}', { title: entry().displayTitle })
+                                : tr('Create note')
+                              : tr('Open linked page {title}', { title: entry().displayTitle })
+                          }
+                          onPress={() => openOutgoingLink(entry())}
+                          style={{
+                            minHeight: 28,
+                            paddingHorizontal: 6,
+                            paddingVertical: 3,
+                            borderRadius: r(6),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 6,
+                          }}
                         >
-                          {target()}
-                        </Text>
-                      </Button>
+                          <Icon
+                            name={
+                              entry().status === 'missing'
+                                ? entry().canCreate === false
+                                  ? 'info'
+                                  : 'plus'
+                                : entry().status === 'ambiguous'
+                                  ? 'info'
+                                  : 'right'
+                            }
+                            size={11}
+                            color={
+                              entry().status === 'missing'
+                                ? fFg().muted
+                                : entry().status === 'ambiguous'
+                                  ? resolveSurfaceStatusForeground(theme(), 'floating', 'warning')
+                                  : fFg().accentText
+                            }
+                          />
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text
+                              style={[
+                                {
+                                  ...caption(),
+                                  color:
+                                    entry().status === 'missing' ? fFg().secondary : fFg().text,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {entry().displayTitle}
+                            </Text>
+                            <If when={Boolean(entry().subtitle)}>
+                              <Text
+                                style={[
+                                  { ...caption(), color: fFg().muted },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {entry().subtitle}
+                              </Text>
+                            </If>
+                          </View>
+                        </Button>
+                        <If
+                          when={
+                            entry().status === 'ambiguous' &&
+                            expandedAmbiguousKey() === entry().key &&
+                            (entry().candidates?.length ?? 0) > 0
+                          }
+                        >
+                          <View style={{ paddingLeft: 18, gap: 2 }}>
+                            <Each of={entry().candidates ?? []} key={(c) => c.key}>
+                              {(candidate) => (
+                                <Button
+                                  emphasis="quiet"
+                                  surface="floating"
+                                  size="sm"
+                                  accessibilityLabel={tr('Open linked page {title}', {
+                                    title: candidate().title,
+                                  })}
+                                  onPress={() => {
+                                    expandedAmbiguousKey.set(null);
+                                    openCollectionItem(candidate());
+                                  }}
+                                  style={{
+                                    minHeight: 24,
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 2,
+                                    borderRadius: r(6),
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    justifyContent: 'flex-start',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Icon name="note" size={10} color={fFg().accentText} />
+                                  <Text
+                                    style={[
+                                      { ...caption(), color: fFg().secondary, flex: 1 },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {candidate().personalId ?? candidate().subtitle}
+                                  </Text>
+                                </Button>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                      </View>
                     )}
                   </Each>
                 </View>
@@ -2463,9 +3211,9 @@ export function NotesStageView(props: {
                 <View style={{ gap: 2 }}>
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.muted,
-                      fontWeight: fontWeights.medium,
+                      ...caption(),
+                      color: fFg().muted,
+                      fontWeight: FONT_WEIGHTS.medium,
                       paddingHorizontal: 6,
                       paddingVertical: 2,
                     }}
@@ -2475,6 +3223,9 @@ export function NotesStageView(props: {
                   <Each of={currentBacklinks()} key={(item) => item.key}>
                     {(item) => (
                       <Button
+                        emphasis="quiet"
+                        surface="floating"
+                        size="sm"
                         accessibilityLabel={tr('Open backlink {title}', { title: item().title })}
                         onPress={() => {
                           linksPopoverOpen.set(false);
@@ -2483,21 +3234,35 @@ export function NotesStageView(props: {
                         style={{
                           minHeight: 28,
                           paddingHorizontal: 6,
-                          borderRadius: radius(6),
+                          paddingVertical: 3,
+                          borderRadius: r(6),
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'flex-start',
                           gap: 6,
                         }}
                       >
-                        <Icon name="back" size={11} color={C.muted} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {item().title}
-                        </Text>
+                        <Icon name="back" size={11} color={fFg().muted} />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={[
+                              { ...caption(), color: fFg().text },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {item().title}
+                          </Text>
+                          <If when={Boolean(item().personalId ?? item().subtitle)}>
+                            <Text
+                              style={[
+                                { ...caption(), color: fFg().muted },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().personalId ?? item().subtitle}
+                            </Text>
+                          </If>
+                        </View>
                       </Button>
                     )}
                   </Each>
@@ -2508,77 +3273,115 @@ export function NotesStageView(props: {
         </If>
 
         <Button
+          emphasis="quiet"
+          surface="panel"
+          size="sm"
           accessibilityLabel={tr('New note')}
-          tooltip={textTooltip(() => tr('New note'))}
+          tooltip={<Tooltip content={tr('New note')} />}
           onPress={() => void createNewPersonalNote()}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 26,
             height: 26,
-            borderRadius: radius(6),
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="squarePen" size={14} color={C.secondary} />
+          <Icon name="squarePen" size={14} color={pFg().secondary} />
         </Button>
 
         <If when={stageMode() === 'doc' && sessionState().doc !== null && !sourceMode()}>
           <If when={!(stageProps.fullscreen() && sidebarOpen())}>
             <Button
+              emphasis="quiet"
+              surface="panel"
+              size="sm"
+              selected={outlineOpen()}
               accessibilityLabel={tr('Outline')}
-              tooltip={textTooltip(() => tr('Outline'))}
+              tooltip={<Tooltip content={tr('Outline')} />}
               onPress={() => outlineOpen.set(!outlineOpen())}
               style={{
+                minHeight: 0,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 width: 26,
                 height: 26,
-                borderRadius: radius(6),
-                backgroundColor: outlineOpen() ? stateLayer('selected') : 'transparent',
+                borderRadius: r(6),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Icon name="queue" size={14} color={outlineOpen() ? C.accentText : C.secondary} />
+              <Icon
+                name="queue"
+                size={14}
+                color={outlineOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
+              />
             </Button>
           </If>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
+            selected={findOpen()}
             accessibilityLabel={tr('Find in note')}
-            tooltip={textTooltip(() => tr('Find in note · ⌘F'))}
+            tooltip={<Tooltip content={tr('Find in note · ⌘F')} />}
             onPress={() => {
               if (findOpen()) closeFind();
               else findOpen.set(true);
             }}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 26,
               height: 26,
-              borderRadius: radius(6),
-              backgroundColor: findOpen() ? stateLayer('selected') : 'transparent',
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="search" size={14} color={findOpen() ? C.accentText : C.secondary} />
+            <Icon
+              name="search"
+              size={14}
+              color={findOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
+            />
           </Button>
         </If>
 
         <If when={stageMode() === 'doc' && sessionState().doc !== null}>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
+            selected={sourceMode()}
             accessibilityLabel={
               sourceMode() ? tr('Switch to rich editor') : tr('Edit Markdown source')
             }
-            tooltip={textTooltip(() =>
-              sourceMode() ? tr('Rich editor · ⌘⇧M') : tr('Markdown source · ⌘⇧M'),
-            )}
+            tooltip={
+              <Tooltip
+                content={sourceMode() ? tr('Rich editor · ⌘⇧M') : tr('Markdown source · ⌘⇧M')}
+              />
+            }
             onPress={toggleSourceMode}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 26,
               height: 26,
-              borderRadius: radius(6),
-              backgroundColor: sourceMode() ? stateLayer('selected') : 'transparent',
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="code" size={14} color={sourceMode() ? C.accentText : C.secondary} />
+            <Icon
+              name="code"
+              size={14}
+              color={sourceMode() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
+            />
           </Button>
         </If>
 
@@ -2598,56 +3401,77 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), width: 184, padding: 6, gap: 2 }}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+            popupStyle={{
+              ...resolveFloatingSurfaceStyle(theme()),
+              width: 184,
+              padding: 6,
+              gap: 2,
+            }}
             trigger={
               <Button
+                emphasis="quiet"
+                surface="panel"
+                size="sm"
+                selected={exportMenuOpen()}
                 accessibilityLabel={tr('Export note')}
-                tooltip={textTooltip(() => tr('Export HTML / PDF'))}
+                tooltip={<Tooltip content={tr('Export HTML / PDF')} />}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
-                  backgroundColor: exportMenuOpen() ? stateLayer('selected') : 'transparent',
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="download" size={14} color={C.secondary} />
+                <Icon name="download" size={14} color={pFg().secondary} />
               </Button>
             }
           >
             <Button
+              emphasis="quiet"
+              surface="floating"
+              size="sm"
               accessibilityLabel={tr('Export as HTML')}
               disabled={exporting()}
               onPress={() => void exportCurrentNote('html')}
               style={{
                 minHeight: 30,
                 paddingHorizontal: 10,
-                borderRadius: radius(6),
+                paddingVertical: 0,
+                borderRadius: r(6),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 8,
               }}
             >
-              <Icon name="globe" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as HTML')}</Text>
+              <Icon name="globe" size={13} color={fFg().secondary} />
+              <Text style={{ ...caption(), color: fFg().text }}>{tr('Export as HTML')}</Text>
             </Button>
             <Button
+              emphasis="quiet"
+              surface="floating"
+              size="sm"
               accessibilityLabel={tr('Export as PDF')}
               disabled={exporting()}
               onPress={() => void exportCurrentNote('pdf')}
               style={{
                 minHeight: 30,
                 paddingHorizontal: 10,
-                borderRadius: radius(6),
+                paddingVertical: 0,
+                borderRadius: r(6),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 8,
               }}
             >
-              <Icon name="file" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as PDF')}</Text>
+              <Icon name="file" size={13} color={fFg().secondary} />
+              <Text style={{ ...caption(), color: fFg().text }}>{tr('Export as PDF')}</Text>
             </Button>
           </Popover>
         </If>
@@ -2668,78 +3492,107 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), width: 210, padding: 6, gap: 2 }}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+            popupStyle={{
+              ...resolveFloatingSurfaceStyle(theme()),
+              width: 210,
+              padding: 6,
+              gap: 2,
+            }}
             trigger={
               <Button
+                emphasis="quiet"
+                surface="panel"
+                size="sm"
+                selected={sendMenuOpen()}
                 accessibilityLabel={tr('Send to conversation')}
-                tooltip={textTooltip(() => tr('Send to conversation'))}
+                tooltip={<Tooltip content={tr('Send to conversation')} />}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 26,
                   height: 26,
-                  borderRadius: radius(6),
-                  backgroundColor: sendMenuOpen() ? stateLayer('selected') : 'transparent',
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="send" size={14} color={C.accentText} />
+                <Icon
+                  name="send"
+                  size={14}
+                  color={sendMenuOpen() ? selectedQuietBtn('panel').iconColor : pFg().accentText}
+                />
               </Button>
             }
           >
             <Button
+              emphasis="quiet"
+              surface="floating"
+              size="sm"
               accessibilityLabel={tr('Insert into conversation')}
               disabled={sendingToSession()}
               onPress={() => void sendCurrentNoteToSession('insert')}
               style={{
                 minHeight: 30,
                 paddingHorizontal: 10,
-                borderRadius: radius(6),
+                paddingVertical: 0,
+                borderRadius: r(6),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 8,
               }}
             >
-              <Icon name="conversation" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>
+              <Icon name="conversation" size={13} color={fFg().secondary} />
+              <Text style={{ ...caption(), color: fFg().text }}>
                 {tr('Insert into conversation')}
               </Text>
             </Button>
             <Button
+              emphasis="quiet"
+              surface="floating"
+              size="sm"
               accessibilityLabel={tr('Start task from note')}
               disabled={sendingToSession()}
               onPress={() => void sendCurrentNoteToSession('send')}
               style={{
                 minHeight: 30,
                 paddingHorizontal: 10,
-                borderRadius: radius(6),
+                paddingVertical: 0,
+                borderRadius: r(6),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'flex-start',
                 gap: 8,
               }}
             >
-              <Icon name="send" size={13} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Start task from note')}
-              </Text>
+              <Icon name="send" size={13} color={fFg().accentText} />
+              <Text style={{ ...caption(), color: fFg().text }}>{tr('Start task from note')}</Text>
             </Button>
           </Popover>
         </If>
 
         <If when={stageMode() === 'doc'}>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
             accessibilityLabel={tr('Quote to Session')}
-            tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
+            tooltip={<Tooltip content={tr('Quote to Session · ⌘L')} />}
             onPress={quoteSelectionToAgent}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 26,
               height: 26,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="ask" size={14} color={C.accentText} />
+            <Icon name="ask" size={14} color={pFg().accentText} />
           </Button>
         </If>
 
@@ -2751,64 +3604,91 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
-            {...dropdownMotionProps('bottom', 'end')}
+            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
             popupStyle={{
-              ...floatingStyle(),
+              ...resolveFloatingSurfaceStyle(theme()),
               padding: 10,
               gap: 8,
             }}
             trigger={
               <Button
+                emphasis="quiet"
+                surface="panel"
+                size="sm"
+                selected={confirmDelete()}
                 accessibilityLabel={tr('Delete note')}
-                tooltip={textTooltip(() => tr('Delete note'))}
+                tooltip={<Tooltip content={tr('Delete note')} />}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   height: 26,
                   width: 26,
-                  borderRadius: radius(6),
-                  backgroundColor: confirmDelete() ? stateLayer('selected') : 'transparent',
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={14} color={confirmDelete() ? C.danger : C.muted} />
+                <Icon
+                  name="trash"
+                  size={14}
+                  color={
+                    confirmDelete()
+                      ? resolveSurfaceStatusForeground(theme(), 'panel', 'danger')
+                      : pFg().muted
+                  }
+                />
               </Button>
             }
           >
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+            <Text style={{ ...caption(), color: fFg().text, fontWeight: FONT_WEIGHTS.medium }}>
               {tr('Delete?')}
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Button
+                emphasis="subtle"
+                surface="floating"
+                size="sm"
                 accessibilityLabel={tr('Cancel')}
                 onPress={() => confirmDelete.set(false)}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: stateLayer('hover'),
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
+                <Text style={{ ...caption(), color: fFg().secondary }}>{tr('Cancel')}</Text>
               </Button>
               <Button
+                emphasis="primary"
+                tone="danger"
+                surface="floating"
+                size="sm"
                 accessibilityLabel={tr('Confirm delete note')}
                 onPress={() => {
                   confirmDelete.set(false);
                   void docSession.deleteCurrentPersonal();
                 }}
                 style={{
+                  minHeight: 0,
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.danger,
+                  paddingVertical: 0,
+                  borderRadius: r(6),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
                 <Text
-                  style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
+                  style={{
+                    ...caption(),
+                    color: dangerFloatingBtn().foregroundColor,
+                    fontWeight: FONT_WEIGHTS.medium,
+                  }}
                 >
                   {tr('Delete')}
                 </Text>
@@ -2819,18 +3699,24 @@ export function NotesStageView(props: {
 
         <If when={docMode() === 'workspace' && workspaceTarget() !== null}>
           <Button
+            emphasis="quiet"
+            surface="panel"
+            size="sm"
             accessibilityLabel={tr('View raw Markdown source')}
-            tooltip={textTooltip(() => tr('View raw Markdown source'))}
+            tooltip={<Tooltip content={tr('View raw Markdown source')} />}
             onPress={switchToRawSource}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 26,
               height: 26,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="code" size={14} color={C.secondary} />
+            <Icon name="code" size={14} color={pFg().secondary} />
           </Button>
         </If>
       </View>
@@ -2855,16 +3741,16 @@ export function NotesStageView(props: {
           style={{
             paddingHorizontal: 12,
             paddingVertical: 8,
-            backgroundColor: C.card,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.accent,
+            backgroundColor: theme().surfaces.group.background,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.accent,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
           }}
         >
-          <Icon name="ask" size={14} color={C.accentText} />
-          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+          <Icon name="ask" size={14} color={gFg().accentText} />
+          <Text style={{ ...caption(), color: gFg().text, flex: 1 }}>
             {(() => {
               const rev = incomingReview();
               if (!rev) return '';
@@ -2879,34 +3765,46 @@ export function NotesStageView(props: {
             })()}
           </Text>
           <Button
+            emphasis="primary"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Accept incoming edit')}
             onPress={() => docSession.resolveConflict(true)}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.accent,
+              paddingVertical: 0,
+              borderRadius: r(6),
               justifyContent: 'center',
             }}
           >
             <Text
-              style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
+              style={{
+                ...caption(),
+                color: primaryGroupBtn().foregroundColor,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
             >
               {tr('Accept')}
             </Text>
           </Button>
           <Button
+            emphasis="subtle"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Keep local edits')}
             onPress={() => docSession.resolveConflict(false)}
             style={{
+              minHeight: 0,
               height: 24,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
-              backgroundColor: C.raised,
+              paddingVertical: 0,
+              borderRadius: r(6),
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Keep mine')}</Text>
+            <Text style={{ ...caption(), color: gFg().text }}>{tr('Keep mine')}</Text>
           </Button>
         </View>
       </If>
@@ -2917,21 +3815,40 @@ export function NotesStageView(props: {
           style={{
             paddingHorizontal: 12,
             paddingVertical: 6,
-            backgroundColor: C.card,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.danger,
+            backgroundColor: theme().surfaces.group.background,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.danger,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
           }}
         >
-          <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>{saveError()!}</Text>
+          <Text
+            style={{
+              ...caption(),
+              color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+              flex: 1,
+            }}
+          >
+            {saveError()!}
+          </Text>
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Dismiss error')}
             onPress={() => docSession.setError(null)}
-            style={{ width: 22, height: 22, alignItems: 'center', justifyContent: 'center' }}
+            style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              width: 22,
+              height: 22,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
           >
-            <Icon name="close" size={12} color={C.muted} />
+            <Icon name="close" size={12} color={gFg().muted} />
           </Button>
         </View>
       </If>
@@ -2945,8 +3862,13 @@ export function NotesStageView(props: {
             outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
             outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
             backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}
+            expandedAmbiguousKey={expandedAmbiguousKey}
             onJumpToHeading={jumpToHeading}
-            onOpenWikiLink={openOrCreateWikiLink}
+            onOpenOutgoingLink={openOutgoingLink}
+            onSelectAmbiguousCandidate={(item) => {
+              expandedAmbiguousKey.set(null);
+              openCollectionItem(item);
+            }}
             onOpenBacklink={openCollectionItem}
           />
         </If>
@@ -2972,6 +3894,103 @@ export function NotesStageView(props: {
             display: stageMode() === 'doc' ? 'flex' : 'none',
           }}
         >
+          <If when={pendingUriDisambiguation() !== null}>
+            <View
+              testID="notes-uri-disambiguation-banner"
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                gap: 8,
+                backgroundColor: theme().surfaces.group.background,
+                borderBottomWidth: theme().geometry.lineWidth,
+                borderBottomColor: theme().colors.line,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Icon
+                  name="info"
+                  size={14}
+                  color={resolveSurfaceStatusForeground(theme(), 'group', 'warning')}
+                />
+                <Text
+                  style={[
+                    {
+                      ...caption(),
+                      color: gFg().text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                      flex: 1,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {tr('Multiple pages match {target}', {
+                    target: pendingUriDisambiguation()?.target ?? '',
+                  })}
+                </Text>
+                <Button
+                  emphasis="quiet"
+                  surface="group"
+                  size="sm"
+                  accessibilityLabel={tr('Dismiss')}
+                  onPress={() => pendingUriDisambiguation.set(null)}
+                  style={{
+                    minHeight: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    width: 22,
+                    height: 22,
+                    borderRadius: r(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="close" size={12} color={gFg().muted} />
+                </Button>
+              </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                <Each of={pendingUriDisambiguation()?.candidates ?? []} key={(c) => c.key}>
+                  {(candidate) => (
+                    <Button
+                      emphasis="quiet"
+                      surface="group"
+                      size="sm"
+                      selected
+                      accessibilityLabel={tr('Open linked page {title}', {
+                        title: candidate().title,
+                      })}
+                      onPress={() => openCollectionItem(candidate())}
+                      style={{
+                        minHeight: 28,
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: r(6),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.line,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'flex-start',
+                        gap: 6,
+                      }}
+                    >
+                      <Icon name="note" size={12} color={selectedQuietBtn('group').iconColor} />
+                      <Text
+                        style={{
+                          ...caption(),
+                          color: selectedQuietBtn('group').foregroundColor,
+                          fontWeight: FONT_WEIGHTS.medium,
+                        }}
+                      >
+                        {candidate().title}
+                      </Text>
+                      <Text style={{ ...caption(), color: gFg().muted }}>
+                        {candidate().personalId ?? candidate().subtitle}
+                      </Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
           <If when={sessionState().doc !== null}>
             <If
               when={docMode() === 'personal' || docMeta().hasAnyProp || propertiesExpanded()}
@@ -2982,18 +4001,25 @@ export function NotesStageView(props: {
                     alignItems: 'center',
                     paddingHorizontal: 14,
                     paddingVertical: 4,
-                    borderBottomWidth: lineWidth(),
-                    borderBottomColor: C.lineSoft,
+                    borderBottomWidth: theme().geometry.lineWidth,
+                    borderBottomColor: theme().colors.lineSoft,
                   }}
                 >
                   <Button
+                    emphasis="quiet"
+                    surface="panel"
+                    size="sm"
                     accessibilityLabel={tr('Add document properties')}
                     onPress={() => propertiesExpanded.set(true)}
-                    style={{ height: 20, paddingHorizontal: 6, justifyContent: 'center' }}
+                    style={{
+                      minHeight: 0,
+                      height: 20,
+                      paddingHorizontal: 6,
+                      paddingVertical: 0,
+                      justifyContent: 'center',
+                    }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
-                      {tr('+ Properties')}
-                    </Text>
+                    <Text style={{ ...caption(), color: pFg().muted }}>{tr('+ Properties')}</Text>
                   </Button>
                 </View>
               }
@@ -3006,8 +4032,8 @@ export function NotesStageView(props: {
                   gap: 6,
                   paddingHorizontal: 14,
                   paddingVertical: 6,
-                  borderBottomWidth: lineWidth(),
-                  borderBottomColor: C.lineSoft,
+                  borderBottomWidth: theme().geometry.lineWidth,
+                  borderBottomColor: theme().colors.lineSoft,
                 }}
               >
                 <Popover
@@ -3025,33 +4051,46 @@ export function NotesStageView(props: {
                   align="start"
                   offset={4}
                   margin={8}
-                  {...dropdownMotionProps('bottom', 'start')}
-                  popupStyle={{ ...floatingStyle(), width: 168, padding: 6, gap: 2 }}
+                  {...dropdownMotionConfig(theme(), 'bottom', 'start')}
+                  popupStyle={{
+                    ...resolveFloatingSurfaceStyle(theme()),
+                    width: 168,
+                    padding: 6,
+                    gap: 2,
+                  }}
                   trigger={
                     <Button
+                      emphasis={statusMenuOpen() ? 'quiet' : 'subtle'}
+                      surface="panel"
+                      size="sm"
+                      selected={statusMenuOpen()}
                       accessibilityLabel={tr('Change note status')}
                       disabled={statusSaving()}
                       style={{
+                        minHeight: 0,
                         height: 22,
                         paddingHorizontal: 8,
-                        borderRadius: radius(999),
-                        backgroundColor: statusMenuOpen() ? stateLayer('selected') : C.card,
-                        borderWidth: lineWidth(),
-                        borderColor: statusMenuOpen() ? C.accent : C.lineSoft,
+                        paddingVertical: 0,
+                        borderRadius: r(PILL),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: statusMenuOpen()
+                          ? theme().colors.accent
+                          : theme().colors.lineSoft,
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'center',
                         gap: 4,
                       }}
                     >
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: docMeta().hasExplicitStatus ? C.text : C.muted,
+                          ...caption(),
+                          color: docMeta().hasExplicitStatus ? pFg().text : pFg().muted,
                         }}
                       >
                         {docMeta().status ? formatNoteStatusLabel(docMeta().status!) : tr('Status')}
                       </Text>
-                      <Icon name="down" size={10} color={C.muted} />
+                      <Icon name="down" size={10} color={pFg().muted} />
                     </Button>
                   }
                 >
@@ -3060,13 +4099,17 @@ export function NotesStageView(props: {
                       const active = () => docMeta().status === statusOption();
                       return (
                         <Button
+                          emphasis="quiet"
+                          surface="floating"
+                          size="sm"
+                          selected={active()}
                           accessibilityLabel={formatNoteStatusLabel(statusOption())}
                           onPress={() => void applyNoteStatus(statusOption())}
                           style={{
                             minHeight: 28,
                             paddingHorizontal: 8,
-                            borderRadius: radius(6),
-                            backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                            paddingVertical: 0,
+                            borderRadius: r(6),
                             flexDirection: 'row',
                             alignItems: 'center',
                             justifyContent: 'space-between',
@@ -3075,15 +4118,21 @@ export function NotesStageView(props: {
                         >
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              color: active() ? C.accentText : C.text,
-                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                              ...caption(),
+                              color: active()
+                                ? selectedQuietBtn('floating').foregroundColor
+                                : fFg().text,
+                              fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                             }}
                           >
                             {formatNoteStatusLabel(statusOption())}
                           </Text>
                           <If when={active()}>
-                            <Icon name="check" size={12} color={C.accentText} />
+                            <Icon
+                              name="check"
+                              size={12}
+                              color={selectedQuietBtn('floating').iconColor}
+                            />
                           </If>
                         </Button>
                       );
@@ -3092,31 +4141,37 @@ export function NotesStageView(props: {
                   <If when={docMeta().hasExplicitStatus}>
                     <View
                       style={{
-                        height: lineWidth(),
-                        backgroundColor: C.lineSoft,
+                        height: theme().geometry.lineWidth,
+                        backgroundColor: theme().colors.lineSoft,
                         marginVertical: 2,
                       }}
                     />
                     <Button
+                      emphasis="quiet"
+                      surface="floating"
+                      size="sm"
                       accessibilityLabel={tr('Clear status')}
                       onPress={() => void applyNoteStatus(null)}
                       style={{
                         minHeight: 26,
                         paddingHorizontal: 8,
-                        borderRadius: radius(6),
+                        paddingVertical: 0,
+                        borderRadius: r(6),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 6,
                       }}
                     >
-                      <Icon name="close" size={11} color={C.muted} />
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {tr('Clear status')}
-                      </Text>
+                      <Icon name="close" size={11} color={fFg().muted} />
+                      <Text style={{ ...caption(), color: fFg().muted }}>{tr('Clear status')}</Text>
                     </Button>
                   </If>
                 </Popover>
                 <Button
+                  emphasis="subtle"
+                  surface="panel"
+                  size="sm"
                   accessibilityLabel={tr('Cycle note priority')}
                   onPress={() => {
                     const order = [null, 'low', 'medium', 'high'] as const;
@@ -3128,17 +4183,18 @@ export function NotesStageView(props: {
                     );
                   }}
                   style={{
+                    minHeight: 0,
                     height: 22,
                     paddingHorizontal: 8,
-                    borderRadius: radius(999),
-                    backgroundColor: C.card,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    paddingVertical: 0,
+                    borderRadius: r(PILL),
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                     justifyContent: 'center',
                   }}
                 >
                   <Text
-                    style={{ ...captionTextStyle, color: docMeta().priority ? C.text : C.muted }}
+                    style={{ ...caption(), color: docMeta().priority ? pFg().text : pFg().muted }}
                   >
                     {(() => {
                       const raw = docMeta().priority;
@@ -3163,33 +4219,45 @@ export function NotesStageView(props: {
                         height: 22,
                         paddingLeft: 8,
                         paddingRight: 4,
-                        borderRadius: radius(999),
-                        backgroundColor: C.raised,
+                        borderRadius: r(PILL),
+                        backgroundColor: theme().surfaces.inline.background,
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 3,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>#{tag()}</Text>
+                      <Text
+                        style={{
+                          ...caption(),
+                          color: theme().surfaces.inline.foregrounds.secondary,
+                        }}
+                      >
+                        #{tag()}
+                      </Text>
                       <Button
+                        emphasis="quiet"
+                        surface="group"
+                        size="sm"
                         accessibilityLabel={tr('Remove tag {tag}', { tag: tag() })}
                         onPress={() => {
                           const target = tag();
-                          docSession.applyFrontmatterMarkdown(
-                            updateFrontmatterTags(
-                              docSession.serializeCurrentMarkdown(),
-                              docMeta().tags.filter((t) => t !== target),
-                            ),
-                          );
+                          docSession.applyTags(docMeta().tags.filter((t) => t !== target));
                         }}
                         style={{
+                          minHeight: 0,
+                          paddingHorizontal: 0,
+                          paddingVertical: 0,
                           width: 14,
                           height: 14,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
-                        <Icon name="close" size={9} color={C.muted} />
+                        <Icon
+                          name="close"
+                          size={9}
+                          color={theme().surfaces.inline.foregrounds.muted}
+                        />
                       </Button>
                     </View>
                   )}
@@ -3198,16 +4266,21 @@ export function NotesStageView(props: {
                   when={addingTag()}
                   else={
                     <Button
+                      emphasis="quiet"
+                      surface="panel"
+                      size="sm"
                       accessibilityLabel={tr('Add tag')}
                       onPress={() => addingTag.set(true)}
                       style={{
+                        minHeight: 0,
                         height: 22,
                         paddingHorizontal: 7,
-                        borderRadius: radius(999),
+                        paddingVertical: 0,
+                        borderRadius: r(PILL),
                         justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('+ Tag')}</Text>
+                      <Text style={{ ...caption(), color: pFg().muted }}>{tr('+ Tag')}</Text>
                     </Button>
                   }
                 >
@@ -3219,32 +4292,22 @@ export function NotesStageView(props: {
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      docSession.applyFrontmatterMarkdown(
-                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
-                          ...docMeta().tags,
-                          clean,
-                        ]),
-                      );
+                      docSession.applyTags([...docMeta().tags, clean]);
                     }}
                     onBlur={() => {
                       const clean = tagDraft().trim().replace(/,/g, '');
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      docSession.applyFrontmatterMarkdown(
-                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
-                          ...docMeta().tags,
-                          clean,
-                        ]),
-                      );
+                      docSession.applyTags([...docMeta().tags, clean]);
                     }}
                     placeholder={tr('tag…')}
                     autoFocus
                     style={{
-                      ...captionTextStyle,
+                      ...caption(),
                       width: 88,
                       height: 22,
-                      color: C.text,
+                      color: pFg().text,
                     }}
                   />
                 </If>
@@ -3261,24 +4324,28 @@ export function NotesStageView(props: {
                 padding: 24,
               }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.muted }}>{tr('No note open')}</Text>
+              <Text style={{ ...body(), color: pFg().muted }}>{tr('No note open')}</Text>
               <Button
+                emphasis="primary"
+                surface="panel"
+                size="sm"
                 accessibilityLabel={tr('New note')}
                 onPress={() => void createNewPersonalNote()}
                 style={{
+                  minHeight: 0,
                   height: 30,
                   paddingHorizontal: 12,
-                  borderRadius: radius(8),
-                  backgroundColor: C.accent,
+                  paddingVertical: 0,
+                  borderRadius: r(8),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: C.onAccent,
-                    fontWeight: fontWeights.semibold,
+                    ...caption(),
+                    color: primaryPanelBtn().foregroundColor,
+                    fontWeight: FONT_WEIGHTS.semibold,
                   }}
                 >
                   {tr('New note')}
@@ -3295,12 +4362,12 @@ export function NotesStageView(props: {
                 gap: 6,
                 paddingHorizontal: 12,
                 paddingVertical: 6,
-                borderBottomWidth: lineWidth(),
-                borderBottomColor: C.lineSoft,
-                backgroundColor: C.chrome,
+                borderBottomWidth: theme().geometry.lineWidth,
+                borderBottomColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.group.background,
               }}
             >
-              <Icon name="search" size={13} color={C.muted} />
+              <Icon name="search" size={13} color={gFg().muted} />
               <Input
                 value={findQuery()}
                 onChange={({ value }) => runFind(value)}
@@ -3308,17 +4375,23 @@ export function NotesStageView(props: {
                 placeholder={tr('Find in note…')}
                 autoFocus
                 style={{
-                  ...captionTextStyle,
+                  ...caption(),
                   flex: 1,
                   minWidth: 0,
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.card,
-                  color: C.text,
+                  borderRadius: r(6),
+                  backgroundColor: theme().surfaces.panel.background,
+                  color: pFg().text,
                 }}
               />
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text
+                style={{
+                  ...caption(),
+                  color: gFg().muted,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {findMatches().length > 0
                   ? `${findIndex() + 1} / ${findMatches().length}`
                   : findQuery().trim()
@@ -3326,45 +4399,63 @@ export function NotesStageView(props: {
                     : ''}
               </Text>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Previous match')}
                 disabled={findMatches().length === 0}
                 onPress={() => jumpToMatch(findIndex() - 1)}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 22,
                   height: 22,
-                  borderRadius: radius(5),
+                  borderRadius: r(5),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="up" size={12} color={C.secondary} />
+                <Icon name="up" size={12} color={gFg().secondary} />
               </Button>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Next match')}
                 disabled={findMatches().length === 0}
                 onPress={() => jumpToMatch(findIndex() + 1)}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 22,
                   height: 22,
-                  borderRadius: radius(5),
+                  borderRadius: r(5),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="down" size={12} color={C.secondary} />
+                <Icon name="down" size={12} color={gFg().secondary} />
               </Button>
               <Button
+                emphasis="quiet"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Close find bar')}
                 onPress={closeFind}
                 style={{
+                  minHeight: 0,
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
                   width: 22,
                   height: 22,
-                  borderRadius: radius(5),
+                  borderRadius: r(5),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="close" size={12} color={C.muted} />
+                <Icon name="close" size={12} color={gFg().muted} />
               </Button>
             </View>
           </If>
@@ -3379,78 +4470,107 @@ export function NotesStageView(props: {
                 gap: 4,
                 paddingHorizontal: 12,
                 paddingVertical: 5,
-                borderBottomWidth: lineWidth(),
-                borderBottomColor: C.lineSoft,
-                backgroundColor: C.chrome,
+                borderBottomWidth: theme().geometry.lineWidth,
+                borderBottomColor: theme().colors.lineSoft,
+                backgroundColor: theme().surfaces.group.background,
               }}
             >
-              <Icon name="mosaic" size={12} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.muted, marginRight: 4 }}>
+              <Icon name="mosaic" size={12} color={gFg().accentText} />
+              <Text style={{ ...caption(), color: gFg().muted, marginRight: 4 }}>
                 {tr('Table')}
               </Text>
               <Button
+                emphasis="default"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Add row below')}
                 onPress={() => editor.run(command('addRowAfter'))}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
-                  backgroundColor: C.card,
+                  paddingVertical: 0,
+                  borderRadius: r(5),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('+ Row')}</Text>
+                <Text style={{ ...caption(), color: gFg().text }}>{tr('+ Row')}</Text>
               </Button>
               <Button
+                emphasis="default"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Delete row')}
                 onPress={() => editor.run(command('deleteRow'))}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
-                  backgroundColor: C.card,
+                  paddingVertical: 0,
+                  borderRadius: r(5),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('- Row')}</Text>
+                <Text style={{ ...caption(), color: gFg().secondary }}>{tr('- Row')}</Text>
               </Button>
               <Button
+                emphasis="default"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Add column right')}
                 onPress={() => editor.run(command('addColumnAfter'))}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
-                  backgroundColor: C.card,
+                  paddingVertical: 0,
+                  borderRadius: r(5),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('+ Col')}</Text>
+                <Text style={{ ...caption(), color: gFg().text }}>{tr('+ Col')}</Text>
               </Button>
               <Button
+                emphasis="default"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Delete column')}
                 onPress={() => editor.run(command('deleteColumn'))}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
-                  backgroundColor: C.card,
+                  paddingVertical: 0,
+                  borderRadius: r(5),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('- Col')}</Text>
+                <Text style={{ ...caption(), color: gFg().secondary }}>{tr('- Col')}</Text>
               </Button>
               <Button
+                emphasis="quiet"
+                tone="danger"
+                surface="group"
+                size="sm"
                 accessibilityLabel={tr('Delete table')}
                 onPress={() => editor.run(command('deleteTable'))}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 7,
-                  borderRadius: radius(5),
+                  paddingVertical: 0,
+                  borderRadius: r(5),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete table')}</Text>
+                <Text
+                  style={{
+                    ...caption(),
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                  }}
+                >
+                  {tr('Delete table')}
+                </Text>
               </Button>
             </View>
           </If>
@@ -3469,13 +4589,23 @@ export function NotesStageView(props: {
                 style={{
                   flex: 1,
                   minHeight: 0,
-                  backgroundColor: C.panel,
+                  backgroundColor: theme().surfaces.panel.background,
                 }}
               />
             </View>
           </If>
 
           <RichEditor
+            ref={(node) => {
+              editorView = node;
+            }}
+            onLayout={({ bounds }) => {
+              // The editor has no size until its note is loaded, and cannot scroll before.
+              if (returning && bounds.size.height > 0) void returnTo(returning);
+            }}
+            onScroll={({ offset }) => {
+              if (alive && !returning) place?.keep(offset);
+            }}
             editor={editor}
             placeholder={tr('Write something, type / for live blocks, or [[ to link a page…')}
             bubbleMenu={activeBubbleMenu()}
@@ -3557,7 +4687,7 @@ export function NotesStageView(props: {
               flexDirection: 'column',
               flex: 1,
               minHeight: 0,
-              backgroundColor: C.panel,
+              backgroundColor: theme().surfaces.panel.background,
             }}
           />
           <If when={sessionState().doc !== null}>
@@ -3565,23 +4695,23 @@ export function NotesStageView(props: {
               style={{
                 height: 24,
                 paddingHorizontal: 14,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
-                backgroundColor: C.chrome,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
+                flexShrink: 0,
               }}
             >
-              <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+              <Text style={[{ ...caption(), color: pFg().muted }, { numberOfLines: 1 }]}>
                 {docMode() === 'personal' && activePersonalId()?.includes('/')
                   ? activePersonalId()!.slice(0, activePersonalId()!.lastIndexOf('/'))
                   : docMode() === 'workspace'
                     ? (workspaceTarget()?.title ?? '')
                     : ''}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...caption(), color: pFg().muted }}>
                 {tr('{words} words · {chars} chars', {
                   words: docStats().words,
                   chars: docStats().chars,

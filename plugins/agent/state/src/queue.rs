@@ -29,22 +29,28 @@ use maka_event_log::{
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 mod sql;
 mod submission;
+mod worker_report;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
     delivered_user_preview, migrate_memory_admissions, read as read_queue,
-    rebuild as rebuild_session, rebuild_queue_projections, release_steering, stop_completions,
-    stop_queue,
+    rebuild as rebuild_session, rebuild_queue_projections, release_steering, resolve,
+    stop_completions, stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
+pub use worker_report::WorkerReportStatus;
 
 pub const GOAL_CONTROL_STOP: &str = "goal_control";
 pub const USER_STOP: &str = "user_requested_stop";
 pub const SESSION_STOP: &str = "session_requested_stop";
 pub const STEERING_INTERRUPT: &str = "steering_interrupt";
+pub const EXECUTOR_REPLACED: &str = "The external executor changed while the run was interrupted";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -179,6 +185,25 @@ pub struct Consume {
     pub requests: Vec<RequestId>,
     pub expected_revision: u64,
 }
+pub trait SteeringUpdate: Send + Sync {
+    fn apply(&self, connection: &Connection) -> Result<Notification, StoreError>;
+}
+
+#[derive(Clone)]
+pub enum SteeringAdmission {
+    Model {
+        cut: Consume,
+        update: Option<Arc<dyn SteeringUpdate>>,
+    },
+    External(Arc<dyn SteeringUpdate>),
+}
+
+impl From<Consume> for SteeringAdmission {
+    fn from(cut: Consume) -> Self {
+        Self::Model { cut, update: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyCursor {
     pub session: String,
@@ -340,22 +365,21 @@ impl QueueStore {
             .query(ReadAdmittableFollowup(owner, session, completion_owner))
             .await
     }
-    pub async fn consumed_worker_reports(
+    pub async fn worker_reports(
         &self,
         session: String,
         workers: Vec<(String, RunId)>,
-    ) -> Result<BTreeSet<RunId>, StoreError> {
+        older_reviews: BTreeSet<RunId>,
+    ) -> Result<BTreeMap<RunId, WorkerReportStatus>, StoreError> {
+        if workers.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         self.data
-            .query(ConsumedWorkerReports { session, workers })
-            .await
-    }
-    pub async fn orphaned_worker_reports(
-        &self,
-        session: String,
-        workers: Vec<(String, RunId)>,
-    ) -> Result<BTreeSet<RunId>, StoreError> {
-        self.data
-            .query(OrphanedWorkerReports { session, workers })
+            .query(ReadWorkerReports {
+                session,
+                workers,
+                older_reviews,
+            })
             .await
     }
 
@@ -366,12 +390,40 @@ impl QueueStore {
     ) -> Result<Option<QueueEntry>, StoreError> {
         self.data.query(ReadEntry(session, request)).await
     }
+    pub async fn claimable_completion(
+        &self,
+        session: String,
+        request: RequestId,
+        wake: Option<RequestId>,
+    ) -> Result<Option<(u64, RequestId)>, StoreError> {
+        self.data
+            .query(ClaimableCompletion {
+                session,
+                request,
+                wake,
+            })
+            .await
+    }
+    pub async fn worker_report_delivery(
+        &self,
+        session: String,
+        worker: String,
+        run: RunId,
+        older_review: bool,
+    ) -> Result<Option<RequestId>, StoreError> {
+        self.data
+            .query(WorkerReportDelivery(session, worker, run, older_review))
+            .await
+    }
     pub async fn has_effective_entry(
         &self,
         session: String,
         request: RequestId,
+        older_review: bool,
     ) -> Result<bool, StoreError> {
-        self.data.query(HasEffectiveEntry(session, request)).await
+        self.data
+            .query(HasEffectiveEntry(session, request, older_review))
+            .await
     }
     pub async fn entry_enqueued_at(
         &self,
@@ -379,6 +431,16 @@ impl QueueStore {
         request: RequestId,
     ) -> Result<Option<UnixMillis>, StoreError> {
         self.data.query(ReadEntryEnqueuedAt(session, request)).await
+    }
+    pub async fn sole_delivery(
+        &self,
+        session: &str,
+        run: RunId,
+        message: &str,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(SoleDelivery(session.to_owned(), run, message.to_owned()))
+            .await
     }
     pub async fn is_holding(&self, session: String) -> Result<bool, StoreError> {
         self.data.query(IsHolding(session)).await
@@ -785,11 +847,32 @@ impl Query for ReadEntry {
         sql::entry(c, &self.0, &self.1)
     }
 }
-struct HasEffectiveEntry(String, RequestId);
+struct ClaimableCompletion {
+    session: String,
+    request: RequestId,
+    wake: Option<RequestId>,
+}
+impl Query for ClaimableCompletion {
+    type Output = Option<(u64, RequestId)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let revision = sql::revision(c, &self.session)?;
+        let request =
+            worker_report::claimable_completion(c, &self.session, self.request, self.wake)?;
+        Ok(request.map(|request| (revision, request)))
+    }
+}
+struct WorkerReportDelivery(String, String, RunId, bool);
+impl Query for WorkerReportDelivery {
+    type Output = Option<RequestId>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        worker_report::worker_report_delivery(c, &self.0, &self.1, self.2, self.3)
+    }
+}
+struct HasEffectiveEntry(String, RequestId, bool);
 impl Query for HasEffectiveEntry {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::has_effective_entry(c, &self.0, &self.1)
+        worker_report::has_effective_entry(c, &self.0, &self.1, self.2)
     }
 }
 struct ReadEntryEnqueuedAt(String, RequestId);
@@ -799,6 +882,41 @@ impl Query for ReadEntryEnqueuedAt {
         sql::entry_enqueued_at(c, &self.0, &self.1)
     }
 }
+pub fn accepts_worker_result(
+    db: &Connection,
+    session: &str,
+    caller: RunId,
+    message: &str,
+) -> Result<bool, StoreError> {
+    Ok(!sql::holding(db, session)?
+        && !sql::run_is_stopped(db, caller)?
+        && sole_delivery(db, session, caller, message)?)
+}
+
+struct SoleDelivery(String, RunId, String);
+impl Query for SoleDelivery {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        sole_delivery(c, &self.0, self.1, &self.2)
+    }
+}
+
+fn sole_delivery(
+    c: &Connection,
+    session: &str,
+    run: RunId,
+    message: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT count(*)=1 AND count(CASE WHEN message=?3 AND shared=0 THEN 1 END)=1
+             FROM agent_queue_items WHERE session=?1 AND accepted_run=?2",
+    )?
+    .query_row(
+        rusqlite::params![session, run.to_string(), message],
+        |row| row.get(0),
+    )?)
+}
+
 struct IsHolding(String);
 impl Query for IsHolding {
     type Output = bool;
@@ -806,58 +924,15 @@ impl Query for IsHolding {
         sql::holding(c, &self.0)
     }
 }
-struct ConsumedWorkerReports {
+struct ReadWorkerReports {
     session: String,
     workers: Vec<(String, RunId)>,
+    older_reviews: BTreeSet<RunId>,
 }
-
-const CONSUMED_WORKER_REPORTS_SQL: &str = "WITH RECURSIVE recipients(run) AS (
-         SELECT accepted_run FROM agent_queue_items
-         WHERE session=?1 AND request IN (?2,?3) AND accepted_run IS NOT NULL
-         UNION
-         SELECT s.run FROM recipients r
-         CROSS JOIN agent_continuation_successors s ON s.source_run=r.run
-         UNION
-         SELECT q.accepted_run FROM recipients r
-         CROSS JOIN agent_queue_items q
-           ON q.session=?1 AND q.interrupted_run=r.run AND q.accepted_run IS NOT NULL
-     )
-     SELECT EXISTS(
-         SELECT 1 FROM recipients r
-         CROSS JOIN agent_runs a ON a.run=r.run
-         WHERE a.session=?1 AND a.terminal=json_quote('completed')
-           AND NOT EXISTS(SELECT 1 FROM agent_continuation_successors WHERE source_run=r.run)
-     )";
-
-impl Query for ConsumedWorkerReports {
-    type Output = BTreeSet<RunId>;
+impl Query for ReadWorkerReports {
+    type Output = BTreeMap<RunId, WorkerReportStatus>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
-        let mut completed = c.prepare_cached(CONSUMED_WORKER_REPORTS_SQL)?;
-        let mut consumed = BTreeSet::new();
-        for (worker, run) in self.workers {
-            let requests = [
-                &self.session,
-                &worker_wake_identity(&worker, run),
-                &finished_run_identity(&worker, run),
-            ];
-            if completed.query_row(requests, |row| row.get::<_, bool>(0))? {
-                consumed.insert(run);
-            }
-        }
-        Ok(consumed)
-    }
-}
-
-struct OrphanedWorkerReports {
-    session: String,
-    workers: Vec<(String, RunId)>,
-}
-
-impl Query for OrphanedWorkerReports {
-    type Output = BTreeSet<RunId>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::orphaned_worker_reports(c, &self.session, &self.workers)
+        worker_report::worker_reports(c, &self.session, self.workers, &self.older_reviews)
     }
 }
 
@@ -921,56 +996,5 @@ impl Query for ReadMessageEntry {
     type Output = Option<QueueEntry>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::message_entry(c, &self.0, &self.1)
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::CONSUMED_WORKER_REPORTS_SQL;
-    use rusqlite::Connection;
-
-    #[test]
-    fn consumed_worker_reports_plan_drives_from_recipients_without_session_scans() {
-        let conn = Connection::open_in_memory().expect("open memory sqlite");
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&conn, &migrations).expect("run migrations");
-
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {CONSUMED_WORKER_REPORTS_SQL}"))
-            .expect("prepare explain");
-        let plan: Vec<String> = stmt
-            .query_map(["s_baka", "wake_id", "comp_id"], |row| {
-                row.get::<_, String>(3)
-            })
-            .expect("query plan")
-            .collect::<Result<_, _>>()
-            .expect("collect plan");
-        let joined = plan.join(
-            "
-",
-        );
-        assert!(
-            joined.contains(
-                "USING COVERING INDEX agent_queue_items_interrupted_run (session=? AND interrupted_run=?"
-            ),
-            "expected covering index lookup by (session, interrupted_run), got:\n{joined}"
-        );
-        assert!(
-            joined.contains("SEARCH a USING INDEX sqlite_autoindex_agent_runs_1 (run=?)"),
-            "expected agent_runs PK lookup driven by recipients, got:\n{joined}"
-        );
-        assert!(
-            !joined.contains("agent_runs_session"),
-            "final join must point-lookup agent_runs by run PK, not scan session:
-{joined}"
-        );
-        assert!(
-            !joined.contains("AUTOMATIC"),
-            "query plan must not materialize automatic transient indexes:
-{joined}"
-        );
     }
 }

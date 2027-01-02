@@ -25,10 +25,22 @@ Scripts under `scripts/rust/` and `scripts/ci/` manage native cross-platform pac
 
 ## Toolchain and V8 prebuilts
 
-- **macOS** — Xcode 26+ and `libclang` (required by SQLite preupdate-hook bindgen). Run `just setup-dev-signing` once to create a local `Maka Local Dev` code-signing certificate so rebuilds preserve macOS Screen Recording, Accessibility, and Microphone grants (or set `MAKA_CODESIGN_IDENTITY`).
+- **macOS** — Xcode 26+ and `libclang` (required by SQLite preupdate-hook bindgen). Run `just setup-dev-signing` once to create a local `Maka Local Dev` code-signing certificate so rebuilds preserve macOS Screen Recording, Accessibility, and Microphone grants (or set `MAKA_CODESIGN_IDENTITY`). Install Homebrew's LLVM (`brew install llvm`) as well: Xcode's `clang` has no `wasm32` target, which `maka-server-web` needs to build the embedded NSH Web bundle. The build finds it on its own.
 - **Linux** — GLib, X11/XCB, `xkbcommon`, Wayland, Fontconfig, FreeType dev headers, `clang`, `libclang`, and `cargo-portable` (exact setup matches [`.github/actions/build-distribution-target/action.yml`](../../.github/actions/build-distribution-target/action.yml)).
 - **Windows** — Visual Studio Build Tools (MSVC), Git for Windows (`sh` on `PATH`), and LLVM (`clang` with `wasm32` target support on `PATH` and `libclang`, e.g. `LIBCLANG_PATH=C:\Program Files\LLVM\bin`, required when `maka-server-web` builds the embedded NSH Web bundle and for `bindgen`).
 - **V8 cache** — Release builds pull pinned V8 archives (with LGPL glibc math disabled) from [`v8-prebuilts.json`](v8-prebuilts.json) into `target/v8` (`$CARGO_TARGET_DIR/v8`) and verify SHA-256 digests. A missing pin falls back to a full V8 source build (requires Python, Git, Clang/libclang 19+, and significant disk/CPU).
+
+## Faster local builds and disk use
+
+Run `just setup-forge` once to install the current Forge release under `~/.forge`. `just build-forge` and `just run-forge` set `MAKA_USE_FORGE=1`, which runs the same Cargo commands through Forge and reuses compiled units from the content-addressed store in `~/.forge/store`. Checkouts and worktrees on the same machine share that store via copy-on-write clones instead of duplicating full target trees; plain `cargo` and Forge must not share the same `target/` directory (set `FORGE_HOME` to use another store location, or omit `MAKA_USE_FORGE` to keep using plain Cargo).
+
+Cap the store when disk is tight:
+
+```sh
+~/.forge/bin/forge store gc --max-size 2G
+```
+
+On Unix, `forge store gc --max-size 2G` applies the 2 GB cap separately to `store` and `native-cache`, so the combined directory can reach about 4 GB.
 
 ## Dependency and notice inventories
 
@@ -53,7 +65,7 @@ node scripts/ci.mjs plan --base origin/main
 node scripts/ci.mjs run bridge
 ```
 
-Pull requests run the fast `test` gate (`node scripts/ci.mjs check pr`). Pushes to `main` trace reverse Cargo dependencies plus declared runtime assets (`skills/`, product bundles, helper binaries) with full root coverage, and a daily schedule runs the full suite matrix. The root build job produces a single `cargo nextest` archive (including embedded runtime assets) that downstream OS test runners partition and execute.
+Pull requests run the fast `test` gate (`node scripts/ci.mjs check pr`). Pushes to `main` trace reverse Cargo dependencies plus declared runtime assets (`skills/`, product bundles, helper binaries) with full root coverage, and a daily schedule runs the full suite matrix. The root build job produces a single `cargo nextest` archive (including embedded runtime assets) that downstream OS test runners partition and execute. CI publishes the shared Forge store (`~/.forge/store` and `native-cache`, trimmed to 2 GB before each save) instead of a full `target/` cache; only trusted pushes on producer workers publish it.
 
 ## Benchmarks
 

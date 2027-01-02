@@ -31,18 +31,19 @@ import { sessionStatusCaption } from './sessionStatus';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import {
   Button,
-  C,
-  bodyTextStyle,
-  captionTextStyle,
-  controlStyle,
-  controlHoverStyle,
-  controlDisabledStyle,
-  quietFocusStyle,
-  radius,
-  dropdownMotionProps,
-  textTooltip,
-  floatingStyle,
-} from './ui';
+  FONT_SIZES,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveControlStyle,
+  resolveFloatingSurfaceStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type TreeSession = SessionActionTarget & Partial<Pick<AgentSession, 'activity'>>;
 export type TreeActions = {
@@ -190,6 +191,30 @@ export function SessionTree(props: {
     }
     return { keys, rowsByKey, maxDepth };
   });
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const quietModalFg = (role: 'text' | 'muted') => {
+    const t = theme();
+    const bg = t.surfaces.modal.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.modal.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   const contentWidth = () => Math.max(viewportWidth(), 320 + tree().maxDepth * 16);
   void load(props.session.id);
   return (
@@ -258,20 +283,27 @@ export function SessionTree(props: {
                             Boolean(branch()?.error && renderText(branch()!.error))
                           }
                         >
-                          <Text style={{ ...captionTextStyle, flex: 1, color: C.danger }}>
+                          <Text
+                            style={{
+                              ...captionStyle(),
+                              flex: 1,
+                              color: resolveSurfaceStatusForeground(theme(), 'modal', 'danger'),
+                            }}
+                          >
                             {branch()?.error ? renderText(branch()!.error) : ''}
                           </Text>
                           <Button
+                            emphasis="quiet"
+                            size="sm"
+                            surface="panel"
                             accessibilityLabel={tr('Refresh children of {name}', {
                               name: parent().title,
                             })}
                             disabled={!interactive()}
                             onPress={inputAction(() => load(parent().id, true), null)}
-                            style={controlStyle()}
-                            focusStyle={quietFocusStyle()}
-                            disabledStyle={controlDisabledStyle}
+                            style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
                           >
-                            <Text style={{ color: C.text }}>{tr('Refresh')}</Text>
+                            <Text style={{ color: quietModalFg('text') }}>{tr('Refresh')}</Text>
                           </Button>
                         </If>
                         <If
@@ -282,22 +314,28 @@ export function SessionTree(props: {
                           <If
                             when={branch()?.page?.after}
                             else={
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              <Text
+                                style={{
+                                  ...captionStyle(),
+                                  color: theme().surfaces.modal.foregrounds.muted,
+                                }}
+                              >
                                 {tr('No child conversations.')}
                               </Text>
                             }
                           >
                             <Button
+                              emphasis="quiet"
+                              size="sm"
+                              surface="panel"
                               accessibilityLabel={tr('Load more children of {name}', {
                                 name: parent().title,
                               })}
                               disabled={!interactive()}
                               onPress={inputAction(() => load(parent().id), null)}
-                              style={controlStyle()}
-                              focusStyle={quietFocusStyle()}
-                              disabledStyle={controlDisabledStyle}
+                              style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
                             >
-                              <Text style={{ color: C.text }}>{tr('Load more')}</Text>
+                              <Text style={{ color: quietModalFg('text') }}>{tr('Load more')}</Text>
                             </Button>
                           </If>
                         </If>
@@ -367,8 +405,8 @@ export function SessionTree(props: {
                         disabled={!interactive() || !present()}
                         offset={4}
                         margin={8}
-                        {...dropdownMotionProps()}
-                        popupStyle={floatingStyle()}
+                        {...dropdownMotionConfig(theme())}
+                        popupStyle={resolveFloatingSurfaceStyle(theme())}
                         trigger={
                           <View
                             role="treeitem"
@@ -386,6 +424,9 @@ export function SessionTree(props: {
                           >
                             <If when={!leaf()} else={<View style={{ width: 32 }} />}>
                               <Button
+                                emphasis="quiet"
+                                size="sm"
+                                surface="panel"
                                 accessibilityLabel={tr(
                                   expanded().has(session().id)
                                     ? 'Collapse {name}'
@@ -395,48 +436,53 @@ export function SessionTree(props: {
                                 disabled={!interactive() || !present()}
                                 onPress={inputAction(toggle, session().id)}
                                 style={{
-                                  ...controlStyle(),
+                                  ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
                                   width: 32,
                                   paddingHorizontal: 0,
                                   alignItems: 'center',
                                   justifyContent: 'center',
                                 }}
-                                focusStyle={quietFocusStyle()}
-                                disabledStyle={controlDisabledStyle}
                               >
                                 <Icon
                                   name={expanded().has(session().id) ? 'down' : 'right'}
-                                  color={C.muted}
+                                  color={quietModalFg('muted')}
                                 />
                               </Button>
                             </If>
                             <Button
+                              emphasis="quiet"
+                              size="sm"
+                              surface="panel"
                               role="link"
                               accessibilityLabel={tr('Open {name}', { name: session().title })}
-                              tooltip={textTooltip(() => session().title)}
+                              tooltip={<Tooltip content={session().title} />}
                               disabled={!interactive() || !present()}
                               onPress={inputAction(open, session().id)}
                               style={{
-                                ...controlStyle(),
+                                ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
                                 flex: 1,
                                 minWidth: 0,
                                 height: 48,
-                                borderRadius: radius(8),
+                                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                                 paddingHorizontal: 8,
+                                flexDirection: 'column',
+                                alignItems: 'stretch',
                                 justifyContent: 'center',
+                                gap: 0,
                               }}
-                              focusStyle={quietFocusStyle()}
-                              disabledStyle={controlDisabledStyle}
                             >
                               <Text
-                                style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}
+                                style={[
+                                  { ...bodyStyle(), color: quietModalFg('text') },
+                                  { numberOfLines: 1 },
+                                ]}
                               >
                                 {session().title}
                               </Text>
                               <If when={caption()}>
                                 <Text
                                   style={[
-                                    { ...captionTextStyle, color: C.muted },
+                                    { ...captionStyle(), color: quietModalFg('muted') },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
@@ -448,26 +494,29 @@ export function SessionTree(props: {
                               align="end"
                               offset={4}
                               margin={8}
-                              {...dropdownMotionProps('bottom', 'end')}
-                              popupStyle={floatingStyle()}
+                              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+                              popupStyle={resolveFloatingSurfaceStyle(theme())}
                               trigger={
                                 <Button
+                                  emphasis="quiet"
+                                  size="sm"
+                                  surface="panel"
                                   accessibilityLabel={tr('Actions for {title}', {
                                     title: session().title,
                                   })}
-                                  tooltip={textTooltip(() => tr('Conversation actions'))}
+                                  tooltip={<Tooltip content={tr('Conversation actions')} />}
                                   disabled={!interactive() || !present()}
                                   style={{
-                                    ...controlStyle(),
+                                    ...resolveControlStyle(theme(), {
+                                      touch: shared.isTouchIdiom(),
+                                    }),
                                     width: 32,
                                     paddingHorizontal: 0,
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                   }}
-                                  focusStyle={quietFocusStyle()}
-                                  disabledStyle={controlDisabledStyle}
                                 >
-                                  <Icon name="more" color={C.muted} />
+                                  <Icon name="more" color={quietModalFg('muted')} />
                                 </Button>
                               }
                             >

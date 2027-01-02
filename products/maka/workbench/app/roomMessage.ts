@@ -61,6 +61,14 @@ export function roomMemberId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId
   return roomSessionId(member.sessionId, member.rootId);
 }
 
+/**
+ * One place in the roster. Every check of a scheduled plan is a conversation of its own, so the
+ * conversation behind a plan's place changes while the place stays.
+ */
+export function roomSeatId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId' | 'plan'>): string {
+  return member.plan ? `plan:${member.plan.id}` : roomMemberId(member);
+}
+
 export function roomAuthorSession(message: AgentRoomMessage): string | null {
   const author = message.author;
   switch (author.kind) {
@@ -106,6 +114,31 @@ export function guestMember(id: string) {
 
 export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
   return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomDefaultResponderCandidates(
+  members: readonly AgentRoomMember[],
+  roomId: string,
+): AgentRoomMember[] {
+  return members.filter(
+    (member) =>
+      !member.unavailable &&
+      !member.archived &&
+      !isHumanRoomMember(member) &&
+      roomMemberId(member) !== roomId,
+  );
+}
+
+export function effectiveRoomDeliveryTargets(input: {
+  mentions: readonly string[];
+  inlineRoles?: readonly string[];
+  replyTo: string | null;
+  defaultResponder: string | null | undefined;
+}): string[] {
+  if (input.mentions.length > 0) return [...input.mentions];
+  if ((input.inlineRoles?.length ?? 0) > 0) return [];
+  if (input.replyTo !== null) return [];
+  return input.defaultResponder ? [input.defaultResponder] : [];
 }
 
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
@@ -165,7 +198,7 @@ export function formatGuestMemberLabel(
   return member ? `${member.title} · ${labels.guest}` : labels.guest;
 }
 
-function roomAuthorKey(message: AgentRoomMessage): string {
+function roomAuthorKey(message: AgentRoomMessage, seat: (id: string) => string): string {
   const author = message.author;
   switch (author.kind) {
     case 'human':
@@ -177,7 +210,7 @@ function roomAuthorKey(message: AgentRoomMessage): string {
     case 'guest_agent':
       return `guest_agent:${author.membershipId}`;
     case 'session':
-      return `session:${author.execution.sessionId}`;
+      return `session:${seat(author.execution.sessionId)}`;
     case 'remote':
       return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
     case 'scheduled':
@@ -185,8 +218,12 @@ function roomAuthorKey(message: AgentRoomMessage): string {
   }
 }
 
-export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  return roomAuthorKey(a) === roomAuthorKey(b);
+export function sameRoomAuthor(
+  a: AgentRoomMessage,
+  b: AgentRoomMessage,
+  seat: (id: string) => string = (id) => id,
+): boolean {
+  return roomAuthorKey(a, seat) === roomAuthorKey(b, seat);
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -198,11 +235,12 @@ const GROUP_WINDOW_MS = 5 * 60 * 1000;
 export function isSameDayGroupContinuation(
   prev: AgentRoomMessage | undefined,
   curr: AgentRoomMessage,
+  seat?: (id: string) => string,
 ): boolean {
   if (!prev) return false;
   if (prev.deletedAt || curr.deletedAt) return false;
   if (curr.replyTo) return false;
-  if (!sameRoomAuthor(prev, curr)) return false;
+  if (!sameRoomAuthor(prev, curr, seat)) return false;
   return curr.at >= prev.at && curr.at - prev.at < GROUP_WINDOW_MS;
 }
 
@@ -867,6 +905,99 @@ export function visibleRoomExtraMentions(input: {
   };
   for (const id of input.extraMentions) add(id);
   if (input.replyAutoMention) add(input.replyAutoMention);
+  return visible;
+}
+
+function normalizeMentionId(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.startsWith('maka://session/') ? trimmed.slice('maka://session/'.length) : trimmed;
+}
+
+function stripNonRenderedMentionText(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const visible: string[] = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ''
+      ) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch && !(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    if (isBlockquoteLine(line)) continue;
+    visible.push(line);
+  }
+
+  const joined = visible.join('\n');
+  let out = '';
+  let i = 0;
+  while (i < joined.length) {
+    if (joined[i] === '`') {
+      let end = i;
+      while (end < joined.length && joined[end] === '`') end++;
+      const ticks = joined.slice(i, end);
+      let close = joined.indexOf(ticks, end);
+      while (close !== -1) {
+        const beforeOk = close === end || joined[close - 1] !== '`';
+        const afterOk =
+          close + ticks.length >= joined.length || joined[close + ticks.length] !== '`';
+        if (beforeOk && afterOk) break;
+        close = joined.indexOf(ticks, close + 1);
+      }
+      if (close !== -1) {
+        i = close + ticks.length;
+        continue;
+      }
+      out += ticks;
+      i = end;
+      continue;
+    }
+    if (joined[i] === '\\' && i + 1 < joined.length) {
+      if (joined[i + 1] === '[') {
+        i += 2;
+        continue;
+      }
+      if (joined[i + 1] === '\\') {
+        out += '\\\\';
+        i += 2;
+        continue;
+      }
+    }
+    out += joined[i];
+    i++;
+  }
+  return out;
+}
+
+export function visibleRoomMessageMentions(input: {
+  text: string;
+  mentions?: readonly string[] | null;
+}): string[] {
+  const inline = new Set(
+    extractInlineMentionIds(stripNonRenderedMentionText(input.text)).map(normalizeMentionId),
+  );
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.mentions ?? []) {
+    const id = normalizeMentionId(raw);
+    if (!id || inline.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    visible.push(id);
+  }
   return visible;
 }
 

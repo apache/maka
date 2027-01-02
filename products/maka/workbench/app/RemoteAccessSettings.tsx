@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, cleanup, effect, platform, signal } from 'nsh';
+import { LayoutAnimation, Text, View, cleanup, effect, platform, reduceMotion, signal } from 'nsh';
 import type {
   RemoteModelSharingPolicy,
   SettingsAssistantPreferences,
@@ -66,17 +66,37 @@ import {
 } from './SettingsPage';
 import { errorText, renderText } from './text';
 import {
-  C,
   DisclosureChevron,
-  animateDisclosure,
-  bodyTextStyle,
-  captionTextStyle,
-  codeTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  radius,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+
+const raBodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 24,
+});
+const raCaptionTextStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
+const raCodeTextStyle = () => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
+
+function animateDisclosure() {
+  if (reduceMotion()) return;
+  const m = useResolvedTheme().motion;
+  LayoutAnimation.configureNext({
+    duration: m.collapse,
+    update: { type: 'spring', ...m.weight },
+    delete: { type: 'easeOut', property: 'opacity', duration: m.listExit },
+  });
+}
 
 type Props = { owner: RemoteAccessSettingsOwner };
 
@@ -88,7 +108,7 @@ function SectionDivider() {
         style={{
           height: 1,
           marginHorizontal: settingsInset,
-          backgroundColor: C.lineSoft,
+          backgroundColor: useResolvedTheme().colors.lineSoft,
         }}
       />
     </If>
@@ -146,10 +166,10 @@ function RemoteErrorCallout(props: { raw: string; retry?: () => void; openAdvanc
     <View
       style={{
         flexDirection: 'column',
-        borderRadius: radius(8),
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        borderRadius: lookRadius(useResolvedTheme().look, 8),
+        backgroundColor: useResolvedTheme().surfaces.group.background,
+        borderWidth: useResolvedTheme().geometry.lineWidth,
+        borderColor: useResolvedTheme().colors.lineSoft,
         overflow: 'hidden',
       }}
     >
@@ -163,11 +183,29 @@ function RemoteErrorCallout(props: { raw: string; retry?: () => void; openAdvanc
         }}
       >
         <View style={{ flexShrink: 0 }}>
-          <Icon name="statusError" size={16} color={C.danger} />
+          <Icon
+            name="statusError"
+            size={16}
+            color={resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger')}
+          />
         </View>
         <View style={{ flexDirection: 'column', flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={{ ...bodyTextStyle, color: C.danger }}>{copy().summary}</Text>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{copy().nextStep}</Text>
+          <Text
+            style={{
+              ...raBodyTextStyle(),
+              color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger'),
+            }}
+          >
+            {copy().summary}
+          </Text>
+          <Text
+            style={{
+              ...raCaptionTextStyle(),
+              color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+            }}
+          >
+            {copy().nextStep}
+          </Text>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <SettingsButton
@@ -189,15 +227,15 @@ function RemoteErrorCallout(props: { raw: string; retry?: () => void; openAdvanc
             flexDirection: 'column',
             paddingHorizontal: 12,
             paddingVertical: 8,
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
+            borderTopWidth: useResolvedTheme().geometry.lineWidth,
+            borderTopColor: useResolvedTheme().colors.lineSoft,
           }}
         >
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.small,
-              color: C.secondary,
+              ...raCodeTextStyle(),
+              fontSize: FONT_SIZES.small,
+              color: useResolvedTheme().surfaces.group.foregrounds.secondary,
               userSelect: 'text',
             }}
           >
@@ -535,7 +573,12 @@ function RemoteAccessRoot({ owner }: Props) {
               label={tr('Advanced network & server settings')}
               opens
               trailing={
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text
+                  style={{
+                    ...raCaptionTextStyle(),
+                    color: useResolvedTheme().surfaces.group.foregrounds.muted,
+                  }}
+                >
                   {tr('Public relay · Ports')}
                 </Text>
               }
@@ -564,14 +607,14 @@ function EnabledRootContent({ owner }: Props) {
   const statusColor = () => {
     switch (summary().kind) {
       case 'error':
-        return C.danger;
+        return resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger');
       case 'public':
       case 'lan':
-        return C.success;
+        return resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'success');
       case 'starting':
-        return C.warning;
+        return resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning');
       default:
-        return C.muted;
+        return useResolvedTheme().surfaces.group.foregrounds.muted;
     }
   };
 
@@ -710,7 +753,13 @@ function EnabledRootContent({ owner }: Props) {
           <SectionDivider />
           <SettingsRow
             line={false}
-            leading={<Icon name="plus" size={16} color={C.secondary} />}
+            leading={
+              <Icon
+                name="plus"
+                size={16}
+                color={useResolvedTheme().surfaces.group.foregrounds.secondary}
+              />
+            }
             label={tr('Add another computer')}
             opens
             onPress={() =>
@@ -729,7 +778,12 @@ function EnabledRootContent({ owner }: Props) {
           label={tr('Advanced network & server settings')}
           opens
           trailing={
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text
+              style={{
+                ...raCaptionTextStyle(),
+                color: useResolvedTheme().surfaces.group.foregrounds.muted,
+              }}
+            >
               {tr('Public relay · Ports')}
             </Text>
           }
@@ -805,10 +859,20 @@ function QrPairingPanel({ owner }: Props) {
           else={
             <>
               <View style={{ flexDirection: 'column', gap: 4 }}>
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text
+                  style={{
+                    ...raBodyTextStyle(),
+                    color: useResolvedTheme().surfaces.group.foregrounds.text,
+                  }}
+                >
                   {tr('1. Open Maka on your phone and tap "Scan QR code to connect computer"')}
                 </Text>
-                <Text style={{ ...bodyTextStyle, color: C.text }}>
+                <Text
+                  style={{
+                    ...raBodyTextStyle(),
+                    color: useResolvedTheme().surfaces.group.foregrounds.text,
+                  }}
+                >
                   {tr('2. Scan the QR code on the left')}
                 </Text>
               </View>
@@ -816,8 +880,8 @@ function QrPairingPanel({ owner }: Props) {
               <If when={!isExpired() && Boolean(linkUri())}>
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: C.muted,
+                    ...raCaptionTextStyle(),
+                    color: useResolvedTheme().surfaces.group.foregrounds.muted,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
@@ -829,16 +893,21 @@ function QrPairingPanel({ owner }: Props) {
         >
           {(notice) => (
             <View style={{ flexDirection: 'column', gap: 4 }}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  ...raCaptionTextStyle(),
+                  color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                }}
+              >
                 {tr('Confirm this verification code matches on your phone')}
               </Text>
               <Text
                 style={{
                   fontSize: 28,
                   lineHeight: 34,
-                  fontWeight: fontWeights.semibold,
+                  fontWeight: FONT_WEIGHTS.semibold,
                   letterSpacing: 2,
-                  color: C.text,
+                  color: useResolvedTheme().surfaces.group.foregrounds.text,
                   fontVariant: ['tabular-nums'],
                 }}
               >
@@ -945,7 +1014,7 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
               <Icon
                 name={device().kind === 'computer' ? 'computer' : 'phone'}
                 size={18}
-                color={C.secondary}
+                color={useResolvedTheme().surfaces.group.foregrounds.secondary}
               />
             }
             label={device().name}
@@ -953,7 +1022,14 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
             detail={
               <If when={warn()}>
                 {(message) => (
-                  <Text style={{ ...captionTextStyle, color: C.warning }}>{message()}</Text>
+                  <Text
+                    style={{
+                      ...raCaptionTextStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning'),
+                    }}
+                  >
+                    {message()}
+                  </Text>
                 )}
               </If>
             }
@@ -1007,7 +1083,12 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
                     }}
                   >
                     <View style={{ flexDirection: 'column', flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={{ ...captionTextStyle, color: C.text }}>
+                      <Text
+                        style={{
+                          ...raCaptionTextStyle(),
+                          color: useResolvedTheme().surfaces.group.foregrounds.text,
+                        }}
+                      >
                         {tr('Allow access to this computer')}
                       </Text>
                       <If
@@ -1016,7 +1097,16 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
                           !device().serverAccess!.grantApplied
                         }
                       >
-                        <Text style={{ ...captionTextStyle, color: C.warning }}>
+                        <Text
+                          style={{
+                            ...raCaptionTextStyle(),
+                            color: resolveSurfaceStatusForeground(
+                              useResolvedTheme(),
+                              'group',
+                              'warning',
+                            ),
+                          }}
+                        >
                           {tr('Waiting for Server sync…')}
                         </Text>
                       </If>
@@ -1046,7 +1136,14 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
                         gap: 12,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Admin')}</Text>
+                      <Text
+                        style={{
+                          ...raCaptionTextStyle(),
+                          color: useResolvedTheme().surfaces.group.foregrounds.text,
+                        }}
+                      >
+                        {tr('Admin')}
+                      </Text>
                       <SettingsSwitchControl
                         accessibilityLabel={device().name + ' · ' + tr('Admin')}
                         checked={device().serverAccess!.hostAdmin}
@@ -1202,7 +1299,12 @@ function ConnectComputerSubpage({ owner }: Props) {
                     gap: 6,
                   }}
                 >
-                  <Text style={{ ...bodyTextStyle, color: C.warning }}>
+                  <Text
+                    style={{
+                      ...raBodyTextStyle(),
+                      color: resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'warning'),
+                    }}
+                  >
                     {owner.joinRole().showSwitch
                       ? tr(
                           'This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.',
@@ -1213,7 +1315,12 @@ function ConnectComputerSubpage({ owner }: Props) {
                     {(blocker) => (
                       <>
                         <If when={!owner.joinRole().showSwitch}>
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          <Text
+                            style={{
+                              ...raCaptionTextStyle(),
+                              color: useResolvedTheme().surfaces.group.foregrounds.secondary,
+                            }}
+                          >
                             {blocker().reason}
                           </Text>
                         </If>
@@ -1370,9 +1477,9 @@ function ConnectComputerSubpage({ owner }: Props) {
                     detail={
                       <Text
                         style={{
-                          ...codeTextStyle,
-                          fontSize: fontSizes.small,
-                          color: C.secondary,
+                          ...raCodeTextStyle(),
+                          fontSize: FONT_SIZES.small,
+                          color: useResolvedTheme().surfaces.group.foregrounds.secondary,
                           userSelect: 'text',
                         }}
                       >
@@ -1570,13 +1677,13 @@ function PublicRelaySection({ owner }: Props) {
             trailing={
               <Text
                 style={{
-                  ...captionTextStyle,
+                  ...raCaptionTextStyle(),
                   color:
                     path().status === 'error'
-                      ? C.danger
+                      ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'danger')
                       : live().roomPaths.includes(path().source)
-                        ? C.success
-                        : C.secondary,
+                        ? resolveSurfaceStatusForeground(useResolvedTheme(), 'group', 'success')
+                        : useResolvedTheme().surfaces.group.foregrounds.secondary,
                 }}
               >
                 {path().status === 'error'

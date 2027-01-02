@@ -1000,6 +1000,41 @@ test('reopening a note while a disposed session is finishing its follow-up save 
   s2.session.dispose();
 });
 
+test('unchanged tags skip clean saves but explicit saves still check the host revision', async () => {
+  const content = '---\ntags: [work]\n---\n# A';
+  const h = makeHarness({ personal: [['a', { id: 'a', content, revision: 'r1' }]] });
+  await h.session.openPersonal('a');
+  await h.session.applyTags(['work', 'work']);
+  assert.equal(h.savedCalls.length, 0);
+  assert.equal(h.session.current.version, 'r1');
+
+  h.personal.set('a', { id: 'a', content: '# newer', revision: 'r2' });
+  assert.equal(await h.session.applyFrontmatterMarkdown(content), 'conflict');
+  await h.session.applyTags(['work']);
+  assert.equal(h.session.current.save.kind, 'conflict');
+  assert.equal(h.personal.get('a').content, '# newer');
+  h.session.dispose();
+});
+
+test('unchanged workspace tags still flush a dirty body', async () => {
+  const text = '---\ntags: [work]\n---\n# A';
+  const h = makeHarness({ workspace: [['a.md', { text, version: 'v1' }]] });
+  await h.session.openWorkspace({
+    sessionId: 's1',
+    path: { bytesBase64: 'YS5tZA==' },
+    parent: null,
+    title: 'a.md',
+  });
+  await h.session.applyTags(['work']);
+  assert.equal(h.savedCalls.length, 0);
+  h.editor.setBody('# B');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  await h.session.applyTags(['work']);
+  assert.equal(h.workspace.get('a.md').text, text.replace('# A', '# B'));
+  assert.equal(h.savedCalls.length, 1);
+  h.session.dispose();
+});
+
 test('applyFrontmatterMarkdown preserves untouched body bytes verbatim and reports conflict or save error', async () => {
   const untouchedBody = '* custom bullet\r\n<!-- keep comment -->\r\n';
   const original = `---\r\n# header comment\r\nstatus: idea\r\n---\r\n${untouchedBody}`;

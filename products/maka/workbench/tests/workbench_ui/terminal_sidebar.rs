@@ -599,6 +599,51 @@ fn a_manual_start_after_a_list_failure_restores_observation_and_keyboard_control
 }
 
 #[test]
+fn agent_pty_accepts_input_only_while_awaiting_handover() {
+    use serde_json::json;
+
+    let mut app = start(1.0);
+    let leases = calls(&mut app, "acquire");
+    let controls = calls(&mut app, "control");
+
+    // 1. Opening a normal running Agent PTY stays read-only with no acquire.
+    app.send_host_event("open-agent-terminal", json!("cargo test"))
+        .unwrap();
+    app.wait_for("id:terminal-canvas").unwrap();
+    assert_eq!(leases.try_iter().count(), 0);
+    absent(&app, "id:terminal-cursor");
+
+    // 2. When live watch reports awaitingInput (e.g., SecretPrompt), the Agent PTY acquires
+    // a controller lease, becomes writable, and forwards user keystrokes.
+    app.send_host_event(
+        "agent-awaiting",
+        json!({ "ref": "cargo test", "awaitingInput": { "kind": "secret_prompt" } }),
+    )
+    .unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    assert_eq!(leases.try_iter().count(), 1);
+    app.type_text("id:terminal-canvas", "s3cr3t").unwrap();
+    app.press_key("enter").unwrap();
+    let mut forwarded = String::new();
+    while let Ok(ctrl) = controls.try_recv() {
+        if let Some(text) = ctrl["input"].as_str() {
+            forwarded.push_str(text);
+        }
+    }
+    assert!(
+        forwarded.contains("s3cr3t"),
+        "expected handover keystrokes to reach terminal control, got {forwarded:?}"
+    );
+    app.wait_for("text:1: Enter reached cargo test").unwrap();
+
+    // 3. Clearing awaitingInput (!ECHO -> ECHO recovery) releases control back to read-only.
+    app.send_host_event("agent-awaiting", json!({ "ref": "cargo test" }))
+        .unwrap();
+    gone(&mut app, "id:terminal-cursor");
+    assert_eq!(leases.try_iter().count(), 0);
+}
+
+#[test]
 fn a_failed_auto_start_waits_for_manual_retry() {
     let mut app = start(1.0);
     app.press("id:fail-start").unwrap();
@@ -883,4 +928,73 @@ fn live_and_retained_views_have_the_same_cells_geometry_and_cursor() {
     assert_eq!(live, capture(View::Settled(&display)));
     assert_eq!(live.3, MouseTracking::Drag);
     assert!(!live.1.visible);
+}
+
+#[test]
+fn pr8_wave4_selected_shell_tab_single_layer_and_terminal_scroll_pill_radius() {
+    use nsh_core::prelude::point;
+
+    // 1. Selected shell tab paints its selection fill once on the outer container,
+    //    with the inner tab <Button> staying transparent (no double states.selected tint).
+    let mut single = start(1.0);
+    shells(&mut single, 1);
+    single.wait_for("id:shell-tab-term-1").unwrap();
+    let single_outer = single
+        .screen()
+        .view_style("id:shell-tab-term-1")
+        .unwrap()
+        .expect("single selected shell tab outer style");
+    assert!(
+        single_outer.background_color.is_some(),
+        "selected shell tab outer View must have selection background"
+    );
+    let single_inner = single
+        .screen()
+        .view_style("role:button[zsh · maka]")
+        .unwrap()
+        .expect("single selected shell tab inner button style");
+    assert_eq!(
+        single_inner.background_color, None,
+        "selected shell tab inner Button must keep transparent background so states.selected is not double-layered"
+    );
+
+    // 2. Terminal idiom Scroll-to-bottom floating pill must square its borderRadius to 0.
+    let mut term = start_in(Os::Linux, Idiom::Terminal, 1.0);
+    shells(&mut term, 1);
+    term.wait_for("id:terminal-cursor").unwrap();
+    // Emit 60 lines of output so the terminal accumulates scrollback history.
+    let lines_b64 = "bGluZSB0ZXN0IHNjcm9sbGJhY2shIQ0K".repeat(60);
+    term.send_host_event("output", serde_json::json!(lines_b64))
+        .unwrap();
+    // Scroll up into history via wheel so scrollOffset() > 0 mounts id:terminal-scroll-bottom.
+    for _ in 0..5 {
+        let _ = term.wheel("id:terminal-canvas", point(px(0.0), px(120.0)));
+        if term
+            .screen()
+            .matches("id:terminal-scroll-bottom")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        let _ = term.wheel("id:terminal-canvas", point(px(0.0), px(-120.0)));
+        if term
+            .screen()
+            .matches("id:terminal-scroll-bottom")
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+    term.wait_for("id:terminal-scroll-bottom").unwrap();
+    let pill_style = term
+        .screen()
+        .view_style("id:terminal-scroll-bottom")
+        .unwrap()
+        .expect("terminal-scroll-bottom view style");
+    assert_eq!(
+        pill_style.corner_radii,
+        [px(0.0); 4],
+        "Terminal Scroll-to-bottom floating pill must use 0 corner radii in Terminal idiom, got {:?}",
+        pill_style.corner_radii
+    );
 }

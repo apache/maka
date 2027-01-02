@@ -215,6 +215,9 @@ impl ConnectionSummary {
                 let known = match provider.package_id.as_str() {
                     maka_providers::api::ID => providers.contains(&provider.name),
                     maka_providers::codex::ID => provider.name == "chatgpt",
+                    maka_providers::builtin_local::ID => {
+                        provider.name == maka_providers::builtin_local::NAME
+                    }
                     _ => false,
                 };
                 let id = row.basis.connection_id.as_str();
@@ -443,7 +446,7 @@ impl<'a> ReadOnlySettings<'a> {
                     .antigravity
                     .executable
                     .is_empty(),
-                external_runtime_configured: settings.external.is_some(),
+                external_runtime_configured: owner.executors.runtimes().configuration.is_some(),
             },
             baka_choice_auto_expire: policy.baka_choice_auto_expire,
             agent: AgentSummary::from_owner(owner),

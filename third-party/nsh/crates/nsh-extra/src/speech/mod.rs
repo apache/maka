@@ -28,8 +28,9 @@
 //! # Platforms
 //!
 //! On iOS an interruption or audio device change ends capture with
-//! [`SpeechError::AudioCapture`]. A failed or timed-out stop never turns
-//! an interim transcript into a final result.
+//! [`SpeechError::AudioCapture`]. When stopping, a timed-out or cancelled
+//! recognizer promotes any interim transcript already heard into a final
+//! result, and fails only when nothing was recognized.
 //!
 //! The platform implementations are `apple.rs` (macOS and iOS: the Speech
 //! framework fed by the microphone, with iOS audio in `apple/ios.rs`), `android.rs`
@@ -82,14 +83,15 @@
 //! declaration; `nsh` ships the wasm-bindgen glue the module calls the
 //! browser through.
 
-#[cfg(target_os = "android")]
-mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
 #[cfg(target_os = "ios")]
 pub use apple::ios::{AudioSession, Observers};
 pub(crate) mod fake;
-// Their error mapping and transcript assembly are tested on every target.
+// Their error mapping, recognizer selection and transcript assembly are tested
+// on every target.
+#[cfg(any(target_os = "android", test))]
+mod android;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web;
 #[cfg(any(target_os = "windows", test))]
@@ -191,6 +193,12 @@ pub enum SpeechError {
     /// The recognizer does not know the language asked for
     /// (`language-not-supported`).
     LanguageNotSupported,
+    /// The language is supported on-device, but its offline speech model is
+    /// not downloaded on the device yet (`model-unavailable`).
+    ModelUnavailable,
+    /// The speech recognition service is temporarily busy or rate-limited
+    /// (`busy`).
+    Busy,
     /// The platform recognizes no speech, or not now (`unavailable`).
     Unavailable,
     /// The recognizer failed for another reason (`failed`).
@@ -205,6 +213,8 @@ impl SpeechError {
         SpeechError::AudioCapture,
         SpeechError::Network,
         SpeechError::LanguageNotSupported,
+        SpeechError::ModelUnavailable,
+        SpeechError::Busy,
         SpeechError::Unavailable,
         SpeechError::Failed,
     ];
@@ -217,6 +227,8 @@ impl SpeechError {
             SpeechError::AudioCapture => "audio-capture",
             SpeechError::Network => "network",
             SpeechError::LanguageNotSupported => "language-not-supported",
+            SpeechError::ModelUnavailable => "model-unavailable",
+            SpeechError::Busy => "busy",
             SpeechError::Unavailable => "unavailable",
             SpeechError::Failed => "failed",
         }
@@ -766,6 +778,12 @@ pub(crate) enum SpeechErrorCode {
     /// The recognizer does not know the language asked for.
     #[prop(rename = "language-not-supported")]
     LanguageNotSupported,
+    /// The offline speech model for the language is not downloaded on the device.
+    #[prop(rename = "model-unavailable")]
+    ModelUnavailable,
+    /// The recognition service is temporarily busy or rate-limited.
+    #[prop(rename = "busy")]
+    Busy,
     /// The platform recognizes no speech, or not now.
     #[prop(rename = "unavailable")]
     Unavailable,
@@ -782,6 +800,8 @@ impl From<SpeechError> for SpeechErrorCode {
             SpeechError::AudioCapture => Self::AudioCapture,
             SpeechError::Network => Self::Network,
             SpeechError::LanguageNotSupported => Self::LanguageNotSupported,
+            SpeechError::ModelUnavailable => Self::ModelUnavailable,
+            SpeechError::Busy => Self::Busy,
             SpeechError::Unavailable => Self::Unavailable,
             SpeechError::Failed => Self::Failed,
         }
@@ -960,7 +980,7 @@ impl SpeechSession {
     /// far each time it changes (`isFinal` on the last one of a session
     /// that ends normally); `end` once, last, with the transcript and, when
     /// it failed, the `error` (`not-allowed`, `no-speech`, `audio-capture`,
-    /// `network`, `language-not-supported`, `unavailable`, `failed`). An
+    /// `network`, `language-not-supported`, `model-unavailable`, `busy`, `unavailable`, `failed`). An
     /// `end` listener added after the end gets it too. Returns a function
     /// that stops it; it also stops when what called `on` goes (a
     /// component), and every listener goes with the end.

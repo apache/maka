@@ -204,6 +204,25 @@ export function activityMessage(origin: MessageOrigin | null | undefined): boole
   );
 }
 
+export function hidesActivityPreview(origin: MessageOrigin | null | undefined): boolean {
+  return (
+    origin?.kind === 'work_facts_delta' ||
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery'
+  );
+}
+
+export function isInternalControlOrigin(origin: MessageOrigin | null | undefined): boolean {
+  return (
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery' ||
+    origin?.kind === 'work_facts_delta' ||
+    origin?.kind === 'baka_worker' ||
+    origin?.kind === 'discovery_report' ||
+    origin?.kind === 'goal'
+  );
+}
+
 type ChatRow = Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position' | 'work'>;
 
 function chatInput(row: ChatRow) {
@@ -551,6 +570,7 @@ function mergeFragments(
   fresh: Fragment,
   older: boolean,
   totalBytes: number,
+  owned = false,
 ): Fragment[] {
   if (
     !previous?.length ||
@@ -560,8 +580,13 @@ function mergeFragments(
   if (!fresh.text) return previous;
   if (previous.length === 1 && !previous[0].text) return [fresh];
   const last = previous[previous.length - 1];
-  if (fresh.offset > last.offset && last.offset + messageBytes(last.text) <= fresh.offset)
+  if (fresh.offset > last.offset && last.offset + messageBytes(last.text) <= fresh.offset) {
+    if (owned) {
+      previous.push(fresh);
+      return previous;
+    }
     return [...previous, fresh];
+  }
   if (
     fresh.offset < previous[0].offset &&
     fresh.offset + messageBytes(fresh.text) <= previous[0].offset
@@ -585,16 +610,73 @@ function mergeFragments(
   }
   return parts;
 }
+
+export type HydratedRowTailResult =
+  | {
+      kind: 'ok';
+      chunks: AgentHistoryChunk[];
+      after: ConversationHistoryPage['after'];
+      through: number;
+      pagesFetched: number;
+    }
+  | { kind: 'cancelled' };
+
+export async function collectHydratedRowTailPages(options: {
+  initialCursor: NonNullable<ConversationHistoryPage['after']>;
+  initialThrough: number;
+  targetPosition: HistoryRowAddress;
+  targetField: 'body' | 'thinking';
+  maxBytes: number;
+  isCurrent(): boolean;
+  sameRow(a: HistoryRowAddress, b: HistoryRowAddress): boolean;
+  fetchPage(cursor: NonNullable<ConversationHistoryPage['after']>): Promise<{
+    chunks: AgentHistoryChunk[];
+    after: ConversationHistoryPage['after'];
+    through: number;
+  }>;
+}): Promise<HydratedRowTailResult> {
+  const chunks: AgentHistoryChunk[] = [];
+  let cursor: ConversationHistoryPage['after'] = options.initialCursor;
+  let through = options.initialThrough;
+  let previousOffset = -1;
+  let pagesFetched = 0;
+  while (
+    options.isCurrent() &&
+    cursor !== null &&
+    cursor.field === options.targetField &&
+    options.sameRow(cursor.position, options.targetPosition) &&
+    cursor.offset > previousOffset &&
+    cursor.offset < options.maxBytes
+  ) {
+    previousOffset = cursor.offset;
+    const page = await options.fetchPage(cursor);
+    if (!options.isCurrent()) return { kind: 'cancelled' };
+    pagesFetched += 1;
+    for (const chunk of page.chunks) chunks.push(chunk);
+    through = page.through;
+    cursor = page.after;
+  }
+  return { kind: 'ok', chunks, after: cursor, through, pagesFetched };
+}
+
 export function mergeHistoryPage(
   chunks: AgentHistoryChunk[],
   lookup: (key: string) => Row | undefined,
   older: boolean,
   through: number | null,
 ): Row[] {
-  const changed = new Map<string, Row>();
+  const drafts = new Map<
+    string,
+    {
+      baseline: Row | undefined;
+      row: Omit<Row, 'text'> & { fragments: Fragment[] };
+      ownedFragments: boolean;
+    }
+  >();
   for (const chunk of chunks) {
     const key = historyChunkKey(chunk);
-    const previous = changed.get(key) ?? lookup(key);
+    const existing = drafts.get(key);
+    const previous = existing ? existing.row : lookup(key);
     const previousThrough = previous?.metadataThrough;
     const newerMetadata =
       previous !== undefined &&
@@ -602,20 +684,23 @@ export function mergeHistoryPage(
       through !== null &&
       previousThrough > through;
     const fresh = { offset: chunk.offset, text: chunk.text };
+    const prevFragments = previous?.fragments;
     const fragments = mergeFragments(
-      previous?.fragments,
+      prevFragments,
       fresh,
       older || newerMetadata,
       chunk.totalBytes,
+      existing?.ownedFragments ?? false,
     );
-    const next = {
+    const ownedFragments = fragments !== prevFragments || (existing?.ownedFragments ?? false);
+    const nextRow: Omit<Row, 'text'> & { fragments: Fragment[] } = {
       key,
       messageId: chunk.messageId ?? undefined,
       turnId: chunk.turnId ?? undefined,
       timestamp: chunk.timestamp ?? undefined,
       ...(newerMetadata
         ? {
-            ...historyMetadata(previous, previousThrough, previous),
+            ...historyMetadata(previous as Row, previousThrough, previous as Row),
             citation: previous.citation ?? chunk.citation,
             citationAnchor: previous.citationAnchor ?? chunk.citationAnchor,
             ...(chunk.offset === 0 && previous.attachments === undefined
@@ -625,21 +710,39 @@ export function mergeHistoryPage(
               ? { hasReferences: chunk.hasReferences ?? false }
               : {}),
           }
-        : historyMetadata(chunk, through, previous)),
+        : historyMetadata(chunk, through, previous as Row | undefined)),
       position: chunk.position,
       field: chunk.field,
       role: chunk.role,
       fragments,
-      text: fragments.map((part) => part.text).join(''),
+    };
+    if (existing) {
+      existing.row = nextRow;
+      existing.ownedFragments = ownedFragments;
+    } else {
+      drafts.set(key, {
+        baseline: previous as Row | undefined,
+        row: nextRow,
+        ownedFragments,
+      });
+    }
+  }
+  const changed: Row[] = [];
+  for (const { baseline, row } of drafts.values()) {
+    const next: Row = {
+      ...row,
+      text: row.fragments.map((part) => part.text).join(''),
     };
     if (
-      previous?.metadataThrough === next.metadataThrough &&
-      JSON.stringify(previous) === JSON.stringify(next)
+      baseline !== undefined &&
+      baseline.metadataThrough === next.metadataThrough &&
+      baseline.text === next.text &&
+      JSON.stringify(baseline) === JSON.stringify(next)
     )
       continue;
-    changed.set(key, next);
+    changed.push(next);
   }
-  return [...changed.values()].sort(compareRows);
+  return changed.sort(compareRows);
 }
 
 /** The window owns its source order and indexes. Insert pages in runs of new
@@ -710,10 +813,10 @@ export class HistoryRows {
         }
         const old = previous === undefined ? -1 : turn.indexOf(previous);
         if (old >= 0) turn[old] = row;
+        else if (!turn.length || compareRows(row, turn[turn.length - 1]) >= 0) turn.push(row);
         else {
           const before = turn.findIndex((item) => compareRows(row, item) < 0);
-          if (before < 0) turn.push(row);
-          else turn.splice(before, 0, row);
+          turn.splice(before, 0, row);
         }
       }
       if (previous?.tool?.call && !previous.tool.result) {

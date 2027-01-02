@@ -839,8 +839,34 @@ async fn body(
         "boundaryRevision":session_dto["boundaryRevision"],"binding":session_dto["binding"]});
     let approval = json!({"target":target,"backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}});
     if matches!(producer, Producer::Automation) {
+        let changed = mutate(
+            client,
+            "agent",
+            "metadata",
+            json!({
+                "sessionId": parent,
+                "expectedRevision": session_dto["revision"],
+                "title": session_dto["title"],
+                "labels": [],
+                "permissions": {
+                    "settings": {"access": "read_only", "requestPermissions": true},
+                    "revokeGrants": false
+                }
+            }),
+            Attachments::new(),
+        )
+        .await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+        let ro_session = &changed["session"];
+        let ro_target = json!({
+            "sessionId": ro_session["id"],
+            "workspace": ro_session["workspace"],
+            "permissions": ro_session["permissions"],
+            "boundaryRevision": ro_session["boundaryRevision"],
+            "binding": ro_session["binding"]
+        });
         return automation_delivery(
-            client, &parent, target, connection, sandbox, model, events, base,
+            client, &parent, ro_target, connection, sandbox, model, events, base,
         )
         .await;
     }

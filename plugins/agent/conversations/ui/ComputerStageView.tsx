@@ -99,6 +99,7 @@ export function ComputerStageView(props: {
   controller: ComputerStageController;
   source(): ComputerFrameSource | null;
   visible(): boolean;
+  needsAttention?(): boolean;
   viewport: { width: number; height: number };
   report(reason: unknown): void;
 }) {
@@ -139,6 +140,7 @@ export function ComputerStageView(props: {
             return (
               <ComputerStage
                 controller={props.controller}
+                needsAttention={props.needsAttention}
                 viewport={props.viewport}
                 frameSize={(id) => {
                   const target = props.controller.targets().find((target) => target.id === id);

@@ -1030,6 +1030,7 @@ impl Owner {
                         incognito: source.configuration.incognito,
                         parent_session_id: Some(job.baka.clone()),
                         home_room: None,
+                        schedule_id: Some(job.task_id.clone()),
                         backend: Some(BackendPreference::model(
                             job.approval.model.clone(),
                             job.approval.thinking_level,
@@ -1078,7 +1079,7 @@ impl Owner {
                     job.approval.thinking_level,
                 )),
                 job.request.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 native.scope(),
             )
             .await;
@@ -1151,7 +1152,6 @@ impl Owner {
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
-                None,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {

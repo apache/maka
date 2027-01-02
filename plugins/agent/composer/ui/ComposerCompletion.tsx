@@ -54,21 +54,23 @@ import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
 import {
   AnimatedOverlay,
   Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  floatingStyle,
-  fontSizes,
-  lineWidth,
-  menuDetailTextStyle,
-  menuLabelStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  radius,
-  singleLineText,
-  stateLayer,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  floatingSurfaceStyle,
+  resolveDisabledStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuLabelStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveSurfaceStatusForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
 import {
@@ -1398,6 +1400,7 @@ export type ComposerCompletionView = Pick<
 };
 
 export function ComposerCompletion(props: { state: ComposerCompletionView }) {
+  const theme = () => useResolvedTheme();
   const state = props.state;
   // The room on the side the menu went: held to it, the list scrolls instead of
   // the menu sliding over the line being typed.
@@ -1441,7 +1444,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
       }}
       accessibilityLabel={state.title()}
       style={{
-        ...floatingStyle(),
+        ...floatingSurfaceStyle(theme()),
         width: Math.min(
           shownOpened()?.source === 'add' ? 264 : 440,
           Math.max(0, windowSize().width - 32),
@@ -1450,8 +1453,8 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
       }}
     >
       <If when={shownOpened()?.explicit && shownOpened()?.source !== 'add'}>
-        <View style={menuRowStyle()}>
-          <Icon name="search" color={C.muted} />
+        <View style={resolveMenuRowStyle(theme())}>
+          <Icon name="search" color={theme().colors.muted} />
           <Input
             ref={state.queryInput}
             onFocus={() => state.queryFocused.set(true)}
@@ -1466,19 +1469,19 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
             placeholder={state.queryPlaceholder()}
             accessibilityLabel={state.queryPlaceholder()}
             style={{
-              ...captionTextStyle,
+              ...captionStyleOf(theme()),
               flex: 1,
               minWidth: 0,
-              color: C.text,
-              placeholderColor: C.muted,
+              color: theme().colors.text,
+              placeholderColor: theme().colors.muted,
             }}
           />
         </View>
-        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
       </If>
       <View style={{ flexShrink: 0 }} onLayout={({ bounds }) => noteHeight.set(bounds.size.height)}>
         <If when={state.loading()}>
-          <Text style={noteStyle()}>
+          <Text style={noteStyle(theme())}>
             {shownOpened()?.source === 'references'
               ? tr('Loading…')
               : shownOpened()?.source === 'files'
@@ -1487,7 +1490,15 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
           </Text>
         </If>
         <If when={state.error()}>
-          <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              {
+                ...noteStyle(theme()),
+                color: resolveSurfaceStatusForeground(theme(), 'floating', 'danger'),
+              },
+              { userSelect: 'text' },
+            ]}
+          >
             {state.error()}
           </Text>
         </If>
@@ -1515,7 +1526,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
           }}
           empty={
             !state.loading() && !state.error() ? (
-              <Text style={noteStyle()}>{shownEmpty()}</Text>
+              <Text style={noteStyle(theme())}>{shownEmpty()}</Text>
             ) : (
               <View />
             )
@@ -1524,24 +1535,27 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
           {(row, index) => (
             <View>
               <If when={row().divider && index() > 0}>
-                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+                <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
               </If>
               <If when={opensSection(shownRows(), index())}>
-                <Text style={menuLabelStyle()}>{row().heading}</Text>
+                <Text style={resolveMenuLabelStyle(theme())}>{row().heading}</Text>
               </If>
               <Button
+                surface="floating"
+                emphasis="quiet"
                 accessibilityLabel={row().title}
                 disabled={row().disabled}
                 onPress={inputAction(state.accept, row().action)}
                 style={{
-                  ...menuRowStyle(),
+                  ...resolveMenuRowStyle(theme()),
                   height: ROW,
-                  backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
+                  backgroundColor:
+                    state.index() === index() ? theme().surfaces.floating.states.hover : undefined,
                 }}
-                focusVisibleStyle={menuRowHoverStyle()}
-                disabledStyle={controlDisabledStyle}
+                focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                disabledStyle={resolveDisabledStyle(theme())}
               >
-                <Icon name={row().icon} size={14} color={C.secondary} />
+                <Icon name={row().icon} size={14} color={theme().colors.secondary} />
                 <View
                   style={{
                     flex: 1,
@@ -1554,12 +1568,12 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   <Text
                     style={[
                       {
-                        ...captionTextStyle,
-                        color: C.text,
+                        ...captionStyleOf(theme()),
+                        color: theme().colors.text,
                         flexShrink: 0,
                         maxWidth: row().detail ? '62%' : '100%',
                       },
-                      singleLineText,
+                      SINGLE_LINE_TEXT,
                     ]}
                   >
                     {row().title}
@@ -1568,13 +1582,13 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     <Text
                       style={[
                         {
-                          fontSize: fontSizes.caption,
+                          fontSize: FONT_SIZES.caption,
                           lineHeight: 16,
-                          color: C.muted,
+                          color: theme().colors.muted,
                           flex: 1,
                           minWidth: 0,
                         },
-                        singleLineText,
+                        SINGLE_LINE_TEXT,
                       ]}
                     >
                       {row().detail}
@@ -1586,17 +1600,17 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     style={{
                       paddingHorizontal: 5,
                       paddingVertical: 1,
-                      borderRadius: radius(4),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      borderRadius: resolveThemeNominalRadius(theme(), 4),
+                      backgroundColor: theme().surfaces.group.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
                     }}
                   >
                     <Text
                       style={{
-                        fontSize: fontSizes.micro,
+                        fontSize: FONT_SIZES.micro,
                         lineHeight: 14,
-                        color: C.muted,
+                        color: theme().colors.muted,
                       }}
                     >
                       {row().shortcut}
@@ -1604,7 +1618,13 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   </View>
                 </If>
                 <If when={shownOpened()?.source === 'references' && state.index() === index()}>
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.caption,
+                      lineHeight: 16,
+                      color: theme().colors.muted,
+                    }}
+                  >
                     ↵
                   </Text>
                 </If>
@@ -1657,9 +1677,9 @@ const shownListHeight = (rows: readonly ComposerCompletionRow[], room: number) =
   });
   return Math.max(ROW, shown);
 };
-const noteStyle = () => ({
-  ...menuDetailTextStyle,
-  color: C.muted,
+const noteStyle = (t: ResolvedTheme) => ({
+  ...resolveMenuDetailTextStyle(t),
+  color: t.surfaces.floating.foregrounds.muted,
   paddingHorizontal: 8,
   paddingVertical: 8,
 });

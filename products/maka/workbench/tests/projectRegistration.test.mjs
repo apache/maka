@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test, { after, before } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { desktopSidebarGroups, mergeBakaChildren } from '../app/conversationGroups.ts';
+import { desktopSidebarGroups } from '../app/conversationGroups.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
 
 let listActiveGroupSessions;
@@ -129,7 +129,7 @@ function makeSession(id, overrides = {}) {
 
 /**
  * Mirrors desktop sidebar project-mode visibility: backend roots_only admission (active parents
- * hide children, archived parents promote orphans), Baka direct-child merge, workspaceSessions,
+ * hide children, archived parents promote orphans), workspaceSessions,
  * and desktopSidebarGroups.
  */
 function sidebarProjectGroups({
@@ -147,13 +147,10 @@ function sidebarProjectGroups({
       session.homeRoom == null &&
       (session.parentSessionId === null ||
         session.pinned ||
+        session.bakaChat ||
         !activeIds.has(session.parentSessionId)),
   );
-  const bakaChildren = bakaId
-    ? sessions.filter((session) => !session.archived && session.parentSessionId === bakaId)
-    : [];
-  const merged = mergeBakaChildren(roots, bakaChildren, nativeWorkers);
-  const visible = workspaceSessions(merged, bakaId, 'all', true, nativeWorkers);
+  const visible = workspaceSessions(roots, bakaId, 'all', true, nativeWorkers);
   return desktopSidebarGroups(visible, projects, [], {
     mode: 'project',
     withEmpty: false,
@@ -258,7 +255,7 @@ function makeHost({
   };
 }
 
-test('path removal clears the real sidebar folder group including orphans beneath archived intermediates under active native workers', async () => {
+test('path removal archives only user chats and leaves legacy Baka branches alone', async () => {
   const registeredProject = {
     reference: { id: 'proj-1', revision: 1 },
     archived: false,
@@ -267,6 +264,7 @@ test('path removal clears the real sidebar folder group including orphans beneat
   };
   const sessions = [
     makeSession('baka'),
+    makeSession('legacy-review', { parentSessionId: 'baka' }),
     makeSession('worker-archived', {
       parentSessionId: 'baka',
       ancestorIds: ['baka'],
@@ -277,14 +275,17 @@ test('path removal clears the real sidebar folder group including orphans beneat
       ancestorIds: ['worker-archived', 'baka'],
     }),
     makeSession('detached-baka-child', {
+      bakaChat: true,
       parentSessionId: 'baka',
       ancestorIds: ['baka'],
     }),
     makeSession('direct-mode-worker', {
+      bakaChat: true,
       parentSessionId: 'baka',
       ancestorIds: ['baka'],
     }),
     makeSession('adopted-worker', {
+      bakaChat: true,
       parentSessionId: 'baka',
       ancestorIds: ['baka'],
     }),
@@ -351,6 +352,7 @@ test('path removal clears the real sidebar folder group including orphans beneat
       ancestorIds: ['remote-owned-native-worker', 'remote-baka'],
     }),
     makeSession('same-id-as-other-root-worker', {
+      bakaChat: true,
       parentSessionId: 'baka',
       ancestorIds: ['baka'],
     }),
@@ -452,28 +454,21 @@ test('path removal clears the real sidebar folder group including orphans beneat
   assert.ok(looseGroupBefore);
   assert.deepEqual([...looseGroupBefore.sessions].sort(), [
     'adopted-worker',
-    'cross-workspace-orphan-grandchild',
     'detached-baka-child',
     'direct-mode-worker',
-    'grandchild-of-archived-worker',
-    'orphan-under-active-worker',
     'same-id-as-other-root-worker',
   ]);
 
   const target = {
     kind: 'path',
     path: '/work/loose',
-    seedSessionId: 'orphan-under-active-worker',
+    seedSessionId: 'direct-mode-worker',
   };
   const listed = await listActiveGroupSessions(host, target, remoteNativeWorkers);
   const expectedIds = [
-    'grandchild-of-archived-worker',
     'detached-baka-child',
     'direct-mode-worker',
     'adopted-worker',
-    'orphan-under-active-worker',
-    'orphan-under-active-worker-child',
-    'cross-workspace-orphan-grandchild',
     'same-id-as-other-root-worker',
   ];
   assert.deepEqual(
@@ -509,6 +504,11 @@ test('path removal clears the real sidebar folder group including orphans beneat
   );
   assert.deepEqual(await listActiveGroupSessions(host, target, remoteNativeWorkers), []);
   for (const preservedId of [
+    'grandchild-of-archived-worker',
+    'orphan-under-active-worker',
+    'orphan-under-active-worker-child',
+    'cross-workspace-orphan-grandchild',
+    'legacy-review',
     'active-native-worker',
     'active-native-worker-child',
     'active-native-worker-fallback-child',
@@ -527,10 +527,11 @@ test('path removal clears the real sidebar folder group including orphans beneat
   }
 });
 
-test('skips bakaWorkItems when Baka is disabled or method is unavailable while still archiving visible Baka descendants', async () => {
+test('skips bakaWorkItems when Baka is disabled or method is unavailable while protecting Baka descendants', async () => {
   let workItemQueries = 0;
   const sessions = [
     makeSession('baka'),
+    makeSession('ordinary'),
     makeSession('orphan-descendant', {
       parentSessionId: 'old-worker',
       ancestorIds: ['old-worker', 'baka'],
@@ -552,7 +553,7 @@ test('skips bakaWorkItems when Baka is disabled or method is unavailable while s
       workItemQueries += 1;
     },
   });
-  const target = { kind: 'path', path: '/work/loose', seedSessionId: 'orphan-descendant' };
+  const target = { kind: 'path', path: '/work/loose', seedSessionId: 'ordinary' };
   const fromDisabled = await listActiveGroupSessions(
     disabledHost,
     target,
@@ -561,7 +562,7 @@ test('skips bakaWorkItems when Baka is disabled or method is unavailable while s
   assert.equal(workItemQueries, 0);
   assert.deepEqual(
     fromDisabled.map((session) => session.id),
-    ['orphan-descendant'],
+    ['ordinary'],
   );
 
   const unsupportedHost = makeHost({
@@ -580,11 +581,11 @@ test('skips bakaWorkItems when Baka is disabled or method is unavailable while s
   assert.equal(workItemQueries, 0);
   assert.deepEqual(
     fromUnsupported.map((session) => session.id),
-    ['orphan-descendant'],
+    ['ordinary'],
   );
 });
 
-test('registered project removal clears sidebar project group including W -> A(archived) -> L while sparing active native workers', async () => {
+test('registered project removal protects Baka descendants even through archived parents', async () => {
   const project = {
     reference: { id: 'proj-1', revision: 1 },
     archived: false,
@@ -606,7 +607,8 @@ test('registered project removal clears sidebar project group including W -> A(a
       workspace: { path: '/work/proj', projectId: 'proj-1' },
       archived: true,
     }),
-    makeSession('visible-orphan-leaf', {
+    makeSession('ordinary', { workspace: { path: '/work/proj', projectId: 'proj-1' } }),
+    makeSession('hidden-orphan-leaf', {
       parentSessionId: 'archived-mid',
       ancestorIds: ['archived-mid', 'active-worker', 'baka'],
       workspace: { path: '/work/proj', projectId: 'proj-1' },
@@ -640,12 +642,12 @@ test('registered project removal clears sidebar project group including W -> A(a
     bakaId: 'baka',
     nativeWorkers,
   }).find((group) => group.key === 'project:proj-1');
-  assert.deepEqual(beforeGroup?.sessions, ['visible-orphan-leaf']);
+  assert.deepEqual(beforeGroup?.sessions, ['ordinary']);
 
   const listed = await listActiveGroupSessions(host, { kind: 'project', project });
   assert.deepEqual(
     listed.map((session) => session.id),
-    ['visible-orphan-leaf'],
+    ['ordinary'],
   );
 
   const result = await removeSidebarProject({
@@ -658,7 +660,7 @@ test('registered project removal clears sidebar project group including W -> A(a
       targetSession.archived = true;
     },
   });
-  assert.deepEqual(result.archivedSessions, ['visible-orphan-leaf']);
+  assert.deepEqual(result.archivedSessions, ['ordinary']);
   assert.equal(result.archivedProject?.archived, true);
 
   const afterGroups = sidebarProjectGroups({
@@ -671,6 +673,7 @@ test('registered project removal clears sidebar project group including W -> A(a
     afterGroups.find((group) => group.key === 'project:proj-1'),
     undefined,
   );
+  assert.equal(sessions.find((session) => session.id === 'hidden-orphan-leaf')?.archived, false);
   assert.equal(sessions.find((session) => session.id === 'active-worker')?.archived, false);
   assert.equal(sessions.find((session) => session.id === 'room-agent')?.archived, false);
 });

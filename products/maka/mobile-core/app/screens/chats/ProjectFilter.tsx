@@ -17,9 +17,9 @@
  * under the License.
  */
 
-import { computed, effect, signal, Scroll, Text, token, View } from 'nsh';
+import { computed, effect, platform, reduceMotion, signal, Scroll, Text, token, View } from 'nsh';
 import type { MenuItem } from 'nsh/desktop';
-import { Sheet } from 'nsh/base';
+import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
 import { catalogPager } from './catalogPager';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
@@ -44,6 +44,7 @@ import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
   SearchField,
+  CatalogSearch,
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
@@ -205,6 +206,70 @@ export function ProjectFilter(props: {
           </View>
         )}
       </If>
+      <ProjectPicker />
+    </View>
+  );
+
+  function ProjectPicker() {
+    if (platform.os === 'ios') {
+      const nav = createNavStack(['projects']);
+      return (
+        <Dialog
+          open={projects.open()}
+          presentation="pageSheet"
+          detents={['large']}
+          animation={reduceMotion() ? 'none' : 'slide'}
+          accessibilityLabel={tr('Projects')}
+          onOpenChange={({ open }) => projects.open.set(open)}
+          style={{ flex: 1 }}
+        >
+          <NavStack state={nav} style={{ flex: 1 }}>
+            {() => (
+              <NavPage
+                title={tr('Projects')}
+                headerTitle={
+                  <Text
+                    role="header"
+                    accessibilityActions={
+                      canPage() ? [{ name: 'nextPage', label: tr('Load more') }] : []
+                    }
+                    onAccessibilityAction={({ actionName }) => {
+                      if (actionName === 'nextPage' && canPage()) void loadMoreSessions();
+                    }}
+                    style={{
+                      ...type.headline,
+                      color: token('foreground'),
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {tr('Projects')}
+                  </Text>
+                }
+                style={{
+                  flex: 1,
+                  backgroundColor: token('grouped-bg'),
+                  paddingBottom: 'env(keyboard-inset-height)',
+                }}
+                ios={{
+                  headerLeftItems: [
+                    { key: 'cancel', systemItem: 'cancel', label: tr('Cancel'), onPress: close },
+                  ],
+                }}
+              >
+                <CatalogSearch
+                  style={{ position: 'absolute', width: 0, height: 0 }}
+                  placeholder={tr('Search…')}
+                  onQuery={({ value }) => query.set(value)}
+                />
+                {list()}
+              </NavPage>
+            )}
+          </NavStack>
+        </Dialog>
+      );
+    }
+    return (
       <Sheet
         open={projects.open()}
         accessibilityLabel={tr('Projects')}
@@ -232,6 +297,12 @@ export function ProjectFilter(props: {
           accessibilityLabel={tr('Projects')}
           onChange={(value) => query.set(value)}
         />
+        {list()}
+      </Sheet>
+    );
+
+    function list() {
+      return (
         <Scroll
           keyboardDismissMode="interactive"
           keyboardShouldPersistTaps="handled"
@@ -239,7 +310,11 @@ export function ProjectFilter(props: {
           onScroll={pager.scroll}
           onScrollEnd={pager.end}
           style={{ flex: 1, minHeight: 0 }}
-          contentStyle={{ paddingBottom: layout.bottomPadding() }}
+          contentStyle={{
+            paddingTop: platform.os === 'ios' ? 12 : 0,
+            paddingBottom:
+              platform.os === 'ios' ? 'env(safe-area-inset-bottom)' : layout.bottomPadding(),
+          }}
         >
           <InsetGroup elevated>
             <GroupRow
@@ -316,7 +391,7 @@ export function ProjectFilter(props: {
             />
           </If>
         </Scroll>
-      </Sheet>
-    </View>
-  );
+      );
+    }
+  }
 }

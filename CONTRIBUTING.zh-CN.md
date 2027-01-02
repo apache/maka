@@ -27,7 +27,7 @@ Bug 反馈与具体改进提案请提交 [Issues](https://github.com/apache/maka
 
 ## 本地开发
 
-需要安装 Rust stable、Node.js 24+（CI 使用 26）、npm、`just`、`cargo-nextest`、`cargo-deny` 与 Python 3。Windows 环境需将 Git for Windows 自带的 `sh` 以及 LLVM（支持 `wasm32` 目标的 `clang` 与 `libclang`，用于构建内嵌 NSH Web 资源与 `bindgen`）加入 `PATH`。
+需要安装 Rust stable、Node.js 24+（CI 使用 26）、npm、`just`、`cargo-nextest`、`cargo-deny` 与 Python 3。Windows 环境需将 Git for Windows 自带的 `sh` 以及 LLVM（支持 `wasm32` 目标的 `clang` 与 `libclang`，用于构建内嵌 NSH Web 资源与 `bindgen`）加入 `PATH`。macOS 还需运行 `brew install llvm`：Xcode 自带的 `clang` 不支持 `wasm32` 目标，构建时会自动找到 Homebrew 的版本。
 
 ```sh
 just setup

@@ -36,16 +36,13 @@ import {
   type ToolSourceRef,
 } from './ToolSource';
 import {
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  lineWidth,
+  FONT_SIZES,
+  lookRadius,
   PILL,
-  radius,
-  secondaryTextStyle,
-  textTooltip,
-  fontSizes,
-} from './ui';
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const FRAME_BOX = { width: 112, height: 64 } as const;
 const MIN_BAR_FRACTION = 0.03;
@@ -141,6 +138,11 @@ export function VideoViewCard(props: {
     return null;
   };
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const specSummary = () => {
     const info = parsed();
     const dims = info.width && info.height ? `${info.width}×${info.height}` : null;
@@ -178,12 +180,17 @@ export function VideoViewCard(props: {
                 <If when={parsed().target}>
                   <Text
                     tooltip={
-                      parsed().fullPath && parsed().fullPath !== parsed().target
-                        ? textTooltip(() => parsed().fullPath!)
-                        : undefined
+                      parsed().fullPath && parsed().fullPath !== parsed().target ? (
+                        <Tooltip content={parsed().fullPath!} />
+                      ) : undefined
                     }
                     style={[
-                      { ...secondaryTextStyle, color: C.text, flexShrink: 1, minWidth: 0 },
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.sheet.foregrounds.text,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -193,7 +200,11 @@ export function VideoViewCard(props: {
                 <If when={specSummary() !== ''}>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.muted, flexShrink: 0 },
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.sheet.foregrounds.muted,
+                        flexShrink: 0,
+                      },
                       { numberOfLines: 1 },
                     ]}
                   >
@@ -210,14 +221,25 @@ export function VideoViewCard(props: {
                       gap: 4,
                       paddingHorizontal: 6,
                       paddingVertical: 2,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.surface,
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
+                      borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                      backgroundColor: theme().surfaces.group.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.line,
                     }}
                   >
-                    <Icon name="audio" size={11} color={C.secondary} />
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Audio')}</Text>
+                    <Icon
+                      name="audio"
+                      size={11}
+                      color={theme().surfaces.group.foregrounds.secondary}
+                    />
+                    <Text
+                      style={{
+                        ...captionStyle(),
+                        color: theme().surfaces.group.foregrounds.secondary,
+                      }}
+                    >
+                      {tr('Audio')}
+                    </Text>
                   </View>
                 </If>
                 <If when={backendLabel()}>
@@ -225,13 +247,20 @@ export function VideoViewCard(props: {
                     style={{
                       paddingHorizontal: 6,
                       paddingVertical: 2,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.surface,
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
+                      borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                      backgroundColor: theme().surfaces.group.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.line,
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>{backendLabel()!}</Text>
+                    <Text
+                      style={{
+                        ...captionStyle(),
+                        color: theme().surfaces.group.foregrounds.muted,
+                      }}
+                    >
+                      {backendLabel()!}
+                    </Text>
                   </View>
                 </If>
               </View>
@@ -246,7 +275,7 @@ export function VideoViewCard(props: {
                     height: 4,
                     width: '100%',
                     borderRadius: 2,
-                    backgroundColor: C.line,
+                    backgroundColor: theme().colors.line,
                     overflow: 'hidden',
                     flexDirection: 'row',
                   }}
@@ -259,7 +288,7 @@ export function VideoViewCard(props: {
                       flexGrow: barSegments()!.span,
                       flexBasis: 0,
                       borderRadius: 2,
-                      backgroundColor: C.accent,
+                      backgroundColor: theme().colors.accent,
                     }}
                   />
                   <If when={barSegments()!.after > 0}>
@@ -277,10 +306,9 @@ export function VideoViewCard(props: {
               >
                 <Text
                   style={{
-                    ...codeTextStyle,
-                    fontSize: captionTextStyle.fontSize,
-                    lineHeight: captionTextStyle.lineHeight,
-                    color: C.secondary,
+                    fontFamily: 'monospace',
+                    ...captionStyle(),
+                    color: theme().surfaces.sheet.foregrounds.secondary,
                   }}
                 >
                   {`${formatVideoTimecode(parsed().window![0])} – ${formatVideoTimecode(parsed().window![1])}${
@@ -290,10 +318,9 @@ export function VideoViewCard(props: {
                 <If when={parsed().duration}>
                   <Text
                     style={{
-                      ...codeTextStyle,
-                      fontSize: captionTextStyle.fontSize,
-                      lineHeight: captionTextStyle.lineHeight,
-                      color: C.muted,
+                      fontFamily: 'monospace',
+                      ...captionStyle(),
+                      color: theme().surfaces.sheet.foregrounds.muted,
                     }}
                   >
                     {formatVideoTimecode(parsed().duration!)}
@@ -328,10 +355,10 @@ export function VideoViewCard(props: {
                     <Text
                       style={[
                         {
-                          ...codeTextStyle,
-                          fontSize: fontSizes.caption,
+                          fontFamily: 'monospace',
+                          fontSize: FONT_SIZES.caption,
                           lineHeight: 16,
-                          color: C.muted,
+                          color: theme().surfaces.sheet.foregrounds.muted,
                         },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
@@ -345,13 +372,29 @@ export function VideoViewCard(props: {
           </If>
 
           <If when={loadError()}>
-            <Text style={[{ ...secondaryTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                {
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'sheet', 'danger'),
+                },
+                { userSelect: 'text' },
+              ]}
+            >
               {loadError()!}
             </Text>
           </If>
 
           <If when={!loadError() && failureMessage()}>
-            <Text style={[{ ...secondaryTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                {
+                  ...captionStyle(),
+                  color: resolveSurfaceStatusForeground(theme(), 'sheet', 'danger'),
+                },
+                { userSelect: 'text' },
+              ]}
+            >
               {failureMessage()!}
             </Text>
           </If>
@@ -361,7 +404,10 @@ export function VideoViewCard(props: {
           </If>
 
           <If when={showLoading()}>
-            <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+            <LoadingIndicator
+              label={tr('Reading details…')}
+              color={theme().surfaces.sheet.foregrounds.muted}
+            />
           </If>
 
           <If when={viewing() !== null && gallery().length > 0}>

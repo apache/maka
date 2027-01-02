@@ -57,6 +57,9 @@ pub(crate) struct Mounter {
     /// The views the batch being applied deletes
     /// ([`Mounter::begin_batch`]).
     deleting: FxHashSet<NodeId>,
+    // Insert precedes OpenWindow. Presenting its root as a modal even
+    // briefly would blur the editor in the window underneath it.
+    nonfocusable_windows: FxHashSet<NodeId>,
     /// The views the batch being applied removed and has not put back: one
     /// JS still refers to is deleted later.
     removed: FxHashSet<NodeId>,
@@ -77,6 +80,10 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// The inputs whose value from JS this batch deferred because an IME
+    /// composition was active: a selection JS set in the same batch pairs with
+    /// that deferred value and is dropped if the value becomes stale.
+    deferred_values: Vec<NodeId>,
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
@@ -158,12 +165,14 @@ impl Mounter {
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
+            nonfocusable_windows: FxHashSet::default(),
             removed: FxHashSet::default(),
             batching: Cell::new(false),
             drawn: RefCell::default(),
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
             stale_values: Vec::new(),
+            deferred_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             selection_dirty: Cell::new(false),
             unfocused: RefCell::default(),
@@ -498,11 +507,23 @@ impl Mounter {
             }
         });
         self.deleting.clear();
-        self.deleting
-            .extend(items.iter().filter_map(|item| match item {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            }));
+        self.nonfocusable_windows.clear();
+        for item in items {
+            match item {
+                MountItem::Delete { id } => {
+                    self.deleting.insert(*id);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(command.as_ref(), DesktopCommand::OpenWindow(open)
+                        if open.options.attributes.focusable == Some(false)) =>
+                {
+                    self.nonfocusable_windows.insert(*id);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Shows the texts `rasters` painted again out of sparse atlases
@@ -571,6 +592,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.stale_values.clear();
+        self.deferred_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
@@ -696,6 +718,7 @@ impl Mounter {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
+                    ViewKind::Modal if self.nonfocusable_windows.contains(&child.id()) => return,
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
                         return crate::navigation::header_item(surface, parent, child);
@@ -1124,11 +1147,12 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                let stale = self
-                    .get(*id)
-                    .is_some_and(|view| crate::text_input::value(view, text, *count));
-                if stale {
-                    self.stale_values.push(*id);
+                if let Some(view) = self.get(*id) {
+                    match crate::text_input::value(view, text, *count) {
+                        crate::text_input::ValueResult::Applied => {}
+                        crate::text_input::ValueResult::Stale => self.stale_values.push(*id),
+                        crate::text_input::ValueResult::Deferred => self.deferred_values.push(*id),
+                    }
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -1249,7 +1273,11 @@ impl Mounter {
                 if let Some(view) = view
                     && !self.stale_values.contains(&id)
                 {
-                    crate::text_input::set_selection(view, *start, *end);
+                    if self.deferred_values.contains(&id) {
+                        crate::text_input::set_selection_for_pending_value(view, *start, *end);
+                    } else {
+                        crate::text_input::set_selection(view, *start, *end);
+                    }
                 }
             }
             Command::SetSelectionAt(at) => {

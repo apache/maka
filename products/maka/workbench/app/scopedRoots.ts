@@ -71,6 +71,8 @@ export type CatalogSession = Pick<
       | 'archived'
       | 'hasActiveChildren'
       | 'hasUnread'
+      | 'unreadCount'
+      | 'muted'
       | 'tailMessageId'
       | 'lastReadMessageId'
       | 'lastRunTerminal'
@@ -82,6 +84,7 @@ export type CatalogSession = Pick<
       | 'homeRoomSessionId'
       | 'parentSessionId'
       | 'ancestorIds'
+      | 'bakaChat'
     >
   >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {

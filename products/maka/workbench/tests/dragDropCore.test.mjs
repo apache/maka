@@ -23,6 +23,8 @@ import {
   computeReorderProjection,
   createDropCore,
   createReorderCore,
+  carriedIndex,
+  reorderShifts,
   hitDropTarget,
   intersectRect,
   moveArrayItem,
@@ -306,6 +308,38 @@ test('a tab gesture commits either a reference or a reorder, never both', async 
     assert.equal(actions.length, action === 'drop' ? 2 : 1);
   }
   assert.deepEqual(actions[1], ['reference', 'a']);
+});
+
+test('reorderShifts closes the strip up behind the carried slot and keeps it inside', () => {
+  const slots = [
+    { id: 'a', start: 0, size: 100 },
+    { id: 'b', start: 104, size: 60 },
+    { id: 'c', start: 168, size: 80 },
+  ];
+  assert.deepEqual(
+    [...reorderShifts(slots, 'a', 3)],
+    [
+      ['b', -104],
+      ['c', -104],
+      ['a', 148],
+    ],
+  );
+  assert.deepEqual(
+    [...reorderShifts(slots, 'c', 0)],
+    [
+      ['c', -168],
+      ['a', 84],
+      ['b', 84],
+    ],
+  );
+  assert.equal(carriedIndex(slots, 'a', 30), 1);
+  assert.equal(carriedIndex(slots, 'a', 40), 2);
+  assert.equal(carriedIndex(slots, 'a', 148), 3);
+  assert.equal(carriedIndex(slots, 'c', -20), 3);
+  assert.equal(carriedIndex(slots, 'c', -40), 1);
+  assert.equal(reorderShifts(slots, 'a', 1, 30).get('a'), 30);
+  assert.equal(reorderShifts(slots, 'a', 3, 900).get('a'), 148);
+  assert.equal(reorderShifts(slots, 'a', 0, -40).get('a'), 0);
 });
 
 test('createReorderCore commits after async track measure and invalidates on scroll', async () => {

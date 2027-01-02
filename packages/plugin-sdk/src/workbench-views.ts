@@ -26,12 +26,19 @@ import type {
   ModelSelection,
   QuoteRef,
 } from './generated/runtime.js';
+import type { AgentWatchDesktopOverlayOutput_DesktopTarget } from './generated/methods.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
 import type { SelectionConversation } from './workspace-view.js';
 
 export type * from './composer-view.js';
 export * from './workspace-view.js';
+
+export interface RoomAgentPicker {
+  excluded: ReadonlySet<string>;
+  limit: number;
+  current(): boolean;
+}
 
 export interface RoomDirectory {
   rootId(): string;
@@ -41,7 +48,7 @@ export interface RoomDirectory {
     connected: boolean;
     endpoints: readonly string[];
   }[];
-  searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  searchAgents(rootId: string, query: string, picker?: RoomAgentPicker): Promise<AgentSession[]>;
   mentionWindow(rootId: string): Promise<{
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;
@@ -69,6 +76,8 @@ export interface RecallAnchor {
   messageId: string;
   position: HistoryRowAddress;
   through: number;
+  query?: string;
+  terms?: readonly string[];
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -86,6 +95,8 @@ export interface ConversationShell {
   sidebarShown(): boolean;
   /** Drives the collapsed sidebar's hover-peek, where the shell floats one on the desktop. */
   sidebarHover?(entered: boolean, unmounted?: boolean): void;
+  /** Whether the Room is the active, visible, foreground surface in this shell. */
+  roomViewing?(sessionId: string): boolean;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -467,7 +478,15 @@ export const composerViewContract = defineUiViewContract<ComposerViewInput>('mak
 export const conversationNavigationView = defineUiViewContract<ConversationNavigationInput>(
   'maka.conversations.navigation',
 );
-export const conversationSessionView = defineUiViewContract<ConversationSessionInput>(
+export interface FloatingSessionInput {
+  chrome: 'floating';
+  target: AgentWatchDesktopOverlayOutput_DesktopTarget;
+  open(): boolean;
+  editNote(note: string): Promise<string | null>;
+  engage(): void;
+}
+export type SessionViewInput = ConversationSessionInput | FloatingSessionInput;
+export const conversationSessionView = defineUiViewContract<SessionViewInput>(
   'maka.conversations.session',
 );
 export const conversationPreviewView = defineUiViewContract<ConversationPreviewInput>(
@@ -475,6 +494,8 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 );
 
 export interface RoomNavigationLayout {
+  /** False while the sidebar is covered, so its marks can rest. */
+  visible?: () => boolean;
   contentHeight?: () => number | undefined;
   contentStyle?: () => Record<string, unknown> | undefined;
   scrollbarInset?: () => { left?: number; right?: number } | undefined;
@@ -497,6 +518,8 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
+  /** Whether the Room is the active, visible, foreground surface in this workspace. */
+  viewing?(sessionId: string): boolean;
   /** Evict a hidden room from the hot pool before a split pane mounts it. */
   evictRoom?(sessionId: string): void;
   flush(): Promise<void>;
@@ -619,8 +642,24 @@ export interface SettingsPageNavigation<Element = unknown> {
   secondaryAction?(): SettingsPageAction | null;
 }
 
+export type RealtimeBackendId = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
+
+export interface OpenConnectionsOptions {
+  readonly mode?: 'list' | 'new';
+  readonly realtimeBackend?: RealtimeBackendId;
+  readonly onConnectionSaved?: (connectionId: string) => void;
+}
+
+export interface ConnectionsIntent extends OpenConnectionsOptions {
+  readonly returnToKey: string;
+}
+
 export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
     attach(navigation: SettingsPageNavigation<Element>): () => void;
+    openConnections?(options?: OpenConnectionsOptions): void;
+    connectionsIntent?(): ConnectionsIntent | null;
+    completeConnectionsIntent?(connectionId?: string): void;
+    clearConnectionsIntent?(): void;
   };
 }

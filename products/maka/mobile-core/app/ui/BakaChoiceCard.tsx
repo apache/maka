@@ -17,8 +17,20 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
-import { Input } from 'nsh/base';
+import {
+  cleanup,
+  computed,
+  Keyboard,
+  keyboardFrame,
+  platform,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewRef,
+} from 'nsh';
+import { AlertDialog, Input } from 'nsh/base';
+import { InputAccessoryView } from 'nsh/mobile';
 import {
   canSubmitChoice,
   createChoiceDraft,
@@ -37,6 +49,9 @@ import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 
+// The same choice can be mounted in both Baka home and the chat stack.
+let nextAccessoryId = 0;
+
 export function BakaChoiceCard(props: {
   rootId: string;
   sessionId: string;
@@ -48,7 +63,10 @@ export function BakaChoiceCard(props: {
   const { rootId, sessionId, onSettled } = props;
   const { generation, choices } = props.card;
   const prompt = () => props.card.choices;
+  const ios = platform.os === 'ios';
+  const accessory = 'baka-choice-' + ++nextAccessoryId;
   const draft = signal(createChoiceDraft());
+  const expanded = signal(true);
   const busy = signal(false);
   const composing = signal(false);
   const error = signal<ReturnType<typeof mapBakaChoiceErrorKey>>();
@@ -59,7 +77,7 @@ export function BakaChoiceCard(props: {
   });
   const disabled = () => !mounted || props.disabled || busy();
   const act = async (action: 'submit' | 'dismiss') => {
-    if (disabled() || composing()) return;
+    if (disabled() || composing() || !expanded()) return;
     const request = choiceRequest(sessionId, props.card, action === 'dismiss' ? action : draft());
     if (!request) return;
     busy.set(true);
@@ -87,6 +105,382 @@ export function BakaChoiceCard(props: {
       if (mounted) busy.set(false);
     }
   };
+  const selected = (id: string) => draft().selectedIds.includes(id);
+  const options = () => (
+    <Each of={prompt().options} key={(option) => option.id}>
+      {(option, index) => (
+        <>
+          <If when={!ios || index() > 0}>
+            <GroupDivider inset={ios ? spacing.pageX + 34 : spacing.pageX} />
+          </If>
+          <Button
+            accessibilityLabel={option().label}
+            role={ios ? (prompt().mode === 'multi' ? 'checkbox' : 'radio') : 'button'}
+            accessibilityState={ios ? { checked: selected(option().id) } : undefined}
+            accessibilityHint={option().description ?? undefined}
+            selected={!ios && selected(option().id)}
+            class={ios ? undefined : 'active:bg-row-pressed disabled:opacity-45'}
+            disabled={disabled()}
+            onPress={() => {
+              if (!disabled())
+                draft.update((value) => toggleChoiceOption(prompt(), value, option().id));
+            }}
+            style={{
+              flexDirection: 'row',
+              alignItems: ios ? 'flex-start' : 'center',
+              backgroundColor: ios && selected(option().id) ? token('primary-tint') : undefined,
+              gap: 12,
+              paddingHorizontal: spacing.pageX,
+              paddingVertical: 10,
+              minHeight: spacing.rowMinHeight,
+            }}
+          >
+            <If when={ios}>
+              <View
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: prompt().mode === 'multi' ? 6 : 11,
+                  borderWidth: 1.5,
+                  borderColor: token(selected(option().id) ? 'glass-accent' : 'separator'),
+                  backgroundColor: selected(option().id) ? token('glass-accent') : undefined,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <If when={selected(option().id)}>
+                  <Icon
+                    name="check"
+                    color={token('glass-primary-fg')}
+                    size={16}
+                    strokeWidth={2.5}
+                  />
+                </If>
+              </View>
+            </If>
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <Text
+                style={{
+                  ...(ios ? type.bodyMedium : type.body),
+                  color: token('foreground'),
+                }}
+              >
+                {option().label}
+              </Text>
+              <If when={option().description}>
+                <Text style={{ ...type.footnote, color: token('glass-muted') }}>
+                  {option().description}
+                </Text>
+              </If>
+            </View>
+            <If when={!ios && selected(option().id)}>
+              <Icon name="check" color={token('glass-accent')} size={18} />
+            </If>
+          </Button>
+        </>
+      )}
+    </Each>
+  );
+  const supplement = () => ios && draft().selectedIds.length > 0;
+  const entryLabel = () => (supplement() ? tr('Add a note…') : tr('Enter another answer…'));
+  const noteLabel = () =>
+    supplement() ? tr('Additional note (optional)') : tr('Write your own answer');
+  const editor = signal<'idle' | 'opening' | 'focused'>('idle');
+  const other = () => {
+    if (ios)
+      cleanup(() => {
+        editor.set('idle');
+        composing.set(false);
+      });
+    return (
+      <Input
+        accessibilityLabel={noteLabel()}
+        placeholder={ios && prompt().options.length ? entryLabel() : noteLabel()}
+        autoFocus={editor() === 'opening'}
+        onFocus={ios ? () => editor.set('focused') : undefined}
+        onBlur={ios ? () => editor.set('idle') : undefined}
+        value={draft().note}
+        ios={ios ? { inputAccessoryViewID: accessory } : undefined}
+        multiline
+        submitBehavior="newline"
+        disabled={disabled()}
+        onChange={({ value }) => {
+          if (!disabled()) draft.update((prev) => setChoiceNote(prev, value));
+        }}
+        onCompositionChange={({ composing: active }) => composing.set(active)}
+        style={{
+          ...type.body,
+          minHeight: ios ? 96 : spacing.rowMinHeight,
+          color: token('foreground'),
+          maxHeight: ios ? 220 : undefined,
+          backgroundColor: ios ? 'transparent' : token('inline-command'),
+          borderRadius: ios ? undefined : 8,
+          paddingLeft: ios ? 6 : 10,
+          paddingRight: ios ? (draft().note ? spacing.rowMinHeight : 6) : 10,
+          paddingVertical: ios ? 10 : 6,
+        }}
+      />
+    );
+  };
+  const failure = () => (
+    <If when={error()}>
+      {(key) => (
+        <Text
+          style={{
+            ...type.footnote,
+            color: token('destructive'),
+            paddingHorizontal: ios ? spacing.pageX : 0,
+          }}
+        >
+          {tr(key())}
+        </Text>
+      )}
+    </If>
+  );
+  if (ios) {
+    const preview = computed(() => {
+      if (expanded()) return '';
+      const selected = new Set(draft().selectedIds);
+      return [
+        ...prompt()
+          .options.filter((option) => selected.has(option.id))
+          .map((option) => option.label),
+        draft().note.trim(),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+        .replace(/\s+/g, ' ');
+    });
+    const skip = async () => {
+      const { action } = await AlertDialog.show({
+        title: prompt().prompt,
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'skip', label: tr('Skip'), role: 'destructive' },
+        ],
+      });
+      if (action === 'skip') await act('dismiss');
+    };
+    const submitDisabled = computed(
+      () => disabled() || composing() || !canSubmitChoice(prompt(), draft()),
+    );
+    const showEditor = () =>
+      !prompt().options.length || editor() !== 'idle' || !!draft().note || composing();
+    // An attached hardware keyboard can leave the accessory visible with no keyboard inset.
+    const submitInAccessory = computed(() => editor() === 'focused' && keyboardFrame().height > 0);
+    const submit = () => (
+      <ActionButton
+        title={tr('Submit Answer')}
+        compact
+        pill
+        fitTitle
+        minHeight={spacing.rowMinHeight}
+        variant="glassPrimary"
+        disabled={submitDisabled()}
+        onPress={() => void act('submit')}
+      />
+    );
+    return (
+      <View
+        onLayout={({ bounds }) =>
+          props.onAnchor?.({ top: bounds.origin.y, heading: () => heading })
+        }
+        style={{
+          backgroundColor: token('inline-card'),
+          borderRadius: expanded() ? spacing.panelRadius : spacing.groupRadius,
+          borderCurve: 'continuous',
+          borderWidth: spacing.hairline,
+          borderColor: token('border'),
+          overflow: 'hidden',
+        }}
+      >
+        <Button
+          ref={heading}
+          expanded={expanded()}
+          accessibilityLabel={[prompt().prompt, preview()].filter(Boolean).join(' · ')}
+          accessibilityHint={expanded() ? tr('Hide') : undefined}
+          disabled={busy()}
+          onPress={() => expanded.set(!expanded())}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 12,
+            paddingHorizontal: spacing.pageX,
+            paddingVertical: expanded() ? 12 : 8,
+            minHeight: spacing.rowMinHeight,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <If when={expanded() && prompt().mode === 'multi'}>
+              <Text style={{ ...type.caption, color: token('glass-accent') }}>
+                {tr('Multiple choice') +
+                  ' · ' +
+                  tr('{count} selected', { count: draft().selectedIds.length })}
+              </Text>
+            </If>
+            <Text
+              style={{
+                ...(expanded() ? type.headline : type.bodyMedium),
+                color: token('foreground'),
+                numberOfLines: expanded() ? undefined : 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {prompt().prompt}
+            </Text>
+            <If when={preview()}>
+              {(value) => (
+                <Text
+                  style={{
+                    ...type.footnote,
+                    color: token('glass-muted'),
+                    numberOfLines: 1,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {value()}
+                </Text>
+              )}
+            </If>
+          </View>
+          <Icon
+            name={expanded() ? 'chevronDown' : 'chevronRight'}
+            size={20}
+            color={token('glass-muted')}
+          />
+        </Button>
+        <If when={expanded()}>
+          <If when={prompt().options.length > 0}>
+            <GroupDivider inset={0} />
+            {options()}
+          </If>
+          <If when={prompt().allowOther}>
+            <GroupDivider inset={0} />
+            <If
+              when={showEditor()}
+              else={
+                <Button
+                  accessibilityLabel={entryLabel()}
+                  disabled={disabled()}
+                  onPress={() => editor.set('opening')}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    paddingHorizontal: spacing.pageX,
+                    gap: 12,
+                    minHeight: spacing.rowMinHeight,
+                  }}
+                >
+                  <View style={{ width: 22, alignItems: 'center' }}>
+                    <Icon name="compose" size={16} color={token('glass-muted')} />
+                  </View>
+                  <Text style={{ ...type.subheadline, color: token('glass-muted'), flex: 1 }}>
+                    {entryLabel()}
+                  </Text>
+                </Button>
+              }
+            >
+              <View style={{ paddingHorizontal: 10, paddingVertical: 10, gap: 6 }}>
+                <If when={prompt().options.length > 0}>
+                  <Text
+                    style={{ ...type.caption, color: token('glass-accent'), paddingHorizontal: 6 }}
+                  >
+                    {noteLabel()}
+                  </Text>
+                </If>
+                <View>
+                  {other()}
+                  <If when={!!draft().note && !composing()}>
+                    <Button
+                      accessibilityLabel={tr('Clear')}
+                      disabled={disabled()}
+                      onPress={() => draft.update((prev) => setChoiceNote(prev, ''))}
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: 0,
+                        width: spacing.rowMinHeight,
+                        height: spacing.rowMinHeight,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="close" size={16} color={token('glass-muted')} />
+                    </Button>
+                  </If>
+                </View>
+              </View>
+            </If>
+            <InputAccessoryView
+              nativeID={accessory}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                backgroundColor: token('inline-card'),
+                paddingHorizontal: spacing.pageX,
+                paddingVertical: 4,
+                gap: 8,
+              }}
+            >
+              <Button
+                accessibilityLabel={tr('Dismiss keyboard')}
+                onPress={() => Keyboard.dismiss()}
+                style={{
+                  minHeight: spacing.rowMinHeight,
+                  minWidth: spacing.rowMinHeight,
+                  flexShrink: 1,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    ...type.subheadlineMedium,
+                    color: token('glass-muted'),
+                  }}
+                >
+                  {tr('Dismiss keyboard')}
+                </Text>
+              </Button>
+              <If when={submitInAccessory()}>{submit()}</If>
+            </InputAccessoryView>
+          </If>
+          {failure()}
+          <If when={!submitInAccessory()}>
+            <GroupDivider inset={0} />
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingHorizontal: spacing.pageX,
+                paddingVertical: 4,
+                gap: 8,
+              }}
+            >
+              <Button
+                accessibilityLabel={tr('Skip') + ' · ' + prompt().prompt}
+                disabled={disabled() || composing()}
+                onPress={() => void skip()}
+                style={{
+                  minHeight: spacing.rowMinHeight,
+                  minWidth: spacing.rowMinHeight,
+                  flexShrink: 1,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...type.bodyMedium, color: token('glass-muted') }}>
+                  {tr('Skip')}
+                </Text>
+              </Button>
+              {submit()}
+            </View>
+          </If>
+        </If>
+      </View>
+    );
+  }
+
   return (
     <View
       onLayout={({ bounds }) => props.onAnchor?.({ top: bounds.origin.y, heading: () => heading })}
@@ -104,74 +498,10 @@ export function BakaChoiceCard(props: {
           {prompt().prompt}
         </Text>
       </View>
-      <View style={{ backgroundColor: token('inline-command') }}>
-        <Each of={prompt().options} key={(option) => option.id}>
-          {(option) => (
-            <>
-              <GroupDivider inset={spacing.pageX} />
-              <Button
-                accessibilityLabel={option().label}
-                accessibilityHint={option().description ?? undefined}
-                selected={draft().selectedIds.includes(option().id)}
-                disabled={disabled()}
-                onPress={() => {
-                  if (!disabled())
-                    draft.update((value) => toggleChoiceOption(prompt(), value, option().id));
-                }}
-                class="active:bg-row-pressed disabled:opacity-45"
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 12,
-                  paddingHorizontal: spacing.pageX,
-                  paddingVertical: 10,
-                  minHeight: spacing.rowMinHeight,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                  <Text style={{ ...type.body, color: token('foreground') }}>{option().label}</Text>
-                  <If when={option().description}>
-                    <Text style={{ ...type.footnote, color: token('glass-muted') }}>
-                      {option().description}
-                    </Text>
-                  </If>
-                </View>
-                <If when={draft().selectedIds.includes(option().id)}>
-                  <Icon name="check" color={token('glass-accent')} size={18} />
-                </If>
-              </Button>
-            </>
-          )}
-        </Each>
-      </View>
+      <View style={{ backgroundColor: token('inline-command') }}>{options()}</View>
       <View style={{ padding: spacing.pageX, gap: 10 }}>
-        <If when={prompt().allowOther}>
-          <Input
-            accessibilityLabel={tr('Write your own answer')}
-            placeholder={tr('Write your own answer')}
-            value={draft().note}
-            multiline
-            disabled={disabled()}
-            onChange={({ value }) => {
-              if (!disabled()) draft.update((prev) => setChoiceNote(prev, value));
-            }}
-            onCompositionChange={({ composing: active }) => composing.set(active)}
-            style={{
-              ...type.body,
-              minHeight: spacing.rowMinHeight,
-              color: token('foreground'),
-              backgroundColor: token('inline-command'),
-              borderRadius: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-            }}
-          />
-        </If>
-        <If when={error()}>
-          {(key) => (
-            <Text style={{ ...type.footnote, color: token('destructive') }}>{tr(key())}</Text>
-          )}
-        </If>
+        <If when={prompt().allowOther}>{other()}</If>
+        {failure()}
         <View style={{ flexDirection: 'row', gap: 12 }}>
           <ActionButton
             title={tr('Dismiss')}

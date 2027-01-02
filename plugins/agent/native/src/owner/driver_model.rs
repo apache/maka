@@ -708,7 +708,7 @@ impl DriverModel {
     ) -> preparation::MediaProjection {
         preparation::MediaProjection::new(
             modalities,
-            self.video_view_enabled && !modalities.video && modalities.image,
+            self.video_view_enabled && super::video_view::should_expose_video_view(modalities),
         )
     }
 
@@ -904,7 +904,7 @@ impl DriverModel {
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
-        let (cut, notifications, prefetched_step, prefetched_calibration) = if !summary
+        let (mut cut, notifications, prefetched_step, prefetched_calibration) = if !summary
             && view.run == self.execution.run_id
             && !matches!(input.as_ref(), RunInput::Continuation { .. })
             && view.replans.is_empty()
@@ -1016,6 +1016,15 @@ impl DriverModel {
             steering_thinking_level,
             notification_sources,
         ) = box_future(|| async {
+            let delivery = if let Some(cut) = &mut cut {
+                driver
+                    .owner
+                    .prepare_steering_delivery(&view.spec.session_id, cut)
+                    .await
+                    .map_err(RunError::InvalidInput)?
+            } else {
+                None
+            };
             let mut steering_refs = Vec::new();
             let mut steering_contents = Vec::new();
             let mut steering_evidence = Vec::new();
@@ -1029,20 +1038,20 @@ impl DriverModel {
                         "steering workspace basis changed".into(),
                     ));
                 }
-                let source_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.source.clone(),
-                    )
-                    .await?;
-                let input_bytes = queue
-                    .content(
-                        view.spec.session_id.clone(),
-                        request.id.clone(),
-                        request.spec.input.clone(),
-                    )
-                    .await?;
+                let source_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.source,
+                    delivery.as_deref(),
+                )
+                .await?;
+                let input_bytes = super::steering::steering_content(
+                    &queue,
+                    request,
+                    &request.spec.input,
+                    delivery.as_deref(),
+                )
+                .await?;
                 let resource_bytes = queue
                     .content(
                         view.spec.session_id.clone(),
@@ -1120,6 +1129,10 @@ impl DriverModel {
                         .iter()
                         .map(|entry| entry.request.id.clone())
                         .collect(),
+                })
+                .map(|cut| maka_agent_state::queue::SteeringAdmission::Model {
+                    cut,
+                    update: delivery.map(|d| d as Arc<dyn maka_agent_state::queue::SteeringUpdate>),
                 });
             let notification_through = view.revision;
             let mut notification_sources = Vec::with_capacity(notifications.len());
@@ -1160,6 +1173,10 @@ impl DriverModel {
             ))
         })
         .await?;
+        let is_baka_main_turn = !summary
+            && driver.owner.settings.baka
+            && driver.owner.baka.is(&view.spec.session_id)
+            && !definitions.is_empty();
         if matches!(mode, Preparation::ResumeFromHistory) {
             if let Some(reason) = view
                 .retry_pending
@@ -1200,6 +1217,12 @@ impl DriverModel {
             } else if messages.needs_continuation_cue() {
                 append_continuation_cue(view.spec.language, &mut messages).await?;
             }
+        } else if !summary && matches!(mode, Preparation::RequiredToolFallback { .. }) {
+            messages
+                .append(maka_model::prompt::Message::user(
+                    required_tool_fallback_cue(view.spec.language),
+                ))
+                .await?;
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
@@ -1270,7 +1293,11 @@ impl DriverModel {
             provider: &model.provider,
             options: &model.options,
             context_window: context.and_then(|value| value.model_context_window),
-            tool_choice: ToolChoiceMode::Auto,
+            tool_choice: if is_baka_main_turn {
+                ToolChoiceMode::Required
+            } else {
+                ToolChoiceMode::Auto
+            },
         };
         let accounting = maka_agent_facts::accounting::ModelEvidence {
             binding: source.accepted.binding.clone(),
@@ -1293,6 +1320,7 @@ impl DriverModel {
                     | maka_model::ProviderKind::OpenaiResponses
                     | maka_model::ProviderKind::OpenResponses(_)
                     | maka_model::ProviderKind::Anthropic
+                    | maka_model::ProviderKind::BuiltinLocal
             );
         let (mut prompt, shared_snapshot) = if retain_prompt {
             box_future(|| {
@@ -1399,7 +1427,12 @@ impl DriverModel {
                     model,
                 )?;
                 let prior = match (&mode, cached_wire, inherited_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
+                    (
+                        Preparation::ToolContinuation { attempt }
+                        | Preparation::RequiredToolFallback { attempt },
+                        Some(cached),
+                        _,
+                    ) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1430,7 +1463,9 @@ impl DriverModel {
                 };
                 let prepared = if matches!(
                     mode,
-                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                    Preparation::Initial
+                        | Preparation::ToolContinuation { .. }
+                        | Preparation::RequiredToolFallback { .. }
                 ) {
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
@@ -1453,7 +1488,8 @@ impl DriverModel {
                 };
                 #[cfg(test)]
                 match mode {
-                    Preparation::ToolContinuation { .. } => {
+                    Preparation::ToolContinuation { .. }
+                    | Preparation::RequiredToolFallback { .. } => {
                         let hit = prepared
                             .as_ref()
                             .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
@@ -1517,7 +1553,8 @@ impl DriverModel {
                     maka_model::ProviderKind::OpenaiResponses
                         | maka_model::ProviderKind::OpenResponses(_)
                 )
-                && let Preparation::ToolContinuation { attempt: prev_id } = mode
+                && let Preparation::ToolContinuation { attempt: prev_id }
+                    | Preparation::RequiredToolFallback { attempt: prev_id } = mode
             {
                 self.responses_confirmation_candidate(view, &source_evidence.current, prev_id)
                     .await?
@@ -1670,7 +1707,10 @@ impl DriverModel {
                 context.operation = settings.operation;
             }
             let compaction_request = compaction_request.filter(|key| summary || matches!(mode,
-                Preparation::ToolContinuation { attempt } | Preparation::Notifications { attempt } | Preparation::Steering { attempt } if attempt == key.attempt
+                Preparation::ToolContinuation { attempt }
+                | Preparation::RequiredToolFallback { attempt }
+                | Preparation::Notifications { attempt }
+                | Preparation::Steering { attempt } if attempt == key.attempt
             ));
             let provenance_value = json!({
                 "inputDigest": request.input_digest,
@@ -1695,41 +1735,58 @@ impl DriverModel {
                 provider_options: Some(model.options.clone()),
                 max_output_tokens: request.request.max_output_tokens,
             };
+            let (prior_purpose, prior_recovery, prior_required_tool_fallback_of) =
+                match (!summary).then_some(view.current_step).flatten() {
+                    Some(step) => {
+                        let cached = (view.run == self.execution.run_id)
+                            .then(|| *self.replay_cache.last_step.lock().unwrap())
+                            .flatten()
+                            .filter(|(cached_step, _, _, _)| *cached_step == step);
+                        match cached {
+                            Some((_, prior_purpose, prior_recovery, prior_fallback)) => {
+                                (Some(prior_purpose), prior_recovery, prior_fallback)
+                            }
+                            None => {
+                                let prior = reader.request(view.run, step).await?;
+                                (
+                                    Some(prior.accounting.purpose),
+                                    prior.compaction_recovery,
+                                    prior.required_tool_fallback_of,
+                                )
+                            }
+                        }
+                    }
+                    None => (None, None, None),
+                };
+            let required_tool_fallback_of = if summary {
+                None
+            } else if let Preparation::RequiredToolFallback { attempt } = mode {
+                Some(attempt)
+            } else {
+                prior_required_tool_fallback_of
+            };
             let spec = RequestSpec {
                 schema_version: SCHEMA_VERSION,
                 step: StepId::new(),
                 composition,
                 accounting,
                 summary_repair_of: None,
+                required_tool_choice: request.request.tool_choice == ToolChoiceMode::Required,
+                required_tool_fallback_of,
                 compaction_recovery: match (&mode, view.current_step) {
                     (_, _) if summary || matches!(mode, Preparation::AfterCompaction { .. }) => {
                         None
                     }
-                    (_, Some(step)) => {
-                        let cached = (view.run == self.execution.run_id)
-                            .then(|| *self.replay_cache.last_step.lock().unwrap())
-                            .flatten()
-                            .filter(|(cached_step, _, _)| *cached_step == step);
-                        let (prior_purpose, prior_recovery) = match cached {
-                            Some((_, prior_purpose, prior_recovery)) => {
-                                (prior_purpose, prior_recovery)
-                            }
-                            None => {
-                                let prior = reader.request(view.run, step).await?;
-                                (prior.accounting.purpose, prior.compaction_recovery)
-                            }
-                        };
-                        prior_recovery.or_else(|| {
-                            if prior_purpose != ModelPurpose::Summary {
-                                return None;
-                            }
-                            view.current_attempt.filter(|id| {
-                                view.attempts
-                                    .get(id)
-                                    .is_some_and(|attempt| attempt.step == step)
-                            })
+                    (_, Some(step)) => prior_recovery.or_else(|| {
+                        if prior_purpose != Some(ModelPurpose::Summary) {
+                            return None;
+                        }
+                        view.current_attempt.filter(|id| {
+                            view.attempts
+                                .get(id)
+                                .is_some_and(|attempt| attempt.step == step)
                         })
-                    }
+                    }),
                     (_, None) => None,
                 },
                 source_capture: capture.reference().clone(),
@@ -1873,6 +1930,7 @@ impl DriverModel {
                     prepared.request.step,
                     purpose,
                     prepared.request.compaction_recovery,
+                    prepared.request.required_tool_fallback_of,
                 ));
                 *self.replay_cache.pending_chunks.lock().unwrap() =
                     Some((prepared.request.step, all_chunk_keys));
@@ -6205,21 +6263,17 @@ async fn receive(
     let mut can_steer = !private_summary && observation.contract.is_some();
     let steering = pending_steering(log, &observation.state, observation.run);
     tokio::pin!(steering);
+    let flush = tokio::time::sleep(std::time::Duration::from_millis(25));
+    tokio::pin!(flush);
     loop {
         // Only poll steering between complete event observations. Dropping a
         // partially published item could leave its tool or replay proof orphaned.
-        // If parts were buffered for coalesced closure and the stream pauses for
-        // >25ms (slow streaming response or mid-stream interruption), flush them
-        // durably so partial output remains crash-recoverable and live-observable.
+        // Flush buffered parts at most 25ms after the first one completed, even
+        // when later stream events arrive faster than the batching delay.
         let has_buffered = !pending.is_empty();
         let next = tokio::select! {
             biased;
-            next = stream.next() => next,
-            result = &mut steering, if can_steer => {
-                result?;
-                return Ok(ReceiveOutcome::Steered);
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if has_buffered => {
+            _ = &mut flush, if has_buffered => {
                 if let Some(first_at) = pending_first_token.take() {
                     let fact = observation.witness.first_token(first_at).await?;
                     emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
@@ -6230,7 +6284,17 @@ async fn receive(
                         .await?;
                     emitted += 1;
                 }
+                if !pending.is_empty() {
+                    flush.as_mut().reset(
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(25),
+                    );
+                }
                 continue;
+            }
+            next = stream.next() => next,
+            result = &mut steering, if can_steer => {
+                result?;
+                return Ok(ReceiveOutcome::Steered);
             }
         };
         let Some(next) = next else { break };
@@ -6322,10 +6386,16 @@ async fn receive(
             }
         }
         if item_acceptance && !private_summary && !finished {
+            let was_empty = pending.is_empty();
             for event in observations {
                 if let RawObservation::Part(record) = event {
                     pending.insert(record.ordinal, record.part.as_ref().clone());
                 }
+            }
+            if was_empty && !pending.is_empty() {
+                flush
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(25));
             }
             if saw_provider_tool {
                 if let Some(first_at) = pending_first_token.take() {
@@ -6337,6 +6407,11 @@ async fn receive(
                         .part(part, emitted, writer, send, cancellation)
                         .await?;
                     emitted += 1;
+                }
+                if !pending.is_empty() {
+                    flush
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(25));
                 }
             }
         }
@@ -6893,6 +6968,10 @@ pub(crate) async fn append_continuation_cue(
 
 fn length_limit_no_output_cue(language: maka_agent_facts::language::Language) -> &'static str {
     maka_agent_facts::i18n::driver::length_limit_no_output_cue(language)
+}
+
+fn required_tool_fallback_cue(language: maka_agent_facts::language::Language) -> &'static str {
+    maka_agent_facts::i18n::driver::required_tool_fallback_cue(language)
 }
 
 /// The longest provider-requested wait a Run sleeps through before ending instead.

@@ -19,10 +19,13 @@
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let source = "src/bindings/dictation.m";
-        println!("cargo:rerun-if-changed={source}");
+        let dictation_source = "src/bindings/dictation.m";
+        let cascade_tts_source = "src/bindings/cascade_tts.m";
+        println!("cargo:rerun-if-changed={dictation_source}");
+        println!("cargo:rerun-if-changed={cascade_tts_source}");
         cc::Build::new()
-            .file(source)
+            .file(dictation_source)
+            .file(cascade_tts_source)
             .flag("-fobjc-arc")
             .flag_if_supported("-fno-objc-msgsend-class-selector-stubs")
             .compile("maka_dictation");
@@ -30,9 +33,7 @@ fn main() {
             "ApplicationServices",
             "AVFoundation",
             "AppKit",
-            "AudioToolbox",
             "Carbon",
-            "CoreAudio",
             "CoreFoundation",
             "Security",
         ] {

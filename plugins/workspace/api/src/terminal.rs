@@ -252,7 +252,7 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "control".into(),
-                    method::<Control, ControlReceipt>(MethodMode::Mutation),
+                    method::<Control, ControlReceipt>(MethodMode::Query),
                 ),
                 (
                     "release".into(),

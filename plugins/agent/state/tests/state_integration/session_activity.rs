@@ -594,6 +594,7 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
                     side: SideQuestions::Hidden,
                     exclude_incognito: false,
                     grouped_only: false,
+                    exclude_scheduled: false,
                 },
                 32,
             )
@@ -766,6 +767,17 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         queue.read("s_grandchild".into()).await.unwrap().entries[0].placement,
         Placement::Held
     );
+    let guard = store
+        .quiescence_guard(owner.clone(), "s_grandchild".into())
+        .unwrap();
+    assert!(!guard.observe().await.unwrap().is_quiescent());
+    let c = rusqlite::Connection::open(temp.path().join("root/runtime-rust.sqlite")).unwrap();
+    maka_event_log::content::register_sql_functions(&c).unwrap();
+    assert!(guard.validate(&c).is_err());
+    guard
+        .validate_settled(&c)
+        .expect("a stopped conversation can be archived with its held message");
+    drop(c);
     assert!(
         root.has_message_completions("s_", "s_grandchild", "s_child")
             .await
@@ -1092,7 +1104,7 @@ async fn queued_followup_admission_allows_rebound_tool_selection_but_rejects_aut
 #[tokio::test]
 async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_manual_stop() {
     use maka_agent_facts::message::finished_run_identity;
-    use maka_agent_state::queue::{Followup, PreparedEnqueue};
+    use maka_agent_state::queue::{Followup, PreparedEnqueue, WorkerReportStatus};
 
     let temp = tempfile::tempdir().unwrap();
     let (root, store) = open_store(&temp.path().join("state")).await;
@@ -1250,29 +1262,33 @@ async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_
 
     let run2 = interrupt_and_admit(run1, "handoff_1", 120).await;
     let run3 = interrupt_and_admit(run2, "handoff_2", 130).await;
-    assert!(
+    assert_eq!(
         store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_handoff".into(), worker_handoff_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .is_empty(),
+            .get(&worker_handoff_run),
+        Some(&WorkerReportStatus::Waiting),
         "report stays unconsumed while the interrupted handoff chain is still running"
     );
     terminate(run3, Terminal::Completed, 140).await;
-    assert!(
+    assert_eq!(
         store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_handoff".into(), worker_handoff_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .contains(&worker_handoff_run),
+            .get(&worker_handoff_run),
+        Some(&WorkerReportStatus::Consumed),
         "completed successor across steering_interrupt handoff must consume the worker report"
     );
 
@@ -1362,16 +1378,18 @@ async fn consumed_worker_reports_follows_steering_interrupt_handoff_and_ignores_
         .facts[0]
         .run;
     terminate(run_new, Terminal::Completed, 171).await;
-    assert!(
-        !store
+    assert_eq!(
+        store
             .queue()
-            .consumed_worker_reports(
+            .worker_reports(
                 "s_baka".into(),
                 vec![("s_worker_manual".into(), worker_manual_run)],
+                Default::default(),
             )
             .await
             .unwrap()
-            .contains(&worker_manual_run),
+            .get(&worker_manual_run),
+        Some(&WorkerReportStatus::Waiting),
         "a fresh message after manual Stop has no interrupted_run edge and must not settle the report"
     );
 
@@ -1623,5 +1641,296 @@ async fn steering_interrupt_preserves_pending_completion_for_followup_admission(
             .unwrap()
     );
 
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_answer_pages_drain_the_binding_index_without_prioritizing_latest() {
+    use maka_agent_state::cross_root::{PendingAnswers, WorkRoute, WorkTarget};
+    use maka_event_log::{
+        StoreError,
+        writeback::{Notification, Prepared, Statement},
+    };
+
+    struct Register(WorkTarget);
+    impl Statement for Register {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+            let target = &self.0;
+            WorkRoute {
+                root: target.root.clone(),
+                manager: target.manager.clone(),
+                binding_id: target.binding_id,
+                adopted: false,
+                version: 0,
+                queue_revision: 0,
+                snapshot_digest: String::new(),
+                finished: None,
+            }
+            .bind(db, &target.owner, &target.session, Uuid::new_v4())?;
+            for i in 1..=7 {
+                target.watch_answer(db, Uuid::from_u128(i), &format!("m_{i}"))?;
+            }
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(error: &StoreError) -> bool {
+            WorkTarget::is_rejection(error)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let session = "s_remote";
+    root.create_session(session, session, &json!({"title":session}), 100)
+        .await
+        .unwrap();
+    let owner: RunOwner =
+        serde_json::from_value(json!({"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]}))
+            .unwrap();
+    let binding_id = Uuid::new_v4();
+    let writer = root.data_writer().unwrap();
+    writer
+        .write(Register(WorkTarget {
+            owner: owner.clone(),
+            session: session.into(),
+            root: "a".repeat(64),
+            manager: "s_baka".into(),
+            binding_id,
+        }))
+        .await
+        .unwrap();
+    for i in 1..=7 {
+        let message_id = format!("m_{i}");
+        let (spec, input) = material(
+            &owner,
+            session,
+            Trigger::Message {
+                message_id: message_id.clone(),
+            },
+        );
+        enqueue(
+            &store,
+            spec.clone(),
+            input.clone(),
+            &message_id,
+            (None, Placement::Followup),
+        )
+        .await;
+        if i == 7 {
+            break;
+        }
+        let revision = store.queue().revision(session.into()).await.unwrap();
+        let admission =
+            Admission::new(spec, UnixMillis(1000 + i * 2), vec![input]).with_queue(Consume {
+                session: session.into(),
+                requests: vec![RequestId(message_id)],
+                expected_revision: revision,
+            });
+        let run = admission.run();
+        store.admit(admission).await.unwrap();
+        let claim = store.claim(run).await.unwrap();
+        let view = store.frontier(run).await.unwrap();
+        store
+            .append(
+                &claim,
+                (&view).into(),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(1001 + i * 2),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    let page = async |limit| {
+        writer
+            .query(PendingAnswers {
+                owner: owner.clone(),
+                session: session.into(),
+                binding_id,
+                limit,
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(d, _)| d.message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page(4).await, ["m_1", "m_2", "m_3", "m_4"]);
+    assert_eq!(page(10).await.len(), 6);
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn human_handover_interaction_drives_waiting_and_needs_you_catalog_and_clears_on_complete_or_timeout()
+ {
+    use maka_agent_facts::interaction::{
+        ClosureReason, HumanHandoverPromptKind, InteractionOutcome, InteractionRecord,
+        InteractionRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let owner: RunOwner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    root.create_session(
+        "s_handover",
+        "s_handover",
+        &json!({"title": "Handover"}),
+        100,
+    )
+    .await
+    .unwrap();
+    let (spec, input) = material(
+        &owner,
+        "s_handover",
+        Trigger::Message {
+            message_id: "m_handover".into(),
+        },
+    );
+    let admission = Admission::new(spec, UnixMillis(100), vec![input]);
+    let run = admission.run();
+    store.admit(admission).await.unwrap();
+    let execution = ExecutionIdentity {
+        session_id: "s_handover".into(),
+        turn_id: "t_handover".into(),
+        run_id: run,
+    };
+    let claim = store.claim(run).await.unwrap();
+    let establish = |req_id: &str, at: u64| {
+        let store = store.clone();
+        let execution = execution.clone();
+        let claim = claim.clone();
+        let req_id = req_id.to_owned();
+        async move {
+            let head = store.frontier(run).await.unwrap();
+            let record = InteractionRecord {
+                execution,
+                request_id: req_id,
+                created_at: at,
+                request: InteractionRequest::HumanHandover {
+                    tool_use_id: "tu_pty".into(),
+                    process_ref: "maka://runtime/background-tasks/pty_1".into(),
+                    reason: "Enter sudo password".into(),
+                    prompt_kind: HumanHandoverPromptKind::SecretPrompt,
+                },
+                outcome: None,
+            };
+            store
+                .interactions()
+                .establish(&claim, (&head).into(), record, None, vec![])
+                .await
+                .unwrap();
+        }
+    };
+
+    use maka_agent_state::session_catalog::ActivityFilter;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+    let needs_you_filter = || Filter {
+        base: CatalogFilter {
+            roots_only: true,
+            archived_only: false,
+            include_archived: false,
+        },
+        activity: ActivityFilter::NeedsYou,
+        room: None,
+        side: SideQuestions::Hidden,
+        exclude_incognito: false,
+        grouped_only: false,
+        exclude_scheduled: false,
+    };
+
+    // 1. Open HumanHandover -> session appears in NeedsYou with Status::Waiting.
+    establish("req_handover_complete", 110).await;
+    let needs_you = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(needs_you.pending_session_count, 1);
+    assert_eq!(needs_you.sessions.len(), 1);
+    assert_eq!(needs_you.sessions[0].metadata.id, "s_handover");
+    assert_eq!(
+        needs_you.sessions[0].status.pending_interaction_since,
+        Some(110)
+    );
+
+    // 2. Completing HumanHandover removes it from NeedsYou.
+    store
+        .interactions()
+        .commit_outcome(
+            "s_handover",
+            "req_handover_complete",
+            InteractionOutcome::HumanHandoverCompleted { committed_at: 120 },
+        )
+        .await
+        .unwrap();
+    let after_complete = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_complete.pending_session_count, 0);
+    assert!(after_complete.sessions.is_empty());
+
+    // 3. Soft-timeout ClosureReason::TimedOut also cleanly exits NeedsYou.
+    establish("req_handover_timeout", 130).await;
+    let needs_you_again = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(needs_you_again.sessions.len(), 1);
+    store
+        .interactions()
+        .commit_outcome(
+            "s_handover",
+            "req_handover_timeout",
+            InteractionOutcome::Closure {
+                reason: ClosureReason::TimedOut,
+                committed_at: 140,
+            },
+        )
+        .await
+        .unwrap();
+    let after_timeout = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            needs_you_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_timeout.pending_session_count, 0);
+    assert!(after_timeout.sessions.is_empty());
     root.close().await.unwrap();
 }

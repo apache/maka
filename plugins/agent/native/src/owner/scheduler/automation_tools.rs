@@ -116,6 +116,9 @@ impl AutomationTools {
         let mut excluded = vec![
             "ScheduledTask",
             baka::SEND_USER,
+            baka::SHOW_ON_DESKTOP,
+            baka::HIDE_FROM_DESKTOP,
+            baka::MOVE_ON_DESKTOP,
             baka::DISMISS_CHOICE,
             baka::GROUP_WORK,
             baka::GET_RUNTIME_SNAPSHOT,

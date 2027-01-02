@@ -24,6 +24,7 @@ fn main() {
         // Windows MSVC defaults to a 1 MiB main-thread stack (vs 8 MiB on Linux/macOS),
         // which unoptimized debug CLI async call chains can exhaust.
         println!("cargo:rustc-link-arg-bin=maka=/STACK:8388608");
+        println!("cargo:rustc-link-arg-tests=/STACK:8388608");
     }
     println!("cargo:rerun-if-env-changed=MAKA_NATIVE_PACKAGE_VERSION");
     if let Ok(version) = std::env::var("MAKA_NATIVE_PACKAGE_VERSION") {

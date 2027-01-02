@@ -49,6 +49,7 @@ pub enum InteractionKind {
     Form,
     ClientCapability,
     SystemPermission,
+    HumanHandover,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

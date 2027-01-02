@@ -232,6 +232,25 @@ impl Storage {
             &format!("{}{key}", self.prefix),
         )
     }
+    pub fn has_live_revision_in_transaction(
+        &self,
+        connection: &rusqlite::Connection,
+        key: &str,
+        revision: u64,
+        writer: &maka_event_log::root_store::DataWriter,
+    ) -> Result<bool, maka_event_log::StoreError> {
+        storage::validate_key(key)
+            .map_err(|cause| maka_event_log::StoreError::InvalidTransition(cause.to_string()))?;
+        self.log
+            .validate_data_writer_in_transaction(writer, connection)?;
+        maka_event_log::EventLog::plugin_data_has_live_revision(
+            connection,
+            &self.namespace,
+            &format!("{}{key}", self.prefix),
+            revision,
+        )
+    }
+
     pub fn live_scan_in_transaction(
         &self,
         connection: &rusqlite::Connection,

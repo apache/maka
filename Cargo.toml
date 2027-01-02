@@ -76,6 +76,7 @@ members = [
     "platform/remote-client",
     "platform/operation-id",
     "platform/remote-pairing",
+    "platform/audio-duplex",
     "platform/room-media",
     "platform/room-runtime",
     "platform/remote-transport",
@@ -155,7 +156,7 @@ maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "8ae6e4dd73d9afac6183806d8508193c0e2089b9" }
 agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
@@ -199,6 +200,7 @@ maka-providers = { path = "plugins/agent/providers" }
 maka-host-runtime = { path = "platform/host-runtime" }
 maka-remote-client = { path = "platform/remote-client" }
 maka-operation-id = { path = "platform/operation-id" }
+maka-audio-duplex = { path = "platform/audio-duplex" }
 maka-room-media = { path = "platform/room-media" }
 maka-room-runtime = { path = "platform/room-runtime" }
 maka-remote-pairing = { path = "platform/remote-pairing" }
@@ -221,8 +223,8 @@ maka-web = { path = "plugins/workspace/workspace-web/native" }
 maka-server-web = { path = "products/maka/web" }
 maka-workbench = { path = "products/maka/workbench" }
 maka-wsl-bridge = { path = "products/maka/wsl-bridge" }
-candle-core = { version = "=0.9.2", default-features = false, features = ["metal"] }
-candle-nn = { version = "=0.9.2", default-features = false, features = ["metal"] }
+candle-core = { version = "=0.9.2", default-features = false }
+candle-nn = { version = "=0.9.2", default-features = false }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1"
@@ -357,8 +359,8 @@ nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
 nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
 nsh-system-controls = { path = "third-party/nsh-system-controls" }
-zbus = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fcebb8a36d0d9072693af1e62151805" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "8ae6e4dd73d9afac6183806d8508193c0e2089b9" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "8ae6e4dd73d9afac6183806d8508193c0e2089b9" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }

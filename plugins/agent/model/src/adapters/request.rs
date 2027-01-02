@@ -119,6 +119,7 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
         let choice = (!tools.is_empty()).then_some(match request.tool_choice {
             ToolChoiceMode::Auto => anthropic::ToolChoice::Auto,
             ToolChoiceMode::None => anthropic::ToolChoice::None,
+            ToolChoiceMode::Required => anthropic::ToolChoice::Required,
         });
         let options = anthropic::request::options::ProviderOptions::parse(
             request.provider_options.get("anthropic"),
@@ -202,6 +203,7 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
         let tool_choice = (!tools.is_empty()).then_some(match request.tool_choice {
             ToolChoiceMode::Auto => chat_completions::request::ToolChoice::Auto,
             ToolChoiceMode::None => chat_completions::request::ToolChoice::None,
+            ToolChoiceMode::Required => chat_completions::request::ToolChoice::Required,
         });
         let prepared = chat_completions::request::prepare_fields(
             chat_completions::request::Request {
@@ -269,6 +271,18 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
             body[&key] = value;
         }
     }
+    let wire_model = body["model"].as_str().unwrap_or("");
+    if !is_anthropic
+        && (crate::is_deepseek_endpoint(&request.provider.base_url)
+            || matches!(
+                &request.provider.kind,
+                ProviderKind::OpenaiCompatible { name } if name.eq_ignore_ascii_case("deepseek")
+            ))
+        && deepseek_chat_disallows_forced_tool_choice(wire_model, &body)
+        && body.get("tool_choice").and_then(Value::as_str) == Some("required")
+    {
+        body["tool_choice"] = Value::String("auto".to_owned());
+    }
     match request.provider.auth {
         Credentials::ApiKey(key) => {
             headers.insert(
@@ -324,4 +338,57 @@ fn merge_headers(
         target.insert(normalized, value);
     }
     Ok(())
+}
+
+fn deepseek_chat_disallows_forced_tool_choice(model: &str, body: &Value) -> bool {
+    if model.to_ascii_lowercase().contains("deepseek-reasoner") {
+        return true;
+    }
+    let explicitly_disabled = body
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        == Some("disabled")
+        || body
+            .get("thinking")
+            .and_then(|t| t.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        || body.get("enable_thinking").and_then(Value::as_bool) == Some(false)
+        || body.get("reasoning_effort").and_then(Value::as_str) == Some("none");
+    !explicitly_disabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deepseek_chat_disallows_forced_tool_choice;
+    use serde_json::json;
+
+    #[test]
+    fn deepseek_chat_forced_tool_choice_respects_default_on_and_explicit_off() {
+        assert!(deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-chat",
+            &json!({"model": "deepseek-chat"})
+        ));
+        assert!(deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-chat",
+            &json!({"model": "deepseek-chat", "thinking": {"type": "enabled"}})
+        ));
+        assert!(deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-reasoner",
+            &json!({"model": "deepseek-reasoner", "reasoning_effort": "none"})
+        ));
+        assert!(!deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-chat",
+            &json!({"model": "deepseek-chat", "thinking": {"type": "disabled"}})
+        ));
+        assert!(!deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-chat",
+            &json!({"model": "deepseek-chat", "enable_thinking": false})
+        ));
+        assert!(!deepseek_chat_disallows_forced_tool_choice(
+            "deepseek-chat",
+            &json!({"model": "deepseek-chat", "reasoning_effort": "none"})
+        ));
+    }
 }

@@ -18,11 +18,11 @@
  */
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
+import { IconButton, Menu, MenuItem, useResolvedTheme } from '@maka-agent/ui';
 import { BakaWorking } from '../../../../products/maka/workbench/app/BakaWorking';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import type { Row } from '../../../../products/maka/workbench/app/history';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
+
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
 import { previewQuickQaQuote } from '../../../../products/maka/workbench/app/quickQaSelection';
@@ -30,21 +30,7 @@ import {
   CompactInputBar,
   compactTranscriptSize,
 } from '../../../../products/maka/workbench/app/QuickBar';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  IconButton,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietFocusStyle,
-  selectedRowStyle,
-} from '../../../../products/maka/workbench/app/ui';
+
 import type { createQuickQuestion } from './store';
 
 export function QuickQuestionPanel(props: {
@@ -144,57 +130,40 @@ export function QuickQuestionPanel(props: {
               onOpenChange={({ open }) => menu.set(open)}
               placement="bottom"
               align="end"
-              {...dropdownMotionProps('bottom', 'end')}
-              popupStyle={{ ...floatingStyle(), width: 224 }}
+              popupStyle={{ width: 224 }}
               trigger={
-                <Button
-                  accessibilityLabel={tr('Launcher actions')}
+                <IconButton
+                  icon="more"
+                  iconSize={16}
+                  label={tr('Launcher actions')}
+                  tooltip={menu() ? false : tr('Launcher actions')}
                   selected={menu()}
-                  style={{
-                    ...controlStyle(),
-                    width: 32,
-                    paddingHorizontal: 8,
-                    alignItems: 'center',
-                  }}
-                  selectedStyle={selectedRowStyle()}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Icon name="more" size={16} color={menu() ? C.text : C.muted} />
-                </Button>
+                  style={
+                    useResolvedTheme().terminal
+                      ? { width: 32, minHeight: 16, height: 16 }
+                      : { width: 32, minHeight: 32, height: 32 }
+                  }
+                />
               }
             >
               <MenuItem
+                icon="expand"
+                label={tr('Continue as a conversation')}
                 disabled={busy() || !question.thread()?.turns.length}
-                style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
-                focusStyle={menuRowHoverStyle()}
-                disabledStyle={controlDisabledStyle}
                 onSelect={() => {
                   menu.set(false);
                   props.promote();
                 }}
-              >
-                <Icon name="expand" size={16} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                  {tr('Continue as a conversation')}
-                </Text>
-              </MenuItem>
+              />
               <MenuItem
+                icon={props.closeOnBack ? 'close' : 'back'}
+                label={props.closeOnBack ? tr('Close') : tr('Back')}
                 disabled={busy()}
-                style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
-                focusStyle={menuRowHoverStyle()}
-                disabledStyle={controlDisabledStyle}
                 onSelect={() => {
                   menu.set(false);
                   props.back();
                 }}
-              >
-                <Icon name={props.closeOnBack ? 'close' : 'back'} size={16} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                  {props.closeOnBack ? tr('Close') : tr('Back')}
-                </Text>
-              </MenuItem>
+              />
             </Menu>
           </>
         }
@@ -204,8 +173,8 @@ export function QuickQuestionPanel(props: {
           style={{
             flexShrink: 1,
             minHeight: 0,
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
+            borderTopWidth: useResolvedTheme().geometry.lineWidth,
+            borderTopColor: useResolvedTheme().colors.lineSoft,
           }}
         >
           <List

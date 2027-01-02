@@ -55,7 +55,7 @@ impl Handler for Service {
     ) -> BoxFuture<'static, HandlerResult> {
         let owner = self.0.clone();
         let result = async move {
-            if matches!(name.as_str(), "start" | "stop" | "control" | "release")
+            if matches!(name.as_str(), "start" | "stop" | "release")
                 && context.operation().is_none()
             {
                 return Err("terminal_mutation_required".into());
@@ -82,14 +82,7 @@ impl Handler for Service {
                 .map_err(|e| e.to_string())?;
             ticket.start();
             let result = owner.terminal_call(&name, input, &context).await;
-            let cleanup = match &result {
-                Err(ToolError::CleanupUnconfirmed(message)) => {
-                    owner.drain.cancel();
-                    Err(message.clone())
-                }
-                _ => Ok(()),
-            };
-            ticket.complete(cleanup);
+            ticket.complete(super::call_cleanup(&result));
             match result {
                 Ok(value) => Ok(value),
                 Err(ToolError::Failed(message) | ToolError::Io { message, .. }) => {

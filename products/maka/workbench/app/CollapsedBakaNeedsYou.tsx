@@ -17,27 +17,65 @@
  * under the License.
  */
 
-import { Text } from 'nsh';
+import { platform, Text } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  resolveButtonRecipe,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { useBakaNavigation } from './bakaNavigation';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, quietFocusStyle, useBakaNavigation } from './ui';
+import { CARD_GAP } from './sideCardLayout';
 
 export function CollapsedBakaNeedsYou() {
   const target = useBakaNavigation();
   if (!target) return null;
+  const theme = () => useResolvedTheme();
+  const height = () => (platform.idiom === 'phone' || platform.idiom === 'pad' ? 36 : 28);
+  const warningColor = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.colors.warning,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   return (
     <If when={target.needsYou()}>
       <Button
+        emphasis="quiet"
+        size="sm"
+        surface="panel"
         accessibilityLabel={tr('Needs you')}
         onPress={target.showSidebar}
-        focusStyle={quietFocusStyle()}
         style={{
           alignSelf: 'flex-start',
-          height: 26,
+          height: height(),
+          minHeight: height(),
+          marginBottom: CARD_GAP,
           paddingHorizontal: 8,
+          paddingVertical: 0,
           justifyContent: 'center',
         }}
       >
-        <Text style={{ ...captionTextStyle, color: C.warning }}>{tr('Needs you')}</Text>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.secondary,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: warningColor(),
+          }}
+        >
+          {tr('Needs you')}
+        </Text>
       </Button>
     </If>
   );

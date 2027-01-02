@@ -47,7 +47,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | File and diff selection | VoiceOver uses the same checkmarks, range highlight and quote bar as taps and keyboard. Update in place without extra motion, including with Reduce Motion. UIKit owns context menu transitions. |
 | Chat drags | UIKit owns lift, cancellation, drop and Reduce Motion. Drag from the reply header, not selectable text. In the file browser, long press opens the file menu without navigating. Keep selections across folders and return to chat only after quoting. Keep menu, tap and share actions available. |
 | Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
-| Baka reconnect and computer switch | Keep the badge and computer name in place. Update connection progress and actions below them; use native title menus and the existing button press feedback. |
+| Baka reconnect and computer switch | Keep the native menu and fixed title slots. Show a selected computer’s known offline/error state and an explicit retry immediately. For transient changes, after 300ms, dim the avatar (200ms), crossfade the subtitle (150ms), breathe the dot (1.4s) and cold avatar (1.6s). Hold feedback for 500ms across page replacement, never gate chat. Confirm once (250ms, settle after 800ms); fade in cold content (200ms). Reduce Motion swaps labels immediately and uses a static dim avatar and ring, no bounce. |
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Chat, Room and Goal forms | Keep both actions above the keyboard. Reflow the title and workspace help in place as text grows; update busy labels and availability without moving focus. Use the shared button press and release; Reduce Motion skips scale and transitions. UIKit owns swipe dismissal and discard alerts. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
@@ -78,9 +78,24 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
 | Two-finger batch selection | While dragging near a viewport edge, scroll in direct, unanimated steps and check newly crossed rows. Stop on leaving the edge, reaching the file quote limit, release or cancellation; no momentum, including with Reduce Motion. |
 | Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |
+| Rename, pairing and task editors | UIKit owns sheet presentation, keyboard, cancellation and discard alerts. Omit the slide with Reduce Motion. Push time zone search inside the task sheet and pop to the same draft. Filter rows in place without extra motion. |
 | Prompt template list and editor | Push from General, then push New or Edit. UIKit owns Back, interactive pop and cancellation, Save, keyboard, the pin menu, discard and delete alerts, and pull-to-refresh, including Reduce Motion. Use the same named actions for touch, keyboard and VoiceOver; no hover. |
 | Template changes | Use the settings row pressed fill (`motion.release`), search clear and error transitions (`motion.indicatorIn`/`indicatorOut`), instant with Reduce Motion. Keep validation, busy state, counts, pin labels, filtered or deleted rows and Baka shortcuts in place on each snapshot in both modes. No continuous motion. |
 
 Room invitation entry uses the existing native menu, alert and Room info sheet. The
 system owns presentation, dismissal, keyboard focus and reduced-motion behavior;
 preview and confirmation update in place.
+
+## Diagnostics
+
+The phone owns a bounded, in-memory timeline. Settings and unpaired onboarding
+push the same page. A row opens its timing and result inline. Keep filters, share,
+copy and clear in the native navigation bar. Separate the latest failure from recent events.
+Follow chat scroll-edge transparency on the navigation bar only. Use opaque grouped surfaces for records.
+Use named menu and row actions for touch and keyboard, with native back.
+
+| Change | Motion and Reduce Motion |
+| --- | --- |
+| Entry, back, share sheet and menus | Native navigation and menu transitions follow system motion settings. |
+| Filter, copy and clear | Existing row press feedback, menu checkmark, copy toast and destructive confirmation. No custom motion. |
+| Event arrival, expiry, details and filtering | Keep dense timestamped rows stable by event sequence. Update text and detail rows without a per-event animation in either mode. |

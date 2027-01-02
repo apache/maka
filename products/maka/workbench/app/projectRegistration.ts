@@ -32,7 +32,7 @@ import { indexWorkMembers } from './bakaWorkbenchCore';
 import type { Host } from './host';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
-import { hiddenInConversations } from './sessionNesting';
+import { hiddenBakaWorker, hiddenInConversations } from './sessionNesting';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
 export type ProjectControlHost = Pick<
@@ -326,7 +326,7 @@ export async function listActiveGroupSessions(
   const sessions = [...byId.values()];
   const candidates = sessions.filter((session) => {
     if (session.archived || session.pinned) return false;
-    if (session.id === resolvedBakaId) return false;
+    if (session.id === resolvedBakaId || hiddenBakaWorker(session, resolvedBakaId)) return false;
     if (hiddenInConversations(session)) return false;
     // Workspace scope matches every conversation at the same path; keep unregistered path
     // removal scoped strictly to conversations outside any registered project.

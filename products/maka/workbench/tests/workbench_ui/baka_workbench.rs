@@ -22,7 +22,7 @@ use std::time::Duration;
 use nsh_core::{
     Size,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{point, px},
 };
 
 use super::quick_settings_navigation::{fixture_app, fixture_app_with};
@@ -173,6 +173,21 @@ fn reversing_panel_exit_keeps_the_page_and_reduced_motion_closes_immediately() {
 }
 
 #[test]
+fn dragging_the_capsule_does_not_open_its_menu() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    let capsule = "id:baka-capsule";
+    app.wait_for(capsule).unwrap();
+    app.drag(capsule, point(px(90.0), px(160.0)), Default::default())
+        .unwrap();
+    assert!(!app.screen().matches("role:button[Trajectory]").unwrap());
+    app.press(capsule).unwrap();
+    app.wait_for("role:button[Trajectory]").unwrap();
+}
+
+#[test]
 fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
     let mut app = workbench();
     app.wait_for("id:main >> text:Baka inbox").unwrap();
@@ -289,14 +304,6 @@ fn baka_and_conversations_share_one_sidebar() {
     assert_eq!(app.screen().id("id:navigation").unwrap(), navigation);
     app.wait_for(CHAT).unwrap();
 
-    app.press("id:navigation >> role:button[Tasks]").unwrap();
-    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
-    assert!(!app.screen().matches(NOTES).unwrap());
-    assert!(!app.screen().matches(running).unwrap());
-    app.wait_for(CHAT).unwrap();
-    app.press("id:navigation >> role:button[Tasks]").unwrap();
-    app.wait_for(WAITING).unwrap();
-    app.wait_for(running).unwrap();
     app.press("role:button[Automations]").unwrap();
     app.wait_for("text:Opened automations").unwrap();
 }
@@ -561,19 +568,49 @@ fn task_board_sections_collapse_and_expand_independently() {
 }
 
 #[test]
-fn sidebar_bucket_headers_collapse_in_place_remember_state() {
+fn sidebar_running_tasks_fold_past_two_and_tighten_immediately_while_hovered() {
     let mut app = workbench();
-    let needs_you_header = "id:navigation >> role:button[Needs you (1)]";
-    let in_progress_header = "id:navigation >> role:button[In progress (2)]";
     let running_row = "id:navigation >> role:button[Build package, In progress]";
+    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
+    let fold = "id:navigation >> role:button[3 in progress]";
+    let height = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    let bottom = |app: &nsh_testing::Headless, selector: &str| {
+        let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+        bounds.origin.y + bounds.size.height
+    };
 
-    app.wait_for(needs_you_header).unwrap();
-    app.wait_for(in_progress_header).unwrap();
     app.wait_for(WAITING).unwrap();
     app.wait_for(NOTES).unwrap();
     app.wait_for(running_row).unwrap();
+    assert!(!app.screen().matches("id:sidebar-tasks-running").unwrap());
 
-    let y = |selector| {
+    // Even while the pointer hovers over the sidebar, a third running task folds immediately.
+    app.hover(running_row).unwrap();
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:computer-filter-trigger").unwrap();
+    app.wait_for(fold).unwrap();
+    app.wait_for_gone(running_row, Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(WAITING).unwrap());
+
+    app.press(fold).unwrap();
+    app.wait_for(remote).unwrap();
+    app.wait_for(running_row).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(fold).unwrap().expanded,
+        Some(true)
+    );
+
+    let top = |app: &nsh_testing::Headless, selector: &str| {
         app.screen()
             .layout(selector)
             .unwrap()
@@ -582,66 +619,62 @@ fn sidebar_bucket_headers_collapse_in_place_remember_state() {
             .origin
             .y
     };
-    assert!(y(needs_you_header) < y(in_progress_header));
-    assert!(
-        !app.screen()
-            .matches("id:navigation >> role:button[Deploy staging, Needs you] >> text:Needs you")
-            .unwrap()
-    );
+    let rooms_header = "id:navigation >> role:button[Rooms]";
 
-    app.press(needs_you_header).unwrap();
-    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
-    assert_eq!(
-        app.screen()
-            .accessibility_state(needs_you_header)
-            .unwrap()
-            .expanded,
-        Some(false)
-    );
-    assert!(!app.screen().matches("id:board").unwrap());
-    assert!(app.screen().matches(INBOX).unwrap());
-    assert!(app.screen().matches(NOTES).unwrap());
-    assert!(app.screen().matches(running_row).unwrap());
-
-    app.hover(in_progress_header).unwrap();
-    app.send_host_event("remote-task", serde_json::json!(true))
+    // Finishing a task while still hovered removes the row and tightens the card immediately without blank placeholders.
+    app.hover(running_row).unwrap();
+    let list_before = height(&app, "id:sidebar-tasks-list");
+    let card_before = height(&app, "id:sidebar-baka");
+    let section_gap_before = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    app.send_host_event("finish-task", serde_json::json!("remote"))
         .unwrap();
-    let updated = "id:navigation >> role:button[In progress (3)]";
-    let remote = "id:navigation >> role:button[Check build on Studio, In progress]";
-    app.wait_for(updated).unwrap();
-    assert!(!app.screen().matches(remote).unwrap());
-    app.press(updated).unwrap();
+    app.wait_for_gone(remote, Duration::from_secs(2)).unwrap();
+    app.wait_for_gone(fold, Duration::from_secs(2)).unwrap();
+    let list_after_one = height(&app, "id:sidebar-tasks-list");
+    let card_after_one = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_one < list_before,
+        "sidebar-tasks-list must shrink immediately on task completion (before={list_before:?}, after={list_after_one:?})"
+    );
+    assert!(
+        card_after_one < card_before,
+        "sidebar-baka card must tighten immediately on task completion (before={card_before:?}, after={card_after_one:?})"
+    );
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, running_row).0).abs() <= 2.0,
+        "card bottom must stay flush with the last remaining row with no blank placeholder gap"
+    );
+    let section_gap_after_one = top(&app, rooms_header).0 - bottom(&app, "id:sidebar-baka").0;
+    assert!(
+        (section_gap_after_one - section_gap_before).abs() <= 0.5,
+        "outer gap between Baka card and Rooms must stay unchanged (before={section_gap_before}, after={section_gap_after_one})"
+    );
+
+    // Finishing one more task while hovered tightens the card by another row immediately.
+    app.hover(NOTES).unwrap();
+    app.send_host_event("finish-task", serde_json::json!("build"))
+        .unwrap();
     app.wait_for_gone(running_row, Duration::from_secs(2))
         .unwrap();
-    app.press(updated).unwrap();
-    app.wait_for(remote).unwrap();
-    assert_eq!(
-        app.screen()
-            .accessibility_state(needs_you_header)
-            .unwrap()
-            .expanded,
-        Some(false)
+    let list_after_two = height(&app, "id:sidebar-tasks-list");
+    let card_after_two = height(&app, "id:sidebar-baka");
+    assert!(
+        list_after_two < list_after_one,
+        "sidebar-tasks-list must shrink again when a second running task ends (prev={list_after_one:?}, next={list_after_two:?})"
     );
-    assert!(!app.screen().matches(WAITING).unwrap());
-
-    app.press("id:navigation >> role:button[Open task board]")
-        .unwrap();
-    app.wait_for("id:board >> role:button[Deploy staging, Needs you]")
-        .unwrap();
-    assert_eq!(
-        app.screen()
-            .accessibility_state("id:board >> role:button[Needs you (1)]")
-            .unwrap()
-            .expanded,
-        Some(true)
+    assert!(
+        card_after_two < card_after_one,
+        "sidebar-baka card must tighten again when a second running task ends (prev={card_after_one:?}, next={card_after_two:?})"
     );
-    app.press(BOARD).unwrap();
-    app.wait_for_gone("id:board", Duration::from_secs(2))
-        .unwrap();
+    assert!(
+        (bottom(&app, "id:sidebar-baka").0 - bottom(&app, NOTES).0).abs() <= 2.0,
+        "card bottom must remain flush with the last row after another task finishes"
+    );
 
+    // Clearing all remaining tasks while still hovered removes the list immediately.
     app.send_host_event("work-finished", serde_json::json!(true))
         .unwrap();
-    app.wait_for_gone("id:sidebar-tasks-section", Duration::from_secs(2))
+    app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(2))
         .unwrap();
 }
 
@@ -669,12 +702,43 @@ fn room_view_plugin_wires_navigation_height_into_sidebar() {
 }
 
 #[test]
+fn pressing_a_sidebar_section_name_twice_undoes_it_in_place() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event("many-tasks", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Waiting task 8, Needs you]")
+        .unwrap();
+    let y = |app: &nsh_testing::Headless, selector| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let (open, closed) = (
+        "role:button[Collapse Conversations]",
+        "role:button[Expand Conversations]",
+    );
+    app.hover(open).unwrap();
+    let at = y(&app, open);
+    app.press(open).unwrap();
+    app.wait_for(closed).unwrap();
+    assert_eq!(y(&app, closed), at);
+    app.press(closed).unwrap();
+    app.wait_for(open).unwrap();
+    assert_eq!(y(&app, open), at);
+}
+
+#[test]
 fn sidebar_tasks_expand_to_fill_height_when_rooms_and_chats_collapse() {
     let mut app = workbench();
     app.wait_for(WAITING).unwrap();
     app.send_host_event("many-tasks", serde_json::json!(true))
         .unwrap();
-    app.wait_for("id:navigation >> role:button[Needs you (9)]")
+    app.wait_for("id:navigation >> role:button[Waiting task 8, Needs you]")
         .unwrap();
 
     let height = |app: &nsh_testing::Headless, selector: &str| {
@@ -698,7 +762,7 @@ fn sidebar_tasks_expand_to_fill_height_when_rooms_and_chats_collapse() {
 
     let after = height(&app, "id:sidebar-tasks-list");
     assert!(after > before + px(120.0));
-    let expected_max = sections_height - px(32.0 * 3.0 + 16.0);
+    let expected_max = sections_height - px(36.0 + 32.0 * 2.0 + 24.0 * 2.0);
     assert!((after.0 - expected_max.0).abs() <= 2.0);
 }
 
@@ -828,13 +892,16 @@ fn header_hands_control_back() {
             .matches("id:main >> role:button[Done]")
             .unwrap()
     );
+    let chat = "role:button[Open conversation Record for Release notes · Working]";
     app.press(TAKE).unwrap();
     app.wait_for(HAND_BACK).unwrap();
+    app.wait_for(chat).unwrap();
     assert!(app.screen().matches("id:main >> text:Manual").unwrap());
     assert!(!app.screen().matches(TAKE).unwrap());
     assert!(app.screen().selected(NOTES).unwrap());
     app.press(HAND_BACK).unwrap();
     app.wait_for(TAKE).unwrap();
+    app.wait_for_gone(chat, Duration::from_secs(2)).unwrap();
     assert!(!app.screen().matches(HAND_BACK).unwrap());
     assert!(!app.shows("Manual"));
 }
@@ -845,12 +912,15 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     let take = "role:menuitem[Take over]";
     let hand_back = "role:menuitem[Hand back to Baka]";
     let task = "id:board >> role:button[Deploy staging, Needs you]";
+    let sidebar_manual = "id:navigation >> role:button[Deploy staging, Needs you] >> text:Manual";
     let manual = "id:board >> role:button[Deploy staging, Needs you] >> text:Manual";
     app.wait_for(WAITING).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     app.right_click(WAITING).unwrap();
     app.wait_for(take).unwrap();
     app.press(take).unwrap();
     app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(sidebar_manual).unwrap();
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(WAITING).unwrap());
 
@@ -861,10 +931,105 @@ fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
     assert!(!app.screen().matches(take).unwrap());
     app.press(hand_back).unwrap();
     app.wait_for_gone(manual, Duration::from_secs(2)).unwrap();
+    assert!(!app.screen().matches(sidebar_manual).unwrap());
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().selected(task).unwrap());
     app.press(WAITING).unwrap();
     app.wait_for(TAKE).unwrap();
+}
+
+#[test]
+fn direct_work_item_shows_manual_in_sidebar_and_tooltips() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: true,
+            ..Environment::default()
+        },
+        true,
+    );
+    let hand_to_baka = "role:menuitem[Hand to Baka]";
+    let take = "role:menuitem[Take over]";
+    let hand_back = "role:menuitem[Hand back to Baka]";
+    let build_row = "id:navigation >> role:button[Build package, In progress]";
+    let build_manual = "id:navigation >> role:button[Build package, In progress] >> text:Manual";
+
+    app.wait_for(CHAT).unwrap();
+    app.wait_for(build_row).unwrap();
+    app.send_host_event("status-dot-scenario", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
+        .unwrap();
+
+    let height_before = app
+        .screen()
+        .layout(build_row)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert!(!app.screen().matches(build_manual).unwrap());
+
+    app.right_click(build_row).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    app.wait_for(build_manual).unwrap();
+    assert_eq!(
+        app.screen()
+            .layout(build_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        height_before,
+    );
+
+    app.hover(build_row).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:Manual · Running cargo test --workspace")
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_to_baka).unwrap();
+    app.press(hand_to_baka).unwrap();
+    app.wait_for_gone(hand_to_baka, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Main task\nManual ·/").unwrap();
+    assert!(!app.screen().matches("text:/Managed by Baka/").unwrap());
+
+    app.right_click(CHAT).unwrap();
+    app.wait_for(hand_back).unwrap();
+    app.press(hand_back).unwrap();
+    app.wait_for_gone(hand_back, Duration::from_secs(2))
+        .unwrap();
+
+    app.hover("id:main").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.hover(CHAT).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:/Managed by Baka/").unwrap();
 }
 
 #[test]
@@ -927,7 +1092,7 @@ fn handoff_and_member_strip_distinguish_same_id_on_another_computer() {
     app.wait_for(WAITING).unwrap();
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
-    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, In progress]")
+    app.wait_for("id:navigation >> role:button[3 in progress]")
         .unwrap();
     app.send_host_event("baka-handoff", serde_json::json!("remote"))
         .unwrap();
@@ -996,11 +1161,10 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     app.wait_for(handoff).unwrap();
     app.press(handoff).unwrap();
     app.wait_for_gone(handoff, Duration::from_secs(2)).unwrap();
-    app.wait_for("id:navigation >> role:button[In progress (3)]")
-        .unwrap();
-    app.wait_for("role:button[1 Baka task needs you]").unwrap();
     assert!(!app.screen().matches(task).unwrap());
     app.hover("id:main").unwrap();
+    app.press("id:navigation >> role:button[3 in progress]")
+        .unwrap();
     app.wait_for(task).unwrap();
     app.wait_for(CHAT).unwrap();
     app.press(task).unwrap();
@@ -1042,6 +1206,11 @@ fn remote_task_keeps_its_computer_and_does_not_select_or_archive_the_local_twin(
     app.send_host_event("remote-task", serde_json::json!(false))
         .unwrap();
     let offline = "id:navigation >> role:button[Check build on Studio · Offline, In progress]";
+    let fold = "id:navigation >> role:button[3 in progress]";
+    app.wait_for(fold).unwrap();
+    assert!(app.screen().selected(NOTES).unwrap());
+    assert!(!app.screen().matches(offline).unwrap());
+    app.press(fold).unwrap();
     app.wait_for(offline).unwrap();
     assert!(!app.screen().enabled(offline).unwrap());
     assert!(!app.screen().selected(offline).unwrap());
@@ -1147,6 +1316,8 @@ fn collapsed_baka_shows_one_reminder_and_no_task_strip() {
     let task = WAITING;
     let reminder = "role:button[Needs you]";
     app.wait_for(task).unwrap();
+    app.send_host_event("worker-pills-mode", serde_json::json!("off"))
+        .unwrap();
     assert!(!app.screen().matches(reminder).unwrap());
     assert!(!app.screen().matches("text:/^Record for/").unwrap());
 
@@ -1395,13 +1566,10 @@ fn baka_capsule_hover_styles_glass_body_without_trigger_fill() {
 }
 
 #[test]
-fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_preview_tooltip() {
+fn sidebar_status_marks_turn_when_visible_stop_when_hidden_or_reduced_and_show_preview_tooltip() {
     use nsh_core::{Keyframes, MountItem, NodeId};
     use std::collections::HashSet;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, Mutex};
 
     let mut app = fixture_app_with(
         "tests/fixtures/baka-workbench.tsx",
@@ -1415,25 +1583,17 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
         true,
     );
 
-    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
-    let pulsing_obs = pulsing.clone();
-    let saw_spin = Arc::new(AtomicBool::new(false));
-    let spin_obs = saw_spin.clone();
+    let turning = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let turning_obs = turning.clone();
     app.observe(move |_, batch| {
-        let mut set = pulsing_obs.lock().unwrap();
+        let mut set = turning_obs.lock().unwrap();
         for item in &batch.items {
             match item {
-                MountItem::ViewStyle { style, .. }
+                MountItem::ViewStyle { id, style } => {
                     if style
                         .animation
-                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
-                {
-                    spin_obs.store(true, Ordering::Release);
-                }
-                MountItem::ViewStyle { id, style } => {
-                    if style.animation.is_some_and(|a| {
-                        a.keyframes == Keyframes::Pulse && (2200.0..=2600.0).contains(&a.duration)
-                    }) {
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin)
+                    {
                         set.insert(*id);
                     } else {
                         set.remove(id);
@@ -1454,41 +1614,14 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
     app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
         .unwrap();
 
-    let build_dot_id = app.screen().id("id:sidebar-task-status-build").unwrap();
-    let deploy_dot_id = app.screen().id("id:sidebar-task-status-deploy").unwrap();
-    let failed_dot_id = app.screen().id("id:sidebar-task-status-broken").unwrap();
-    let header_dot_id = app
-        .screen()
-        .id("id:sidebar-bucket-status-in_progress")
-        .unwrap();
+    let build_mark_id = app.screen().id("id:sidebar-task-status-build").unwrap();
+    let deploy_mark_id = app.screen().id("id:sidebar-task-status-deploy").unwrap();
+    let failed_mark_id = app.screen().id("id:sidebar-task-status-broken").unwrap();
 
-    let is_pulsing = |id: NodeId| pulsing.lock().unwrap().contains(&id);
-    assert!(is_pulsing(build_dot_id));
-    assert!(!is_pulsing(deploy_dot_id));
-    assert!(!is_pulsing(failed_dot_id));
-    assert!(!is_pulsing(header_dot_id));
-
-    let working_color = app
-        .screen()
-        .view_style("id:sidebar-task-status-build")
-        .unwrap()
-        .unwrap()
-        .background_color;
-    let waiting_color = app
-        .screen()
-        .view_style("id:sidebar-task-status-deploy")
-        .unwrap()
-        .unwrap()
-        .background_color;
-    let failed_color = app
-        .screen()
-        .view_style("id:sidebar-task-status-broken")
-        .unwrap()
-        .unwrap()
-        .background_color;
-    assert_ne!(working_color, waiting_color);
-    assert_ne!(working_color, failed_color);
-    assert_ne!(waiting_color, failed_color);
+    let is_turning = |id: NodeId| turning.lock().unwrap().contains(&id);
+    assert!(is_turning(build_mark_id));
+    assert!(!is_turning(deploy_mark_id));
+    assert!(!is_turning(failed_mark_id));
 
     // Compact sidebar row shows preview in tooltip without inflating row height.
     let build_row = "id:navigation >> role:button[Build package, In progress]";
@@ -1513,32 +1646,29 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
     app.run_for(Duration::from_millis(200)).unwrap();
     app.wait_for("text:Running cargo test --workspace").unwrap();
 
-    // Collapsing In progress transfers the calm pulse to the group header dot.
-    app.press("id:navigation >> role:button[In progress (2)]")
+    // A third running task folds them all into one row that carries the motion.
+    app.send_host_event("remote-task", serde_json::json!(true))
         .unwrap();
+    app.hover("id:main").unwrap();
     app.wait_for_gone(build_row, Duration::from_secs(1))
         .unwrap();
-    let collapsed_header_dot_id = app
-        .screen()
-        .id("id:sidebar-bucket-status-in_progress")
-        .unwrap();
-    assert!(is_pulsing(collapsed_header_dot_id));
-    assert!(!is_pulsing(build_dot_id));
+    let folded_mark = app.screen().id("id:sidebar-tasks-running").unwrap();
+    assert!(is_turning(folded_mark));
 
-    // Hiding the sidebar or enabling Reduce Motion stops all pulses immediately.
+    // Hiding the sidebar or enabling Reduce Motion stops all motion immediately.
     app.send_host_event("sidebar-visible", false.into())
         .unwrap();
-    assert!(pulsing.lock().unwrap().is_empty());
+    assert!(turning.lock().unwrap().is_empty());
     app.send_host_event("sidebar-visible", true.into()).unwrap();
-    assert!(is_pulsing(collapsed_header_dot_id));
+    assert!(is_turning(folded_mark));
     app.set_environment("reduce motion", |env| env.reduce_motion = true)
         .unwrap();
-    assert!(pulsing.lock().unwrap().is_empty());
+    assert!(turning.lock().unwrap().is_empty());
     app.set_environment("restore motion", |env| env.reduce_motion = false)
         .unwrap();
-    assert!(is_pulsing(collapsed_header_dot_id));
+    assert!(is_turning(folded_mark));
 
-    // Right task board displays the restrained preview subtitle, skips duplicate title previews, and stops pulsing when closed.
+    // Right task board displays the restrained preview subtitle, skips duplicate title previews, and stops turning when closed.
     app.press(BOARD).unwrap();
     app.wait_for("id:board >> text:Running cargo test --workspace")
         .unwrap();
@@ -1562,20 +1692,13 @@ fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_p
             .height,
         px(44.0),
     );
-    let board_build_dot = app.screen().id("id:board-task-status-build").unwrap();
-    assert!(is_pulsing(board_build_dot));
+    let board_build_mark = app.screen().id("id:board-task-status-build").unwrap();
+    assert!(is_turning(board_build_mark));
     app.press(BOARD).unwrap();
     app.run_for(Duration::from_millis(400)).unwrap();
     app.wait_for_gone("id:board", Duration::from_secs(1))
         .unwrap();
-    assert!(!is_pulsing(board_build_dot));
-
-    // Collapsing the whole Tasks section unmounts the list and leaves no pulsing dots.
-    app.press("id:navigation >> role:button[Tasks]").unwrap();
-    app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(1))
-        .unwrap();
-    assert!(pulsing.lock().unwrap().is_empty());
-    assert!(!saw_spin.load(Ordering::Acquire));
+    assert!(!is_turning(board_build_mark));
 }
 
 #[test]
@@ -1585,16 +1708,16 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
     use std::sync::{Arc, Mutex};
 
     let mut app = super::stage_session_isolation::session_app("sidebar-surface-visibility.tsx");
-    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
-    let pulsing_obs = pulsing.clone();
+    let turning = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let turning_obs = turning.clone();
     app.observe(move |_, batch| {
-        let mut set = pulsing_obs.lock().unwrap();
+        let mut set = turning_obs.lock().unwrap();
         for item in &batch.items {
             match item {
                 MountItem::ViewStyle { id, style } => {
                     if style
                         .animation
-                        .is_some_and(|a| a.keyframes == Keyframes::Pulse)
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin)
                     {
                         set.insert(*id);
                     } else {
@@ -1612,15 +1735,15 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
     app.wait_for("id:navigation >> text:Active build chat")
         .unwrap();
     app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
-    let working_dot = app
+    let working_mark = app
         .screen()
         .id("id:sidebar-session-status-chat-working")
         .unwrap();
-    let is_pulsing = || pulsing.lock().unwrap().contains(&working_dot);
-    assert!(is_pulsing());
+    let is_turning = || turning.lock().unwrap().contains(&working_mark);
+    assert!(is_turning());
 
     // Switching to Rooms hides the conversation surface, while the shared sidebar keeps
-    // BakaSidebarAvatar mounted and its breathing status dot running.
+    // BakaSidebarAvatar mounted and its turning status mark running.
     app.send_host_event("surface", serde_json::json!("rooms"))
         .unwrap();
     app.wait_for("text:surface=rooms settings=false convVisible=false")
@@ -1630,9 +1753,9 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
             .matches("id:baka-sidebar-avatar-canvas")
             .unwrap()
     );
-    assert!(is_pulsing());
+    assert!(is_turning());
 
-    // Opening Settings hides the shared sidebar, pausing the pulse and unmounting the avatar canvas.
+    // Opening Settings hides the shared sidebar, pausing it and unmounting the avatar canvas.
     app.send_host_event("settings", serde_json::json!(true))
         .unwrap();
     app.wait_for("text:surface=rooms settings=true convVisible=false")
@@ -1642,124 +1765,122 @@ fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
             .matches("id:baka-sidebar-avatar-canvas")
             .unwrap()
     );
-    assert!(!is_pulsing());
+    assert!(!is_turning());
 
-    // Closing Settings while still in Rooms restores both the avatar canvas and the breathing dot.
+    // Closing Settings while still in Rooms restores both the avatar canvas and the turning mark.
     app.send_host_event("settings", serde_json::json!(false))
         .unwrap();
     app.wait_for("text:surface=rooms settings=false convVisible=false")
         .unwrap();
     app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
-    assert!(is_pulsing());
+    assert!(is_turning());
 }
 
 #[test]
-fn task_board_and_pending_badge_toggle_symmetry() {
+fn task_board_button_opens_and_closes_the_board() {
     let mut app = workbench();
     let open_board = "id:navigation >> role:button[Open task board]";
     let close_board = "id:navigation >> role:button[Close task board]";
-    let pending_badge = "id:navigation >> role:button[1 Baka task needs you]";
+    let expanded = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen().accessibility_state(selector).unwrap().expanded
+    };
 
     app.wait_for(open_board).unwrap();
-    app.wait_for(pending_badge).unwrap();
     assert!(!app.screen().matches("id:board").unwrap());
-    assert!(!app.screen().selected(open_board).unwrap());
-    assert_eq!(
-        app.screen()
-            .accessibility_state(open_board)
-            .unwrap()
-            .expanded,
-        Some(false)
-    );
-    assert!(!app.screen().selected(pending_badge).unwrap());
-    assert_eq!(
-        app.screen()
-            .accessibility_state(pending_badge)
-            .unwrap()
-            .expanded,
-        Some(false)
-    );
+    assert_eq!(expanded(&app, open_board), Some(false));
 
     app.press(open_board).unwrap();
     app.wait_for("id:board >> role:button[New task]").unwrap();
     app.wait_for(close_board).unwrap();
     assert!(app.screen().selected(close_board).unwrap());
-    let close_rest_bg = app
-        .screen()
-        .view_style(close_board)
-        .unwrap()
-        .unwrap()
-        .background_color;
-    app.hover(close_board).unwrap();
-    assert_eq!(
-        app.screen()
-            .view_style(close_board)
-            .unwrap()
-            .unwrap()
-            .background_color,
-        close_rest_bg,
-        "hovering selected task board toggle must keep selected background"
-    );
-    let badge_rest_bg = app
-        .screen()
-        .view_style(pending_badge)
-        .unwrap()
-        .unwrap()
-        .background_color;
-    app.hover(pending_badge).unwrap();
-    assert_eq!(
-        app.screen()
-            .view_style(pending_badge)
-            .unwrap()
-            .unwrap()
-            .background_color,
-        badge_rest_bg,
-        "hovering selected pending badge must keep selected background"
-    );
-    assert_eq!(
-        app.screen()
-            .accessibility_state(close_board)
-            .unwrap()
-            .expanded,
-        Some(true)
-    );
-    assert!(app.screen().selected(pending_badge).unwrap());
-    assert_eq!(
-        app.screen()
-            .accessibility_state(pending_badge)
-            .unwrap()
-            .expanded,
-        Some(true)
-    );
+    assert_eq!(expanded(&app, close_board), Some(true));
 
     app.press(close_board).unwrap();
     app.wait_for_gone("id:board", Duration::from_secs(2))
         .unwrap();
-    app.wait_for(open_board).unwrap();
-    assert!(!app.screen().selected(open_board).unwrap());
-    assert!(!app.screen().selected(pending_badge).unwrap());
-
-    app.press(pending_badge).unwrap();
-    app.wait_for("id:board >> role:button[New task]").unwrap();
-    assert!(app.screen().selected(pending_badge).unwrap());
-    assert!(app.screen().selected(close_board).unwrap());
-
-    app.press(pending_badge).unwrap();
-    app.wait_for_gone("id:board", Duration::from_secs(2))
-        .unwrap();
-    assert!(!app.screen().selected(pending_badge).unwrap());
-    assert!(!app.screen().selected(open_board).unwrap());
-
-    app.press(pending_badge).unwrap();
+    app.press(open_board).unwrap();
     app.wait_for("id:board >> role:button[New task]").unwrap();
     app.press("id:baka-panel-details").unwrap();
     app.wait_for("text:Session assets").unwrap();
-    app.wait_for(open_board).unwrap();
     assert!(!app.screen().selected(open_board).unwrap());
-    assert!(!app.screen().selected(pending_badge).unwrap());
+}
 
-    app.press(open_board).unwrap();
-    app.wait_for("id:board >> role:button[New task]").unwrap();
-    app.wait_for(close_board).unwrap();
-    assert!(app.screen().selected(close_board).unwrap());
+#[test]
+fn worker_pills_respect_default_when_sidebar_closed_always_and_off_modes() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+
+    let reminder = "role:button[Needs you]";
+
+    // Default mode is when_sidebar_closed: hidden while sidebar is open, appears when sidebar closes.
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Deploy staging, Needs you]")
+        .unwrap();
+    app.wait_for("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    assert!(!app.screen().matches(reminder).unwrap());
+
+    // Switching to off while sidebar stays hidden removes pills and restores the plain reminder.
+    app.send_host_event("worker-pills-mode", serde_json::json!("off"))
+        .unwrap();
+    app.wait_for_gone("id:baka-worker-pills", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(reminder).unwrap();
+
+    // Reopen sidebar and switch to when_sidebar_closed: pills stay hidden while sidebar is open.
+    app.press("id:sidebar-toggle").unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event(
+        "worker-pills-mode",
+        serde_json::json!("when_sidebar_closed"),
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:baka-worker-pills").unwrap());
+
+    // Collapsed state stays a compact single row (strictly <= expanded height), and overflow
+    // expansion is height-bounded in a Scroll container when many tasks exist.
+    app.send_host_event("worker-pills-mode", serde_json::json!("always"))
+        .unwrap();
+    app.wait_for("id:baka-worker-pills").unwrap();
+    app.send_host_event("many-tasks", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-worker-pills-toggle").unwrap();
+    let collapsed_bounds = app
+        .screen()
+        .layout("id:baka-worker-pills")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        collapsed_bounds.size.height <= px(30.0),
+        "collapsed worker pills strip must stay single-row height-bounded, got {:?}",
+        collapsed_bounds.size.height
+    );
+    app.press("id:baka-worker-pills-toggle").unwrap();
+    let expanded_bounds = app
+        .screen()
+        .layout("id:baka-worker-pills")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        expanded_bounds.size.height <= px(102.0),
+        "expanded worker pills container must stay height-bounded, got {:?}",
+        expanded_bounds.size.height
+    );
+    assert!(
+        collapsed_bounds.size.height <= expanded_bounds.size.height,
+        "collapsed height ({:?}) must never exceed expanded height ({:?})",
+        collapsed_bounds.size.height,
+        expanded_bounds.size.height
+    );
+
+    // Clicking an active pill opens its worker via work.openItem().
+    app.press("id:baka-worker-pills >> role:button[Release notes, Working]")
+        .unwrap();
+    app.wait_for("id:record >> text:Record for Release notes")
+        .unwrap();
 }

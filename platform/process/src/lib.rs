@@ -345,11 +345,36 @@ impl Command {
         timeout_ms: Option<u64>,
         cancellation: CancellationToken,
     ) -> Result<PipeResult, ToolError> {
+        self.run_shell_captured(false, timeout_ms, cancellation)
+            .await
+    }
+
+    /// Run a pipe-backed shell and settle its process tree before returning.
+    pub async fn run_owned_shell(
+        self,
+        timeout_ms: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<PipeResult, ToolError> {
+        self.run_shell_captured(true, timeout_ms, cancellation)
+            .await
+    }
+
+    async fn run_shell_captured(
+        self,
+        owns_tree: bool,
+        timeout_ms: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<PipeResult, ToolError> {
         if timeout_ms.is_some_and(|ms| validate_timeout(ms).is_err()) {
             return Err(failed("invalid background shell command or timeout"));
         }
-        self.run_captured(process::Mode::Shell, timeout_ms, cancellation, None)
-            .await
+        self.run_captured(
+            process::Mode::Shell { owns_tree },
+            timeout_ms,
+            cancellation,
+            None,
+        )
+        .await
     }
 
     /// Run a protocol program with standard input, bounded stdout tail, and full process-tree wait.
@@ -400,7 +425,7 @@ impl Command {
         }
         let (observer, events) = tokio::sync::mpsc::channel(8);
         let completion = Box::pin(self.run_captured(
-            process::Mode::Shell,
+            process::Mode::Shell { owns_tree: false },
             timeout_ms,
             cancellation,
             Some(observer),
@@ -431,7 +456,7 @@ impl ToolExecutor for ShellExecutor {
             let plan = executor.prepare(&input.command, false)?;
             let captured = plan
                 .run_captured(
-                    process::Mode::Shell,
+                    process::Mode::Shell { owns_tree: false },
                     Some(input.timeout_ms),
                     cancellation,
                     None,

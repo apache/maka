@@ -59,7 +59,7 @@ impl CleanupGate {
 async fn paired_client(
     host: &Arc<Host>,
     route: &RelayEndpoint,
-    identity: &DeviceIdentity,
+    device: &PairingDevice,
     saved: &SavedHosts,
     cancel: &CancellationToken,
     servers: &mut JoinSet<Result<(), String>>,
@@ -94,7 +94,7 @@ async fn paired_client(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let pending = PendingPairing::begin(identity, &invite.uri, now, relay_auth(route), saved)
+    let pending = PendingPairing::begin(device, &invite.uri, now, relay_auth(route), saved)
         .await
         .unwrap();
     let sas = pending.sas().to_owned();
@@ -184,6 +184,72 @@ impl PreparedRootMutation for InterruptedConfirmation {
 }
 
 #[tokio::test]
+async fn independent_hosts_share_one_relay_registration_but_not_connections() {
+    timeout(DEADLINE, async {
+        let (relay, route) = https_relay().await;
+        let (dir, host_a) = logs_host().await;
+        let (_dir, host_b) = logs_host().await;
+        let device = PairingDevice::new(DeviceIdentity::generate().unwrap());
+        let saved = SavedHosts::load(dir.path().join("hosts.json")).unwrap();
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let mut servers = JoinSet::new();
+        let (first, a) =
+            paired_client(&host_a, &route, &device, &saved, &cancel, &mut servers).await;
+        let (second, b) =
+            paired_client(&host_b, &route, &device, &saved, &cancel, &mut servers).await;
+        tokio::join!(read_logs(&a), read_logs(&b));
+        a.close().await.unwrap();
+        read_logs(&b).await;
+        b.close().await.unwrap();
+
+        let (a, b) = tokio::join!(
+            first.reconnect(&device, relay_auth(&route)),
+            second.reconnect(&device, relay_auth(&route)),
+        );
+        let (mut a, b) = (a.unwrap(), b.unwrap());
+        for link in [&a, &b] {
+            assert!(!link.path_summary().unwrap().direct);
+        }
+        tokio::join!(read_logs(&a), read_logs(&b));
+        b.abort();
+        let wrong = RelayAuthorization {
+            relay_url: &route.url,
+            bearer: "another-test-bearer",
+        };
+        assert!(matches!(
+            second.reconnect(&device, Some(wrong)).await,
+            Err(RemoteClientError::RelayAuth(_))
+        ));
+        read_logs(&a).await;
+        let b = second.reconnect(&device, relay_auth(&route)).await.unwrap();
+        assert!(
+            host_a
+                .revoke_peer_access(
+                    PeerId::new(device.identity().public_key().to_string()).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            a.disconnected().await,
+            Err(RemoteClientError::PeerAccessRevoked)
+        ));
+        read_logs(&b).await;
+        b.close().await.unwrap();
+        cancel.cancel();
+        for result in servers.join_all().await {
+            result.unwrap();
+        }
+        host_a.shutdown().await.unwrap();
+        host_b.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("independent relay Hosts did not stay connected");
+}
+
+#[tokio::test]
 async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
     let mut stage = "opening Hosts";
     timeout(DEADLINE, async {
@@ -192,18 +258,16 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
         let (_dir_b, host_b) = logs_host().await;
         let client_dir = tempfile::tempdir().unwrap();
         let journal_path = client_dir.path().join("operations.sqlite");
-        let identity = DeviceIdentity::load_or_create(&client_dir.path().join("device.ed25519")).unwrap();
-        // Separate QUIC endpoints need distinct active peer IDs on one relay.
-        let second_identity =
-            DeviceIdentity::load_or_create(&client_dir.path().join("second-device.ed25519")).unwrap();
+        let device = PairingDevice::new(DeviceIdentity::load_or_create(&client_dir.path().join("device.ed25519")).unwrap());
+        let second_device = PairingDevice::new(DeviceIdentity::load_or_create(&client_dir.path().join("second-device.ed25519")).unwrap());
         let saved = SavedHosts::load(client_dir.path().join("hosts.json")).unwrap();
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
         let mut servers = JoinSet::new();
         stage = "pairing first Host";
-        let (profile_a, remote_a) = paired_client(&host_a, &route, &identity, &saved, &cancel, &mut servers).await;
+        let (profile_a, remote_a) = paired_client(&host_a, &route, &device, &saved, &cancel, &mut servers).await;
         stage = "pairing second Host";
-        let (_, remote_b) = paired_client(&host_b, &route, &second_identity, &saved, &cancel, &mut servers).await;
+        let (_, remote_b) = paired_client(&host_b, &route, &second_device, &saved, &cancel, &mut servers).await;
         let a: RootId = host_a.root_id().parse().unwrap();
         let b: RootId = host_b.root_id().parse().unwrap();
         let unknown: RootId = "unregistered-root".parse().unwrap();
@@ -282,7 +346,7 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
         assert!(journal.unresolved(&b).await.unwrap().is_empty());
         let fleet = FleetRouter::new(journal.clone());
         stage = "reconnecting the original Root";
-        let connection = profile_a.reconnect(&identity, relay_auth(&route)).await.unwrap();
+        let connection = profile_a.reconnect(&device, relay_auth(&route)).await.unwrap();
         fleet.register(a.clone(), Arc::new(connection)).unwrap();
         stage = "reconciling mutations";
         let (first, second) = tokio::join!(
@@ -351,7 +415,7 @@ async fn reconcile_preserves_the_result_while_host_cleanup_is_blocked() {
         let (_root_dir, host) = logs_host_with_cleanup(Some(gate.clone())).await;
         let (relay, route) = https_relay().await;
         let client_dir = tempfile::tempdir().unwrap();
-        let identity = DeviceIdentity::load_or_create(&client_dir.path().join("device.ed25519")).unwrap();
+        let device = PairingDevice::new(DeviceIdentity::load_or_create(&client_dir.path().join("device.ed25519")).unwrap());
         let saved = SavedHosts::load(client_dir.path().join("hosts.json")).unwrap();
         let path = client_dir.path().join("journal.sqlite");
         let journal = PendingOperationJournal::open(&path).await.unwrap();
@@ -359,7 +423,7 @@ async fn reconcile_preserves_the_result_while_host_cleanup_is_blocked() {
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
         let mut servers = JoinSet::new();
-        let (_, remote) = paired_client(&host, &route, &identity, &saved, &cancel, &mut servers).await;
+        let (_, remote) = paired_client(&host, &route, &device, &saved, &cancel, &mut servers).await;
         let root = remote.root_id().parse::<RootId>().unwrap();
         let remote = Arc::new(remote);
         fleet.register(root.clone(), remote.clone()).unwrap();

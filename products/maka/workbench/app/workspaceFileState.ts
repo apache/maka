@@ -187,7 +187,7 @@ export function createWorkspaceFiles(
 
   const results = computed(() => pathTree(matches(), (e) => e.path, host.pathLabel));
   const resultFiles = computed(() => new Set(matches().map((e) => e.path.bytesBase64)));
-  const browse = computed(() => {
+  const listed = computed(() => {
     const dirs = reads();
     const files = new Set<string>();
     const notes = new Map<string, string>();
@@ -216,6 +216,17 @@ export function createWorkspaceFiles(
       return rows;
     }
     return { items: content(''), files, notes };
+  });
+  // Directories are read again when the tree comes back: the last listing stays until then,
+  // because a list that empties for a moment returns to its top.
+  let held: { session: string | null; tree: ReturnType<typeof listed> } | null = null;
+  const browse = computed(() => {
+    const sid = options.sessionId();
+    const tree = listed();
+    const dirs = [...reads().values()];
+    const settled = dirs.length > 0 && dirs.every((dir) => !dir.loading() || dir.entries().length);
+    if (settled || held?.session !== sid) held = { session: sid, tree };
+    return held.tree;
   });
   const filtering = () => !!query().trim();
   function resolveFile(id: string) {

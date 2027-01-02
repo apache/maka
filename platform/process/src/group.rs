@@ -211,6 +211,12 @@ impl Group {
         }
         Ok(self.status.expect("root was reaped"))
     }
+
+    pub(crate) async fn wait_foreground(&mut self) -> io::Result<ExitStatus> {
+        self.root_exited().await?;
+        let status = self.child.wait_reap().await?;
+        Ok(*self.status.insert(status))
+    }
 }
 #[cfg(target_os = "macos")]
 fn reap_exited(pid: Pid) -> io::Result<ExitStatus> {

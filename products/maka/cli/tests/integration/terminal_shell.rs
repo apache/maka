@@ -203,7 +203,7 @@ async fn raw_terminal_control_is_bounded_and_replayed_once() -> Result<(), Strin
     let controller = json!({"target":target,"controllerId":held["value"]["controllerId"]});
     let control = async |mut payload: Value| {
         payload["controller"] = controller.clone();
-        terminal("control", payload).await
+        client.query("terminal", "control", payload).await
     };
     let size = json!({"cols":81,"rows":25});
     let too_large = format!("{}界", "a".repeat(32 * 1024 - 2));
@@ -261,5 +261,102 @@ async fn raw_terminal_control_is_bounded_and_replayed_once() -> Result<(), Strin
     let stopped = terminal("stop", target).await?;
     assert_eq!(stopped["kind"], "completed", "{stopped}");
     client.close().await?;
-    host.quit(&mut owner).await
+    host.quit(&mut owner).await?;
+
+    let host_db = rusqlite::Connection::open_with_flags(
+        sandbox.root.join("runtime-rust.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut ops_stmt = host_db
+        .prepare("SELECT request_json, request_encoding FROM application_operations")
+        .map_err(|e| e.to_string())?;
+    let decoded_ops: Vec<String> = ops_stmt
+        .query_map([], |r| {
+            let value = r.get_ref(0)?;
+            let encoding: i64 = r.get(1)?;
+            Ok(
+                maka_event_log::content::decode_inline_text_with_conn(&host_db, value, encoding)
+                    .expect("decode application_operations.request_json"),
+            )
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        decoded_ops
+            .iter()
+            .any(|row| row.contains(r#""method":"start""#))
+            && decoded_ops
+                .iter()
+                .any(|row| row.contains(r#""method":"stop""#)),
+        "positive control: expected durable start/stop rows in decoded application_operations, got {decoded_ops:?}"
+    );
+    for row in &decoded_ops {
+        assert!(
+            !row.contains(r#""method":"control""#) && !row.contains("maka_seen"),
+            "terminal control input must not persist to application_operations: {row}"
+        );
+    }
+
+    let mut intents_stmt = host_db
+        .prepare(
+            "SELECT reference_json, reference_encoding, recovery_json, recovery_encoding FROM application_intents",
+        )
+        .map_err(|e| e.to_string())?;
+    let intent_rows = intents_stmt
+        .query_map([], |r| {
+            let mut decoded = Vec::new();
+            for (val_idx, enc_idx) in [(0, 1), (2, 3)] {
+                let value = r.get_ref(val_idx)?;
+                if !matches!(value, rusqlite::types::ValueRef::Null) {
+                    let encoding: i64 = r.get(enc_idx)?;
+                    decoded.push(
+                        maka_event_log::content::decode_inline_text_with_conn(
+                            &host_db, value, encoding,
+                        )
+                        .expect("decode application_intents column"),
+                    );
+                }
+            }
+            Ok(decoded)
+        })
+        .map_err(|e| e.to_string())?;
+    for cols in intent_rows {
+        for text in cols.map_err(|e| e.to_string())? {
+            assert!(
+                !text.contains(r#""method":"control""#) && !text.contains("maka_seen"),
+                "terminal control input must not persist to application_intents: {text}"
+            );
+        }
+    }
+
+    let journal_db = rusqlite::Connection::open_with_flags(
+        &sandbox.journal,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let journal_starts: i64 = journal_db
+        .query_row(
+            "SELECT COUNT(*) FROM operations WHERE json_extract(context, '$.endpoint') = 'terminal' AND json_extract(context, '$.method') = 'start'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(
+        journal_starts >= 1,
+        "positive control: expected durable terminal/start row in client journal"
+    );
+    let journal_controls: i64 = journal_db
+        .query_row(
+            "SELECT COUNT(*) FROM operations WHERE json_extract(context, '$.endpoint') = 'terminal' AND json_extract(context, '$.method') = 'control'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        journal_controls, 0,
+        "terminal control input must not persist to client journal"
+    );
+    Ok(())
 }

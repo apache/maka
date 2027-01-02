@@ -44,22 +44,20 @@ import {
 } from './reviewState';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  layered,
-  quietFocusStyle,
-  radius,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   SearchClearButton,
-  sheetStyle,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  sectionHeaderTextStyle,
-  menuDetailTextStyle,
-  PILL,
-} from './ui';
+  Tooltip,
+  layeredColor,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveMenuDetailTextStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSectionHeaderStyle,
+  resolveSheetStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import {
   buildLaunchpadSearchEntries,
   filterLaunchpadPulls,
@@ -67,6 +65,7 @@ import {
   isInvalidExplicitPrQuery,
   isLaunchpadWorkspaceAllowed,
   parseLaunchpadPrNumber,
+  readLaunchpadFiles,
   WORKSPACE_FILES_PACKAGE_ID,
 } from './stage/launchpadCore';
 import { orderWorktrees } from './WorktreePicker';
@@ -88,6 +87,42 @@ export function StageLaunchpad(props: {
   openPluginStage?(contribution: UiContributionRef, options?: { freshTab?: boolean }): void;
   openStageRoute?(route: StageRoute): void;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const sheetCardStates = () => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    const hover = layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast);
+    return { bg, hover, press, all: [bg, hover, press] as const };
+  };
+  const sheetFg = (role: 'text' | 'secondary' | 'muted' | 'accentText' | 'success') => {
+    const t = theme();
+    const base = role === 'success' ? t.colors.success : t.surfaces.sheet.foregrounds[role];
+    return resolveReadableToneAcross(base, sheetCardStates().all, t);
+  };
+  const sheetQuietFg = (role: 'text' | 'secondary' | 'muted' | 'accentText' | 'success') => {
+    const t = theme();
+    const bg = t.surfaces.sheet.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'sheet' });
+    const base = role === 'success' ? t.colors.success : t.surfaces.sheet.foregrounds[role];
+    return resolveReadableToneAcross(
+      base,
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   const host = useHost();
   const query = signal('');
   const wide = signal(false);
@@ -219,11 +254,8 @@ export function StageLaunchpad(props: {
           directory: null,
           query: q,
         });
-        const next = await sub.next();
+        const files = await readLaunchpadFiles(sub, () => alive && seq === searchSeq);
         if (!alive || seq !== searchSeq) return;
-        const files = (next?.entries ?? [])
-          .filter((e: AgentFileEntry) => e.kind === 'file')
-          .slice(0, 8);
         fileResults.set({ query: q, items: files });
       } catch {
         if (alive && seq === searchSeq) fileResults.set({ query: q, items: [] });
@@ -425,8 +457,8 @@ export function StageLaunchpad(props: {
           <View
             style={{
               height: 36,
-              borderRadius: radius(16),
-              backgroundColor: C.card,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 16),
+              backgroundColor: theme().surfaces.group.background,
               paddingHorizontal: 12,
               flexDirection: 'row',
               alignItems: 'center',
@@ -445,10 +477,10 @@ export function StageLaunchpad(props: {
                 right: 0,
                 bottom: 0,
                 left: 0,
-                borderRadius: radius(16),
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 16),
               }}
             />
-            <Icon name="search" size={14} color={C.muted} />
+            <Icon name="search" size={14} color={theme().surfaces.group.foregrounds.muted} />
             <Input
               ref={(node) => {
                 searchInput = node;
@@ -463,20 +495,25 @@ export function StageLaunchpad(props: {
                 workspaceAllowed() ? tr('Search files, PR #number, or branch…') : tr('Search…')
               }
               style={{
-                ...bodyTextStyle,
+                ...bodyStyle(),
                 flex: 1,
                 minWidth: 0,
-                color: C.text,
+                color: theme().surfaces.group.foregrounds.text,
               }}
             />
-            <SearchClearButton visible={query().length > 0} onPress={() => query.set('')} />
+            <SearchClearButton
+              surface="group"
+              label={tr('Clear')}
+              visible={query().length > 0}
+              onPress={() => query.set('')}
+            />
           </View>
 
           {/* Instant Search Results */}
           <If when={searchEntries().length > 0}>
             <View
               style={{
-                ...sheetStyle(12),
+                ...resolveSheetStyle(theme(), { radius: 12 }),
                 padding: 4,
                 gap: 2,
               }}
@@ -498,26 +535,34 @@ export function StageLaunchpad(props: {
                     const item = () => (entry() as Extract<SearchEntry, { kind: 'stage' }>).item;
                     return (
                       <Button
+                        emphasis="quiet"
+                        size="sm"
+                        surface="sheet"
                         accessibilityLabel={item().title}
                         onPress={() => openSearchEntry(entry())}
                         style={{
                           minHeight: 32,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'flex-start',
                           gap: 8,
                         }}
-                        focusStyle={quietFocusStyle()}
                       >
                         <Icon
                           name={resolveStageCardIcon(item().icon)}
                           size={14}
-                          color={C.accentText}
+                          color={sheetQuietFg('accentText')}
                         />
                         <Text
                           style={[
-                            { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                            {
+                              ...captionStyle(),
+                              color: sheetQuietFg('text'),
+                              flex: 1,
+                              minWidth: 0,
+                            },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -526,7 +571,11 @@ export function StageLaunchpad(props: {
                         <If when={Boolean(item().detail)}>
                           <Text
                             style={[
-                              { ...menuDetailTextStyle, color: C.muted, maxWidth: 180 },
+                              {
+                                ...resolveMenuDetailTextStyle(theme()),
+                                color: sheetQuietFg('muted'),
+                                maxWidth: 180,
+                              },
                               { numberOfLines: 1 },
                             ]}
                           >
@@ -541,20 +590,23 @@ export function StageLaunchpad(props: {
                       (entry() as Extract<SearchEntry, { kind: 'direct-pr' }>).number;
                     return (
                       <Button
+                        emphasis="quiet"
+                        size="sm"
+                        surface="sheet"
                         accessibilityLabel={`PR #${prNumber()}`}
                         onPress={() => openSearchEntry(entry())}
                         style={{
                           minHeight: 32,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'flex-start',
                           gap: 8,
                         }}
-                        focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="pullRequest" size={14} color={C.accentText} />
-                        <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                        <Icon name="pullRequest" size={14} color={sheetQuietFg('accentText')} />
+                        <Text style={{ ...captionStyle(), color: sheetQuietFg('text'), flex: 1 }}>
                           {`PR #${prNumber()}`}
                         </Text>
                       </Button>
@@ -564,32 +616,50 @@ export function StageLaunchpad(props: {
                     const pr = () => (entry() as Extract<SearchEntry, { kind: 'pull' }>).item;
                     return (
                       <Button
-                        accessibilityLabel={`${pr().title} #${pr().number}`}
+                        emphasis="quiet"
+                        size="sm"
+                        surface="sheet"
+                        accessibilityLabel={`PR #${pr().number} ${pr().title}`}
                         onPress={() => openSearchEntry(entry())}
                         style={{
                           minHeight: 32,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'flex-start',
                           gap: 8,
                         }}
-                        focusStyle={quietFocusStyle()}
                       >
                         <Icon
                           name="pullRequest"
                           size={14}
-                          color={pr().state === 'closed' ? C.accentText : C.success}
+                          color={
+                            pr().state === 'closed'
+                              ? sheetQuietFg('accentText')
+                              : sheetQuietFg('success')
+                          }
                         />
                         <Text
                           style={[
-                            { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                            {
+                              ...captionStyle(),
+                              color: sheetQuietFg('text'),
+                              flex: 1,
+                              minWidth: 0,
+                            },
                             { numberOfLines: 1 },
                           ]}
                         >
                           {pr().title}
                         </Text>
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                        <Text
+                          style={{
+                            ...resolveMenuDetailTextStyle(theme()),
+                            fontVariant: ['tabular-nums'],
+                            color: sheetQuietFg('muted'),
+                          }}
+                        >
                           {`#${pr().number}`}
                         </Text>
                       </Button>
@@ -599,23 +669,30 @@ export function StageLaunchpad(props: {
                     const w = () => (entry() as Extract<SearchEntry, { kind: 'worktree' }>).item;
                     return (
                       <Button
+                        emphasis="quiet"
+                        size="sm"
+                        surface="sheet"
                         accessibilityLabel={w().name}
-                        tooltip={textTooltip(() => w().path)}
+                        tooltip={<Tooltip content={w().path} />}
                         onPress={() => openSearchEntry(entry())}
                         style={{
                           minHeight: 32,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'flex-start',
                           gap: 8,
                         }}
-                        focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="gitBranch" size={14} color={C.secondary} />
+                        <Icon name="gitBranch" size={14} color={sheetQuietFg('secondary')} />
                         <Text
                           style={[
-                            { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                            {
+                              ...captionStyle(),
+                              color: sheetQuietFg('text'),
+                              fontWeight: FONT_WEIGHTS.medium,
+                            },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -624,7 +701,12 @@ export function StageLaunchpad(props: {
                         <If when={Boolean(w().branch)}>
                           <Text
                             style={[
-                              { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+                              {
+                                ...resolveMenuDetailTextStyle(theme()),
+                                color: sheetQuietFg('muted'),
+                                flex: 1,
+                                minWidth: 0,
+                              },
                               { numberOfLines: 1 },
                             ]}
                           >
@@ -638,23 +720,30 @@ export function StageLaunchpad(props: {
                   const full = () => host.pathLabel(fileItem().path);
                   return (
                     <Button
+                      emphasis="quiet"
+                      size="sm"
+                      surface="sheet"
                       accessibilityLabel={full()}
-                      tooltip={textTooltip(full)}
+                      tooltip={<Tooltip content={full()} />}
                       onPress={() => openSearchEntry(entry())}
                       style={{
                         minHeight: 32,
                         paddingHorizontal: 8,
-                        borderRadius: radius(8),
+                        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 8,
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="file" size={14} color={C.secondary} />
+                      <Icon name="file" size={14} color={sheetQuietFg('secondary')} />
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                          {
+                            ...captionStyle(),
+                            color: sheetQuietFg('text'),
+                            fontWeight: FONT_WEIGHTS.medium,
+                          },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -662,7 +751,12 @@ export function StageLaunchpad(props: {
                       </Text>
                       <Text
                         style={[
-                          { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+                          {
+                            ...resolveMenuDetailTextStyle(theme()),
+                            color: sheetQuietFg('muted'),
+                            flex: 1,
+                            minWidth: 0,
+                          },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -678,7 +772,7 @@ export function StageLaunchpad(props: {
 
         {/* New 4-Card Grid */}
         <View style={{ gap: 8 }}>
-          <Text style={sectionHeaderTextStyle()}>{tr('New')}</Text>
+          <Text style={resolveSectionHeaderStyle(theme(), 'panel')}>{tr('New')}</Text>
           <View
             style={{
               flexDirection: 'row',
@@ -689,6 +783,9 @@ export function StageLaunchpad(props: {
             <Each of={newCards()} key={(card) => card.id}>
               {(card) => (
                 <Button
+                  emphasis="bare"
+                  size="sm"
+                  surface="sheet"
                   accessibilityLabel={card().label}
                   onPress={card().action}
                   style={{
@@ -696,13 +793,14 @@ export function StageLaunchpad(props: {
                     flexGrow: 1,
                     height: 76,
                     padding: 12,
-                    ...sheetStyle(12),
+                    ...resolveSheetStyle(theme(), { radius: 12 }),
+                    flexDirection: 'column',
                     justifyContent: 'space-between',
                     alignItems: 'flex-start',
+                    gap: 0,
                   }}
-                  hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
-                  activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-                  focusStyle={quietFocusStyle()}
+                  hoverStyle={{ backgroundColor: sheetCardStates().hover }}
+                  activeStyle={{ backgroundColor: sheetCardStates().press }}
                 >
                   <View
                     style={{
@@ -712,15 +810,21 @@ export function StageLaunchpad(props: {
                       justifyContent: 'space-between',
                     }}
                   >
-                    <Icon name={card().icon} size={16} color={C.secondary} />
+                    <Icon name={card().icon} size={16} color={sheetFg('secondary')} />
                     <If when={card().id === 'root-quick-terminal'}>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{ ...resolveMenuDetailTextStyle(theme()), color: sheetFg('muted') }}
+                      >
                         {keymap.label('ctrl+`')}
                       </Text>
                     </If>
                   </View>
                   <Text
-                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                    style={{
+                      ...captionStyle(),
+                      color: sheetFg('text'),
+                      fontWeight: FONT_WEIGHTS.medium,
+                    }}
                   >
                     {card().label}
                   </Text>
@@ -733,13 +837,16 @@ export function StageLaunchpad(props: {
         {/* Suggested Pull Requests & Linked Worktrees */}
         <If when={hasSuggestions()}>
           <View style={{ gap: 8 }}>
-            <Text style={sectionHeaderTextStyle()}>{tr('Suggested')}</Text>
+            <Text style={resolveSectionHeaderStyle(theme(), 'panel')}>{tr('Suggested')}</Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               <Each of={pulls().slice(0, 4)} key={(pr) => `pr:${pr.number}`}>
                 {(pr) => (
                   <Button
+                    emphasis="bare"
+                    size="sm"
+                    surface="sheet"
                     accessibilityLabel={`PR #${pr().number} ${pr().title}`}
-                    tooltip={textTooltip(() => `#${pr().number} · ${pr().title}`)}
+                    tooltip={<Tooltip content={`#${pr().number} · ${pr().title}`} />}
                     onPress={() => {
                       const repo = githubRepo();
                       props.openPullRequest({
@@ -753,30 +860,44 @@ export function StageLaunchpad(props: {
                       flexGrow: 1,
                       minHeight: 76,
                       padding: 12,
-                      ...sheetStyle(12),
+                      ...resolveSheetStyle(theme(), { radius: 12 }),
+                      flexDirection: 'column',
                       justifyContent: 'space-between',
                       alignItems: 'flex-start',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
-                    activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-                    focusStyle={quietFocusStyle()}
+                    hoverStyle={{ backgroundColor: sheetCardStates().hover }}
+                    activeStyle={{ backgroundColor: sheetCardStates().press }}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Icon
                         name="pullRequest"
                         size={14}
                         color={
-                          pr().draft ? C.muted : pr().state === 'closed' ? C.accentText : C.success
+                          pr().draft
+                            ? sheetFg('muted')
+                            : pr().state === 'closed'
+                              ? sheetFg('accentText')
+                              : sheetFg('success')
                         }
                       />
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          fontVariant: ['tabular-nums'],
+                          color: sheetFg('muted'),
+                        }}
+                      >
                         {`PR #${pr().number}`}
                       </Text>
                     </View>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        {
+                          ...captionStyle(),
+                          color: sheetFg('text'),
+                          fontWeight: FONT_WEIGHTS.medium,
+                        },
                         { numberOfLines: 2 },
                       ]}
                     >
@@ -790,22 +911,25 @@ export function StageLaunchpad(props: {
                 <Each of={orderWorktrees(worktrees()).slice(0, 4)} key={(wt) => `wt:${wt.path}`}>
                   {(wt) => (
                     <Button
+                      emphasis="bare"
+                      size="sm"
+                      surface="sheet"
                       accessibilityLabel={wt().name}
-                      tooltip={textTooltip(() => wt().path)}
+                      tooltip={<Tooltip content={wt().path} />}
                       onPress={() => props.openChanges(wt().isCurrent ? null : wt().path)}
                       style={{
                         width: wide() ? '48.5%' : '100%',
                         flexGrow: 1,
                         minHeight: 76,
                         padding: 12,
-                        ...sheetStyle(12),
+                        ...resolveSheetStyle(theme(), { radius: 12 }),
+                        flexDirection: 'column',
                         justifyContent: 'space-between',
                         alignItems: 'flex-start',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
-                      activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-                      focusStyle={quietFocusStyle()}
+                      hoverStyle={{ backgroundColor: sheetCardStates().hover }}
+                      activeStyle={{ backgroundColor: sheetCardStates().press }}
                     >
                       <View
                         style={{
@@ -816,10 +940,15 @@ export function StageLaunchpad(props: {
                           gap: 8,
                         }}
                       >
-                        <Icon name="gitBranch" size={14} color={C.secondary} />
+                        <Icon name="gitBranch" size={14} color={sheetFg('secondary')} />
                         <Text
                           style={[
-                            { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+                            {
+                              ...resolveMenuDetailTextStyle(theme()),
+                              color: sheetFg('muted'),
+                              flex: 1,
+                              minWidth: 0,
+                            },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -829,9 +958,9 @@ export function StageLaunchpad(props: {
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            color: C.text,
-                            fontWeight: fontWeights.medium,
+                            ...captionStyle(),
+                            color: sheetFg('text'),
+                            fontWeight: FONT_WEIGHTS.medium,
                             width: '100%',
                           },
                           { numberOfLines: 1 },

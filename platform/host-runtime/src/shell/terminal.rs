@@ -79,7 +79,7 @@ impl Terminal {
                         return Err(ShellError::Rejected("terminal reply queue exceeds 1 MiB"));
                     }
                     self.writes
-                        .push_back(PendingWrite::new(replies, None, false, false));
+                        .push_back(PendingWrite::new(replies, None, false, false, false));
                 }
                 Ok(())
             }
@@ -149,6 +149,7 @@ pub(super) struct PendingWrite {
     reply: Option<oneshot::Sender<std::result::Result<WriteReceipt, ControlError>>>,
     resized: bool,
     resize_changed: bool,
+    secret_input: bool,
 }
 impl PendingWrite {
     pub fn new(
@@ -156,6 +157,7 @@ impl PendingWrite {
         reply: Option<oneshot::Sender<std::result::Result<WriteReceipt, ControlError>>>,
         resized: bool,
         resize_changed: bool,
+        secret_input: bool,
     ) -> Self {
         Self {
             bytes: text.into_bytes(),
@@ -163,6 +165,7 @@ impl PendingWrite {
             reply,
             resized,
             resize_changed,
+            secret_input,
         }
     }
     pub fn remaining(&self) -> &[u8] {
@@ -179,10 +182,25 @@ impl PendingWrite {
                 accepted_bytes: self.accepted,
                 resized: self.resized,
                 resize_changed: self.resize_changed,
+                secret_input: self.secret_input,
                 record,
             }));
         }
     }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: each element reference is valid, aligned, and exclusively borrowed.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Retains only the incomplete UTF-8 suffix (at most three bytes). Malformed

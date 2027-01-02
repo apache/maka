@@ -192,7 +192,7 @@ export function ServerUpdates({
                 />
               </If>
               <If when={current().lastError}>
-                {(reason) => <SettingsProblem message={reason()} />}
+                {(reason) => <SettingsProblem message={reason()} surface="group" />}
               </If>
               <If
                 when={
@@ -242,7 +242,11 @@ export function ServerUpdates({
           )}
         </If>
         <If when={error() && !waiting()}>
-          <SettingsProblem message={error()} retry={() => void run({ kind: 'status' })} />
+          <SettingsProblem
+            message={error()}
+            retry={() => void run({ kind: 'status' })}
+            surface="group"
+          />
         </If>
       </SettingsSection>
       <If when={confirming()}>

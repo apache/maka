@@ -25,7 +25,7 @@ const avatarSize = 38;
 export function bakaCapsuleLayout(work: BakaWorkbench, rootId: string) {
   const computers = work.computers();
   const multi = computers.length > 1;
-  const showAvatar = work.appearance(rootId).showCapsuleAvatar;
+  const showAvatar = !work.desktopCapsule() && work.appearance(rootId).showCapsuleAvatar;
   const bodyHeight = multi ? 42 : 32;
   const overlap = multi ? 8 : 6;
   const height = bodyHeight + (showAvatar ? avatarSize - overlap : 0);
@@ -42,9 +42,45 @@ export function bakaCapsuleLayout(work: BakaWorkbench, rootId: string) {
   };
 }
 
+/** Where the capsule rests: at the top center, or against a side, `y` its share of the way down. */
+export type CapsulePlace = { side: 'left' | 'right'; y: number } | null;
+/** Offsets from the top center: `side` to either edge, `top` to `bottom` down along it. */
+export type CapsuleRoom = { side: number; top: number; bottom: number };
+
+export function capsuleRest(place: CapsulePlace, room: CapsuleRoom): { x: number; y: number } {
+  if (place === null) return { x: 0, y: 0 };
+  return {
+    x: place.side === 'left' ? -room.side : room.side,
+    y: room.top + place.y * (room.bottom - room.top),
+  };
+}
+
+/** Where a thrown capsule comes to rest: it coasts on, then keeps to the nearer side, off the text. */
+export function capsuleLanding(
+  at: { x: number; y: number },
+  velocity: { x: number; y: number },
+  room: CapsuleRoom,
+): CapsulePlace {
+  const x = at.x + velocity.x * 0.12;
+  const y = at.y + velocity.y * 0.12;
+  if (Math.abs(x) < room.side * 0.35 && y < room.top) return null;
+  const travel = room.bottom - room.top;
+  return {
+    side: x < 0 ? 'left' : 'right',
+    y: travel > 0 ? Math.max(0, Math.min(1, (y - room.top) / travel)) : 0,
+  };
+}
+
+export function parseCapsulePlace(raw: string | null): CapsulePlace {
+  const match = raw?.match(/^(left|right) (0|1|0\.\d+)$/);
+  return match ? { side: match[1] as 'left' | 'right', y: Number(match[2]) } : null;
+}
+
 export function bakaCapsuleColors(dark: boolean) {
   return dark
     ? {
+        desktopTint: '#161924c7',
+        desktopActiveTint: '#161924ea',
         tint: '#14141897',
         hoverTint: '#24262fa3',
         activeTint: '#2e313cac',
@@ -55,6 +91,8 @@ export function bakaCapsuleColors(dark: boolean) {
         text: '#fffffff7',
       }
     : {
+        desktopTint: '#ffffffc4',
+        desktopActiveTint: '#fffffff0',
         tint: '#ffffff80',
         hoverTint: '#f2f4f894',
         activeTint: '#e6ebf2a3',

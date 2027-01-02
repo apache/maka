@@ -58,7 +58,7 @@ export const spacing = {
   rowMinHeight: 44,
   buttonMinHeight: 50,
   hairline: 0.5,
-  tabBarClearance: 128,
+  tabBarHeight: 54,
 } as const;
 
 export const type = {
@@ -118,6 +118,10 @@ export const motion = {
   indicatorOut: 100,
   feedbackDelay: 300,
   feedbackMin: 500,
+  connectionFade: 200,
+  confirmation: 800,
+  connectionPulse: 1400,
+  avatarPulse: 1600,
   shake: 280,
   spin: 800,
   pulse: 2000,

@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentScheduleSummary,
   AgentScheduledDetail,
   AgentScheduledEffect,
   AgentScheduledInput,
@@ -26,6 +27,7 @@ import type {
   AutomationDelivery,
   IntervalCadence,
   Misfire,
+  Outcome,
   Recurrence,
   Schedule,
   Status,
@@ -173,6 +175,142 @@ export function localTimeZone(): string {
   } catch {
     return 'UTC';
   }
+}
+
+export type ScheduleStatusLabelKey =
+  | 'Schedule active'
+  | 'Schedule paused'
+  | 'Schedule expired'
+  | 'Completed';
+
+export function scheduleStatusLabelKey(status: Status): ScheduleStatusLabelKey {
+  switch (status) {
+    case 'paused':
+      return 'Schedule paused';
+    case 'expired':
+      return 'Schedule expired';
+    case 'completed':
+      return 'Completed';
+    default:
+      return 'Schedule active';
+  }
+}
+
+export type ScheduleOutcomeLabelKey = 'Run succeeded' | 'Run failed' | 'Run blocked';
+
+export function scheduleOutcomeLabelKey(outcome: Outcome): ScheduleOutcomeLabelKey {
+  switch (outcome) {
+    case 'failed':
+      return 'Run failed';
+    case 'blocked':
+      return 'Run blocked';
+    default:
+      return 'Run succeeded';
+  }
+}
+
+type Translate = (key: string, values?: Readonly<Record<string, string | number>>) => string;
+
+const SCHEDULE_WEEKDAY_KEYS = [
+  'Weekday Mon short',
+  'Weekday Tue short',
+  'Weekday Wed short',
+  'Weekday Thu short',
+  'Weekday Fri short',
+  'Weekday Sat short',
+  'Weekday Sun short',
+] as const;
+
+const INTERVAL_UNIT_KEYS: Record<IntervalUnit, string> = {
+  seconds: 'Unit seconds',
+  minutes: 'Unit minutes',
+  hours: 'Unit hours',
+  days: 'Unit days',
+};
+
+export function formatIntervalTextLocalized(everySeconds: number, t: Translate): string {
+  const { amount, unit } = intervalToUnit(everySeconds);
+  return t('Every {amount} {unit}', { amount, unit: t(INTERVAL_UNIT_KEYS[unit]) });
+}
+
+export function formatDateTimeLocalized(at: number, locale: string, timeZone?: string): string {
+  const effectiveTz = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
+  try {
+    return new Date(at).toLocaleString(locale, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+      ...(effectiveTz ? { timeZone: effectiveTz } : {}),
+    });
+  } catch {
+    return new Date(at).toLocaleString(locale, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+  }
+}
+
+export function formatScheduleCaptionLocalized(
+  schedule: AgentScheduleSummary | Schedule,
+  timeZone: string,
+  localTz: string,
+  locale: string,
+  t: Translate,
+): string {
+  const tzSupported = isValidTimeZone(timeZone);
+  let base = '';
+  let showZoneTag = Boolean(timeZone && timeZone !== localTz);
+  switch (schedule.kind) {
+    case 'once':
+      if (tzSupported) {
+        base = t('Once · {time}', {
+          time: formatDateTimeLocalized(schedule.runAt, locale, timeZone),
+        });
+      } else {
+        base = t('Once · {time}', { time: formatDateTimeLocalized(schedule.runAt, locale) });
+        showZoneTag = false;
+      }
+      break;
+    case 'interval':
+      base =
+        schedule.cadence === 'after_completion'
+          ? `${formatIntervalTextLocalized(schedule.everySeconds, t)} · ${t('After completion')}`
+          : formatIntervalTextLocalized(schedule.everySeconds, t);
+      break;
+    case 'calendar': {
+      const clock = msToWallClock(schedule.anchorAt, timeZone);
+      if (!clock) {
+        base =
+          schedule.recurrence === 'daily'
+            ? t('Daily schedule')
+            : schedule.recurrence === 'weekly'
+              ? t('Weekly schedule')
+              : t('Monthly schedule');
+        break;
+      }
+      const time = formatTimeValue(clock);
+      if (schedule.recurrence === 'daily') {
+        base = t('Daily at {time}', { time });
+      } else if (schedule.recurrence === 'weekly') {
+        const day = t(SCHEDULE_WEEKDAY_KEYS[Math.max(0, Math.min(6, clock.weekday - 1))]);
+        base = t('Weekly on {day} at {time}', { day, time });
+      } else {
+        base = t('Monthly on day {day} at {time}', { day: clock.day, time });
+      }
+      break;
+    }
+    case 'cron':
+      base = `Cron · ${schedule.expression}`;
+      break;
+    case 'script':
+      base = t('Script · {interval}', {
+        interval: formatIntervalTextLocalized(schedule.everySeconds ?? 60, t),
+      });
+      break;
+  }
+  return showZoneTag ? `${base} (${timeZone})` : base;
 }
 
 const tzValidityCache = new Map<string, boolean>();

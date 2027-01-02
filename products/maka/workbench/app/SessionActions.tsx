@@ -25,7 +25,7 @@ import { isDirectSessionAction, type SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
-import { C } from './ui';
+import { resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { modalInputStyle } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
@@ -113,10 +113,19 @@ export function SessionActions(props: {
   const Status = () => (
     <>
       <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+        <Text
+          style={[
+            { color: resolveSurfaceStatusForeground(useResolvedTheme(), 'modal', 'danger') },
+            { userSelect: 'text' },
+          ]}
+        >
+          {renderText(error())}
+        </Text>
       </If>
       <If when={pending()}>
-        <Text style={{ color: C.muted }}>{tr('Confirming the original action…')}</Text>
+        <Text style={{ color: useResolvedTheme().surfaces.modal.foregrounds.muted }}>
+          {tr('Confirming the original action…')}
+        </Text>
       </If>
     </>
   );
@@ -201,7 +210,7 @@ export function SessionActions(props: {
             onSubmit={() => void submit(titleAction())}
             placeholder={tr('Conversation title')}
             style={modalInputStyle(pending())}
-            focusStyle={{ borderColor: C.accent }}
+            focusStyle={{ borderColor: useResolvedTheme().colors.accent }}
           />
           <Status />
           <DialogFooter>

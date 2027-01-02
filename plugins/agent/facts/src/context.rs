@@ -173,7 +173,7 @@ pub fn resolve_model_purpose(
         (RunInput::ContextCompact { .. }, ModelPurpose::Main) => {
             Err("model purpose contradicts compact opening")
         }
-        (RunInput::Code { .. } | RunInput::HistorySource { .. }, _) => {
+        (RunInput::Realtime { .. } | RunInput::Code { .. } | RunInput::HistorySource { .. }, _) => {
             Err("model request has no supported canonical opening")
         }
     }

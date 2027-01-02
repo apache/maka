@@ -620,6 +620,76 @@ fn resource_failure_delivers_the_full_stop_set_to_adapter() {
 }
 
 #[test]
+fn only_an_isolated_active_configuration_change_can_keep_live_bindings() {
+    let mut fixture = Fixture::new();
+    let mut runtime = Runtime::new(fixture.plan());
+    let provider = fixture.activate(&mut runtime, "p", published(42));
+    let consumer = fixture.activate(&mut runtime, "a", BTreeMap::new());
+    let capability = runtime.bind(&consumer, "action").unwrap().remove(0);
+    let call = runtime.admit(&capability).unwrap();
+    let set = |fixture: &mut Fixture, name: &str, value| {
+        fixture
+            .input
+            .instances
+            .get_mut(name)
+            .unwrap()
+            .configuration
+            .values
+            .insert("setting".into(), json!(value));
+    };
+    set(&mut fixture, "p", 1);
+    let retired =
+        runtime.install_with_reconfiguration(fixture.plan(), |activation, previous, next| {
+            assert_eq!(activation, &provider);
+            assert_eq!(previous, &json!({}));
+            assert_eq!(next, &json!({"setting":1}));
+            true
+        });
+    assert!(retired.is_empty());
+    assert_eq!(
+        runtime.instance(&provider).unwrap().configuration,
+        json!({"setting":1})
+    );
+    let second = runtime.admit(&capability).unwrap();
+    assert_eq!(*second.value(), *call.value());
+    runtime.settle(&second, Ok(())).unwrap();
+    set(&mut fixture, "a", 1);
+    set(&mut fixture, "p", 2);
+    let retired = runtime.install_with_reconfiguration(fixture.plan(), |_, _, _| unreachable!());
+    assert!(retired.contains(&provider));
+    assert!(retired.contains(&consumer));
+    assert!(runtime.admit(&capability).is_err());
+    runtime.settle(&call, Ok(())).unwrap();
+}
+
+#[test]
+fn configuration_edits_cannot_retain_loading_owners_or_retarget_static_imports() {
+    for rebind in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture
+            .input
+            .instances
+            .insert("q".into(), node("provider", 4, true));
+        let mut runtime = Runtime::new(fixture.plan());
+        fixture.activate(&mut runtime, "p", published(1));
+        fixture.activate(&mut runtime, "q", published(2));
+        let consumer = runtime.begin(&fixture.id("a")).unwrap();
+        let instance = fixture.input.instances.get_mut("a").unwrap();
+        instance
+            .configuration
+            .values
+            .insert("setting".into(), json!(1));
+        if rebind {
+            runtime.publish(&consumer, BTreeMap::new()).unwrap();
+            instance.bindings.insert("action".into(), vec![target("q")]);
+        }
+        let retired =
+            runtime.install_with_reconfiguration(fixture.plan(), |_, _, _| unreachable!());
+        assert_eq!(retired, [consumer]);
+    }
+}
+
+#[test]
 fn alias_changes_keep_activations_but_effective_configuration_changes_retire_dependents() {
     let mut fixture = Fixture::new();
     let mut runtime = Runtime::new(fixture.plan());

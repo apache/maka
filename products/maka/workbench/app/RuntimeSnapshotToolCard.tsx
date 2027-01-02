@@ -54,34 +54,46 @@ import {
   type ToolSource,
   type ToolSourceRef,
 } from './ToolSource';
-import { C, captionTextStyle, fontSizes, fontWeights } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 
 const rowTitleStyle = {
-  fontSize: fontSizes.secondary,
+  fontSize: FONT_SIZES.secondary,
   lineHeight: 19,
 };
 
 const metaTextStyle = {
-  fontSize: fontSizes.small,
+  fontSize: FONT_SIZES.small,
   lineHeight: 16,
 };
 
-function badgeColor(tone: RuntimeSnapshotStatusTone): string {
+function badgeColor(theme: ResolvedTheme, tone: RuntimeSnapshotStatusTone): string {
   switch (tone) {
     case 'warning':
-      return C.warning;
+      return resolveSurfaceStatusForeground(theme, 'sheet', 'warning');
     case 'danger':
-      return C.danger;
+      return resolveSurfaceStatusForeground(theme, 'sheet', 'danger');
     case 'accent':
-      return C.accentText;
+      return resolveReadableToneAcross(
+        theme.colors.accentText,
+        [theme.surfaces.sheet.background, theme.surfaces.panel.background],
+        { dark: theme.dark, highContrast: theme.highContrast },
+      );
     case 'secondary':
-      return C.secondary;
+      return theme.colors.secondary;
     case 'muted':
-      return C.muted;
+      return theme.colors.muted;
   }
 }
 
 function SectionHeading(props: { title: string; meta?: string }) {
+  const theme = () => useResolvedTheme();
   return (
     <View
       style={{
@@ -96,8 +108,8 @@ function SectionHeading(props: { title: string; meta?: string }) {
         style={[
           {
             ...metaTextStyle,
-            fontWeight: fontWeights.medium,
-            color: C.muted,
+            fontWeight: FONT_WEIGHTS.medium,
+            color: theme().colors.muted,
             flexShrink: 0,
           },
           { userSelect: 'none' },
@@ -110,7 +122,7 @@ function SectionHeading(props: { title: string; meta?: string }) {
           style={[
             {
               ...metaTextStyle,
-              color: C.muted,
+              color: theme().colors.muted,
               fontVariant: ['tabular-nums'],
               minWidth: 0,
               flexShrink: 1,
@@ -137,6 +149,7 @@ function SnapshotRow(props: {
   subtitleTabular?: boolean;
   note?: string;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ gap: 2, minWidth: 0 }}>
       <View
@@ -150,7 +163,7 @@ function SnapshotRow(props: {
       >
         <Text
           style={[
-            { ...rowTitleStyle, color: C.text, flex: 1, minWidth: 0 },
+            { ...rowTitleStyle, color: theme().colors.text, flex: 1, minWidth: 0 },
             { userSelect: 'text' },
           ]}
         >
@@ -161,8 +174,8 @@ function SnapshotRow(props: {
             style={[
               {
                 ...metaTextStyle,
-                fontWeight: props.emphasized ? fontWeights.medium : fontWeights.regular,
-                color: props.trailingColor ?? C.muted,
+                fontWeight: props.emphasized ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                color: props.trailingColor ?? theme().colors.muted,
                 ...(props.tabularTrailing ? { fontVariant: ['tabular-nums'] as const } : {}),
                 flexShrink: 0,
               },
@@ -178,7 +191,7 @@ function SnapshotRow(props: {
           style={[
             {
               ...metaTextStyle,
-              color: props.subtitleColor ?? C.muted,
+              color: props.subtitleColor ?? theme().colors.muted,
               ...(props.subtitleTabular ? { fontVariant: ['tabular-nums'] as const } : {}),
             },
             { numberOfLines: 2, textOverflow: 'ellipsis', userSelect: 'text' },
@@ -190,7 +203,7 @@ function SnapshotRow(props: {
       <If when={Boolean(props.note)}>
         <Text
           style={[
-            { ...metaTextStyle, color: C.secondary },
+            { ...metaTextStyle, color: theme().colors.secondary },
             { numberOfLines: 2, textOverflow: 'ellipsis', userSelect: 'text' },
           ]}
         >
@@ -205,6 +218,7 @@ function WorkItemRow(props: {
   item: RuntimeSnapshotWorkItem;
   labels: RuntimeSnapshotSectionLabels;
 }) {
+  const theme = () => useResolvedTheme();
   const badge = () => workStatusBadge(workItemStatus(props.item), props.labels);
   const subtitle = () => {
     const parts: string[] = [];
@@ -220,7 +234,7 @@ function WorkItemRow(props: {
     <SnapshotRow
       title={props.item.title}
       trailing={badge().text}
-      trailingColor={badgeColor(badge().tone)}
+      trailingColor={badgeColor(theme(), badge().tone)}
       emphasized={badge().emphasized}
       subtitle={subtitle()}
     />
@@ -243,26 +257,28 @@ function TaskRow(props: {
   kind: RuntimeSnapshotTaskKind;
   labels: RuntimeSnapshotSectionLabels;
 }) {
+  const theme = () => useResolvedTheme();
   const badge = () => taskStatusBadge(taskItemStatus(props.task), props.labels, props.kind);
   return (
     <SnapshotRow
       title={props.task.title}
       trailing={badge().text}
-      trailingColor={badgeColor(badge().tone)}
+      trailingColor={badgeColor(theme(), badge().tone)}
       emphasized={badge().emphasized}
       subtitle={props.task.lastError}
-      subtitleColor={C.danger}
+      subtitleColor={badgeColor(theme(), 'danger')}
     />
   );
 }
 
 function GoalBlock(props: { goal: RuntimeSnapshotGoal; labels: RuntimeSnapshotSectionLabels }) {
+  const theme = () => useResolvedTheme();
   const badge = () => goalStatusBadge(props.goal, props.labels);
   return (
     <SnapshotRow
       title={props.goal.objective}
       trailing={badge().text}
-      trailingColor={badgeColor(badge().tone)}
+      trailingColor={badgeColor(theme(), badge().tone)}
       emphasized={badge().emphasized}
       subtitle={formatGoalMeta(props.goal, props.labels)}
       subtitleTabular
@@ -272,6 +288,7 @@ function GoalBlock(props: { goal: RuntimeSnapshotGoal; labels: RuntimeSnapshotSe
 }
 
 function TodoRow(props: { todo: RuntimeSnapshotTodo }) {
+  const theme = () => useResolvedTheme();
   const active = () => props.todo.status === 'in_progress';
   return (
     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6, minWidth: 0 }}>
@@ -279,11 +296,14 @@ function TodoRow(props: { todo: RuntimeSnapshotTodo }) {
         <Icon
           name={active() ? 'statusRecorded' : 'statusPending'}
           size={12}
-          color={active() ? C.accentText : C.muted}
+          color={active() ? badgeColor(theme(), 'accent') : theme().colors.muted}
         />
       </View>
       <Text
-        style={[{ ...rowTitleStyle, color: C.text, flex: 1, minWidth: 0 }, { userSelect: 'text' }]}
+        style={[
+          { ...rowTitleStyle, color: theme().colors.text, flex: 1, minWidth: 0 },
+          { userSelect: 'text' },
+        ]}
       >
         {props.todo.content}
       </Text>
@@ -341,19 +361,27 @@ export function RuntimeSnapshotHeaderSummary(props: {
   cleanup(() => {
     props.onSummary('');
   });
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <If when={summary() !== ''}>
       <Text
         accessibilityElementsHidden
-        style={[{ ...captionTextStyle, color: C.muted, flexShrink: 0 }, { userSelect: 'none' }]}
+        style={[
+          { ...captionStyle(), color: theme().colors.muted, flexShrink: 0 },
+          { userSelect: 'none' },
+        ]}
       >
         ·
       </Text>
       <Text
         style={[
           {
-            ...captionTextStyle,
-            color: C.muted,
+            ...captionStyle(),
+            color: theme().colors.muted,
             minWidth: 0,
             flexShrink: 1,
           },
@@ -448,7 +476,12 @@ export function RuntimeSnapshotToolCard(props: {
         <If
           when={outputSource !== null || props.isError}
           else={
-            <Text style={[{ ...rowTitleStyle, color: C.secondary }, { userSelect: 'none' }]}>
+            <Text
+              style={[
+                { ...rowTitleStyle, color: useResolvedTheme().colors.secondary },
+                { userSelect: 'none' },
+              ]}
+            >
               {props.pendingLabel?.() ?? tr('Not completed')}
             </Text>
           }
@@ -457,7 +490,10 @@ export function RuntimeSnapshotToolCard(props: {
             when={ready()}
             else={
               <If when={showLoading()}>
-                <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+                <LoadingIndicator
+                  label={tr('Reading details…')}
+                  color={useResolvedTheme().colors.muted}
+                />
               </If>
             }
           >
@@ -560,7 +596,10 @@ export function RuntimeSnapshotToolCard(props: {
                                     else={
                                       <Text
                                         style={[
-                                          { ...metaTextStyle, color: C.muted },
+                                          {
+                                            ...metaTextStyle,
+                                            color: useResolvedTheme().colors.muted,
+                                          },
                                           { userSelect: 'none' },
                                         ]}
                                       >
@@ -588,7 +627,10 @@ export function RuntimeSnapshotToolCard(props: {
                         <If when={snapshot()!.truncated}>
                           <ToolFieldDivider />
                           <Text
-                            style={[{ ...metaTextStyle, color: C.muted }, { userSelect: 'none' }]}
+                            style={[
+                              { ...metaTextStyle, color: useResolvedTheme().colors.muted },
+                              { userSelect: 'none' },
+                            ]}
                           >
                             {snapshot()!.budgetTruncated
                               ? labels().budgetTruncatedNote
@@ -599,14 +641,22 @@ export function RuntimeSnapshotToolCard(props: {
                     }
                   >
                     <Text
-                      style={[{ ...rowTitleStyle, color: C.secondary }, { userSelect: 'none' }]}
+                      style={[
+                        { ...rowTitleStyle, color: useResolvedTheme().colors.secondary },
+                        { userSelect: 'none' },
+                      ]}
                     >
                       {formatEmptySnapshotText(snapshot()!.counts.todos.completed, labels())}
                     </Text>
                   </If>
                 }
               >
-                <Text style={[{ ...rowTitleStyle, color: C.danger }, { userSelect: 'text' }]}>
+                <Text
+                  style={[
+                    { ...rowTitleStyle, color: badgeColor(useResolvedTheme(), 'danger') },
+                    { userSelect: 'text' },
+                  ]}
+                >
                   {failureMessage()!}
                 </Text>
               </If>

@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { claimShortcutRecording } from '../app/quick-commands.ts';
 import {
   getQuickToolsAgentBridge,
   notifyQuickToolsLocalChange,
@@ -43,6 +44,7 @@ import {
   readQuickToolsPreferences,
   sanitizeCommandCatalog,
   startQuickToolsSyncEngine,
+  writeQuickToolsPreferences,
 } from '../app/quickToolsSettingsCore.ts';
 
 function memoryStorage(initial = {}, options = {}) {
@@ -57,6 +59,9 @@ function memoryStorage(initial = {}, options = {}) {
         throw options.failSetItem(key, value);
       }
       map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
     },
   };
 }
@@ -135,6 +140,63 @@ test('shortcut whitelist respects macOS vs non-Apple reserved shortcuts', () => 
   assert.equal(isRecordableShortcut('f11', false), false);
   assert.equal(isRecordableShortcut('shift+a', true), false);
   assert.equal(isRecordableShortcut('a', true), false);
+});
+
+test('a rejected Quick Tools batch restores raw settings and permits the original retry', async () => {
+  const { clipboardHistoryLimit, screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  for (const failedKey of [clipboardHistoryLimit, screenshot]) {
+    const storage = memoryStorage({ [screenshot]: '{"future":true,"size":"medium"}' });
+    const original = new Map(storage.map);
+    const write = storage.setItem;
+    storage.setItem = async (key, value) => {
+      await write(key, value);
+      if (key === failedKey) {
+        storage.setItem = write;
+        throw new Error('disk write failed');
+      }
+    };
+    let revision = 1;
+    const request = {
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 1,
+      expectedBefore: await readQuickToolsPreferences(storage, 'macos'),
+      changes: [
+        { field: 'clipboardHistoryLimit', before: 50, after: 100 },
+        { field: 'screenshot.size', before: 'medium', after: 'large' },
+      ],
+    };
+    await assert.rejects(applyQuickToolsSettingsLocally(request), /disk write failed/);
+    assert.deepEqual(storage.map, original);
+    assert.equal(revision, 1);
+    assert.equal((await applyQuickToolsSettingsLocally(request)).status, 'applied');
+    assert.equal(revision, 2);
+  }
+});
+
+test('Quick Tools rollback preserves a newer value and reports incomplete recovery', async () => {
+  const { clipboardHistoryLimit, toolsEnabled, screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const storage = memoryStorage({ [clipboardHistoryLimit]: '50' });
+  const write = storage.setItem;
+  storage.setItem = async (key, value) => {
+    if (key === screenshot) {
+      storage.map.set(toolsEnabled, 'false');
+      throw new Error('batch rejected');
+    }
+    if (key === clipboardHistoryLimit && value === '50') throw new Error('restore rejected');
+    await write(key, value);
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      { ...DEFAULT_QUICK_TOOLS_PREFERENCES, toolsEnabled: true, clipboardHistoryLimit: 100 },
+      new Set(['toolsEnabled', 'clipboardHistoryLimit', 'screenshot.size']),
+    ),
+    (error) => error instanceof AggregateError && error.errors.length === 2,
+  );
+  assert.equal(storage.map.get(toolsEnabled), 'false');
 });
 
 test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {
@@ -863,4 +925,83 @@ test('external apply forwards changedFields so unrelated updates do not overwrit
   } finally {
     stopExternal();
   }
+});
+
+test('active shortcut recording intercepts registered call, launcher, and command global hotkeys without firing actions', async () => {
+  const registered = new Map();
+  const adapter = {
+    register(shortcut, onPress) {
+      registered.set(shortcut, onPress);
+      return Promise.resolve(true);
+    },
+    unregister(shortcut) {
+      registered.delete(shortcut);
+    },
+    registered,
+  };
+  const coordinator = createShortcutCoordinator(adapter);
+  let callToggles = 0;
+  let launcherOpens = 0;
+  let commandRuns = 0;
+
+  await coordinator.sync([
+    {
+      shortcut: 'cmd+shift+c',
+      field: 'bakaRealtime.call',
+      ownerId: 'bakaRealtime',
+      onPress: () => {
+        callToggles += 1;
+      },
+    },
+    {
+      shortcut: 'alt+space',
+      field: 'launcherShortcut',
+      ownerId: 'launcher',
+      onPress: () => {
+        launcherOpens += 1;
+      },
+    },
+    {
+      shortcut: 'cmd+shift+n',
+      field: 'commands.notes/new.shortcut',
+      ownerId: 'command:notes/new',
+      onPress: () => {
+        commandRuns += 1;
+      },
+    },
+  ]);
+
+  const recordedA = [];
+  const recordedB = [];
+  const releaseA = claimShortcutRecording((key) => recordedA.push(key));
+  try {
+    adapter.registered.get('cmd+shift+c')?.();
+    adapter.registered.get('alt+space')?.();
+    adapter.registered.get('cmd+shift+n')?.();
+    assert.deepEqual(recordedA, ['cmd+shift+c', 'alt+space', 'cmd+shift+n']);
+    assert.equal(callToggles, 0);
+    assert.equal(launcherOpens, 0);
+    assert.equal(commandRuns, 0);
+
+    // Switching directly to a second recorder must not be clobbered by the first recorder's cleanup.
+    const releaseB = claimShortcutRecording((key) => recordedB.push(key));
+    try {
+      releaseA();
+      adapter.registered.get('cmd+shift+c')?.();
+      assert.deepEqual(recordedB, ['cmd+shift+c']);
+      assert.equal(callToggles, 0);
+    } finally {
+      releaseB();
+    }
+  } finally {
+    releaseA();
+  }
+
+  // After recording ends, global hotkeys resume normal dispatch.
+  adapter.registered.get('cmd+shift+c')?.();
+  adapter.registered.get('alt+space')?.();
+  adapter.registered.get('cmd+shift+n')?.();
+  assert.equal(callToggles, 1);
+  assert.equal(launcherOpens, 1);
+  assert.equal(commandRuns, 1);
 });

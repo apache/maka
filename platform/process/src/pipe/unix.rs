@@ -137,6 +137,9 @@ impl Child {
             Err(error) => Err(error.into()),
         }
     }
+    pub(crate) async fn wait_foreground(&mut self) -> io::Result<ExitStatus> {
+        self.group.wait_foreground().await
+    }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = match self.local_status {
             Some(status) => status,

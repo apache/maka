@@ -17,9 +17,17 @@
  * under the License.
  */
 
-import { platform, signal, Text, View } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
-import { Icon } from '../../products/maka/workbench/app/Icon';
+import { signal, Text, View } from 'nsh';
+import {
+  FONT_WEIGHTS,
+  IconButton,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { tr } from '../../products/maka/workbench/app/locale';
 import { SettingsAnchor } from '../../products/maka/workbench/app/SettingsAnchor';
 import {
@@ -28,22 +36,6 @@ import {
   SettingsSection,
   SettingsSwitchControl,
 } from '../../products/maka/workbench/app/SettingsPage';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontWeights,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-} from '../../products/maka/workbench/app/ui';
 
 export interface ChannelStatusAccount {
   readonly enabled: boolean;
@@ -66,27 +58,35 @@ export function channelStatusMeta(
   account: ChannelStatusAccount,
   labels: ChannelStatusLabels,
 ): { label: string; color: string } {
+  const theme = useResolvedTheme();
+  const groupFg = theme.surfaces.group.foregrounds;
   if (!account.enabled) {
-    return { label: labels.disabled, color: C.muted };
+    return { label: labels.disabled, color: groupFg.muted };
   }
   switch (account.status) {
     case 'connected':
-      return { label: labels.connected, color: C.success };
+      return {
+        label: labels.connected,
+        color: resolveSurfaceStatusForeground(theme, 'group', 'success'),
+      };
     case 'connecting':
-      return { label: labels.connecting, color: C.secondary };
+      return { label: labels.connecting, color: groupFg.secondary };
     case 'reconnecting':
-      return { label: labels.reconnecting, color: C.secondary };
+      return { label: labels.reconnecting, color: groupFg.secondary };
     case 'awaiting_login':
-      return { label: labels.awaitingLogin, color: C.secondary };
+      return { label: labels.awaitingLogin, color: groupFg.secondary };
     case 'stopped':
       return {
         label: account.credentialConfigured === false ? labels.awaitingLogin : labels.stopped,
-        color: C.muted,
+        color: groupFg.muted,
       };
     case 'error':
-      return { label: labels.error, color: C.danger };
+      return {
+        label: labels.error,
+        color: resolveSurfaceStatusForeground(theme, 'group', 'danger'),
+      };
     default:
-      return { label: labels.unknown(account.status), color: C.secondary };
+      return { label: labels.unknown(account.status), color: groupFg.secondary };
   }
 }
 
@@ -95,6 +95,7 @@ export function ChannelTestBanner(props: {
   connectedLabel: string;
   errorLabel: string;
 }) {
+  const theme = () => useResolvedTheme();
   return (
     <If when={props.message() !== null}>
       <SettingsSection>
@@ -103,9 +104,17 @@ export function ChannelTestBanner(props: {
           detail={
             <Text
               style={{
-                ...captionTextStyle,
-                fontWeight: fontWeights.medium,
-                color: props.message()!.ok ? C.success : C.danger,
+                fontSize: theme().typography.fontSizes.secondary,
+                lineHeight: proportionalLineHeight(
+                  theme().typography.fontSizes.secondary,
+                  theme().terminal,
+                ),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: resolveSurfaceStatusForeground(
+                  theme(),
+                  'group',
+                  props.message()!.ok ? 'success' : 'danger',
+                ),
               }}
             >
               {props.message()!.ok ? props.connectedLabel : props.errorLabel}
@@ -136,7 +145,8 @@ export function ChannelAccountActions(props: {
   onCancelRemove: () => void;
   moreLabel?: string;
 }) {
-  const terminal = platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const menuOpen = signal(false);
   const isTestDisabled = () => (props.testDisabled ? props.testDisabled() : props.busy());
   return (
     <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
@@ -150,70 +160,36 @@ export function ChannelAccountActions(props: {
           align="end"
           offset={6}
           margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={floatingStyle()}
+          onOpenChange={({ open }) => menuOpen.set(open)}
           trigger={
-            <Button
-              accessibilityLabel={props.moreLabel ?? tr('More')}
+            <IconButton
+              icon="more"
+              label={props.moreLabel ?? tr('More')}
+              tooltip={menuOpen() ? false : undefined}
+              emphasis="quiet"
+              surface="group"
+              size="md"
+              iconSize={theme().terminal ? 16 : 14}
+              style={theme().terminal ? { width: 32, minHeight: 16, height: 16 } : undefined}
               disabled={props.busy()}
-              style={{
-                width: terminal ? 32 : 28,
-                height: terminal ? 16 : 28,
-                borderRadius: radius(8),
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Icon name="more" size={terminal ? 16 : 14} color={C.secondary} />
-            </Button>
+            />
           }
         >
           <If when={Boolean(props.onTest && props.testLabel)}>
             <MenuItem
-              accessibilityLabel={props.testLabel?.() ?? ''}
+              label={props.testLabel?.() ?? ''}
               disabled={isTestDisabled()}
               onSelect={() => props.onTest?.()}
-              style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: isTestDisabled() ? C.muted : C.text }}>
-                {props.testLabel?.() ?? ''}
-              </Text>
-            </MenuItem>
+            />
           </If>
+          <MenuItem label={props.toggleLabel()} disabled={props.busy()} onSelect={props.onToggle} />
+          <MenuSeparator />
           <MenuItem
-            accessibilityLabel={props.toggleLabel()}
-            disabled={props.busy()}
-            onSelect={props.onToggle}
-            style={menuRowStyle()}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text style={{ ...captionTextStyle, color: props.busy() ? C.muted : C.text }}>
-              {props.toggleLabel()}
-            </Text>
-          </MenuItem>
-          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-          <MenuItem
-            accessibilityLabel={props.removeLabel}
+            label={props.removeLabel}
+            destructive
             disabled={props.busy()}
             onSelect={props.onRequestRemove}
-            style={menuRowStyle()}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text style={{ ...captionTextStyle, color: props.busy() ? C.muted : C.danger }}>
-              {props.removeLabel}
-            </Text>
-          </MenuItem>
+          />
         </Menu>
       </If>
       <If when={props.confirming()}>
@@ -271,6 +247,11 @@ export function ChannelPairingsSections<
   onDecide: (account: Account, pairing: Pairing, decision: 'approved' | 'denied') => void;
   onToggleProactive: (account: Account, pairing: Pairing, enabled: boolean) => void;
 }) {
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: theme().typography.fontSizes.secondary,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.secondary, theme().terminal),
+  });
   const revealed = signal(false);
   return (
     <SettingsAnchor id={props.anchorId} onReveal={() => revealed.set(true)}>
@@ -328,9 +309,11 @@ export function ChannelPairingsSections<
                   detail={
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: approved() ? C.success : C.muted,
+                        ...captionStyle(),
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: approved()
+                          ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
+                          : theme().surfaces.group.foregrounds.muted,
                       }}
                     >
                       {approved() ? props.approvedBadge : props.deniedBadge}
@@ -351,14 +334,19 @@ export function ChannelPairingsSections<
                         <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              fontWeight: fontWeights.medium,
-                              color: C.text,
+                              ...captionStyle(),
+                              fontWeight: FONT_WEIGHTS.medium,
+                              color: theme().surfaces.group.foregrounds.text,
                             }}
                           >
                             {props.proactiveLabel}
                           </Text>
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          <Text
+                            style={{
+                              ...captionStyle(),
+                              color: theme().surfaces.group.foregrounds.muted,
+                            }}
+                          >
                             {props.proactiveNote}
                           </Text>
                         </View>

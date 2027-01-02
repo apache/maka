@@ -31,11 +31,12 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { ContextMenu, MenuItem } from 'nsh/base';
+import { ContextMenu, MenuItem, type TextViewRef } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
+import { markdownImageId } from './bodyImageGalleryCore';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
@@ -73,6 +74,11 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { useHost } from './host';
 export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
+import {
+  EMPTY_FIND_RANGES,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -91,35 +97,32 @@ import { SelectionToolbar } from './SelectionToolbar';
 import type { SideMark } from './sideQuestions';
 import { CARD_GAP, CONTROL_RADIUS } from './sideCardLayout';
 import {
-  ActionButton,
   Button,
-  C,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  captionTextStyle,
-  chatBodyTextStyle,
-  controlWellRadius,
-  dropdownMotionProps,
-  fontSizes,
-  fontWeights,
-  motion,
-  floatingStyle,
-  isTouchIdiom,
-  layered,
-  lineWidth,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  secondaryTextStyle,
-  singleLineText,
-  textTooltip,
-  useBakaNavigation,
-} from './ui';
+  Tooltip,
+  dropdownMotionConfig,
+  layeredColor,
+  lookRadius,
+  outerConcentricRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
+import { appearance } from './appearance';
+import { useBakaNavigation } from './bakaNavigation';
+
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMessage['handoff']> }) {
+  const theme = () => useResolvedTheme();
   const navigation = useBakaNavigation();
   const host = useHost();
   const ref = (): ScopedSessionRef => ({
@@ -130,36 +133,45 @@ export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMess
   const online = () => navigation!.work.online(ref().rootId);
   const title = () => props.handoff.title?.trim() || tr('Untitled conversation');
   const summary = computed(() => props.handoff.summary?.trim().replace(/\s+/g, ' '));
+  const controlRadius = () => (theme().terminal ? 0 : lookRadius(theme().look, CONTROL_RADIUS));
+  const secondaryLineStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View
       style={{
         width: '100%',
-        backgroundColor: C.surface,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        borderRadius: controlWellRadius(radius(CONTROL_RADIUS), CARD_GAP),
-        padding: CARD_GAP - lineWidth(),
+        backgroundColor: theme().surfaces.group.background,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        borderRadius: theme().terminal ? 0 : outerConcentricRadius(controlRadius(), CARD_GAP),
+        padding: CARD_GAP - theme().geometry.lineWidth,
         gap: CARD_GAP,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: CARD_GAP }}>
-        <Icon name="conversation" size={16} color={C.secondary} />
+        <Icon name="conversation" size={16} color={theme().surfaces.group.foregrounds.secondary} />
         <View style={{ flex: 1, minWidth: 0, paddingVertical: 4 }}>
           <Text
-            tooltip={textTooltip(title)}
+            tooltip={<Tooltip content={title()} />}
             style={{
-              ...secondaryTextStyle,
-              ...singleLineText,
-              fontWeight: fontWeights.semibold,
-              color: C.text,
+              ...secondaryLineStyle(),
+              ...SINGLE_LINE_TEXT,
+              fontWeight: FONT_WEIGHTS.semibold,
+              color: theme().surfaces.group.foregrounds.text,
             }}
           >
             {title()}
           </Text>
           <If when={summary()}>
             <Text
-              tooltip={textTooltip(summary)}
-              style={{ ...captionTextStyle, ...singleLineText, color: C.secondary }}
+              tooltip={<Tooltip content={summary()} />}
+              style={{
+                ...secondaryLineStyle(),
+                ...SINGLE_LINE_TEXT,
+                color: theme().surfaces.group.foregrounds.secondary,
+              }}
             >
               {summary()}
             </Text>
@@ -170,6 +182,8 @@ export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMess
         </If>
         <If when={navigation && online() && navigation.canOpenBeside(ref())}>
           <IconButton
+            emphasis="quiet"
+            surface="group"
             icon="split"
             label={tr('Open beside')}
             onPress={() => navigation!.work.openBeside(ref())}
@@ -177,12 +191,13 @@ export function BakaHandoffCard(props: { handoff: NonNullable<BakaTranscriptMess
         </If>
       </View>
       <If when={navigation}>
-        <ActionButton
+        <Button
+          emphasis="default"
+          surface="group"
           label={tr('Open chat')}
-          tone="default"
           style={{
             alignSelf: 'flex-end',
-            borderRadius: radius(CONTROL_RADIUS),
+            borderRadius: controlRadius(),
           }}
           disabled={!online()}
           onPress={() => navigation!.work.openMember(ref())}
@@ -227,6 +242,7 @@ export function createMergedBakaHeaderProps(options: {
 
 export function BakaReplyHeader(
   props: MergedBakaHeaderProps & {
+    workerResult?: () => BakaTranscriptMessage['workerResult'];
     inlineSummary?: () => JSX.Element;
     showTrailing?: () => boolean;
     trailing?: (options: { iconOnly: () => boolean }) => JSX.Element;
@@ -254,7 +270,17 @@ export function BakaReplyHeader(
       hasTrailing: hasTrailing(),
     }),
   );
-  const name = () => appearance().displayName || tr('Baka');
+  const worker = () => props.workerResult?.();
+  const name = () => {
+    const result = worker();
+    return result
+      ? `${tr('Agent')} · ${result.title.trim() || result.sessionId}`
+      : appearance().displayName || tr('Baka');
+  };
+  const nameTooltip = () => {
+    const result = worker();
+    return result ? `${name()}\n${result.rootId} / ${result.sessionId} · ${result.runId}` : name();
+  };
   return (
     <View
       onLayout={({ bounds }) => {
@@ -275,32 +301,39 @@ export function BakaReplyHeader(
           width: '100%',
         }}
       >
-        <BakaAvatarView
-          appearance={appearance()}
-          state={work?.visualState(host.rootId) ?? 'idle'}
-          size={20}
-        />
+        <If
+          when={worker()}
+          else={
+            <BakaAvatarView
+              appearance={appearance()}
+              state={work?.visualState(host.rootId) ?? 'idle'}
+              size={20}
+            />
+          }
+        >
+          <Icon name="conversation" size={18} color={useResolvedTheme().colors.secondary} />
+        </If>
         <Text
-          tooltip={textTooltip(name)}
+          tooltip={<Tooltip content={nameTooltip()} />}
           style={{
-            ...singleLineText,
+            ...SINGLE_LINE_TEXT,
             flexShrink: 1,
             minWidth: 0,
-            fontSize: fontSizes.secondary,
+            fontSize: FONT_SIZES.secondary,
             lineHeight: 18,
-            fontWeight: fontWeights.semibold,
-            color: C.text,
+            fontWeight: FONT_WEIGHTS.semibold,
+            color: useResolvedTheme().colors.text,
           }}
         >
           {name()}
         </Text>
         <If when={Boolean(props.timestamp())}>
           <Text
-            tooltip={textTooltip(props.timestampTooltip)}
+            tooltip={<Tooltip content={props.timestampTooltip()} />}
             style={{
-              fontSize: fontSizes.small,
+              fontSize: FONT_SIZES.small,
               lineHeight: 18,
-              color: C.muted,
+              color: useResolvedTheme().colors.muted,
               flexShrink: 0,
             }}
           >
@@ -345,6 +378,8 @@ export function BakaReplyHeader(
 
 /** Messages the Baka sent with `SendUser`, shown as its reply in the Chat view. */
 export function BakaReply(props: {
+  floating?: boolean;
+  editNote?: (note: string) => Promise<string | null>;
   messages: () => BakaTranscriptMessage[];
   bakaChat?(): boolean;
   hideFirstGroupHeader?(): boolean;
@@ -356,6 +391,7 @@ export function BakaReply(props: {
     send(prompt: string, message: BakaTranscriptMessage): boolean | Promise<boolean>;
   };
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
   sessionId?: string;
   imageSession?(target: string): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
@@ -386,6 +422,7 @@ export function BakaReply(props: {
   highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: (sequence: number) => string | undefined;
   onSubmitChoice?: BakaChoiceSubmitHandler;
   onDismissChoice?: BakaChoiceDismissHandler;
   openChoices?: () => readonly BakaOpenChoiceLike[];
@@ -405,13 +442,53 @@ export function BakaReply(props: {
     if (matched.size === prev.size && [...matched].every((id) => prev.has(id))) return;
     marked.set(matched);
   };
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const isTouch = () => shared.isTouchIdiom();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const highlightBg = () => {
+    const t = theme();
+    return layeredColor(
+      t.surfaces.sheet.background,
+      t.colors.text,
+      'selected',
+      t.dark,
+      t.highContrast,
+    );
+  };
+  const quietPanelFg = (role: 'muted' | 'secondary' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'panel' });
+    return resolveReadableToneAcross(
+      t.surfaces.panel.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const menuTextFg = () => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds.text,
+      [bg, resolveOpaqueLayer(t.surfaces.floating.states.hover, bg)],
+      t,
+    );
+  };
   const useBakaHeader = () => Boolean(props.bakaChat?.()) && !props.metrics;
   const headers = computed(() => bakaReplyHeaders(props.messages(), props.sessionId));
   return (
     <View
       class={
         props.highlighted && !reduceMotion()
-          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+          ? `transition-colors duration-${theme().motion.release} ease-[cubic-bezier(${theme().motion.easeCurve.join(',')})]`
           : undefined
       }
       style={{
@@ -419,21 +496,26 @@ export function BakaReply(props: {
         paddingTop: props.metrics || useBakaHeader() ? 0 : 8,
         paddingBottom: props.metrics || useBakaHeader() ? 0 : 8,
         gap: props.metrics ? 0 : useBakaHeader() ? 0 : 16,
-        borderRadius: radius(12),
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
         borderTopLeftRadius:
           props.highlighted?.() && props.hideFirstGroupHeader?.() && props.mergedHeaderCollapsed?.()
             ? 0
-            : radius(12),
+            : theme().terminal
+              ? 0
+              : lookRadius(theme().look, 12),
         borderTopRightRadius:
           props.highlighted?.() && props.hideFirstGroupHeader?.() && props.mergedHeaderCollapsed?.()
             ? 0
-            : radius(12),
-        backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+            : theme().terminal
+              ? 0
+              : lookRadius(theme().look, 12),
+        backgroundColor: props.highlighted?.() ? highlightBg() : undefined,
       }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
-          const header = () => useBakaHeader() && headers().get(message().sequence);
+          const header = () =>
+            (useBakaHeader() || !!message().workerResult) && headers().get(message().sequence);
           const segments = computed(() => splitSpecMarkdown(message().text));
           const plainText = () => formatBakaMessagePlainText(message());
           const hasText = () => isBakaMessageExportable(message());
@@ -569,20 +651,20 @@ export function BakaReply(props: {
               }
               class={
                 !reduceMotion()
-                  ? `group transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                  ? `group transition-colors duration-${theme().motion.release} ease-[cubic-bezier(${theme().motion.easeCurve.join(',')})]`
                   : 'group'
               }
               style={{
                 position: 'relative',
                 width: '100%',
                 gap: props.metrics ? 0 : useBakaHeader() ? 0 : 8,
-                borderRadius: radius(8),
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                 paddingHorizontal: isSequenceHighlighted() ? 6 : 0,
                 marginHorizontal: isSequenceHighlighted() ? -6 : 0,
                 paddingTop: isSequenceHighlighted() ? 4 : 0,
                 paddingBottom: (useBakaHeader() ? 24 : 0) + (isSequenceHighlighted() ? 4 : 0),
                 marginVertical: isSequenceHighlighted() ? -4 : 0,
-                backgroundColor: isSequenceHighlighted() ? layered(C.sheet, 'selected') : undefined,
+                backgroundColor: isSequenceHighlighted() ? highlightBg() : undefined,
               }}
             >
               <View style={{ gap: useBakaHeader() ? 6 : 8 }}>
@@ -597,15 +679,18 @@ export function BakaReply(props: {
                       <View
                         style={{
                           borderLeftWidth: 2,
-                          borderLeftColor: C.line,
+                          borderLeftColor: theme().colors.line,
                           paddingLeft: 8,
                           minWidth: 0,
                           maxWidth: '100%',
                         }}
                       >
                         <Button
+                          emphasis="quiet"
+                          size="sm"
+                          surface="panel"
                           accessibilityLabel={summary()}
-                          tooltip={textTooltip(() => (replyClipped() ? summary() : undefined))}
+                          tooltip={<Tooltip content={replyClipped() ? summary() : undefined} />}
                           onPress={() => props.onJumpToUserMessage?.(targetId())}
                           style={{
                             flexDirection: 'row',
@@ -614,17 +699,14 @@ export function BakaReply(props: {
                             alignSelf: 'flex-start',
                             minWidth: 0,
                             maxWidth: '100%',
-                            minHeight: isTouchIdiom() ? 32 : 24,
+                            minHeight: isTouch() ? 32 : 24,
                             paddingHorizontal: 4,
                             marginHorizontal: -4,
-                            paddingVertical: isTouchIdiom() ? 6 : 3,
-                            borderRadius: radius(4),
+                            paddingVertical: isTouch() ? 6 : 3,
+                            borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 4),
                           }}
-                          hoverStyle={quietHoverStyle()}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
                         >
-                          <Icon name="reply" size={12} color={C.muted} />
+                          <Icon name="reply" size={12} color={quietPanelFg('muted')} />
                           <Text
                             onTextLayout={({ lines }) => {
                               const shown = lines
@@ -637,13 +719,13 @@ export function BakaReply(props: {
                             }}
                             style={[
                               {
-                                fontSize: fontSizes.small,
+                                fontSize: FONT_SIZES.small,
                                 lineHeight: 16,
-                                color: C.secondary,
+                                color: quietPanelFg('secondary'),
                                 flexShrink: 1,
                                 minWidth: 0,
                               },
-                              singleLineText,
+                              SINGLE_LINE_TEXT,
                             ]}
                           >
                             {summary()}
@@ -655,7 +737,7 @@ export function BakaReply(props: {
                 </If>
                 <View style={{ gap: useBakaHeader() ? 6 : 12 }}>
                   <If when={!!message().discovery}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text style={{ ...captionStyle(), color: theme().colors.muted }}>
                       {tr('Proactive discovery')}
                     </Text>
                   </If>
@@ -668,14 +750,33 @@ export function BakaReply(props: {
                         cleanup(() => {
                           if (segmentMatches.delete(matchKey)) reportMatches();
                         });
+                        const textViewNode = signal<TextViewRef | null>(null);
+                        const partKey = `${bakaPartPrefix(message().sequence)}${initialSeg.key}`;
                         const toc =
                           initialSeg.kind === 'markdown'
-                            ? props.bindToc?.(
-                                `${bakaPartPrefix(message().sequence)}${initialSeg.key}`,
-                                message().sequence * 1e9 + initialSeg.start,
-                              )
+                            ? props.bindToc?.(partKey, message().sequence * 1e9 + initialSeg.start)
                             : undefined;
                         if (toc) cleanup(() => toc.dispose());
+                        const currentBindSearch = computed(() => props.bindSearch);
+                        const searchPart = computed(() => {
+                          const currentSeg = seg();
+                          if (currentSeg.kind !== 'markdown') return undefined;
+                          const bind = currentBindSearch();
+                          if (!bind) return undefined;
+                          const bound = bind(
+                            `${bakaPartPrefix(message().sequence)}${currentSeg.key}`,
+                          );
+                          cleanup(() => bound.dispose());
+                          return bound;
+                        });
+                        effect(() => {
+                          const bound = searchPart();
+                          const node = textViewNode();
+                          if (!bound) return;
+                          untracked(() => {
+                            bound.onRef(node);
+                          });
+                        });
                         return (
                           <If
                             when={seg().kind === 'spec'}
@@ -683,8 +784,8 @@ export function BakaReply(props: {
                               <ContextMenu
                                 offset={4}
                                 margin={8}
-                                {...dropdownMotionProps()}
-                                popupStyle={floatingStyle()}
+                                {...dropdownMotionConfig(theme())}
+                                popupStyle={resolveFloatingSurfaceStyle(theme())}
                                 onOpenChange={({ open }) => selection.holdForMenu(open)}
                                 trigger={
                                   <View
@@ -698,7 +799,10 @@ export function BakaReply(props: {
                                     }
                                   >
                                     <MessageTextView
-                                      ref={toc ? (node) => toc.onRef(node) : undefined}
+                                      ref={(node) => {
+                                        textViewNode.set(node);
+                                        toc?.onRef(node);
+                                      }}
                                       onHeadingsChange={
                                         toc ? (event) => toc.onHeadingsChange(event) : undefined
                                       }
@@ -707,6 +811,12 @@ export function BakaReply(props: {
                                           ? (event) => toc.onVisibleBlocksChange(event)
                                           : undefined
                                       }
+                                      searchMatches={
+                                        (searchPart()?.ranges() ??
+                                          EMPTY_FIND_RANGES) as FindTextRange[]
+                                      }
+                                      searchMatchesVersion={searchPart()?.version() ?? null}
+                                      currentSearchMatch={searchPart()?.current() ?? null}
                                       markdown={(() => {
                                         const s = seg();
                                         return s.kind === 'markdown' ? s.text : '';
@@ -768,25 +878,49 @@ export function BakaReply(props: {
                                       }}
                                       renderImage={
                                         props.sessionId
-                                          ? (image, context) => (
-                                              <Each
-                                                of={[
-                                                  props.imageSession?.(image.src) ??
-                                                    props.sessionId!,
-                                                ]}
-                                                key={(id) => id}
-                                              >
-                                                {(id) => (
-                                                  <MarkdownImageView
-                                                    image={() => image}
-                                                    sessionId={id()}
-                                                    linked={context.link != null}
-                                                    flow={context.flow}
-                                                    lineHeight={context.lineHeight}
-                                                  />
-                                                )}
-                                              </Each>
-                                            )
+                                          ? (image, context) => {
+                                              const linked = context.link != null;
+                                              const imageIndex =
+                                                typeof context.index === 'number'
+                                                  ? context.index
+                                                  : -1;
+                                              const galleryId =
+                                                !linked && imageIndex >= 0
+                                                  ? () => {
+                                                      const owner = props.galleryOwner?.(
+                                                        message().sequence,
+                                                      );
+                                                      return owner
+                                                        ? markdownImageId(
+                                                            owner,
+                                                            segKey,
+                                                            imageIndex,
+                                                            image.src,
+                                                          )
+                                                        : undefined;
+                                                    }
+                                                  : undefined;
+                                              return (
+                                                <Each
+                                                  of={[
+                                                    props.imageSession?.(image.src) ??
+                                                      props.sessionId!,
+                                                  ]}
+                                                  key={(id) => id}
+                                                >
+                                                  {(id) => (
+                                                    <MarkdownImageView
+                                                      image={() => image}
+                                                      sessionId={id()}
+                                                      linked={linked}
+                                                      flow={context.flow}
+                                                      lineHeight={context.lineHeight}
+                                                      galleryId={galleryId}
+                                                    />
+                                                  )}
+                                                </Each>
+                                              );
+                                            }
                                           : undefined
                                       }
                                       codeBlockActions={codeBlockActions()}
@@ -795,9 +929,12 @@ export function BakaReply(props: {
                                       )}
                                       styles={chatMarkdownStyles({
                                         reading: props.metrics
-                                          ? secondaryTextStyle
-                                          : chatBodyTextStyle(),
-                                        color: C.text,
+                                          ? captionStyle()
+                                          : resolveReadingTextStyle(theme(), {
+                                              chatLineSpacing: appearance.chatLineSpacing(),
+                                              includeLetterSpacing: false,
+                                            }),
+                                        color: theme().colors.text,
                                         compact: Boolean(props.metrics),
                                       })}
                                     />
@@ -808,11 +945,15 @@ export function BakaReply(props: {
                                   <MenuItem
                                     accessibilityLabel={tr('Copy selection')}
                                     onSelect={() => copySelection()?.()}
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {tr('Copy selection')}
                                     </Text>
                                   </MenuItem>
@@ -821,11 +962,15 @@ export function BakaReply(props: {
                                   <MenuItem
                                     accessibilityLabel={tr('Quick Q&A')}
                                     onSelect={() => askQuickQa()?.()}
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {tr('Quick Q&A')}
                                     </Text>
                                   </MenuItem>
@@ -833,11 +978,15 @@ export function BakaReply(props: {
                                 <MenuItem
                                   accessibilityLabel={tr('Copy message')}
                                   onSelect={() => copyText(plainText())}
-                                  style={{ ...menuRowStyle(), minWidth: 160 }}
-                                  hoverStyle={menuRowHoverStyle()}
-                                  focusStyle={menuRowHoverStyle()}
+                                  style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                  hoverStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
+                                  focusStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
                                 >
-                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                     {tr('Copy message')}
                                   </Text>
                                 </MenuItem>
@@ -845,11 +994,15 @@ export function BakaReply(props: {
                                   <MenuItem
                                     accessibilityLabel={tr('Reply')}
                                     onSelect={runReply}
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {tr('Reply')}
                                     </Text>
                                   </MenuItem>
@@ -865,11 +1018,15 @@ export function BakaReply(props: {
                                   <MenuItem
                                     accessibilityLabel={quoteLabel()}
                                     onSelect={() => runQuote(selection.current())}
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {quoteLabel()}
                                     </Text>
                                   </MenuItem>
@@ -878,11 +1035,15 @@ export function BakaReply(props: {
                                   <MenuItem
                                     accessibilityLabel={tr('Comment on selection…')}
                                     onSelect={() => runComment(selection.current())}
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {tr('Comment on selection…')}
                                     </Text>
                                   </MenuItem>
@@ -896,11 +1057,15 @@ export function BakaReply(props: {
                                         selection.currentPageBounds(),
                                       )
                                     }
-                                    style={{ ...menuRowStyle(), minWidth: 160 }}
-                                    hoverStyle={menuRowHoverStyle()}
-                                    focusStyle={menuRowHoverStyle()}
+                                    style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                    hoverStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
+                                    focusStyle={{
+                                      backgroundColor: theme().surfaces.floating.states.hover,
+                                    }}
                                   >
-                                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                       {askLabel()}
                                     </Text>
                                   </MenuItem>
@@ -911,8 +1076,8 @@ export function BakaReply(props: {
                             <ContextMenu
                               offset={4}
                               margin={8}
-                              {...dropdownMotionProps()}
-                              popupStyle={floatingStyle()}
+                              {...dropdownMotionConfig(theme())}
+                              popupStyle={resolveFloatingSurfaceStyle(theme())}
                               trigger={
                                 <View>
                                   <SpecView
@@ -936,11 +1101,15 @@ export function BakaReply(props: {
                               <MenuItem
                                 accessibilityLabel={tr('Copy message')}
                                 onSelect={() => copyText(plainText())}
-                                style={{ ...menuRowStyle(), minWidth: 160 }}
-                                hoverStyle={menuRowHoverStyle()}
-                                focusStyle={menuRowHoverStyle()}
+                                style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                hoverStyle={{
+                                  backgroundColor: theme().surfaces.floating.states.hover,
+                                }}
+                                focusStyle={{
+                                  backgroundColor: theme().surfaces.floating.states.hover,
+                                }}
                               >
-                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                   {tr('Copy message')}
                                 </Text>
                               </MenuItem>
@@ -948,11 +1117,15 @@ export function BakaReply(props: {
                                 <MenuItem
                                   accessibilityLabel={tr('Reply')}
                                   onSelect={runReply}
-                                  style={{ ...menuRowStyle(), minWidth: 160 }}
-                                  hoverStyle={menuRowHoverStyle()}
-                                  focusStyle={menuRowHoverStyle()}
+                                  style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                  hoverStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
+                                  focusStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
                                 >
-                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                     {tr('Reply')}
                                   </Text>
                                 </MenuItem>
@@ -964,11 +1137,15 @@ export function BakaReply(props: {
                                 <MenuItem
                                   accessibilityLabel={tr('Quote message')}
                                   onSelect={() => runQuote(null)}
-                                  style={{ ...menuRowStyle(), minWidth: 160 }}
-                                  hoverStyle={menuRowHoverStyle()}
-                                  focusStyle={menuRowHoverStyle()}
+                                  style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                  hoverStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
+                                  focusStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
                                 >
-                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                     {tr('Quote message')}
                                   </Text>
                                 </MenuItem>
@@ -977,11 +1154,15 @@ export function BakaReply(props: {
                                 <MenuItem
                                   accessibilityLabel={tr('Ask beside')}
                                   onSelect={() => runAskBeside(null)}
-                                  style={{ ...menuRowStyle(), minWidth: 160 }}
-                                  hoverStyle={menuRowHoverStyle()}
-                                  focusStyle={menuRowHoverStyle()}
+                                  style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+                                  hoverStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
+                                  focusStyle={{
+                                    backgroundColor: theme().surfaces.floating.states.hover,
+                                  }}
                                 >
-                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  <Text style={{ ...captionStyle(), color: menuTextFg() }}>
                                     {tr('Ask beside')}
                                   </Text>
                                 </MenuItem>
@@ -995,6 +1176,7 @@ export function BakaReply(props: {
                   <If when={!!props.sessionId && (message().attachments?.length ?? 0) > 0}>
                     <ArtifactAttachments
                       sessionId={props.sessionId!}
+                      galleryOwner={() => props.galleryOwner?.(message().sequence)}
                       attachments={message().attachments!}
                       preview={props.previewImage}
                       openAttachment={props.openAttachment}
@@ -1010,6 +1192,8 @@ export function BakaReply(props: {
                         bakaChoiceItemKey(message().sequence, message().choices!.id);
                       return (
                         <BakaChoiceCard
+                          floating={props.floating}
+                          editNote={props.editNote}
                           sessionId={props.sessionId}
                           sequence={message().sequence}
                           choices={() => message().choices!}
@@ -1043,6 +1227,9 @@ export function BakaReply(props: {
                   </If>
                   <If when={!!message().discovery && !!props.openInvestigation}>
                     <Button
+                      emphasis="quiet"
+                      size="sm"
+                      surface="panel"
                       accessibilityLabel={tr('Open investigation')}
                       onPress={() =>
                         props.openInvestigation?.(message().discovery!.workerSessionId)
@@ -1054,8 +1241,8 @@ export function BakaReply(props: {
                         alignItems: 'center',
                       }}
                     >
-                      <Icon name="split" color={C.accentText} />
-                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                      <Icon name="split" color={quietPanelFg('accentText')} />
+                      <Text style={{ ...captionStyle(), color: quietPanelFg('accentText') }}>
                         {tr('Open investigation')}
                       </Text>
                     </Button>
@@ -1070,7 +1257,7 @@ export function BakaReply(props: {
                       class={
                         useBakaHeader()
                           ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                          : platform.idiom === 'terminal' || isTouchIdiom()
+                          : theme().terminal || isTouch()
                             ? undefined
                             : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
                       }
@@ -1096,14 +1283,21 @@ export function BakaReply(props: {
                               gap: 4,
                               minWidth: 0,
                               marginLeft:
-                                platform.idiom === 'terminal' || (!hasText() && !canReply())
+                                theme().terminal || (!hasText() && !canReply())
                                   ? 0
                                   : compactCopyInset,
                             }
                       }
                     >
                       <If when={canReply()}>
-                        <IconButton compact label={tr('Reply')} icon="reply" onPress={runReply} />
+                        <IconButton
+                          emphasis="quiet"
+                          size="sm"
+                          surface="panel"
+                          label={tr('Reply')}
+                          icon="reply"
+                          onPress={runReply}
+                        />
                       </If>
                       <If when={hasText()}>
                         <LocalMessageCopy text={plainText} />
@@ -1113,7 +1307,9 @@ export function BakaReply(props: {
                       </If>
                       <If when={hasText() && !!props.quote}>
                         <IconButton
-                          compact
+                          emphasis="quiet"
+                          size="sm"
+                          surface="panel"
                           label={quoteLabel()}
                           icon="snippet"
                           focusable={selection.current()?.trim() ? false : undefined}
@@ -1122,7 +1318,9 @@ export function BakaReply(props: {
                       </If>
                       <If when={hasText() && !!props.askBeside}>
                         <IconButton
-                          compact
+                          emphasis="quiet"
+                          size="sm"
+                          surface="panel"
                           label={askLabel()}
                           icon="ask"
                           focusable={selection.current()?.trim() ? false : undefined}
@@ -1131,10 +1329,10 @@ export function BakaReply(props: {
                       </If>
                       <If when={showTimestamp()}>
                         <Text
-                          tooltip={textTooltip(timestampTooltip)}
+                          tooltip={<Tooltip content={timestampTooltip()} />}
                           style={{
-                            color: C.muted,
-                            ...menuDetailTextStyle,
+                            color: theme().colors.muted,
+                            ...resolveMenuDetailTextStyle(theme()),
                             flexShrink: 1,
                           }}
                         >
@@ -1194,8 +1392,8 @@ export function BakaReply(props: {
                 flexDirection: 'row',
                 alignItems: 'flex-start',
                 gap: isSelecting() ? 8 : 0,
-                borderRadius: radius(12),
-                backgroundColor: isSelected() ? C.accent + '12' : undefined,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+                backgroundColor: isSelected() ? theme().states.selected : undefined,
                 paddingHorizontal: isSelecting() ? 6 : 0,
                 marginHorizontal: isSelecting() ? -6 : 0,
               }}
@@ -1223,6 +1421,7 @@ export function BakaReply(props: {
             >
               <If when={header() && !(header() === 'first' && props.hideFirstGroupHeader?.())}>
                 <BakaReplyHeader
+                  workerResult={() => message().workerResult}
                   paneWidth={props.paneWidth}
                   timestamp={timestamp}
                   timestampTooltip={timestampTooltip}
@@ -1240,9 +1439,18 @@ export function BakaReply(props: {
 
 /** Shown under a finished Turn that ended without a message and without going to sleep. */
 export function BakaNote(props: { text: () => string }) {
+  const theme = () => useResolvedTheme();
   return (
     <View style={{ paddingVertical: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{props.text()}</Text>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: theme().colors.muted,
+        }}
+      >
+        {props.text()}
+      </Text>
     </View>
   );
 }

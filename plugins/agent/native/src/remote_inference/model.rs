@@ -563,9 +563,6 @@ async fn publish_catalog(
         if let Some(lease_rx) = &mut lease_changes {
             lease_rx.borrow_and_update();
         }
-        if let Some(probes) = &mut probes {
-            probes.borrow_and_update();
-        }
         let snapshot = async {
             let scope = resolve_peer_scope(&owner.configuration, &peer).await?;
             let native = if scope.allows_any_models() {
@@ -626,15 +623,7 @@ async fn publish_catalog(
                 changed.map_err(|e| e.to_string())?;
                 CatalogRead::Refresh
             }
-            changed = async {
-                match &mut probes {
-                    Some(probes) => probes.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                changed.map_err(|e| e.to_string())?;
-                CatalogRead::Snapshot
-            }
+            changed = probes.changed() => changed.map_err(|e| e.to_string())?,
         };
     }
     drop(owner);

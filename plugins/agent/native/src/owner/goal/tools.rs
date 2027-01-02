@@ -21,7 +21,6 @@ use super::*;
 use maka_agent_facts::{tool_call::ToolRejection, tool_output::ToolOutput, tools::*};
 use maka_goal::goal::{Report, ReportKind};
 
-pub(in crate::owner) const NAMES: &[&str] = &["CreateGoal", "GetGoal", "GoalStatus"];
 const CREATE: &str = "Create a persistent Goal for this conversation ONLY when the user explicitly asks to create or set a Goal. Do not infer a Goal from ordinary tasks. Provide token_budget only if explicitly requested by the user. The current execution becomes its first iteration; unfinished active Goals automatically continue after a turn ends. Cannot replace an unfinished Goal.";
 const READ: &str = "Read this conversation's Goal, current status, token consumption, remaining budget and elapsed time. Missing usage means consumption is a lower bound and remaining budget is unknown.";
 const UPDATE: &str = "Record Goal progress or change status. Use GetGoal to read the current status and budget. achieved: objective actually accomplished, no work remains; include evidence. paused: ONLY on the user's explicit request; stop Goal work. blocked: the same blocking condition has recurred across at least three consecutive Goal turns and no meaningful progress is possible without user input or an external change. Do not block for an isolated failure, uncertainty, difficult work or a nearly exhausted budget. progress records a checkpoint and keeps pursuing. A resumed blocked Goal starts a fresh blockage audit. Cannot change budgets or resume a paused Goal.";
@@ -48,7 +47,7 @@ fn description(name: &str) -> &'static str {
 }
 impl Goals {
     pub fn tools(self: &Arc<Self>) -> Vec<ToolRegistration> {
-        NAMES
+        GOAL_TOOL_NAMES
             .iter()
             .map(|&name| ToolRegistration {
                 definition: ToolDefinition {
@@ -77,7 +76,7 @@ impl Goals {
 }
 impl ToolPreparer for Goals {
     fn names(&self) -> Vec<String> {
-        NAMES.iter().map(|name| (*name).into()).collect()
+        GOAL_TOOL_NAMES.iter().map(|name| (*name).into()).collect()
     }
     fn prepare(
         &self,
@@ -225,7 +224,6 @@ impl ToolPreparer for Goals {
                                         if selection.executor == "external" =>
                                     {
                                         BackgroundGrant::Executor(ExecutorApproval {
-                                            allow_baka_memory: false,
                                             target,
                                             selection: selection.clone(),
                                             sandbox_ceiling: Some(

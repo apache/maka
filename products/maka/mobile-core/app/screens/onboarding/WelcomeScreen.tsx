@@ -32,7 +32,11 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
-export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
+export function WelcomeScreen(props: {
+  onStartScan: () => void;
+  onOpenLog: () => void;
+  onCloseModal?: () => void;
+}) {
   const insets = safeAreaInsets();
   const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
@@ -57,9 +61,21 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
     <NavPage
       style={{ flex: 1 }}
       title={props.onCloseModal ? tr('Add Computer') : ''}
-      headerTransparent
+      headerTransparent={platform.os !== 'android'}
       headerShadowVisible={false}
-      headerLeft={isAvailable ? closeButton() : undefined}
+      ios={{
+        headerLeftItems: props.onCloseModal
+          ? [
+              {
+                key: 'cancel',
+                systemItem: 'cancel',
+                label: tr('Cancel'),
+                onPress: props.onCloseModal,
+              },
+            ]
+          : [],
+      }}
+      headerLeft={isAvailable && platform.os !== 'ios' ? closeButton() : undefined}
       headerRight={isAvailable && !props.onCloseModal ? <LanguageHeaderButton /> : undefined}
       header={
         isAvailable ? undefined : (
@@ -76,7 +92,7 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
         style={{ flex: 1, backgroundColor: token('canvas') }}
         contentStyle={{
           flexGrow: 1,
-          paddingTop: isAvailable ? insets().top + 52 : 16,
+          paddingTop: isAvailable && platform.os !== 'android' ? insets().top + 52 : 16,
           paddingBottom: Math.max(insets().bottom, 20) + 12,
           paddingLeft: Math.max(insets().left, spacing.pageX + 4),
           paddingRight: Math.max(insets().right, spacing.pageX + 4),
@@ -148,6 +164,9 @@ export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: (
               openAdvancedConnectSheet();
             }}
           />
+          <If when={platform.os === 'ios' && !props.onCloseModal}>
+            <ActionButton title={tr('Diagnostics')} variant="quiet" onPress={props.onOpenLog} />
+          </If>
         </View>
       </Scroll>
     </NavPage>

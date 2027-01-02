@@ -29,9 +29,11 @@ export type NoticeTone = 'info' | 'warning' | 'destructive' | 'success';
 export function BannerNotice(props: {
   tone?: NoticeTone;
   title: string;
+  compact?: boolean;
   source?: string;
   detail?: string;
   actionLabel?: string;
+  actionDisabled?: boolean;
   onAction?: () => void;
   onDismiss?: () => void;
 }) {
@@ -79,10 +81,10 @@ export function BannerNotice(props: {
   return (
     <View
       style={{
-        marginHorizontal: spacing.pageX,
-        marginBottom: 14,
-        paddingHorizontal: 14,
-        paddingVertical: 12,
+        marginHorizontal: props.compact ? 0 : spacing.pageX,
+        marginBottom: props.compact ? 8 : 14,
+        paddingHorizontal: props.compact ? 10 : 14,
+        paddingVertical: props.compact ? 8 : 12,
         borderRadius: spacing.groupRadius,
         borderCurve: 'continuous',
         backgroundColor: bg(),
@@ -118,6 +120,10 @@ export function BannerNotice(props: {
       <If when={props.actionLabel && props.onAction}>
         <Button
           accessibilityLabel={props.actionLabel}
+          disabled={props.actionDisabled}
+          disabledStyle={
+            tone() === 'warning' ? { backgroundColor: token('warning-tint') } : undefined
+          }
           onPress={props.onAction}
           style={{
             minWidth: spacing.rowMinHeight,

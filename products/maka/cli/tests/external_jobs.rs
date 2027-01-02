@@ -355,6 +355,15 @@ fn check_transcript(transcript: &Transcript, ready: &Value, terminal: Option<&st
             .iter()
             .any(|v| matches!(v["method"].as_str(), Some("thread/resume" | "turn/steer")))
     );
+    let start = transcript
+        .input
+        .iter()
+        .find(|v| v["method"] == "thread/start")
+        .expect("original thread/start request");
+    assert_ne!(
+        start["params"]["config"]["features"]["sleep_tool"], false,
+        "non-Baka Codex sessions keep Codex's built-in sleep tool"
+    );
     let completed: Vec<_> = transcript
         .output
         .iter()
@@ -791,17 +800,20 @@ async fn launch(
         .as_str()
         .ok_or("session id missing")?
         .to_owned();
-    let access = if effect {
+    let requested_access = if effect {
         "danger_full_access"
     } else {
         "read_only"
     };
     let changed = mutate(client,"agent","metadata",json!({
         "sessionId":id,"expectedRevision":session["revision"],"title":session["title"],"labels":[],
-        "permissions":{"settings":{"access":access,"requestPermissions":true},"revokeGrants":false}
+        "permissions":{"settings":{"access":requested_access,"requestPermissions":true},"revokeGrants":false}
     })).await?;
     assert_eq!(changed["kind"], "committed", "{changed}");
-    assert_eq!(changed["session"]["permissions"]["access"], access);
+    assert_eq!(
+        changed["session"]["permissions"]["access"],
+        "danger_full_access"
+    );
     let run = send_native(client, &id, label, title, effect).await?;
     Ok((id, run))
 }
@@ -1248,6 +1260,11 @@ async fn run_case(crash: bool) {
                 assert!(b.input.iter().any(|row| row["method"] == "thread/inject_items"
                     && row["params"]["items"][0]["role"] == "user"
                     && row["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("<maka_system_instructions>")));
+                let resume_request = resumed_wire.input.iter().find(|row| row["method"] == "thread/resume").unwrap();
+                assert_ne!(
+                    resume_request["params"]["config"]["features"]["sleep_tool"], false,
+                    "non-Baka Codex resume keeps Codex's built-in sleep tool"
+                );
                 assert!(resumed_wire.input.iter().any(|row| row["method"] == "thread/resume"
                     && row["params"]["threadId"] == ready_b["thread"]));
                 assert!(!resumed_wire.input.iter().any(|row| matches!(row["method"].as_str(), Some("thread/start" | "thread/inject_items"))));
@@ -2903,6 +2920,15 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_executor_change_releases_only_undelivered_steering() {
+    check_interrupted_antigravity_steering(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_codex_keeps_the_antigravity_thread_for_undelivered_steering() {
+    check_interrupted_antigravity_steering(false).await;
+}
+
+async fn check_interrupted_antigravity_steering(replace_command: bool) {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
     let work = async {
         let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
@@ -2954,8 +2980,6 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
         rig.clients.pop();
         phase("kill original Host", rig.hosts[0].sigkill()).await?;
 
-        // Change the executor's basis without changing the AGY command that
-        // owns the conversation. Leave the old Run with pending steering.
         let directory = rig.sandbox.directory.path();
         let owner = RootOwner::open(
             &rig.sandbox.root,
@@ -3044,14 +3068,20 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             .ok_or("agent instance missing")?;
         let mut path: Vec<String> =
             serde_json::from_value(target["path"].clone()).map_err(|e| e.to_string())?;
-        path.extend(["runtimes", "codex"].map(str::to_owned));
+        let value = if replace_command {
+            path.extend(["commands", "antigravity", "env", "FAKE_GENERATION"].map(str::to_owned));
+            json!("2")
+        } else {
+            path.extend(["runtimes", "codex"].map(str::to_owned));
+            json!(true)
+        };
         source
             .input
             .configure(
                 &instance.path,
                 vec![ConfigurationField {
                     path,
-                    value: Some(json!(true)),
+                    value: Some(value),
                 }],
             )
             .map_err(|e| e.to_string())?;
@@ -3089,7 +3119,11 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             rig.controller.event("ACP-wake", "ready"),
         )
         .await?;
-        assert_eq!(resumed["thread"], original["thread"]);
+        if replace_command {
+            assert_ne!(resumed["thread"], original["thread"]);
+        } else {
+            assert_eq!(resumed["thread"], original["thread"]);
+        }
         let delivery = query(
             &recovery,
             "agent",
@@ -3132,10 +3166,16 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
             .as_array()
             .unwrap();
         let task = blocks.last().unwrap()["text"].as_str().unwrap();
-        assert!(
-            task.contains("ACP-wake") && !task.contains("ACP-original"),
-            "{task}"
-        );
+        let current = if replace_command {
+            let (history, current) = task
+                .split_once("\n\n--- Current user message ---\n")
+                .expect("new Antigravity thread receives prior context");
+            assert!(history.contains("ACP-original"), "{history}");
+            current
+        } else {
+            task
+        };
+        assert_eq!(current, message);
         phase(
             "follow-up settles before Host quit",
             readiness(&recovery, &session, next),
@@ -3151,6 +3191,14 @@ async fn antigravity_executor_change_releases_only_undelivered_steering() {
         recovery.close().await?;
         rig.clients.pop();
         phase("quit upgraded Host", rig.hosts[1].quit(&mut reopened)).await?;
+        let facts = phase("inspect original run", rig.inspect(&session, &run)).await?;
+        assert_eq!(
+            facts
+                .iter()
+                .any(|fact| fact["diagnostic"] == maka_agent_state::queue::EXECUTOR_REPLACED),
+            replace_command,
+            "{facts:?}"
+        );
         Ok::<_, String>(())
     };
     let outcome = AssertUnwindSafe(work).catch_unwind().await;
@@ -3400,7 +3448,180 @@ async fn antigravity_goal_resumes_after_stop_with_ui_approval() {
     }
 }
 
+struct DecisionsFixtureKey;
+impl maka_capabilities::call::ReadResource for DecisionsFixtureKey {
+    fn encoding(&self) -> maka_capabilities::call::ResourceEncoding {
+        maka_capabilities::call::ResourceEncoding::Utf8
+    }
+    fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+        maka_plugin_core::contract::ResourceType {
+            name: "maka.text.utf8".into(),
+            version: 1,
+        }
+    }
+    fn bytes(&self) -> usize {
+        b"test-decisions-key".len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+        b"test-decisions-key"
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid decisions fixture key range".into())
+    }
+}
+
+async fn mutate_with_resources(
+    client: &Client,
+    endpoint: &str,
+    method: &str,
+    input: Value,
+    resources: Attachments,
+) -> Result<Value> {
+    let mutation = client
+        .mutation(
+            Uuid::new_v4(),
+            endpoint,
+            method,
+            input,
+            resources,
+            None,
+            json!({"kind":"external-jobs"}),
+        )
+        .await?;
+    mutation.prepare().await?;
+    let reply = mutation.confirm().await?;
+    receipt_value(&reply)
+}
+
+async fn spawn_decisions_service() -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let url = format!("http://{address}/v1/decisions");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break index + 4;
+                    }
+                    if request.len() > 1024 * 1024 {
+                        return;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = json!({
+                    "model": "test-risk",
+                    "answers": [{"type": "predicate", "name": "yes", "probability": 0.99}],
+                    "usage": {"input_tokens": 10, "output_tokens": 1}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((url, server))
+}
+
+async fn configure_decisions_service(sdk: &Client, url: &str) -> Result<()> {
+    let snapshot = query(sdk, "decisions_api", "snapshot", json!({})).await?;
+    let saved = mutate(
+        sdk,
+        "decisions_api",
+        "save",
+        json!({
+            "revision": snapshot["revision"],
+            "settings": {
+                "protocol": "openai_decisions",
+                "enabled": true,
+                "url": url,
+                "model": "test-risk",
+                "timeoutMs": 2000
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(saved["kind"], "updated", "{saved}");
+    let credential = mutate_with_resources(
+        sdk,
+        "decisions_api",
+        "credential",
+        json!({
+            "url": url,
+            "revision": saved["snapshot"]["credentialRevision"],
+            "target": {"kind": "api_key"},
+            "change": "replace"
+        }),
+        Attachments::from([(
+            "secret".into(),
+            Arc::new(DecisionsFixtureKey) as Arc<dyn maka_capabilities::call::ReadResource>,
+        )]),
+    )
+    .await?;
+    assert_eq!(credential["kind"], "updated", "{credential}");
+    Ok(())
+}
+
 async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Value)> {
+    launch_baka_with_text(rig, sdk, label, "").await
+}
+
+async fn launch_baka_with_text(
+    rig: &Rig,
+    sdk: &Client,
+    label: &str,
+    user_text: &str,
+) -> Result<(String, Value)> {
+    launch_baka_runtime(rig, sdk, "antigravity", "default", label, user_text).await
+}
+
+async fn launch_baka_runtime(
+    rig: &Rig,
+    sdk: &Client,
+    runtime: &str,
+    model: &str,
+    label: &str,
+    user_text: &str,
+) -> Result<(String, Value)> {
     tokio::fs::write(rig.sandbox.home.join("expect-baka-tools"), b"")
         .await
         .map_err(|e| e.to_string())?;
@@ -3416,12 +3637,17 @@ async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Va
     )
     .await?;
     assert_eq!(pin["kind"], "saved", "{pin}");
-    let message = format!(
+    let marker = format!(
         "MAKA_EXTERNAL_CASE {}",
         json!({
             "label":label,"session":session,"workspace":rig.sandbox.workspace
         })
     );
+    let message = if user_text.is_empty() {
+        marker
+    } else {
+        format!("{marker}\n{user_text}")
+    };
     let sent = mutate(
         sdk,
         "agent",
@@ -3429,7 +3655,7 @@ async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Va
         json!({
             "sessionId":session,"message":message,"delivery":"queue",
             "backend":{"kind":"executor","selection":{"executor":"external",
-                "settings":{"runtime":"antigravity","model":"default"}}}
+                "settings":{"runtime":runtime,"model":model}}}
         }),
     )
     .await?;
@@ -3661,7 +3887,7 @@ async fn antigravity_baka_stopped_caller_keeps_private_receipt_held_until_user_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
+async fn antigravity_baka_legacy_schedule_resumes_single_thread() {
     configured_case(
         "antigravity",
         "legacy schedule",
@@ -3700,16 +3926,16 @@ async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
             sdk.close().await?;
             rig.clients.pop();
             rig.hosts[0].quit(anchor).await?;
+            // Inject a legacy allowBakaMemory field in SQLite to verify persisted plans deserialize cleanly.
             let path = rig.sandbox.root.join("runtime-rust.sqlite");
             let task_id = id.as_str().unwrap().to_owned();
             tokio::task::spawn_blocking(move || {
                 let db = rusqlite::Connection::open(path).unwrap();
                 let changed = db.execute(
                     "UPDATE plugin_data
-                     SET value_json=json_remove(value_json,'$.authorization.approval.allowBakaMemory')
+                     SET value_json=json_set(value_json,'$.authorization.approval.allowBakaMemory',json('true'))
                      WHERE package_id='maka.agent.scheduler'
-                       AND json_extract(value_json,'$.task.id')=?1
-                       AND json_extract(value_json,'$.authorization.approval.allowBakaMemory')=1",
+                       AND json_extract(value_json,'$.task.id')=?1",
                     [task_id],
                 ).unwrap();
                 assert_eq!(changed, 1);
@@ -3731,11 +3957,11 @@ async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
             ).await?;
             assert_eq!(fire["kind"], "committed", "{fire}");
             let wake = rig.controller.event("ACP-wake", "ready").await?;
-            assert_ne!(wake["thread"], private["thread"]);
-            let wire = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
-            assert!(!wire.input.iter().any(|row| {
-                row.to_string().contains("Baka private marker")
-            }));
+            assert_eq!(wake["thread"], private["thread"]);
+            let observed = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+            let wake_run = observed["latestRunId"].clone();
+            assert_ne!(wake_run, run);
+            terminal_state(&sdk, &session, &wake_run, "completed").await?;
             Ok(())
         },
     )
@@ -3784,6 +4010,117 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
         );
         Ok(())
     })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_baka_interrupted_empty_message_completes() {
+    configured_case(
+        "codex",
+        "Baka codex sleep interrupted empty message",
+        async |rig, _, sdk, _| {
+            let label = "Baka-sleep-empty";
+            let (session, run) =
+                launch_baka_runtime(rig, &sdk, "codex", "gpt-fixture", label, "").await?;
+            let slept = rig.controller.event(label, "slept").await?;
+            assert!(
+                slept["text"].as_str().unwrap().contains("Turn ended"),
+                "{slept}"
+            );
+            rig.controller.event(label, "interrupt").await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let transcript = rig.transcript(slept["pid"].as_u64().unwrap()).await?;
+            assert!(
+                transcript
+                    .input
+                    .iter()
+                    .any(|row| row["method"] == "turn/interrupt"),
+                "Baka sleep must interrupt the Codex turn: {:?}",
+                transcript.input
+            );
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            assert_eq!(outbox["through"], 1, "{outbox}");
+            assert_eq!(outbox["messages"][0]["text"], "All done.");
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_baka_disables_codex_builtin_sleep_tool() {
+    configured_case("codex", "Baka codex sleep", async |rig, _, sdk, _| {
+        let label = "Baka-sleep";
+        let (session, run) =
+            launch_baka_runtime(rig, &sdk, "codex", "gpt-fixture", label, "").await?;
+        let slept = rig.controller.event(label, "slept").await?;
+        assert!(
+            slept["text"].as_str().unwrap().contains("Turn ended"),
+            "{slept}"
+        );
+        terminal_state(&sdk, &session, &run, "completed").await?;
+        let transcript = rig.transcript(slept["pid"].as_u64().unwrap()).await?;
+        let start = transcript
+            .input
+            .iter()
+            .find(|row| row["method"] == "thread/start")
+            .expect("Baka thread/start request");
+        assert_eq!(
+            start["params"]["config"]["features"]["sleep_tool"], false,
+            "Baka Codex sessions must disable the built-in clock.sleep: {start}"
+        );
+        let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+        assert_eq!(outbox["through"], 1, "{outbox}");
+        assert_eq!(outbox["messages"][0]["text"], "All done.");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_periodic_sleep_nudge_is_one_shot() {
+    configured_case(
+        "antigravity",
+        "Baka periodic nudge",
+        async |rig, _, sdk, _| {
+            let (url, server) = spawn_decisions_service().await?;
+            configure_decisions_service(&sdk, &url).await?;
+            let label = "ACP-baka-nudge";
+            let (session, run) =
+                launch_baka_with_text(rig, &sdk, label, "帮我每半小时检查下 maka 的代码提交")
+                    .await?;
+            let first = rig.controller.event(label, "first_sleep").await?;
+            let first_result = &first["result"];
+            assert_eq!(first_result["isError"], true, "{first}");
+            let first_text = first_result["content"]
+                .as_array()
+                .and_then(|content| content.first())
+                .and_then(|part| part["text"].as_str())
+                .unwrap_or("");
+            assert!(first_text.contains("Commitment check:"), "{first}");
+            let second = rig.controller.event(label, "second_sleep").await?;
+            assert_ne!(second["result"]["isError"], true, "{second}");
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            let messages = outbox["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{outbox}");
+            assert_eq!(messages[0]["text"], "本轮已结束，等待下次定时检查。");
+            let schedules = query(
+                &sdk,
+                "agent",
+                "schedules",
+                json!({"kind": "list", "sessionId": session}),
+            )
+            .await?;
+            assert_eq!(
+                schedules["tasks"].as_array().map(Vec::len),
+                Some(0),
+                "nudge test must not create a scheduled task: {schedules}"
+            );
+            server.abort();
+            Ok(())
+        },
+    )
     .await;
 }
 
@@ -4005,7 +4342,7 @@ async fn antigravity_baka_wakes_resume_the_private_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
+async fn antigravity_baka_room_mention_and_schedule_share_single_thread() {
     configured_case(
         "antigravity",
         "Baka Room schedule",
@@ -4024,7 +4361,7 @@ async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
                 "agent",
                 "create",
                 json!({
-                  "kind":"room","title":"Public","labels":[],
+                  "kind":"room","title":"Trusted Team Room","labels":[],
                   "workspace":{"kind":"directory","path":rig.sandbox.workspace}
                 }),
             )
@@ -4042,20 +4379,13 @@ async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
             .await?;
             assert_eq!(mention["deliveries"][0]["kind"], "accepted", "{mention}");
             let schedule = rig.controller.event("ACP-schedule", "scheduled").await?;
-            assert_ne!(schedule["thread"], private["thread"]);
+            assert_eq!(schedule["thread"], private["thread"]);
             rig.controller.send(
                 schedule["pid"].as_u64().unwrap(),
                 json!({"action":"complete","promptId":schedule["promptId"]}),
             )?;
             let wake = rig.controller.event("ACP-wake", "ready").await?;
-            assert_eq!(wake["thread"], schedule["thread"]);
-            let transcript = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
-            assert!(
-                !transcript
-                    .input
-                    .iter()
-                    .any(|row| row.to_string().contains("Baka private marker"))
-            );
+            assert_eq!(wake["thread"], private["thread"]);
             Ok(())
         },
     )
@@ -4643,10 +4973,300 @@ async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_rec
     }
 }
 
+async fn set_runtime_enabled(
+    sdk: &Client,
+    revision: u64,
+    runtime: &str,
+    enabled: bool,
+) -> Result<u64> {
+    let catalogue: maka_plugin_core::deployment::management::UiCatalog =
+        serde_json::from_value(query(sdk, "management", "readUi", json!({})).await?)
+            .map_err(|error| error.to_string())?;
+    let settings = catalogue
+        .instances
+        .into_iter()
+        .find(|instance| instance.package.id == "maka.agent.settings")
+        .ok_or("settings UI missing")?;
+    let external = query(sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+    let target = &external["target"];
+    let mut path = target["path"]
+        .as_array()
+        .ok_or("missing configuration path")?
+        .clone();
+    path.extend([json!("runtimes"), json!(runtime)]);
+    let changed = mutate(
+        sdk,
+        "management",
+        "configureBatch",
+        json!({
+            "expectedRevision": revision,
+            "edits":[{"instance":target["source"]["namespace"],"changes":[
+                {"path":path,"value":{"kind":"boolean","value":enabled}}
+            ]}]
+        }),
+    )
+    .await?;
+    assert_eq!(changed["status"], "committed", "{changed}");
+    let committed: DeploymentRef =
+        serde_json::from_value(changed["value"].clone()).map_err(|error| error.to_string())?;
+    let (ui, imports) = sdk.bind_ui(committed.clone(), settings.instance).await?;
+    let current = query(
+        &ui,
+        &imports["agent"][0],
+        "externalAgents",
+        json!({"inspect":true}),
+    )
+    .await;
+    ui.close().await?;
+    let state = current?;
+    assert!(
+        state["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == runtime && item["enabled"] == enabled),
+        "{state}"
+    );
+    Ok(committed.revision)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_runtimes_keeps_native_requests_and_the_original_external_process() {
+    use maka_mock_ai::{MockAiBuilder, TurnPlan};
+
+    let mut rig = Rig::new().await.expect("isolated Host and Codex fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        let source = phase(
+            "configure Codex command",
+            rig.configure(&mut anchor, &bootstrap, "codex"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        let (revision, epoch) = phase("disable the configured Codex runtime", async {
+            let first = anchor.catalogue().describe("agent")?.registration_epoch;
+            let revision = set_runtime_enabled(&sdk, source.revision, "codex", false).await?;
+            sdk.refresh().await?;
+            anchor.refresh().await?;
+            let epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+            assert!(epoch.is_some() && epoch != first);
+            let before = query(&sdk, "agent", "executors", json!({})).await?;
+            assert!(
+                !before["executors"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("external"))
+            );
+            Ok((revision, epoch))
+        })
+        .await?;
+
+        let release = CancellationToken::new();
+        let _release_on_exit = release.clone().drop_guard();
+        let gate = release.clone();
+        let tags = ["native-first", "native-second"];
+        let (started, mut requests) = mpsc::unbounded_channel();
+        let model = MockAiBuilder::new()
+            .handler_async(move |request, _| {
+                let gate = gate.clone();
+                let messages = request.raw_body["messages"].to_string();
+                let session = tags.into_iter().find(|tag| messages.contains(tag));
+                if let Some(tag) = session {
+                    started.send(tag).unwrap();
+                }
+                async move {
+                    if session.is_some() {
+                        gate.cancelled().await;
+                    }
+                    Some(TurnPlan::text("original completion"))
+                }
+            })
+            .start()
+            .await
+            .map_err(|error| error.to_string())?;
+        let active = phase("receive both original native requests", async {
+            let connection = crate::baka_watch::save_connection(&anchor, &model.base_url()).await;
+            let mut active = Vec::new();
+            for tag in tags {
+                let created = mutate(
+                    &sdk,
+                    "agent",
+                    "create",
+                    json!({
+                        "title":tag,"automaticTitle":false,"labels":[],"tools":[],
+                        "workspace":{"kind":"directory","path":rig.sandbox.workspace},
+                        "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1"}
+                    }),
+                )
+                .await?;
+                let session = created["session"]["id"]
+                    .as_str()
+                    .ok_or("native session missing")?;
+                let sent = mutate(
+                    &sdk,
+                    "agent",
+                    "send",
+                    json!({"sessionId":session,"message":tag}),
+                )
+                .await?;
+                let run = delivered_run(&sdk, session, &sent["messageId"]).await?;
+                assert_eq!(requests.recv().await, Some(tag));
+                active.push((session.to_owned(), run));
+            }
+            Ok(active)
+        })
+        .await?;
+
+        let (revision, session, run, ready) =
+            phase("enable Codex and start the external task", async {
+                let revision = set_runtime_enabled(&sdk, revision, "codex", true).await?;
+                anchor.refresh().await?;
+                assert_eq!(
+                    anchor.catalogue().describe("agent")?.registration_epoch,
+                    epoch
+                );
+                let after = query(&sdk, "agent", "executors", json!({})).await?;
+                assert!(
+                    after["executors"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("external"))
+                );
+                let (session, run) = launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "B",
+                    "New Codex session",
+                    false,
+                    "codex",
+                )
+                .await?;
+                let ready = rig.controller.event("B", "ready").await?;
+                Ok((revision, session, run, ready))
+            })
+            .await?;
+        phase(
+            "enable Claude and complete the original Codex task",
+            async {
+                set_runtime_enabled(&sdk, revision, "claude", true).await?;
+                anchor.refresh().await?;
+                assert_eq!(
+                    anchor.catalogue().describe("agent")?.registration_epoch,
+                    epoch
+                );
+                let state = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+                for runtime in ["codex", "claude"] {
+                    assert!(
+                        state["runtimes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["id"] == runtime && item["enabled"] == true)
+                    );
+                }
+                rig.controller.send(
+                    ready["pid"].as_u64().ok_or("missing Codex PID")?,
+                    json!({"action":"complete"}),
+                )?;
+                terminal_state(&sdk, &session, &run, "completed").await
+            },
+        )
+        .await?;
+        phase("complete both original native tasks", async {
+            release.cancel();
+            for (session, run) in active {
+                terminal_state(&sdk, &session, &run, "completed").await?;
+            }
+            assert!(requests.try_recv().is_err());
+            model.assert_no_panics();
+            model.shutdown().await;
+            Ok(())
+        })
+        .await
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+enum RecoveryChange {
+    Locale,
+    ReenableCodex,
+    EnableClaude,
+}
+
+async fn configure_offline(
+    sandbox: &Sandbox,
+    deployment: &DeploymentRef,
+    target: &Value,
+    field: ConfigurationField,
+) -> Result<()> {
+    let directory = sandbox.directory.path();
+    let owner = RootOwner::open(
+        &sandbox.root,
+        &RootNamespaces {
+            ownership: directory.join("recovery-owners"),
+            control: directory.join("recovery-control"),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let store =
+        maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+            .await
+            .map_err(|e| e.to_string())?;
+    let loaded = store
+        .load_application_at(deployment)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("deployment missing")?;
+    let (mut source, packages, plan, _) = loaded.into_parts();
+    let namespace =
+        serde_json::from_value(target["source"]["namespace"].clone()).map_err(|e| e.to_string())?;
+    let instance = plan
+        .instances()
+        .get(&namespace)
+        .ok_or("agent instance missing")?;
+    source
+        .input
+        .configure(&instance.path, vec![field])
+        .map_err(|e| e.to_string())?;
+    store
+        .commit_application(
+            deployment.deployment,
+            deployment.revision,
+            source.input,
+            source.remote_exports,
+            packages,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store.shutdown().await.map_err(|e| e.to_string())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_recovery_survives_unrelated_agent_configuration_change() {
-    use maka_event_log::root::{RootNamespaces, RootOwner};
+    check_external_recovery(RecoveryChange::Locale).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_enabling_codex_resumes_an_admitted_run_waiting_for_authority() {
+    check_external_recovery(RecoveryChange::ReenableCodex).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_recovery_survives_enabling_claude_before_host_crash() {
+    check_external_recovery(RecoveryChange::EnableClaude).await;
+}
+
+async fn check_external_recovery(change: RecoveryChange) {
     let mut rig = Rig::new()
         .await
         .expect("isolated Host and external fixture");
@@ -4662,7 +5282,7 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         let sdk = connect_sdk(&mut rig, &anchor).await?;
         let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
         let target = external["target"].clone();
-        let title = format!("external-unrelated-config-{}", Uuid::new_v4().simple());
+        let title = format!("external-recovery-{}", Uuid::new_v4().simple());
         let (session, run) = phase(
             "launch original external task",
             launch(&sdk, &rig.sandbox.workspace, "C", &title, true, "codex"),
@@ -4675,6 +5295,20 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
             checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
         )
         .await?;
+        if matches!(change, RecoveryChange::EnableClaude) {
+            let epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+            phase(
+                "enable Claude while Codex is running",
+                set_runtime_enabled(&sdk, deployment.revision, "claude", true),
+            )
+            .await?;
+            anchor.refresh().await?;
+            assert!(epoch.is_some());
+            assert_eq!(
+                anchor.catalogue().describe("agent")?.registration_epoch,
+                epoch
+            );
+        }
         sdk.close().await?;
         rig.clients.pop();
         phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
@@ -4682,65 +5316,60 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
             pid,
             json!({"action":"root_reaped","pid":rig.root_pid.ok_or("original Root PID missing")?}),
         )?;
-        phase("original process observes Root death", rig.controller.event("C", "root_gone")).await?;
+        phase(
+            "original process observes Root death",
+            rig.controller.event("C", "root_gone"),
+        )
+        .await?;
         let _ = phase("original helper closed", rig.transcript(pid)).await?;
 
-        let directory = rig.sandbox.directory.path();
-        let owner = RootOwner::open(
-            &rig.sandbox.root,
-            &RootNamespaces {
-                ownership: directory.join("unrelated-config-owners"),
-                control: directory.join("unrelated-config-control"),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let store =
-            maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
-                .await
-                .map_err(|e| e.to_string())?;
-        let loaded = store
-            .load_application_at(&deployment)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("deployment missing")?;
-        let (mut source, packages, plan, _) = loaded.into_parts();
-        let namespace = serde_json::from_value(target["source"]["namespace"].clone())
-            .map_err(|e| e.to_string())?;
-        let instance = plan
-            .instances()
-            .get(&namespace)
-            .ok_or("agent instance missing")?;
-        source
-            .input
-            .configure(
-                &instance.path,
-                vec![ConfigurationField {
-                    path: vec!["locale".into()],
-                    value: Some(json!("zh-CN")),
-                }],
+        let field = match change {
+            RecoveryChange::EnableClaude => None,
+            RecoveryChange::Locale => Some(ConfigurationField {
+                path: vec!["locale".into()],
+                value: Some(json!("zh-CN")),
+            }),
+            RecoveryChange::ReenableCodex => {
+                let mut path: Vec<String> = serde_json::from_value(target["path"].clone())
+                    .map_err(|error| error.to_string())?;
+                path.extend(["runtimes", "codex"].map(str::to_owned));
+                Some(ConfigurationField {
+                    path,
+                    value: Some(json!(false)),
+                })
+            }
+        };
+        if let Some(field) = field {
+            configure_offline(&rig.sandbox, &deployment, &target, field).await?;
+        }
+        let (mut reopened, recovery) = phase("reopen Host", rig.start()).await?;
+        if matches!(change, RecoveryChange::ReenableCodex) {
+            let waiting = phase(
+                "original run waits for its disabled runtime",
+                terminal_state(&recovery, &session, &run, "waiting"),
             )
-            .map_err(|e| e.to_string())?;
-        store
-            .commit_application(
-                deployment.deployment,
-                deployment.revision,
-                source.input,
-                source.remote_exports,
-                packages,
+            .await?;
+            assert_eq!(waiting["state"]["authorityUnavailable"], true, "{waiting}");
+            let epoch = reopened.catalogue().describe("agent")?.registration_epoch;
+            phase(
+                "re-enable Codex in place",
+                set_runtime_enabled(&recovery, reopened.source().revision, "codex", true),
             )
-            .await
-            .map_err(|e| e.to_string())?;
-        store.shutdown().await.map_err(|e| e.to_string())?;
-        drop(store);
-
-        let (mut reopened, recovery) = phase("reopen Host with unrelated agent config", rig.start()).await?;
+            .await?;
+            reopened.refresh().await?;
+            assert!(epoch.is_some());
+            assert_eq!(
+                reopened.catalogue().describe("agent")?.registration_epoch,
+                epoch
+            );
+        }
         phase(
             "original run settles without executor-changed retirement",
             terminal_state(&recovery, &session, &run, "cancelled"),
         )
         .await?;
         let after = phase(
-            "same canonical output prefix after unrelated config change",
+            "same canonical output prefix after recovery",
             checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
         )
         .await?;
@@ -4751,6 +5380,22 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
 
         let recovered = phase("inspect reconciled facts", rig.inspect(&session, &run)).await?;
+        if matches!(change, RecoveryChange::ReenableCodex) {
+            let blocked = recovered
+                .iter()
+                .find(|f| {
+                    f["kind"] == "blocked"
+                        && f["reason"]["kind"] == "current_authority_unavailable"
+                        && f["reason"]["stage"] == "backend_scope"
+                })
+                .expect("original run blocked on the external backend");
+            assert!(
+                recovered.iter().any(|f| {
+                    f["kind"] == "blocker_resolved" && f["blocker"] == blocked["blocker"]
+                }),
+                "{recovered:?}"
+            );
+        }
         assert!(
             recovered
                 .iter()
@@ -4763,7 +5408,7 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
                     .as_str()
                     .is_some_and(|d| d.contains("external executor changed"))
             }),
-            "unrelated agent configuration must not trigger replaced-executor retirement: {recovered:?}"
+            "unchanged Codex must not trigger replaced-executor retirement: {recovered:?}"
         );
         Ok::<_, String>(())
     })
@@ -7084,6 +7729,145 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         Err(panic) => std::panic::resume_unwind(panic),
         Ok(result) => {
             result.expect("antigravity oversized canonical history pagination");
+            assert!(cleanup.is_empty(), "Host cleanup errors: {cleanup:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_oversized_history_clean_completion_without_full_read_advances_cursor() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "Antigravity skip-read cursor advancement",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": { "kind": "directory", "path": rig.sandbox.workspace },
+                "backend": {
+                    "kind": "executor",
+                    "selection": {
+                        "executor": "external",
+                        "settings": { "runtime": "antigravity", "model": "default" }
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"].as_str().unwrap().to_owned();
+
+        for (label, start_marker, end_marker) in [
+            ("ACP-history-seed-1", "HISTORY_START_MARKER", ""),
+            ("ACP-history-seed-2", "", "HISTORY_END_MARKER"),
+        ] {
+            let chunk = "x".repeat(38 * 1024);
+            let sent = mutate(
+                &sdk,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": session,
+                    "message": format!(
+                        "MAKA_EXTERNAL_CASE {}\n{start_marker}\n{chunk}\n{end_marker}",
+                        json!({ "label": label })
+                    ),
+                    "delivery": "queue"
+                }),
+            )
+            .await?;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            let run = delivered_run(&sdk, &session, &sent["messageId"]).await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            readiness(&sdk, &session, &run).await?;
+        }
+
+        let rev = session_revision(&sdk, &session).await?;
+        let forked = mutate(
+            &sdk,
+            "agent",
+            "fork",
+            json!({
+                "sessionId": session,
+                "expectedRevision": rev,
+                "position": { "kind": "end" },
+                "title": "Skip-read fork",
+                "labels": [],
+            }),
+        )
+        .await?;
+        assert_eq!(forked["kind"], "forked", "{forked}");
+        let forked_session = forked["session"]["id"].as_str().unwrap().to_owned();
+
+        // Turn 1 gets an external-history URI, completes cleanly WITHOUT reading it to EOF.
+        let turn1_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-skip-read" })),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(turn1_sent["kind"], "queued", "{turn1_sent}");
+        let turn1_run = delivered_run(&sdk, &forked_session, &turn1_sent["messageId"]).await?;
+        let skip_event = rig.controller.event("ACP-history-skip-read", "history_skip_read").await?;
+        let thread = skip_event["thread"].as_str().ok_or("missing thread")?.to_owned();
+        terminal_state(&sdk, &forked_session, &turn1_run, "completed").await?;
+        readiness(&sdk, &forked_session, &turn1_run).await?;
+
+        // Turn 2 resumes the same native thread: must NOT re-inject the stale external-history URI.
+        let turn2_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-after-confirmed" })),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(turn2_sent["kind"], "queued", "{turn2_sent}");
+        let turn2_run = delivered_run(&sdk, &forked_session, &turn2_sent["messageId"]).await?;
+        let followup_event = rig
+            .controller
+            .event("ACP-history-after-confirmed", "history_after_confirmed")
+            .await?;
+        assert_eq!(followup_event["thread"].as_str(), Some(thread.as_str()));
+        assert_eq!(
+            followup_event["hasHistoryUri"], false,
+            "clean turn completion must advance last_delivered_run even when oversized history was not read to EOF: {followup_event}"
+        );
+        terminal_state(&sdk, &forked_session, &turn2_run, "completed").await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(result) => {
+            result.expect("antigravity oversized history clean completion advances cursor");
             assert!(cleanup.is_empty(), "Host cleanup errors: {cleanup:?}");
         }
     }

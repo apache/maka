@@ -172,7 +172,8 @@ fn scored_maka() -> Value {
                 "hostUsage": {
                     "through": {"schemaVersion": 1, "stateDomain": "usage", "sequence": 1,
                         "auxiliarySequence": 0, "cellSequence": 0, "queryDigest": "d0"},
-                    "summary": {"models": models, "tools": tools(1), "byProvider": [], "byModel": [],
+                    "summary": {"models": models, "tools": tools(1), "byProvider": [],
+                        "byModel": [{"modelId": "deepseek-chat", "totals": models}],
                         "byTool": [{"name": "exec", "totals": tools(1)}], "pending": {"models": 0, "tools": 0}}
                 }
             },
@@ -221,6 +222,11 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     write_json(&env.base.join("subjects.json"), &subjects);
     let mut maka = scored_maka();
     maka["concurrentPeers"] = json!(2);
+    maka["trajectory"] = json!({
+        "schema_version": "ATIF-v1.8", "agent": {"name": "maka-host", "version": "0.4.0"},
+        "steps": [{"step_id": 1, "source": "agent", "message": "done"}],
+        "final_metrics": {"total_cost_usd": 0.75, "total_steps": 1}
+    });
     let mut failed = trial(10);
     failed["agent_execution"] = Value::Null;
     failed["exception_info"] =
@@ -309,27 +315,20 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     for entry in &invocations {
         assert_eq!(entry["verifierEnv"], json!(["JUDGE_KEY=${JUDGE_KEY}"]));
     }
-    for (subject, attempt, field, absent, suffix) in [
-        (
-            "maka",
-            1,
-            "transcriptPath",
-            "trajectoryPath",
-            "agent/maka/transcript.json",
-        ),
-        (
-            "pi",
-            2,
-            "trajectoryPath",
-            "transcriptPath",
-            "agent/trajectory.json",
-        ),
-    ] {
+    for (subject, attempt) in [("maka", 1), ("pi", 2)] {
         let cell = read_json(&cell_dir(subject).join("cell.json"));
         assert_cell(&cell, attempt, "scored");
-        assert!(cell.get(absent).is_none());
-        let path = Path::new(cell[field].as_str().unwrap());
-        assert!(path.ends_with(suffix) && out.join(path).is_file());
+        let trajectory = Path::new(cell["trajectoryPath"].as_str().unwrap());
+        assert!(trajectory.ends_with("agent/trajectory.json") && out.join(trajectory).is_file());
+        if subject == "maka" {
+            let transcript = Path::new(cell["transcriptPath"].as_str().unwrap());
+            assert!(
+                transcript.ends_with("agent/maka/transcript.json")
+                    && out.join(transcript).is_file()
+            );
+        } else {
+            assert!(cell.get("transcriptPath").is_none());
+        }
     }
     let summary = read_json(&summary_path);
     assert_fields(

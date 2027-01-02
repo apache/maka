@@ -50,16 +50,15 @@ import {
 } from '../workbench/app/sidebarPreferences';
 import {
   Button,
-  C,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  motion,
-  quietFocusStyle,
-  radius,
-  stateLayer,
-} from '../workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MakaUiProvider,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { workbenchUiRuntime } from '../workbench/app/uiRuntime';
 import { installWebWorkbenchModules } from './src/webCatalog';
 import {
   getBrowserHash,
@@ -135,6 +134,7 @@ function cleanHashForSurface(surface: AppSurface): string {
 
 /** Lightweight cross-fade on top-level view switches; silent on initial mount. */
 function SurfaceCrossFade(props: { surfaceKey(): string; children: JSX.Element }) {
+  const theme = () => useResolvedTheme();
   const opacity = createAnimatedValue(1);
   let lastKey = untracked(props.surfaceKey);
   effect(() => {
@@ -146,23 +146,20 @@ function SurfaceCrossFade(props: { surfaceKey(): string; children: JSX.Element }
       opacity.set(1);
       return;
     }
+    const t = untracked(theme);
     opacity.stop();
     opacity.set(0.35);
     void opacity.timing(1, {
-      duration: motion.indicatorIn,
-      easing: Easing.bezier(...motion.easeCurve),
+      duration: t.motion.indicatorIn,
+      easing: Easing.bezier(...t.motion.easeCurve),
     });
   });
   cleanup(() => opacity.stop());
   return <View style={{ flex: 1, minHeight: 0, opacity }}>{props.children}</View>;
 }
 
-export default function App() {
-  installWorkbenchLocaleCatalog();
-  installWebWorkbenchModules();
-  void initializeAppearance();
-  initializeComposerToolbar();
-  initializeSidebarPreferences();
+function WebAppShell() {
+  const theme = () => useResolvedTheme();
 
   const ready = signal(false);
   const surface = signal<AppSurface>('chat');
@@ -291,18 +288,28 @@ export default function App() {
     return `${roleLabel} · ${onlineHostCount()} ${tr('Online')}`;
   };
 
+  const backBtnRecipe = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'subtle', size: 'sm', surface: 'canvas' });
+
   return (
     <View
       onLayout={({ bounds }) => {
         if (bounds.size.width > 0) viewportWidth.set(bounds.size.width);
       }}
-      style={{ flex: 1, minHeight: 0, backgroundColor: C.chrome }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.canvas.background }}
     >
       <If
         when={ready()}
         else={
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-            <Text style={{ fontSize: fontSizes.body, color: C.muted }}>{tr('Connecting…')}</Text>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                color: theme().surfaces.canvas.foregrounds.muted,
+              }}
+            >
+              {tr('Connecting…')}
+            </Text>
           </View>
         }
       >
@@ -330,27 +337,42 @@ export default function App() {
                   gap: 12,
                   paddingHorizontal: 14,
                   paddingVertical: 8,
-                  backgroundColor: C.surface,
-                  borderBottomWidth: lineWidth(),
-                  borderBottomColor: C.line,
+                  backgroundColor: theme().surfaces.group.background,
+                  borderBottomWidth: theme().geometry.lineWidth,
+                  borderBottomColor: theme().colors.line,
                 }}
               >
-                <Text style={{ flex: 1, fontSize: fontSizes.caption, color: C.danger }}>
+                <Text
+                  style={{
+                    flex: 1,
+                    fontSize: FONT_SIZES.caption,
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'danger'),
+                  }}
+                >
                   {authError()}
                 </Text>
                 <Button
-                  surface="subtle"
+                  emphasis="subtle"
+                  surface="group"
+                  size="sm"
                   accessibilityLabel={tr('Dismiss')}
                   onPress={() => authError.set('')}
                   style={{
+                    minHeight: 0,
                     height: 24,
                     paddingHorizontal: 8,
-                    borderRadius: radius(6),
+                    paddingVertical: 0,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ fontSize: fontSizes.caption, color: C.secondary }}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.caption,
+                      color: theme().surfaces.group.foregrounds.secondary,
+                    }}
+                  >
                     {tr('Dismiss')}
                   </Text>
                 </Button>
@@ -367,7 +389,7 @@ export default function App() {
                       flex: 1,
                       minHeight: 0,
                       flexDirection: isCompact() ? 'column' : 'row',
-                      backgroundColor: C.chrome,
+                      backgroundColor: theme().surfaces.canvas.background,
                       paddingTop: safeArea().top,
                       paddingLeft: safeArea().left,
                       paddingRight: safeArea().right,
@@ -380,7 +402,7 @@ export default function App() {
                         <View
                           style={{
                             flexShrink: 0,
-                            backgroundColor: C.chrome,
+                            backgroundColor: theme().surfaces.canvas.background,
                             paddingHorizontal: 12,
                             paddingTop: 8,
                             paddingBottom: 8,
@@ -396,25 +418,29 @@ export default function App() {
                             }}
                           >
                             <Button
-                              surface="subtle"
+                              emphasis="subtle"
+                              surface="canvas"
+                              size="sm"
                               accessibilityLabel={tr('Back to app')}
                               onPress={() => navigate('chat')}
                               style={{
                                 height: 32,
                                 paddingHorizontal: 8,
-                                borderRadius: radius(8),
+                                paddingVertical: 0,
+                                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                                 flexDirection: 'row',
                                 alignItems: 'center',
+                                justifyContent: 'flex-start',
                                 gap: 6,
                               }}
                             >
-                              <Icon name="back" size={16} color={C.secondary} />
+                              <Icon name="back" size={16} color={backBtnRecipe().iconColor} />
                               <Text
                                 style={{
-                                  fontSize: fontSizes.body,
+                                  fontSize: FONT_SIZES.body,
                                   lineHeight: 20,
-                                  fontWeight: fontWeights.regular,
-                                  color: C.text,
+                                  fontWeight: FONT_WEIGHTS.regular,
+                                  color: backBtnRecipe().foregroundColor,
                                 }}
                               >
                                 {tr('Back to app')}
@@ -445,7 +471,7 @@ export default function App() {
                         style={{
                           width: 224,
                           flexShrink: 0,
-                          backgroundColor: C.chrome,
+                          backgroundColor: theme().surfaces.canvas.background,
                           paddingTop: 12,
                           paddingBottom: 12,
                           paddingHorizontal: 12,
@@ -475,7 +501,12 @@ export default function App() {
                         <View style={{ gap: 6, paddingTop: 8 }}>
                           <Text
                             style={[
-                              { ...captionTextStyle, color: C.muted, paddingHorizontal: 8 },
+                              {
+                                fontSize: FONT_SIZES.secondary,
+                                lineHeight: theme().terminal ? 16 : 20,
+                                color: theme().surfaces.canvas.foregrounds.muted,
+                                paddingHorizontal: 8,
+                              },
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}
                           >
@@ -498,10 +529,10 @@ export default function App() {
                         margin: PANEL_INSET,
                         marginLeft: isCompact() ? PANEL_INSET : 0,
                         marginTop: isCompact() ? 0 : PANEL_INSET,
-                        backgroundColor: C.panel,
-                        borderRadius: radius(12),
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
+                        backgroundColor: theme().surfaces.panel.background,
+                        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
+                        borderWidth: theme().geometry.lineWidth,
+                        borderColor: theme().colors.lineSoft,
                         overflow: 'hidden',
                       }}
                     >
@@ -517,10 +548,10 @@ export default function App() {
                       >
                         <Text
                           style={{
-                            fontSize: fontSizes.title,
+                            fontSize: FONT_SIZES.title,
                             lineHeight: 24,
-                            fontWeight: fontWeights.semibold,
-                            color: C.text,
+                            fontWeight: FONT_WEIGHTS.semibold,
+                            color: theme().surfaces.panel.foregrounds.text,
                           }}
                         >
                           {currentConsoleTitle()}
@@ -550,6 +581,19 @@ export default function App() {
         </If>
       </If>
     </View>
+  );
+}
+
+export default function App() {
+  installWorkbenchLocaleCatalog();
+  installWebWorkbenchModules();
+  void initializeAppearance();
+  initializeComposerToolbar();
+  initializeSidebarPreferences();
+  return (
+    <MakaUiProvider runtime={workbenchUiRuntime}>
+      <WebAppShell />
+    </MakaUiProvider>
   );
 }
 

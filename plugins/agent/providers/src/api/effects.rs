@@ -63,13 +63,9 @@ pub(super) async fn verify(
     };
     let credentials = if provider.id == "commandcode" {
         let probe_session = commandcode_verify_session_id(&request.connection.id);
-        super::authentication::authorize_commandcode(
-            provider.facts.auth_kind,
-            request.credential,
-            &probe_session,
-        )?
+        super::authentication::authorize_commandcode(request.credential, &probe_session)?
     } else {
-        super::authentication::authorize(provider.facts.auth_kind, request.credential)?
+        super::authentication::authorize(request.credential)?
     };
     let mut custom_headers = request.request_headers;
     super::strip_managed_request_headers(provider.id, &mut custom_headers);
@@ -95,7 +91,7 @@ pub(super) async fn verify(
             headers.insert("content-encoding".into(), encoding.into());
         }
     }
-    let base = route.base_url.trim_end_matches('/');
+    let mut url = url::Url::parse(&route.base_url).map_err(|_| Error::InvalidEndpoint)?;
     let (path, mut body) = match route.kind {
         ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_) => (
             "responses",
@@ -111,6 +107,7 @@ pub(super) async fn verify(
             json!({"model":request.model.id,"max_tokens":16,"messages":[{"role":"user","content":"Hi"}]}),
         ),
     };
+    url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
     if let Some(overlay) = request.request_body_overlay {
         let overlay = overlay
             .as_object()
@@ -137,7 +134,7 @@ pub(super) async fn verify(
     match send(
         &context,
         http::Request {
-            url: format!("{base}/{path}"),
+            url: url.into(),
             method: maka_plugin_core::http::Method::Post,
             headers: headers.into_iter().collect(),
             body: request_body,

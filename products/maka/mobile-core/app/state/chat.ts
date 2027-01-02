@@ -26,6 +26,7 @@ import {
   historyAddressKey,
   sameHistoryField,
   chunkEnd,
+  isCompleteHistoryRow,
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
@@ -161,7 +162,7 @@ import { isActiveBakaOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { compareHistoryRows, conversationKey, historyAddressKey };
+export { compareHistoryRows, conversationKey, historyAddressKey, isCompleteHistoryRow };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -241,11 +242,6 @@ export function historyQuote(row: HistoryRow, text: string, assistant: string): 
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
-}
-
-export function isCompleteHistoryRow(row: HistoryRow): boolean {
-  const { last } = row;
-  return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -677,6 +673,14 @@ function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent)
   }));
 }
 
+class ModelSelectionRequired extends Error {}
+
+function sendPreparationError(cause: unknown) {
+  return cause instanceof ModelSelectionRequired
+    ? cause.message
+    : tr('Could not send the message.');
+}
+
 async function sendBackend(
   rootId: string,
   connection: NonNullable<ReturnType<typeof activeHostInfo>>,
@@ -687,7 +691,7 @@ async function sendBackend(
     const choice = await readDefaultModel(settingsRpc(rootId));
     selected = choice ? modelBackend(choice) : null;
   }
-  if (!selected) throw new Error(tr('Select model'));
+  if (!selected) throw new ModelSelectionRequired(tr('Select model'));
   return selected;
 }
 
@@ -807,7 +811,7 @@ export async function sendDraft(
     return true;
   } catch (cause) {
     console.warn('Could not send message', cause);
-    return fail(cause instanceof Error ? cause.message : tr('Could not send the message.'));
+    return fail(sendPreparationError(cause));
   } finally {
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: false }));
   }
@@ -1311,8 +1315,9 @@ export function createConversationController(
           roomWindow.set({ ...window, page: refreshRoomWindow(window.page, page) });
       }
     } catch (cause) {
-      if (isCurrent(generation))
-        roomError.set(cause instanceof Error ? cause.message : String(cause));
+      if (!isCurrent(generation)) return;
+      console.warn('Could not refresh room', cause);
+      roomError.set(tr('Could not update the conversation.'));
     }
   };
 
@@ -1395,9 +1400,8 @@ export function createConversationController(
       return result;
     } catch (cause) {
       if (isCurrent(generation)) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        roomError.set(message);
-        showToast(message);
+        console.warn('Could not update room', cause);
+        roomError.set(tr('Could not update the conversation.'));
       }
       return false;
     } finally {
@@ -1526,7 +1530,9 @@ export function createConversationController(
         });
       }
     } catch (cause) {
-      if (current()) error.set(cause instanceof Error ? cause.message : String(cause));
+      if (!current()) return;
+      console.warn('Could not load conversation history', cause);
+      error.set(tr('Could not load conversation history.'));
     }
   };
 
@@ -1601,7 +1607,8 @@ export function createConversationController(
               throw new Error('Host observed a different conversation');
           } catch (cause) {
             if (!isCurrent(generation)) return null;
-            error.set(cause instanceof Error ? cause.message : String(cause));
+            console.warn('Could not observe conversation', cause);
+            error.set(tr('Could not update the conversation.'));
             // Only an already queued read can follow this failure.
             if (flight.dirty) continue;
             return null;
@@ -2302,9 +2309,7 @@ export function createConversationController(
       return true;
     } catch (cause) {
       console.warn('Could not prepare message', cause);
-      return failPreflight(
-        cause instanceof Error ? cause.message : tr('Could not send the message.'),
-      );
+      return failPreflight(sendPreparationError(cause));
     } finally {
       updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: false }));
     }

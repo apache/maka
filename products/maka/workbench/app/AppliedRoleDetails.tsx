@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Scroll, Text, View } from 'nsh';
+import { platform, Scroll, Text, View } from 'nsh';
 import type {
   AppliedRole,
   AgentBackendPreference,
@@ -25,7 +25,12 @@ import type {
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import { tr } from './locale';
-import { C, captionTextStyle } from './ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
+
+const detailCaptionStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+});
 
 function formatBackend(
   backend: AgentBackendPreference | null | undefined,
@@ -67,25 +72,66 @@ export function AppliedRoleDetails(props: {
   const boundaries = () => formatBoundaries(props.role);
   return (
     <View style={{ gap: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.text }}>
+      <Text
+        style={{
+          ...detailCaptionStyle(),
+          color: useResolvedTheme().surfaces.modal.foregrounds.text,
+        }}
+      >
         {props.role.name} (@{props.role.slug})
       </Text>
       <If when={!!props.role.description}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.role.description}</Text>
+        <Text
+          style={{
+            ...detailCaptionStyle(),
+            color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+          }}
+        >
+          {props.role.description}
+        </Text>
       </If>
-      <Text style={{ ...captionTextStyle, color: C.text }}>
+      <Text
+        style={{
+          ...detailCaptionStyle(),
+          color: useResolvedTheme().surfaces.modal.foregrounds.text,
+        }}
+      >
         {tr('Role backend')}:{' '}
         {formatBackend(props.role.backend, props.role.backendLabel, props.role.backendSourceName)}
       </Text>
-      <Text style={{ ...captionTextStyle, color: C.text }}>
+      <Text
+        style={{
+          ...detailCaptionStyle(),
+          color: useResolvedTheme().surfaces.modal.foregrounds.text,
+        }}
+      >
         {tr('Current model')}: {formatBackend(props.backend)}
       </Text>
       <If when={!!boundaries()}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{boundaries()}</Text>
+        <Text
+          style={{
+            ...detailCaptionStyle(),
+            color: useResolvedTheme().surfaces.modal.foregrounds.secondary,
+          }}
+        >
+          {boundaries()}
+        </Text>
       </If>
       <If when={!!(props.role.instruction ?? '').trim()}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Role instruction')}</Text>
-        <Text style={[{ ...captionTextStyle, color: C.text }, { userSelect: 'text' }]}>
+        <Text
+          style={{
+            ...detailCaptionStyle(),
+            color: useResolvedTheme().surfaces.modal.foregrounds.muted,
+          }}
+        >
+          {tr('Role instruction')}
+        </Text>
+        <Text
+          style={[
+            { ...detailCaptionStyle(), color: useResolvedTheme().surfaces.modal.foregrounds.text },
+            { userSelect: 'text' },
+          ]}
+        >
           {props.role.instruction}
         </Text>
       </If>

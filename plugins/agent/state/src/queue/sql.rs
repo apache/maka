@@ -66,7 +66,7 @@ pub(crate) enum Event {
         target: DeliveryTarget,
     },
 }
-fn id(value: &str) -> Result<(), StoreError> {
+pub(super) fn id(value: &str) -> Result<(), StoreError> {
     if value.is_empty() || value.len() > 1024 || value.contains('\0') {
         return Err(invalid("invalid queue identity"));
     }
@@ -213,6 +213,7 @@ fn validate_request_with_encoding(
         Trigger::Continuation { .. }
         | Trigger::ContextCompact
         | Trigger::CheckpointHandoff { .. }
+        | Trigger::Realtime
         | Trigger::HistorySource => false,
     };
     if !matches_source {
@@ -572,7 +573,7 @@ fn followup(
     if let Followup::Resume(handoff) = fence {
         let current = c.query_row(
             "SELECT run=?2 AND (run=?3 OR (NOT stopped AND terminal IS NULL))
-             FROM agent_runs WHERE session=?1 ORDER BY admission_sequence DESC LIMIT 1",
+             FROM agent_runs WHERE session=?1 AND realtime=0 ORDER BY admission_sequence DESC LIMIT 1",
             params![session, handoff.frontier.to_string(), original.to_string()],
             |r| r.get::<_, bool>(0),
         )?;
@@ -1053,12 +1054,17 @@ fn project_with_encoding(
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND request=?",params![session,request.0])?;
                 }
                 QueueEdit::ClaimCompletion { request, reader } => {
-                    pending(c, session, request)?;
-                    c.execute(
+                    if check && !worker_report::can_claim(c, session, request)? {
+                        return Err(invalid("completion is no longer claimable"));
+                    }
+                    let changed = c.execute(
                         "UPDATE agent_queue_items SET state='cancelled',accepted_run=?
-                         WHERE session=? AND request=?",
+                         WHERE session=? AND request=? AND (state='pending' OR accepted_run IS NOT NULL)",
                         params![reader.to_string(), session, request.0],
                     )?;
+                    if changed == 0 {
+                        return Err(invalid("missing claimable completion"));
+                    }
                 }
                 QueueEdit::RetractAll => {
                     c.execute("UPDATE agent_queue_items SET state='cancelled' WHERE session=? AND state='pending'",[session])?;
@@ -1371,72 +1377,7 @@ pub(super) fn entry(
     id(&request.0)?;
     Ok(row_entry(c, session, request)?.map(|row| row.0))
 }
-macro_rules! steering_interrupt_orphan_sql {
-    () => {
-        "q.state='cancelled'
-         AND q.accepted_run IS NULL
-         AND json_extract(q.entry_json,'$.placement.kind') IS 'completion'
-         AND EXISTS(
-             SELECT 1 FROM agent_runs r
-             JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run
-             JOIN contents b ON b.id=f.body_content_id
-             WHERE r.run=json_extract(q.entry_json,'$.placement.caller')
-               AND json_extract(maka_content_text(b.payload,b.encoding),'$.fact.diagnostic')=?3
-         )"
-    };
-}
 
-pub(super) fn has_effective_entry(
-    c: &Connection,
-    session: &str,
-    request: &RequestId,
-) -> Result<bool, StoreError> {
-    id(session)?;
-    id(&request.0)?;
-    Ok(c.prepare_cached(concat!(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_queue_items q
-             WHERE q.session=?1 AND q.request=?2 AND NOT (",
-        steering_interrupt_orphan_sql!(),
-        "))"
-    ))?
-    .query_row(params![session, request.0, STEERING_INTERRUPT], |row| {
-        row.get(0)
-    })?)
-}
-pub(super) fn orphaned_worker_reports(
-    c: &Connection,
-    session: &str,
-    workers: &[(String, RunId)],
-) -> Result<BTreeSet<RunId>, StoreError> {
-    use maka_agent_facts::message::{finished_run_identity, worker_wake_identity};
-    id(session)?;
-    let mut orphaned_query = c.prepare_cached(concat!(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_queue_items q
-             WHERE q.session=?1 AND q.request=?2 AND ",
-        steering_interrupt_orphan_sql!(),
-        ") AND NOT EXISTS(
-             SELECT 1 FROM agent_queue_items
-             WHERE session=?1 AND request=?4
-         )"
-    ))?;
-    let mut orphaned = BTreeSet::new();
-    for (worker, run) in workers {
-        if orphaned_query.query_row(
-            params![
-                session,
-                finished_run_identity(worker, *run),
-                STEERING_INTERRUPT,
-                worker_wake_identity(worker, *run),
-            ],
-            |row| row.get::<_, bool>(0),
-        )? {
-            orphaned.insert(*run);
-        }
-    }
-    Ok(orphaned)
-}
 pub(super) fn entry_enqueued_at(
     c: &Connection,
     session: &str,
@@ -1452,7 +1393,7 @@ pub(super) fn entry_enqueued_at(
     .optional()?
     .map(UnixMillis))
 }
-pub(super) fn resolve(
+pub(crate) fn resolve(
     c: &Connection,
     session: &str,
     message: &str,
@@ -1563,6 +1504,21 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
 }
 
 pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+    c.execute(
+        "UPDATE agent_queue_events AS e
+         SET memory_admission = 'disabled'
+         FROM contents b
+         WHERE e.session = ?1
+           AND b.id = e.body_content_id
+           AND (
+             e.memory_admission = 'excluded'
+             OR (
+               e.memory_admission IS NULL
+               AND maka_content_text(b.payload, b.encoding)->>'$.edit.request.spec.memoryAdmission' = 'excluded'
+             )
+           )",
+        [session],
+    )?;
     replay_queue_events(
         c,
         session,
@@ -1680,10 +1636,8 @@ pub(crate) fn consume(
         original.memory_admission,
         MemoryAdmission::Enabled | MemoryAdmission::Disabled
     ) && (spec.memory_admission == MemoryAdmission::Enabled
-        || (matches!(
-            spec.memory_admission,
-            MemoryAdmission::Disabled | MemoryAdmission::Excluded
-        ) && spec.memory_projection.is_none()));
+        || (spec.memory_admission == MemoryAdmission::Disabled
+            && spec.memory_projection.is_none()));
     if !entry.placement.is_followup()
         || !(same_memory || fresh_memory)
         || !entry.request.matches_run_input(spec.clone())

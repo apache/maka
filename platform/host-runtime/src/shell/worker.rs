@@ -21,8 +21,9 @@ mod control;
 use super::{
     Result, ShellError, Update,
     control::{Control, ControlError},
-    handle::StopState,
+    handle::{HandoverState, StopState},
     output::Output,
+    prompt,
     terminal::Terminal,
 };
 use futures_util::FutureExt;
@@ -31,28 +32,52 @@ use maka_plugin_core::shell_run::ShellOutcome;
 use maka_plugin_core::shell_run::ShellOutput;
 use maka_plugin_core::shell_run::ShellPatch;
 use maka_plugin_core::shell_run::ShellState;
-use maka_plugin_core::shell_run::{ShellObservation, ShellRun};
+use maka_plugin_core::shell_run::{AwaitingInput, ShellObservation, ShellRun};
 use maka_plugin_core::terminal::TerminalSize;
 use maka_process::pty::{self, PtyChild, PtyCommand, PtyIo};
 use std::{
     num::NonZeroI64,
     process::ExitStatus,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PromptTiming {
+    pub layer1_idle: Duration,
+    pub layer1_idle_poll: Duration,
+    pub layer2_idle: Duration,
+}
+
+impl Default for PromptTiming {
+    fn default() -> Self {
+        Self {
+            layer1_idle: Duration::from_millis(200),
+            layer1_idle_poll: Duration::from_secs(1),
+            layer2_idle: Duration::from_millis(2500),
+        }
+    }
+}
 
 pub(super) struct Worker {
     pub log: SessionStore,
     pub record: Arc<ShellRun>,
     pub commands: mpsc::Receiver<Control>,
     pub updates: watch::Sender<Update>,
+    pub handover: watch::Receiver<HandoverState>,
     pub cancellation: CancellationToken,
     pub stop: Arc<Mutex<StopState>>,
-    pub host_drain: CancellationToken,
+    pub cleanup_unconfirmed: Arc<AtomicBool>,
     pub persistence_failed: bool,
     pub output: Output,
+    pub timing: PromptTiming,
+    pub secret_input: bool,
+    pub suspected_prompt: Option<String>,
 }
 impl Worker {
     pub async fn run(mut self, command: PtyCommand, size: TerminalSize) -> Result<()> {
@@ -84,7 +109,7 @@ impl Worker {
                     maka_event_log::StoreError::CommitUnknown(_)
                         | maka_event_log::StoreError::OperationUnknown
                 ) {
-                    self.host_drain.cancel();
+                    self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
                 }
                 return Err(error.into());
             }
@@ -101,7 +126,6 @@ impl Worker {
         let (mut child, io) = match spawned {
             Ok(handles) => handles,
             Err(error @ maka_agent_facts::tools::ToolError::CleanupUnconfirmed(_)) => {
-                self.host_drain.cancel();
                 return Err(error.into());
             }
             Err(error) => {
@@ -136,7 +160,6 @@ impl Worker {
                 Err(error) => {
                     self.stop.lock().unwrap().signal_applied = None;
                     outcome = failed(&error);
-                    self.host_drain.cancel();
                     cleanup_failure = Some(error);
                 }
             }
@@ -153,7 +176,6 @@ impl Worker {
         let draining = super::terminal::drain(terminal, &io, &exited);
         let (closed, drained) = tokio::join!(closing, draining);
         if let Err(error) = closed {
-            self.host_drain.cancel();
             cleanup_failure.get_or_insert(error);
         }
         if let Err(error) = drained {
@@ -172,7 +194,6 @@ impl Worker {
         cleanup_failure: Option<std::io::Error>,
     ) -> Result<()> {
         if let Some(error) = cleanup_failure {
-            self.host_drain.cancel();
             // Neither a terminal process state nor released Rust handles prove
             // native cleanup. Keep T1 recoverable and propagate the exact class
             // through the original worker update and request resource ticket.
@@ -206,7 +227,34 @@ impl Worker {
         tokio::pin!(timeout);
         let mut buffer = [0; 16 * 1024];
         let mut eof = false;
+        let mut last_activity = tokio::time::Instant::now();
+        let mut layer1_checked = false;
+        let mut layer2_checked = false;
+        let mut prompt_output_gen: u64 = 0;
+        let mut consumed_prompt_gen: Option<u64> = None;
+        let mut next_l1_poll: Option<tokio::time::Instant> = None;
+        let mut handover_closed = false;
+        let mut probe_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
         loop {
+            let probe_deadline = if eof {
+                None
+            } else if self.secret_input {
+                next_l1_poll.or(Some(last_activity + self.timing.layer1_idle))
+            } else if !layer1_checked {
+                Some(last_activity + self.timing.layer1_idle)
+            } else {
+                let l2 = (!layer2_checked && terminal.writes.is_empty())
+                    .then_some(last_activity + self.timing.layer2_idle);
+                match (next_l1_poll, l2) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            };
+            if let Some(deadline) = probe_deadline {
+                probe_timer.as_mut().reset(deadline);
+            }
             tokio::select! {
                 _ = self.cancellation.cancelled() => return Ok(ShellOutcome::Cancelled { message: None }),
                 _ = &mut timeout => return Ok(ShellOutcome::TimedOut { message: None }),
@@ -228,6 +276,30 @@ impl Worker {
                     }
                     // Complete the parser cut before persisting or handling controls.
                     terminal.output(&buffer[..count], eof)?;
+                    self.suspected_prompt = None;
+                    let pre_read_gen = prompt_output_gen;
+                    if buffer[..count].iter().any(|b| !b.is_ascii_whitespace()) {
+                        prompt_output_gen = prompt_output_gen.wrapping_add(1);
+                    }
+                    if eof {
+                        self.secret_input = false;
+                        next_l1_poll = None;
+                    } else {
+                        // Skip tcgetattr on high-throughput reads while not in secret_input;
+                        // check immediately when secret_input is active for zero-latency recovery.
+                        if self.secret_input {
+                            self.refresh_layer1(terminal, child);
+                            if !self.secret_input {
+                                consumed_prompt_gen = Some(pre_read_gen);
+                            }
+                        }
+                        last_activity = tokio::time::Instant::now();
+                        layer1_checked = false;
+                        layer2_checked = false;
+                        next_l1_poll = self
+                            .secret_input
+                            .then_some(last_activity + self.timing.layer1_idle);
+                    }
                     self.publish(terminal);
                     if let Some(error) = failure { return Err(error.into()); }
                 }
@@ -235,7 +307,53 @@ impl Worker {
                     let count = written?;
                     if count == 0 { return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()); }
                     if terminal.writes.front_mut().unwrap().advance(count) {
+                        self.suspected_prompt = None;
+                        consumed_prompt_gen = Some(prompt_output_gen);
+                        self.refresh_layer1(terminal, child);
+                        last_activity = tokio::time::Instant::now();
+                        layer1_checked = false;
+                        layer2_checked = false;
+                        next_l1_poll = self
+                            .secret_input
+                            .then_some(last_activity + self.timing.layer1_idle);
+                        self.publish(terminal);
                         terminal.writes.pop_front().unwrap().finish(self.current_cut());
+                    }
+                }
+                _ = &mut probe_timer, if probe_deadline.is_some() => {
+                    let was_secret = self.secret_input;
+                    self.refresh_layer1(terminal, child);
+                    let now = tokio::time::Instant::now();
+                    if self.secret_input {
+                        self.suspected_prompt = None;
+                        layer1_checked = true;
+                        next_l1_poll = Some(now + self.timing.layer1_idle);
+                        self.publish(terminal);
+                    } else {
+                        layer1_checked = true;
+                        next_l1_poll = Some(now + self.timing.layer1_idle_poll);
+                        if was_secret {
+                            consumed_prompt_gen = Some(prompt_output_gen);
+                            self.publish(terminal);
+                        }
+                        if !layer2_checked
+                            && terminal.writes.is_empty()
+                            && now.saturating_duration_since(last_activity) >= self.timing.layer2_idle
+                        {
+                            layer2_checked = true;
+                            if consumed_prompt_gen != Some(prompt_output_gen) {
+                                self.suspected_prompt =
+                                    prompt::detect_suspected_prompt(&terminal.preview);
+                                self.publish(terminal);
+                            }
+                        }
+                    }
+                }
+                changed = self.handover.changed(), if !handover_closed => {
+                    if changed.is_ok() {
+                        self.publish(terminal);
+                    } else {
+                        handover_closed = true;
                     }
                 }
                 command = self.commands.recv(), if terminal.writes.is_empty() => {
@@ -248,15 +366,57 @@ impl Worker {
         }
     }
 
-    fn publish(&mut self, terminal: &Terminal) {
+    pub(super) fn refresh_layer1(&mut self, terminal: &Terminal, child: &PtyChild) {
+        self.secret_input = !terminal.preview.alternate_screen
+            && child
+                .input_mode()
+                .is_some_and(|mode| !mode.echo && mode.canonical);
+    }
+
+    fn awaiting_input(&self) -> (Option<AwaitingInput>, u64) {
+        let handover = self.handover.borrow();
+        let generation = handover.generation;
+        if !self.record.state.active() {
+            return (None, generation);
+        }
+        if let Some((_, reason)) = handover.active.as_ref() {
+            return (
+                Some(AwaitingInput::ExplicitHandover {
+                    reason: reason.clone(),
+                }),
+                generation,
+            );
+        }
+        if self.secret_input {
+            return (Some(AwaitingInput::SecretPrompt {}), generation);
+        }
+        (
+            self.suspected_prompt
+                .as_ref()
+                .map(|prompt| AwaitingInput::SuspectedPrompt {
+                    prompt: Some(prompt.clone()),
+                }),
+            generation,
+        )
+    }
+
+    pub(super) fn publish(&mut self, terminal: &Terminal) {
+        let active = self.record.state.active();
+        let (awaiting_input, handover_generation) = self.awaiting_input();
         let observation = ShellObservation {
             record: self.record.clone(),
             preview: Some(terminal.preview.clone()),
+            awaiting_input,
+            secret_input: active && self.secret_input,
+            handover_generation,
         };
         if self.updates.borrow().as_ref().is_some_and(|update| {
             update.as_ref().is_ok_and(|previous| {
                 Arc::ptr_eq(&previous.record, &observation.record)
                     && previous.preview == observation.preview
+                    && previous.awaiting_input == observation.awaiting_input
+                    && previous.secret_input == observation.secret_input
+                    && previous.handover_generation == observation.handover_generation
             })
         }) {
             return;
@@ -286,7 +446,7 @@ impl Worker {
             }
             Err(error) => {
                 self.persistence_failed = true;
-                self.host_drain.cancel();
+                self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
                 Err(error.into())
             }
         }

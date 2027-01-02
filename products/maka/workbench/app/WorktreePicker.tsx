@@ -39,23 +39,25 @@ import { formatCount } from './numberFormat';
 import type { GitWorktreeEntry } from './reviewState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  layered,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  radius,
   SearchClearButton,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+  Tooltip,
+  dropdownMotionConfig,
+  layeredColor,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveFloatingSurfaceStyle,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 
 const ROW_HEIGHT = 44;
 const ROW_GAP = 2;
@@ -111,6 +113,20 @@ export function WorktreePicker(props: {
     return cur.isMain ? tr('Main checkout') : tr('Linked checkout');
   };
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const triggerFill = () =>
+    props.variant === 'card' ? theme().colors.raised : theme().surfaces.group.background;
+  const triggerFg = (role: 'text' | 'secondary' | 'muted' | 'accentText') => {
+    const t = theme();
+    const fill = triggerFill();
+    const hover = layeredColor(fill, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(fill, t.colors.text, 'press', t.dark, t.highContrast);
+    return resolveReadableToneAcross(t.colors[role], [fill, hover, press], t);
+  };
   const triggerTooltip = () => {
     const cur = selectedEntry();
     if (!cur) return tr('Switch worktree');
@@ -126,7 +142,8 @@ export function WorktreePicker(props: {
       align={props.align ?? (props.variant === 'card' ? 'end' : 'start')}
       offset={4}
       margin={8}
-      {...dropdownMotionProps(
+      {...dropdownMotionConfig(
+        theme(),
         'bottom',
         props.align ?? (props.variant === 'card' ? 'end' : 'start'),
       )}
@@ -134,40 +151,46 @@ export function WorktreePicker(props: {
         props.variant === 'card' ? { width: '100%', minWidth: 0 } : { minWidth: 0, flexShrink: 1 }
       }
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: 340,
         maxHeight: Math.min(396, Math.max(180, windowSize().height - 32)),
       }}
       trigger={
         props.variant === 'card' ? (
           <Button
+            emphasis="default"
+            size="sm"
+            surface="panel"
+            fill={triggerFill()}
             accessibilityLabel={tr('Switch worktree')}
-            tooltip={textTooltip(triggerTooltip)}
+            tooltip={<Tooltip content={triggerTooltip()} />}
             style={{
               width: '100%',
               minWidth: 0,
               minHeight: 44,
               paddingHorizontal: 10,
               paddingVertical: 8,
-              borderRadius: radius(8),
-              backgroundColor: C.raised,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+              borderWidth: theme().highContrast ? theme().geometry.lineWidth : 0,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'flex-start',
               gap: 8,
             }}
-            surface="filled"
-            fill={C.raised}
           >
-            <Icon name="gitBranch" size={14} color={isOverridden() ? C.accentText : C.secondary} />
+            <Icon
+              name="gitBranch"
+              size={14}
+              color={isOverridden() ? triggerFg('accentText') : triggerFg('secondary')}
+            />
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 }}>
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
+                      ...captionStyle(),
+                      color: triggerFg('text'),
+                      fontWeight: FONT_WEIGHTS.medium,
                       flexShrink: 1,
                       minWidth: 0,
                     },
@@ -179,9 +202,9 @@ export function WorktreePicker(props: {
                 <If when={selectedEntry()?.isCurrent === true}>
                   <Text
                     style={{
-                      fontSize: fontSizes.caption,
+                      fontSize: FONT_SIZES.caption,
                       lineHeight: 16,
-                      color: C.muted,
+                      color: triggerFg('muted'),
                       flexShrink: 0,
                     }}
                   >
@@ -191,7 +214,11 @@ export function WorktreePicker(props: {
               </View>
               <Text
                 style={[
-                  { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
+                  {
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: triggerFg('muted'),
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -199,38 +226,53 @@ export function WorktreePicker(props: {
               </Text>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 16,
+                  fontVariant: ['tabular-nums'],
+                  color: triggerFg('muted'),
+                }}
+              >
                 {formatCount(ordered().length)}
               </Text>
-              <Icon name="down" size={12} color={C.muted} />
+              <Icon name="down" size={12} color={triggerFg('muted')} />
             </View>
           </Button>
         ) : (
           <Button
+            emphasis="default"
+            size="sm"
+            surface="panel"
+            fill={triggerFill()}
             accessibilityLabel={tr('Switch worktree')}
-            tooltip={textTooltip(triggerTooltip)}
+            tooltip={<Tooltip content={triggerTooltip()} />}
             style={{
               maxWidth: '100%',
               minWidth: 0,
               height: 28,
+              minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(PILL),
-              backgroundColor: C.card,
+              paddingVertical: 0,
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+              borderWidth: theme().highContrast ? theme().geometry.lineWidth : 0,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'flex-start',
               gap: 6,
             }}
-            surface="filled"
-            fill={C.card}
           >
-            <Icon name="gitBranch" size={13} color={isOverridden() ? C.accentText : C.secondary} />
+            <Icon
+              name="gitBranch"
+              size={13}
+              color={isOverridden() ? triggerFg('accentText') : triggerFg('secondary')}
+            />
             <Text
               style={[
                 {
-                  ...captionTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyle(),
+                  color: triggerFg('text'),
+                  fontWeight: FONT_WEIGHTS.medium,
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -243,8 +285,8 @@ export function WorktreePicker(props: {
               <Text
                 style={[
                   {
-                    ...menuDetailTextStyle,
-                    color: C.muted,
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: triggerFg('muted'),
                     flexShrink: 2,
                     minWidth: 0,
                   },
@@ -254,7 +296,7 @@ export function WorktreePicker(props: {
                 {branchDisplay()}
               </Text>
             </If>
-            <Icon name="down" size={12} color={C.muted} />
+            <Icon name="down" size={12} color={triggerFg('muted')} />
           </Button>
         )
       }
@@ -366,9 +408,37 @@ function WorktreeMenu(props: {
     return { top, height };
   };
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const floatingMuted = () => {
+    const t = theme();
+    return resolveReadableToneForeground(
+      t.surfaces.floating.foregrounds.muted,
+      t.surfaces.floating.background,
+      t,
+    );
+  };
+  const rowFg = (role: 'text' | 'secondary' | 'muted' | 'accentText') => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'floating' });
+    return resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds[role],
+      [
+        bg,
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+
   return (
     <View style={{ minHeight: 0, flexShrink: 1 }}>
-      <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
+      <View style={{ ...resolveMenuRowStyle(theme()), gap: 8, flexShrink: 0 }}>
         <View
           role="button"
           accessibilityLabel={tr('Filter worktrees…')}
@@ -381,7 +451,7 @@ function WorktreeMenu(props: {
             left: 0,
           }}
         />
-        <Icon name="search" size={14} color={C.muted} />
+        <Icon name="search" size={14} color={floatingMuted()} />
         <Input
           ref={(node) => {
             searchInput = node;
@@ -402,15 +472,21 @@ function WorktreeMenu(props: {
           placeholder={tr('Filter worktrees…')}
           accessibilityLabel={tr('Filter worktrees…')}
           style={{
-            ...captionTextStyle,
+            ...captionStyle(),
             flex: 1,
             minWidth: 0,
-            color: C.text,
-            placeholderColor: C.muted,
+            color: theme().surfaces.floating.foregrounds.text,
+            placeholderColor: floatingMuted(),
           }}
         />
         <Text
-          style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+          style={{
+            fontSize: FONT_SIZES.caption,
+            lineHeight: 16,
+            fontVariant: ['tabular-nums'],
+            color: floatingMuted(),
+            flexShrink: 0,
+          }}
         >
           {query().trim().length > 0
             ? `${formatCount(filtered().length)}/${formatCount(props.entries().length)}`
@@ -419,6 +495,8 @@ function WorktreeMenu(props: {
         <SearchClearButton
           compact
           size={11}
+          surface="floating"
+          label={tr('Clear')}
           visible={query().length > 0}
           onPress={() => {
             batch(() => {
@@ -432,13 +510,13 @@ function WorktreeMenu(props: {
         />
       </View>
 
-      <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+      <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
 
       <If
         when={filtered().length > 0}
         else={
           <View style={{ paddingHorizontal: 12, paddingVertical: 16, alignItems: 'center' }}>
-            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+            <Text style={{ ...resolveMenuDetailTextStyle(theme()), color: floatingMuted() }}>
               {tr('No matching worktrees')}
             </Text>
           </View>
@@ -487,22 +565,29 @@ function WorktreeMenu(props: {
                   };
                   return (
                     <Button
+                      emphasis="quiet"
+                      size="sm"
+                      surface="floating"
                       accessibilityLabel={wt().name}
-                      tooltip={textTooltip(() => wt().path)}
+                      tooltip={<Tooltip content={wt().path} />}
                       onPress={() => props.onSelect(wt().isCurrent ? null : wt().path)}
                       style={{
-                        ...menuRowStyle(),
+                        ...resolveMenuRowStyle(theme()),
                         minHeight: ROW_HEIGHT,
                         height: ROW_HEIGHT,
                         paddingVertical: 6,
-                        backgroundColor: focusedRow() ? stateLayer('hover') : undefined,
+                        backgroundColor: focusedRow()
+                          ? theme().surfaces.floating.states.hover
+                          : undefined,
                       }}
-                      focusVisibleStyle={menuRowHoverStyle()}
+                      focusVisibleStyle={{
+                        backgroundColor: theme().surfaces.floating.states.hover,
+                      }}
                     >
                       <Icon
                         name="gitBranch"
                         size={14}
-                        color={selected() ? C.accentText : C.secondary}
+                        color={selected() ? rowFg('accentText') : rowFg('secondary')}
                       />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                         <View
@@ -516,9 +601,9 @@ function WorktreeMenu(props: {
                           <Text
                             style={[
                               {
-                                ...captionTextStyle,
-                                color: C.text,
-                                fontWeight: fontWeights.medium,
+                                ...captionStyle(),
+                                color: rowFg('text'),
+                                fontWeight: FONT_WEIGHTS.medium,
                                 flexShrink: 1,
                                 minWidth: 0,
                               },
@@ -530,9 +615,9 @@ function WorktreeMenu(props: {
                           <If when={wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 16,
-                                color: C.muted,
+                                color: rowFg('muted'),
                                 flexShrink: 0,
                               }}
                             >
@@ -542,9 +627,9 @@ function WorktreeMenu(props: {
                           <If when={wt().isMain && !wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 16,
-                                color: C.muted,
+                                color: rowFg('muted'),
                                 flexShrink: 0,
                               }}
                             >
@@ -554,7 +639,11 @@ function WorktreeMenu(props: {
                         </View>
                         <Text
                           style={[
-                            { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
+                            {
+                              ...resolveMenuDetailTextStyle(theme()),
+                              color: rowFg('muted'),
+                              minWidth: 0,
+                            },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -562,7 +651,7 @@ function WorktreeMenu(props: {
                         </Text>
                       </View>
                       <If when={selected()}>
-                        <Icon name="check" size={14} color={C.accentText} />
+                        <Icon name="check" size={14} color={rowFg('accentText')} />
                       </If>
                     </Button>
                   );
@@ -581,7 +670,7 @@ function WorktreeMenu(props: {
                   width: 3,
                   height: thumbMetrics().height,
                   borderRadius: 2,
-                  backgroundColor: C.muted + '75',
+                  backgroundColor: withAlpha(theme().surfaces.floating.foregrounds.muted, 0.46),
                 },
                 { pointerEvents: 'none' },
               ]}

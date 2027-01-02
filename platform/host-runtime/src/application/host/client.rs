@@ -512,7 +512,8 @@ impl Client {
             Response::Refreshed(result) => {
                 let result = match result {
                     Ok(catalogue) => {
-                        let catalogue = catalogue.checked().await?;
+                        let catalogue =
+                            catalogue.checked_refresh(&self.connected.catalogue).await?;
                         catalogue.check_names(self.connected.consumers.keys())?;
                         self.connected.catalogue = catalogue;
                         Ok(())

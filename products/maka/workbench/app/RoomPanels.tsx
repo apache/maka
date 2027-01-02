@@ -19,17 +19,43 @@
 
 import {
   cleanup,
+  computed,
+  createAnimatedValue,
+  Easing,
   effect,
   platform,
   reduceMotion,
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
   type JSX,
 } from 'nsh';
-import { Menu, Popover, Tabs } from 'nsh/base';
+import { Tab, Tabs } from 'nsh/base';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Menu,
+  MenuItem,
+  PILL,
+  Popover,
+  SearchClearButton,
+  Tooltip,
+  darkBackground,
+  layeredColor,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveInputBorderRadius,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSectionHeaderStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentCreated,
@@ -39,7 +65,10 @@ import type {
   AgentScheduledSummary,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  RoomAgentPicker,
+  RoomDirectory,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
@@ -49,16 +78,21 @@ import { RoomScheduledPanel } from './RoomSchedules';
 import { changeRoomMember, type RoomMemberChange } from './roomMembership';
 import { scopeRoot } from './rootClient';
 import { toast } from './toastStore';
+import { RoomPlanChecks } from './RoomPlanChecks';
+import { messageTime } from './localDayClock';
 import {
   pickRoomAvatarBase64,
   RoomAvatar,
+  RoomSeats,
   roomAvatarTargetForMember,
   type RoomAvatarTarget,
 } from './RoomAvatar';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
-import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
+import { InlineCallout } from './Feedback';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { SettingsSwitchControl } from './SettingsPage';
 import { tr } from './locale';
 import {
   beginRoomSearch,
@@ -73,42 +107,50 @@ import {
   isHumanRoomMember,
   roomAuthorMember,
   roomMemberId,
+  roomOwnerLabel,
   roomRootLabel,
+  roomSeatId,
   roomSessionId,
   roomResult,
   roomStoppableDeliveries,
   roomStoppingDeliveries,
 } from './roomMessage';
 import { useBreathingStyle } from './roomMotion';
-import {
-  Button,
-  bodyTextStyle,
-  dropdownMotionProps,
-  C,
-  captionTextStyle,
-  controlStyle,
-  floatingStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  layered,
-  lineWidth,
-  motion,
-  PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  SearchClearButton,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  sectionHeaderTextStyle,
-  ViewSegment,
-} from './ui';
+const filledStateStyles = (t: ResolvedTheme, fill: string) => {
+  const opaque = resolveOpaqueLayer(fill, t.surfaces.panel.background);
+  return {
+    hoverStyle: {
+      backgroundColor: layeredColor(opaque, t.colors.text, 'hover', t.dark, t.highContrast),
+    },
+    activeStyle: {
+      backgroundColor: layeredColor(opaque, t.colors.text, 'press', t.dark, t.highContrast),
+    },
+  };
+};
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const inputStyleOf = (t: ResolvedTheme, touch: boolean) => ({
+  fontSize: touch ? 16 : FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : touch ? 22 : 20,
+});
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const renderTip = (get: () => string | undefined) => {
+  const value = get();
+  return value ? <Tooltip content={value} /> : undefined;
+};
 
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { visibleRoomRoles } from './roleSettingsCore';
+
+function lastCheckText(member: AgentRoomMember): string | null {
+  return member.plan ? tr('Last check {time}', { time: messageTime(member.plan.checkedAt) }) : null;
+}
 
 function roleUnavailableReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
@@ -126,6 +168,7 @@ type SearchMatch = Output<'agent', 'roomSearch'>['items'][number];
 
 /** Only mounted while a member is actively working, keeping idle rooms at 0fps. */
 function BreathingMemberRing() {
+  const theme = () => useResolvedTheme();
   const pulse = useBreathingStyle(false);
   return (
     <View
@@ -139,7 +182,7 @@ function BreathingMemberRing() {
           bottom: -2,
           borderRadius: 13,
           borderWidth: 1.5,
-          borderColor: C.accent,
+          borderColor: theme().colors.accent,
           pointerEvents: 'none',
         },
         pulse,
@@ -150,6 +193,7 @@ function BreathingMemberRing() {
 
 /** Only mounted while a member is waiting on human approval, keeping idle rooms at 0fps. */
 function BreathingWaitingDot() {
+  const theme = () => useResolvedTheme();
   const pulse = useBreathingStyle(true);
   return (
     <View
@@ -162,9 +206,9 @@ function BreathingWaitingDot() {
           width: 8,
           height: 8,
           borderRadius: 4,
-          backgroundColor: C.warning,
+          backgroundColor: theme().colors.warning,
           borderWidth: 1.5,
-          borderColor: C.background,
+          borderColor: theme().colors.background,
           pointerEvents: 'none',
         },
         pulse,
@@ -174,10 +218,10 @@ function BreathingWaitingDot() {
 }
 
 /** Single-line header controls: overlapping member avatars, overlay Pins & Search popovers, and actions menu. */
-function roomLinkTone(link: RoomLink) {
-  if (link.rttMs <= 100) return C.success;
-  if (link.rttMs <= 250) return C.warning;
-  return C.danger;
+function roomLinkTone(link: RoomLink, t: ResolvedTheme) {
+  if (link.rttMs <= 100) return t.colors.success;
+  if (link.rttMs <= 250) return t.colors.warning;
+  return t.colors.danger;
 }
 
 function roomLinkLabel(link: RoomLink) {
@@ -207,18 +251,20 @@ export function RoomHeaderControls(props: {
   onOpenSpaces?: () => void;
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
   onUnpin(messageId: string): void;
   menuItems?: JSX.Element;
 }) {
+  const theme = () => useResolvedTheme();
   const pinnedOpen = signal(false);
   const searchOpen = signal(false);
+  const seat = RoomSeats();
   const avatarGroupHovered = signal(false);
   const hoveredAvatarIndex = signal<number | null>(null);
   const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const shownMembers = () => activeMembers().slice(0, 5);
-  const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
-  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  const narrow = () => !theme().terminal && windowSize().width < 520;
+  const touch = isTouchIdiom();
   const headerBtnSize = () => (touch || narrow() ? 34 : 28);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
@@ -233,7 +279,7 @@ export function RoomHeaderControls(props: {
           accessibilityLabel={tr('Return to {space}', {
             space: props.returnToSpaceLabel?.() ?? '',
           })}
-          tooltip={textTooltip(() =>
+          tooltip={renderTip(() =>
             tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' }),
           )}
           onPress={() => props.onReturnToSpace?.()}
@@ -242,23 +288,25 @@ export function RoomHeaderControls(props: {
             alignItems: 'center',
             gap: 5,
             height: 26,
+            minHeight: 26,
             paddingHorizontal: 8,
+            paddingVertical: 0,
             marginRight: 4,
-            borderRadius: radius(6),
-            backgroundColor: stateLayer('selected'),
-            borderWidth: lineWidth(),
-            borderColor: C.accent,
+            borderRadius: resolveThemeNominalRadius(theme(), 6),
+            backgroundColor: theme().surfaces.panel.states.selected,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.accent,
           }}
-          surface="filled"
-          fill={stateLayer('selected')}
-          focusStyle={quietFocusStyle()}
+          emphasis="bare"
+          {...filledStateStyles(theme(), theme().surfaces.panel.states.selected)}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="mosaic" size={12} color={C.accentText} />
+          <Icon name="mosaic" size={12} color={theme().colors.accentText} />
           <Text
             style={{
-              ...captionTextStyle,
-              color: C.accentText,
-              fontWeight: fontWeights.medium,
+              ...captionStyleOf(theme()),
+              color: theme().colors.accentText,
+              fontWeight: FONT_WEIGHTS.medium,
             }}
           >
             {tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' })}
@@ -269,34 +317,47 @@ export function RoomHeaderControls(props: {
         <Button
           testID="room-header-space-picker"
           accessibilityLabel={tr('Room spaces')}
-          tooltip={textTooltip(() => tr('Room spaces'))}
+          tooltip={renderTip(() => tr('Room spaces'))}
           onPress={() => props.onOpenSpaces?.()}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             gap: 5,
             height: 26,
+            minHeight: 26,
             paddingHorizontal: 8,
+            paddingVertical: 0,
             marginRight: 4,
-            borderRadius: radius(6),
-            backgroundColor: props.spacePluginActive?.() ? stateLayer('selected') : C.surface,
-            borderWidth: lineWidth(),
-            borderColor: props.spacePluginActive?.() ? C.accent : C.lineSoft,
+            borderRadius: resolveThemeNominalRadius(theme(), 6),
+            backgroundColor: props.spacePluginActive?.()
+              ? theme().surfaces.panel.states.selected
+              : theme().colors.surface,
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: props.spacePluginActive?.()
+              ? theme().colors.accent
+              : theme().colors.lineSoft,
           }}
-          surface="filled"
-          fill={props.spacePluginActive?.() ? stateLayer('selected') : C.surface}
-          focusStyle={quietFocusStyle()}
+          emphasis="bare"
+          {...filledStateStyles(
+            theme(),
+            props.spacePluginActive?.()
+              ? theme().surfaces.panel.states.selected
+              : theme().colors.surface,
+          )}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
           <Icon
             name={props.spacePluginActive?.() ? 'mosaic' : 'conversation'}
             size={12}
-            color={props.spacePluginActive?.() ? C.accentText : C.secondary}
+            color={
+              props.spacePluginActive?.() ? theme().colors.accentText : theme().colors.secondary
+            }
           />
           <Text
             style={{
-              ...captionTextStyle,
-              color: props.spacePluginActive?.() ? C.accentText : C.text,
-              fontWeight: props.spacePluginActive?.() ? fontWeights.medium : fontWeights.regular,
+              ...captionStyleOf(theme()),
+              color: props.spacePluginActive?.() ? theme().colors.accentText : theme().colors.text,
+              fontWeight: props.spacePluginActive?.() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
             }}
           >
             {props.spaceLabel?.() ?? tr('Chat')}
@@ -306,12 +367,13 @@ export function RoomHeaderControls(props: {
       <If when={guestLink()}>
         {(link) => (
           <Button
+            emphasis="quiet"
             accessibilityLabel={
               props.hostName
                 ? `${props.hostName} · ${roomLinkLabel(link())}`
                 : roomLinkLabel(link())
             }
-            tooltip={textTooltip(() =>
+            tooltip={renderTip(() =>
               props.hostName
                 ? `${props.hostName} · ${roomLinkLabel(link())}`
                 : roomLinkLabel(link()),
@@ -323,16 +385,22 @@ export function RoomHeaderControls(props: {
               alignItems: 'center',
               gap: 6,
               height: 26,
+              minHeight: 26,
               paddingHorizontal: 7,
+              paddingVertical: 0,
               marginRight: 2,
-              borderRadius: radius(6),
-              backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
+              backgroundColor: connectionOpen()
+                ? theme().surfaces.panel.states.selected
+                : 'transparent',
             }}
             hoverStyle={
-              connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+              connectionOpen()
+                ? { backgroundColor: theme().surfaces.panel.states.selected }
+                : { backgroundColor: theme().surfaces.panel.states.hover }
             }
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <View
               accessibilityElementsHidden
@@ -340,10 +408,15 @@ export function RoomHeaderControls(props: {
                 width: 6,
                 height: 6,
                 borderRadius: 3,
-                backgroundColor: roomLinkTone(link()),
+                backgroundColor: roomLinkTone(link(), theme()),
               }}
             />
-            <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.muted }}>
+            <Text
+              style={{
+                ...captionStyleOf(theme()),
+                color: connectionOpen() ? theme().colors.text : theme().colors.muted,
+              }}
+            >
               {narrow() ? formatRoomLatency(link().rttMs) : roomLinkLabel(link())}
             </Text>
           </Button>
@@ -351,8 +424,9 @@ export function RoomHeaderControls(props: {
       </If>
       <If when={Boolean(props.guest && !guestLink() && props.reconnecting?.())}>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Reconnecting…')}
-          tooltip={textTooltip(() => props.hostName ?? tr('Reconnecting…'))}
+          tooltip={renderTip(() => props.hostName ?? tr('Reconnecting…'))}
           selected={connectionOpen()}
           onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
           style={{
@@ -360,16 +434,22 @@ export function RoomHeaderControls(props: {
             alignItems: 'center',
             gap: 6,
             height: 26,
+            minHeight: 26,
             paddingHorizontal: 7,
+            paddingVertical: 0,
             marginRight: 2,
-            borderRadius: radius(6),
-            backgroundColor: connectionOpen() ? stateLayer('selected') : 'transparent',
+            borderRadius: resolveThemeNominalRadius(theme(), 6),
+            backgroundColor: connectionOpen()
+              ? theme().surfaces.panel.states.selected
+              : 'transparent',
           }}
           hoverStyle={
-            connectionOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+            connectionOpen()
+              ? { backgroundColor: theme().surfaces.panel.states.selected }
+              : { backgroundColor: theme().surfaces.panel.states.hover }
           }
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
+          activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
           <View
             accessibilityElementsHidden
@@ -377,10 +457,15 @@ export function RoomHeaderControls(props: {
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: C.warning,
+              backgroundColor: theme().colors.warning,
             }}
           />
-          <Text style={{ ...captionTextStyle, color: connectionOpen() ? C.text : C.secondary }}>
+          <Text
+            style={{
+              ...captionStyleOf(theme()),
+              color: connectionOpen() ? theme().colors.text : theme().colors.secondary,
+            }}
+          >
             {tr('Reconnecting…')}
           </Text>
         </Button>
@@ -397,12 +482,15 @@ export function RoomHeaderControls(props: {
             }}
             style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}
           >
-            <Each of={shownMembers()} key={roomMemberId}>
+            <Each of={shownMembers()} key={roomSeatId}>
               {(member, index) => {
                 const isWorking = () => member().activity === 'working';
                 const isWaiting = () =>
                   member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-                const isInspected = () => props.inspecting() === roomMemberId(member());
+                const isInspected = () => {
+                  const open = props.inspecting();
+                  return open !== null && seat(open) === roomSeatId(member());
+                };
                 const title = () => props.name(roomMemberId(member()));
                 const tip = () => {
                   const status = isWaiting()
@@ -410,9 +498,9 @@ export function RoomHeaderControls(props: {
                     : isWorking()
                       ? tr('Delivery working')
                       : null;
-                  return status ? title() + ' · ' + status : title();
+                  return [title(), status ?? lastCheckText(member())].filter(Boolean).join(' · ');
                 };
-                const animateHover = () => platform.idiom !== 'terminal' && !reduceMotion();
+                const animateHover = () => !theme().terminal && !reduceMotion();
                 const avatarLiftStyle = () => {
                   if (!animateHover()) return {};
                   const active = hoveredAvatarIndex();
@@ -431,8 +519,8 @@ export function RoomHeaderControls(props: {
                         ? (i - (shownMembers().length - 1) / 2) * 2
                         : 0;
                   const scale = dist === 0 ? 1.08 : 1;
-                  const dur = hovered ? motion.hoverIn : motion.hoverOut;
-                  const ease = hovered ? motion.ease : motion.easePop;
+                  const dur = hovered ? theme().motion.hoverIn : theme().motion.hoverOut;
+                  const ease = hovered ? theme().motion.ease : theme().motion.easePop;
                   return {
                     transform: [{ translateX: spreadX }, { translateY: liftY }, { scale }],
                     transition: `transform ${dur}ms ${ease}`,
@@ -453,25 +541,28 @@ export function RoomHeaderControls(props: {
                       <BreathingMemberRing />
                     </If>
                     <Button
+                      emphasis="bare"
                       accessibilityLabel={title()}
-                      tooltip={textTooltip(tip)}
+                      tooltip={renderTip(tip)}
                       selected={isInspected()}
                       onPress={() => props.onOpenAgent(roomMemberId(member()))}
                       style={{
                         borderRadius: 11,
                         borderWidth: 2,
-                        borderColor: isInspected() ? C.accent : C.background,
+                        borderColor: isInspected()
+                          ? theme().colors.accent
+                          : theme().colors.background,
                         overflow: 'hidden',
                       }}
-                      hoverStyle={{ borderColor: C.accent }}
-                      activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
-                      focusStyle={quietFocusStyle()}
+                      hoverStyle={{ borderColor: theme().colors.accent }}
+                      activeStyle={{ borderColor: theme().colors.accent, opacity: 0.85 }}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
                       <RoomAvatar
                         id={() => roomMemberId(member())}
                         name={title}
                         size={18}
-                        fontSize={fontSizes.micro}
+                        fontSize={FONT_SIZES.micro}
                         sessionId={props.sessionId}
                         avatarId={() => member().avatarId}
                       />
@@ -484,35 +575,37 @@ export function RoomHeaderControls(props: {
               }}
             </Each>
             <Button
+              emphasis="bare"
               accessibilityLabel={tr('Room members')}
-              tooltip={textTooltip(() => tr('Room members'))}
+              tooltip={renderTip(() => tr('Room members'))}
               onPress={props.onOpenMembers}
               style={{
                 marginLeft: shownMembers().length > 0 ? -4 : 0,
                 zIndex: 7,
                 minWidth: 22,
+                minHeight: 22,
                 height: 22,
                 paddingHorizontal: overflowCount() > 0 ? 5 : 0,
-                borderRadius: radius(PILL),
-                backgroundColor: C.surface,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                backgroundColor: theme().colors.surface,
                 borderWidth: 1.5,
-                borderColor: C.background,
+                borderColor: theme().colors.background,
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              surface="filled"
-              fill={C.surface}
-              focusStyle={quietFocusStyle()}
+              {...filledStateStyles(theme(), theme().colors.surface)}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
               <If
                 when={overflowCount() > 0}
-                else={<Icon name="plus" size={11} color={C.secondary} />}
+                else={<Icon name="plus" size={11} color={theme().colors.secondary} />}
               >
                 <Text
                   style={{
-                    fontSize: fontSizes.micro,
-                    fontWeight: fontWeights.semibold,
-                    color: C.secondary,
+                    fontSize: FONT_SIZES.micro,
+                    fontWeight: FONT_WEIGHTS.semibold,
+                    color: theme().colors.secondary,
                   }}
                 >
                   {'+' + String(overflowCount())}
@@ -524,26 +617,32 @@ export function RoomHeaderControls(props: {
       >
         <Button
           accessibilityLabel={tr('Room members')}
-          tooltip={textTooltip(() => tr('Room members'))}
+          tooltip={renderTip(() => tr('Room members'))}
           onPress={props.onOpenMembers}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: headerBtnSize(),
             height: headerBtnSize(),
             paddingHorizontal: 8,
             paddingVertical: 0,
-            borderRadius: radius(PILL),
+            borderRadius: resolveThemeNominalRadius(theme(), PILL),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
-            backgroundColor: C.surface,
+            backgroundColor: theme().colors.surface,
           }}
-          surface="filled"
-          fill={C.surface}
-          focusStyle={quietFocusStyle()}
+          emphasis="bare"
+          {...filledStateStyles(theme(), theme().colors.surface)}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name="rooms" size={13} color={C.secondary} />
-          <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
+          <Icon name="rooms" size={13} color={theme().colors.secondary} />
+          <Text
+            style={{
+              ...captionStyleOf(theme()),
+              color: theme().colors.secondary,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
+          >
             {String(activeMembers().length)}
           </Text>
         </Button>
@@ -561,14 +660,14 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={6}
           margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 360, padding: 12, gap: 8 }}
+          popupStyle={{ width: 340, maxHeight: 360, padding: 12, gap: 8 }}
           trigger={
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Pinned messages')}
-              tooltip={textTooltip(() => tr('Pinned messages'))}
+              tooltip={renderTip(() => tr('Pinned messages'))}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: headerBtnSize(),
                 height: headerBtnSize(),
                 width: headerBtnSize(),
@@ -577,13 +676,15 @@ export function RoomHeaderControls(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
                 position: 'relative',
-                backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
+                backgroundColor: pinnedOpen()
+                  ? theme().surfaces.panel.states.selected
+                  : 'transparent',
               }}
             >
               <Icon
                 name="pin"
                 size={13}
-                color={pinnedOpen() ? C.accentText : C.muted}
+                color={pinnedOpen() ? theme().colors.accentText : theme().colors.muted}
                 filled={pinnedOpen()}
               />
               <View
@@ -595,17 +696,17 @@ export function RoomHeaderControls(props: {
                   width: 5,
                   height: 5,
                   borderRadius: 2.5,
-                  backgroundColor: C.accent,
+                  backgroundColor: theme().colors.accent,
                 }}
               />
             </Button>
           }
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="pin" size={12} color={C.accentText} />
+            <Icon name="pin" size={12} color={theme().colors.accentText} />
             <Text
               style={{
-                ...sectionHeaderTextStyle(),
+                ...resolveSectionHeaderStyle(theme()),
                 flex: 1,
               }}
             >
@@ -617,6 +718,7 @@ export function RoomHeaderControls(props: {
               {(msg) => (
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={
                       formatRoomPreviewText(msg().content.text) || tr('View replied message')
                     }
@@ -626,23 +728,31 @@ export function RoomHeaderControls(props: {
                     }}
                     style={{
                       flex: 1,
+                      justifyContent: 'flex-start',
                       borderLeftWidth: 2,
-                      borderLeftColor: C.accent,
+                      borderLeftColor: theme().colors.accent,
                       paddingLeft: 8,
+                      paddingRight: 4,
                       paddingVertical: 4,
-                      borderRadius: radius(4),
+                      borderRadius: resolveThemeNominalRadius(theme(), 4),
                     }}
                   >
-                    <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 2 }]}>
+                    <Text
+                      style={[
+                        { ...captionStyleOf(theme()), color: theme().colors.text },
+                        { numberOfLines: 2 },
+                      ]}
+                    >
                       {formatRoomPreviewText(msg().content.text)}
                     </Text>
                   </Button>
                   <If when={!props.guest}>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Unpin message')}
                       onPress={() => props.onUnpin(msg().id)}
                       style={{
-                        ...controlStyle(),
+                        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                         minHeight: 22,
                         height: 22,
                         width: 22,
@@ -652,7 +762,7 @@ export function RoomHeaderControls(props: {
                         justifyContent: 'center',
                       }}
                     >
-                      <Icon name="close" size={11} color={C.muted} />
+                      <Icon name="close" size={11} color={theme().colors.muted} />
                     </Button>
                   </If>
                 </View>
@@ -674,14 +784,14 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={6}
           margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 12, gap: 8 }}
+          popupStyle={{ width: 340, maxHeight: 380, padding: 12, gap: 8 }}
           trigger={
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Search messages')}
-              tooltip={textTooltip(() => tr('Search messages'))}
+              tooltip={renderTip(() => tr('Search messages'))}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: headerBtnSize(),
                 height: headerBtnSize(),
                 width: headerBtnSize(),
@@ -689,13 +799,15 @@ export function RoomHeaderControls(props: {
                 paddingVertical: 0,
                 alignItems: 'center',
                 justifyContent: 'center',
-                backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
+                backgroundColor: searchOpen()
+                  ? theme().surfaces.panel.states.selected
+                  : 'transparent',
               }}
             >
               <Icon
                 name="search"
                 size={13}
-                color={searchOpen() ? C.accentText : C.muted}
+                color={searchOpen() ? theme().colors.accentText : theme().colors.muted}
                 filled={searchOpen()}
               />
             </Button>
@@ -705,22 +817,23 @@ export function RoomHeaderControls(props: {
             sessionId={props.sessionId}
             host={props.host}
             name={props.name}
-            onJump={(id) => {
+            onJump={(id, searchText) => {
               searchOpen.set(false);
-              props.onJump(id);
+              props.onJump(id, searchText);
             }}
           />
         </Popover>
       </If>
       <If when={Boolean(props.onToggleInspector)}>
         <Button
+          emphasis="quiet"
           pressScale="icon"
           accessibilityLabel={tr('Inspector sections')}
-          tooltip={textTooltip(() => tr('Inspector sections'))}
+          tooltip={renderTip(() => tr('Inspector sections'))}
           selected={Boolean(props.inspectorOpen?.())}
           onPress={() => props.onToggleInspector?.()}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: headerBtnSize(),
             height: headerBtnSize(),
             width: headerBtnSize(),
@@ -728,10 +841,16 @@ export function RoomHeaderControls(props: {
             paddingVertical: 0,
             alignItems: 'center',
             justifyContent: 'center',
-            backgroundColor: props.inspectorOpen?.() ? stateLayer('selected') : 'transparent',
+            backgroundColor: props.inspectorOpen?.()
+              ? theme().surfaces.panel.states.selected
+              : 'transparent',
           }}
         >
-          <Icon name="panelRight" size={14} color={props.inspectorOpen?.() ? C.text : C.muted} />
+          <Icon
+            name="panelRight"
+            size={14}
+            color={props.inspectorOpen?.() ? theme().colors.text : theme().colors.muted}
+          />
         </Button>
       </If>
       <If when={Boolean(props.menuItems)}>
@@ -739,13 +858,13 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={4}
           margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={floatingStyle()}
+          popupStyle={{}}
           trigger={
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Room actions')}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: headerBtnSize(),
                 height: headerBtnSize(),
                 width: headerBtnSize(),
@@ -754,9 +873,9 @@ export function RoomHeaderControls(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="more" size={14} color={C.muted} />
+              <Icon name="more" size={14} color={theme().colors.muted} />
             </Button>
           }
         >
@@ -801,8 +920,9 @@ function RoomSearchPopoverBody(props: {
   sessionId: string;
   host: Host;
   name(id: string): string;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const query = signal('');
   const searchState = signal<RoomSearchState<SearchMatch>>({ kind: 'idle' });
   const showSearchLoading = delayed(() => searchState().kind === 'loading', LOADING_DELAY_MS);
@@ -849,25 +969,23 @@ function RoomSearchPopoverBody(props: {
           gap: 6,
           paddingHorizontal: 8,
           height: 30,
-          borderRadius: inputBorderRadius(),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.background,
+          borderRadius: resolveInputBorderRadius(theme()),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.line,
+          backgroundColor: theme().colors.background,
         }}
       >
-        <Icon name="search" size={13} color={C.muted} />
+        <Icon name="search" size={13} color={theme().colors.muted} />
         <Input
-          autoFocus={
-            platform.idiom !== 'terminal' && platform.idiom !== 'phone' && platform.idiom !== 'pad'
-          }
+          autoFocus={!theme().terminal && !isTouchIdiom()}
           accessibilityLabel={tr('Search messages')}
           placeholder={tr('rooms.search_messages')}
           value={query()}
           onChange={({ value }) => query.set(value)}
           style={{
-            ...captionTextStyle,
-            color: C.text,
-            placeholderColor: C.muted,
+            ...captionStyleOf(theme()),
+            color: theme().colors.text,
+            placeholderColor: theme().colors.muted,
             backgroundColor: 'transparent',
             borderWidth: 0,
             paddingHorizontal: 0,
@@ -881,7 +999,7 @@ function RoomSearchPopoverBody(props: {
         <SearchClearButton compact visible={query().length > 0} onPress={() => query.set('')} />
       </View>
       <If when={searchState().kind === 'error'}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.danger }}>
           {(() => {
             const state = searchState();
             return state.kind === 'error' ? state.message : '';
@@ -889,7 +1007,9 @@ function RoomSearchPopoverBody(props: {
         </Text>
       </If>
       <If when={searchState().kind === 'empty'}>
-        <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 4 }}>
+        <Text
+          style={{ ...captionStyleOf(theme()), color: theme().colors.muted, paddingHorizontal: 4 }}
+        >
           {tr('No matching messages')}
         </Text>
       </If>
@@ -898,11 +1018,12 @@ function RoomSearchPopoverBody(props: {
           <Each of={visibleResults()} key={(m) => m.message.id}>
             {(match) => (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={formatRoomPreviewText(match().snippet)}
                 onPress={() => {
                   const state = searchState();
                   if (state.kind === 'results' && state.query === query().trim()) {
-                    props.onJump(match().message.id);
+                    props.onJump(match().message.id, state.query || undefined);
                   }
                 }}
                 style={{
@@ -911,20 +1032,23 @@ function RoomSearchPopoverBody(props: {
                   gap: 6,
                   paddingHorizontal: 8,
                   paddingVertical: 5,
-                  borderRadius: radius(6),
+                  borderRadius: resolveThemeNominalRadius(theme(), 6),
                 }}
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    fontWeight: fontWeights.medium,
-                    color: C.secondary,
+                    ...captionStyleOf(theme()),
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: theme().colors.secondary,
                   }}
                 >
                   {roomAuthorName(match().message, props.name)}
                 </Text>
                 <Text
-                  style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+                  style={[
+                    { ...captionStyleOf(theme()), color: theme().colors.text, flex: 1 },
+                    { numberOfLines: 1 },
+                  ]}
                 >
                   {formatRoomPreviewText(match().snippet)}
                 </Text>
@@ -949,6 +1073,7 @@ export function RoomDeliveryStrip(props: {
   onStop?: () => void;
   stopping?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const actionable = () =>
     props.states.filter(
       (s) =>
@@ -998,9 +1123,11 @@ export function RoomDeliveryStrip(props: {
                   return '';
               }
             };
-            const color = () => (st().kind === 'waiting' ? C.warning : C.danger);
+            const color = () =>
+              st().kind === 'waiting' ? theme().colors.warning : theme().colors.danger;
             return (
               <Button
+                emphasis="quiet"
                 accessibilityLabel={targetName() + ': ' + label()}
                 onPress={() => props.onOpenAgent(st().sessionId)}
                 style={{
@@ -1009,12 +1136,12 @@ export function RoomDeliveryStrip(props: {
                   gap: 5,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: radius(PILL),
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   backgroundColor: color() + '16',
                 }}
                 hoverStyle={{ backgroundColor: color() + '24' }}
                 activeStyle={{ backgroundColor: color() + '34' }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
                 <View
                   style={{
@@ -1024,7 +1151,7 @@ export function RoomDeliveryStrip(props: {
                     backgroundColor: color(),
                   }}
                 />
-                <Text style={{ fontSize: fontSizes.small, color: color() }}>
+                <Text style={{ fontSize: FONT_SIZES.small, color: color() }}>
                   {'@' + targetName() + ' · ' + label()}
                 </Text>
               </Button>
@@ -1034,6 +1161,7 @@ export function RoomDeliveryStrip(props: {
         <Each of={stopped()} key={(s) => s.sessionId + ':stopped'}>
           {(st) => (
             <Button
+              emphasis="quiet"
               accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopped')}
               onPress={() => props.onOpenAgent(st().sessionId)}
               style={{
@@ -1042,22 +1170,22 @@ export function RoomDeliveryStrip(props: {
                 gap: 5,
                 paddingHorizontal: 8,
                 paddingVertical: 3,
-                borderRadius: radius(PILL),
-                backgroundColor: C.muted + '14',
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                backgroundColor: theme().colors.muted + '14',
               }}
-              hoverStyle={{ backgroundColor: C.muted + '22' }}
-              activeStyle={{ backgroundColor: C.muted + '30' }}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().colors.muted + '22' }}
+              activeStyle={{ backgroundColor: theme().colors.muted + '30' }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
               <View
                 style={{
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: C.muted,
+                  backgroundColor: theme().colors.muted,
                 }}
               />
-              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+              <Text style={{ fontSize: FONT_SIZES.small, color: theme().colors.muted }}>
                 {'@' + props.name(st().sessionId) + ' · ' + tr('Stopped')}
               </Text>
             </Button>
@@ -1066,6 +1194,7 @@ export function RoomDeliveryStrip(props: {
         <Each of={stoppingDeliveries()} key={(s) => s.sessionId + ':stopping'}>
           {(st) => (
             <Button
+              emphasis="quiet"
               accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopping…')}
               onPress={() => props.onOpenAgent(st().sessionId)}
               style={{
@@ -1074,15 +1203,15 @@ export function RoomDeliveryStrip(props: {
                 gap: 5,
                 paddingHorizontal: 8,
                 paddingVertical: 3,
-                borderRadius: radius(PILL),
-                backgroundColor: C.muted + '14',
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                backgroundColor: theme().colors.muted + '14',
               }}
-              hoverStyle={{ backgroundColor: C.muted + '22' }}
-              activeStyle={{ backgroundColor: C.muted + '30' }}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().colors.muted + '22' }}
+              activeStyle={{ backgroundColor: theme().colors.muted + '30' }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
-              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+              <LoadingIndicator size={10} color={theme().colors.muted} label={tr('Stopping…')} />
+              <Text style={{ fontSize: FONT_SIZES.small, color: theme().colors.muted }}>
                 {'@' + props.name(st().sessionId) + ' · ' + tr('Stopping…')}
               </Text>
             </Button>
@@ -1090,9 +1219,10 @@ export function RoomDeliveryStrip(props: {
         </Each>
         <If when={stoppable().length > 0}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={props.stopping ? tr('Stopping…') : tr('Stop')}
             disabled={props.stopping}
-            tooltip={textTooltip(() => stopTargets())}
+            tooltip={renderTip(() => stopTargets())}
             onPress={() => props.onStop?.()}
             style={{
               flexDirection: 'row',
@@ -1100,21 +1230,149 @@ export function RoomDeliveryStrip(props: {
               gap: 4,
               paddingHorizontal: 8,
               paddingVertical: 3,
-              borderRadius: radius(PILL),
-              backgroundColor: props.stopping ? C.muted + '14' : C.danger + '12',
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
+              backgroundColor: props.stopping
+                ? theme().colors.muted + '14'
+                : theme().colors.danger + '12',
             }}
-            hoverStyle={{ backgroundColor: props.stopping ? C.muted + '22' : C.danger + '20' }}
-            activeStyle={{ backgroundColor: props.stopping ? C.muted + '30' : C.danger + '2e' }}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={{
+              backgroundColor: props.stopping
+                ? theme().colors.muted + '22'
+                : theme().colors.danger + '20',
+            }}
+            activeStyle={{
+              backgroundColor: props.stopping
+                ? theme().colors.muted + '30'
+                : theme().colors.danger + '2e',
+            }}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <If when={props.stopping} else={<Icon name="stop" size={10} color={C.danger} />}>
-              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
+            <If
+              when={props.stopping}
+              else={<Icon name="stop" size={10} color={theme().colors.danger} />}
+            >
+              <LoadingIndicator size={10} color={theme().colors.muted} label={tr('Stopping…')} />
             </If>
-            <Text style={{ fontSize: fontSizes.small, color: props.stopping ? C.muted : C.danger }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.small,
+                color: props.stopping ? theme().colors.muted : theme().colors.danger,
+              }}
+            >
               {props.stopping ? tr('Stopping…') : tr('Stop')}
             </Text>
           </Button>
         </If>
+      </View>
+    </If>
+  );
+}
+
+export function RoomMentionStrip(props: {
+  mentions: readonly string[];
+  name(id: string): string;
+  align?: 'left' | 'right';
+  onOpenAgent(id: string): void;
+}) {
+  const theme = () => useResolvedTheme();
+  const pillFill = () => theme().colors.raised;
+  const accentLabel = () => {
+    const t = theme();
+    const bg = pillFill();
+    const hover = layeredColor(bg, t.colors.text, 'hover', t.dark, t.highContrast);
+    const press = layeredColor(bg, t.colors.text, 'press', t.dark, t.highContrast);
+    return resolveReadableToneAcross(t.colors.accentText, [bg, hover, press], {
+      dark: darkBackground(bg),
+      highContrast: t.highContrast,
+    });
+  };
+  return (
+    <If when={props.mentions.length > 0}>
+      <View
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: props.align === 'right' ? 'flex-end' : 'flex-start',
+          gap: 6,
+          maxWidth: '100%',
+        }}
+      >
+        <Each of={props.mentions} key={(id) => id}>
+          {(mention) => {
+            const label = () => '@' + props.name(mention());
+            const human = () => isHumanRoomMember({ sessionId: mention() });
+            return (
+              <If
+                when={!human()}
+                else={
+                  <View
+                    style={{
+                      maxWidth: '100%',
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      backgroundColor: pillFill(),
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.lineSoft,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        { fontSize: FONT_SIZES.small, color: theme().colors.secondary },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {label()}
+                    </Text>
+                  </View>
+                }
+              >
+                <Button
+                  emphasis="quiet"
+                  accessibilityLabel={label()}
+                  onPress={() => props.onOpenAgent(mention())}
+                  style={{
+                    maxWidth: '100%',
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    backgroundColor: pillFill(),
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
+                  }}
+                  hoverStyle={{
+                    backgroundColor: layeredColor(
+                      pillFill(),
+                      theme().colors.text,
+                      'hover',
+                      theme().dark,
+                      theme().highContrast,
+                    ),
+                  }}
+                  activeStyle={{
+                    backgroundColor: layeredColor(
+                      pillFill(),
+                      theme().colors.text,
+                      'press',
+                      theme().dark,
+                      theme().highContrast,
+                    ),
+                  }}
+                  focusStyle={resolveFocusRingStyle(theme())}
+                >
+                  <Text
+                    style={[
+                      { fontSize: FONT_SIZES.small, color: accentLabel() },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {label()}
+                  </Text>
+                </Button>
+              </If>
+            );
+          }}
+        </Each>
       </View>
     </If>
   );
@@ -1126,6 +1384,7 @@ export function RoomWorkingFooter(props: {
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
+  const theme = () => useResolvedTheme();
   const working = () =>
     props.members().filter((m) => !m.unavailable && !m.archived && m.activity === 'working');
   const summary = () =>
@@ -1146,11 +1405,12 @@ export function RoomWorkingFooter(props: {
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Each of={working().slice(0, 3)} key={roomMemberId}>
+          <Each of={working().slice(0, 3)} key={roomSeatId}>
             {(member, idx) => {
               const pulse = useBreathingStyle(false);
               return (
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={member().title || tr('Untitled conversation')}
                   onPress={() => props.onOpenAgent(roomMemberId(member()))}
                   style={[
@@ -1158,7 +1418,7 @@ export function RoomWorkingFooter(props: {
                       marginLeft: idx() === 0 ? 0 : -4,
                       borderRadius: 9,
                       borderWidth: 1.5,
-                      borderColor: C.background,
+                      borderColor: theme().colors.background,
                       overflow: 'hidden',
                     },
                     pulse,
@@ -1168,7 +1428,7 @@ export function RoomWorkingFooter(props: {
                     id={() => roomMemberId(member())}
                     name={() => member().title}
                     size={15}
-                    fontSize={fontSizes.micro}
+                    fontSize={FONT_SIZES.micro}
                     sessionId={props.sessionId}
                     avatarId={() => member().avatarId}
                   />
@@ -1177,8 +1437,12 @@ export function RoomWorkingFooter(props: {
             }}
           </Each>
         </View>
-        <AgentLoader state={() => 'working'} size={16} surface={() => C.panel} />
-        <ShimmerText text={summary()} style={captionTextStyle} />
+        <AgentLoader
+          state={() => 'working'}
+          size={16}
+          surface={() => theme().surfaces.panel.background}
+        />
+        <ShimmerText text={summary()} style={captionStyleOf(theme())} />
       </View>
     </If>
   );
@@ -1192,6 +1456,7 @@ export function RoomEmptySeating(props: {
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const active = () => props.members().filter((m) => !m.unavailable && !m.archived);
   return (
     <View
@@ -1209,32 +1474,40 @@ export function RoomEmptySeating(props: {
             <Each of={[0, 1, 2]} key={(i) => i}>
               {() => (
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('Room members')}
                   onPress={props.onOpenMembers}
                   style={{
                     width: 38,
                     height: 38,
-                    borderRadius: radius(PILL),
-                    borderWidth: lineWidth(),
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    borderWidth: theme().geometry.lineWidth,
                     borderStyle: 'dashed',
-                    borderColor: C.line,
+                    borderColor: theme().colors.line,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover'), borderColor: C.accent }}
-                  activeStyle={{ backgroundColor: stateLayer('press'), borderColor: C.accent }}
+                  hoverStyle={{
+                    backgroundColor: theme().surfaces.panel.states.hover,
+                    borderColor: theme().colors.accent,
+                  }}
+                  activeStyle={{
+                    backgroundColor: theme().surfaces.panel.states.press,
+                    borderColor: theme().colors.accent,
+                  }}
                 >
-                  <Icon name="plus" size={14} color={C.muted} />
+                  <Icon name="plus" size={14} color={theme().colors.muted} />
                 </Button>
               )}
             </Each>
           }
         >
-          <Each of={active().slice(0, 6)} key={roomMemberId}>
+          <Each of={active().slice(0, 6)} key={roomSeatId}>
             {(member) => (
               <Button
+                emphasis="bare"
                 accessibilityLabel={props.name(roomMemberId(member()))}
-                tooltip={textTooltip(() => props.name(roomMemberId(member())))}
+                tooltip={renderTip(() => props.name(roomMemberId(member())))}
                 onPress={() => props.onOpenAgent(roomMemberId(member()))}
                 style={{ borderRadius: 19, overflow: 'hidden' }}
                 hoverStyle={{ opacity: 0.9 }}
@@ -1244,8 +1517,8 @@ export function RoomEmptySeating(props: {
                   id={() => roomMemberId(member())}
                   name={() => props.name(roomMemberId(member()))}
                   size={38}
-                  fontSize={fontSizes.title}
-                  fontWeight={fontWeights.medium}
+                  fontSize={FONT_SIZES.title}
+                  fontWeight={FONT_WEIGHTS.medium}
                   sessionId={props.sessionId}
                   avatarId={() => member().avatarId}
                 />
@@ -1254,7 +1527,9 @@ export function RoomEmptySeating(props: {
           </Each>
         </If>
       </View>
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Take a seat hint')}</Text>
+      <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+        {tr('Take a seat hint')}
+      </Text>
     </View>
   );
 }
@@ -1278,13 +1553,18 @@ export function RoomMembersModal(props: {
   name(id: string): string;
   ownerAvatarId?(): string | undefined;
   members(): readonly AgentRoomMember[];
-  searchSessions(query: string): Promise<AgentSession[]>;
+  defaultResponder?(): string | null;
+  onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
+  searchSessions(query: string, picker?: RoomAgentPicker): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
   onChanged(): Promise<void>;
   onClose(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const query = signal('');
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const candidateRoot = signal<string | null>(null);
+  const candidateLimit = 8;
   const candidates = signal<{ session: AgentSession; rootId?: string }[]>([]);
   const roots = () => props.directory?.roots() ?? [];
   const remoteRoots = () =>
@@ -1354,15 +1634,26 @@ export function RoomMembersModal(props: {
     const rootId = selectedRoot();
     const current = ++gen;
     candidates.set([]);
+    const picker: RoomAgentPicker = {
+      excluded: new Set(
+        activeMembers()
+          .filter((member) => (member.rootId ?? null) === rootId)
+          .map((member) => member.sessionId),
+      ),
+      limit: candidateLimit,
+      current: () => alive && current === gen,
+    };
     const search =
-      rootId && props.directory ? props.directory.searchAgents(rootId, q) : props.searchSessions(q);
+      rootId && props.directory
+        ? props.directory.searchAgents(rootId, q, picker)
+        : props.searchSessions(q, picker);
     void search
       .then((list) => {
-        if (current === gen)
+        if (picker.current())
           candidates.set(list.map((session) => ({ session, rootId: rootId ?? undefined })));
       })
       .catch((reason) => {
-        if (current === gen) error.set(reason instanceof Error ? reason.message : String(reason));
+        if (picker.current()) error.set(reason instanceof Error ? reason.message : String(reason));
       });
   });
 
@@ -1419,7 +1710,6 @@ export function RoomMembersModal(props: {
       });
   });
 
-  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
   const canManageGuestAgent = () =>
     Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
@@ -1590,7 +1880,7 @@ export function RoomMembersModal(props: {
   };
   const startRename = (member: AgentRoomMember) => {
     error.set('');
-    editingId.set(roomMemberId(member));
+    editingId.set(roomSeatId(member));
     renameDraft.set(member.title);
   };
   const cancelRename = () => {
@@ -1688,7 +1978,7 @@ export function RoomMembersModal(props: {
           session.kind !== 'room' &&
           !existing.has(roomSessionId(session.id, rootId)),
       )
-      .slice(0, 8);
+      .slice(0, candidateLimit);
   };
 
   const restoreMember = async (sessionId: string) => {
@@ -1824,11 +2114,11 @@ export function RoomMembersModal(props: {
               gap: 8,
               paddingHorizontal: 10,
               paddingVertical: 7,
-              borderRadius: radius(8),
-              backgroundColor: C.raised,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.raised,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
               {props.hostName ? tr('Hosted by {name}', { name: props.hostName }) : tr('Connection')}
             </Text>
             <If when={props.link?.()}>
@@ -1840,10 +2130,10 @@ export function RoomMembersModal(props: {
                       width: 6,
                       height: 6,
                       borderRadius: 3,
-                      backgroundColor: roomLinkTone(link()),
+                      backgroundColor: roomLinkTone(link(), theme()),
                     }}
                   />
-                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                  <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
                     {roomLinkLabel(link())}
                   </Text>
                 </View>
@@ -1867,15 +2157,15 @@ export function RoomMembersModal(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 6,
-              borderRadius: radius(8),
-              backgroundColor: C.raised,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: theme().colors.raised,
             }}
           >
             <RoomAvatar
               id="human"
               name={() => ownerDisplayName() || tr('You')}
               size={28}
-              fontSize={fontSizes.caption}
+              fontSize={FONT_SIZES.caption}
               sessionId={props.sessionId}
               avatarId={() => props.ownerAvatarId?.()}
             />
@@ -1884,49 +2174,66 @@ export function RoomMembersModal(props: {
               else={
                 <>
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                    <Text
+                      style={[
+                        { ...bodyStyleOf(theme()), color: theme().colors.text },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
                       {ownerDisplayName() || tr('You')}
                     </Text>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                       {ownerDisplayName() ? tr('You') : tr('Room owner')}
                     </Text>
                   </View>
-                  <If when={platform.idiom !== 'terminal'}>
+                  <If when={!theme().terminal}>
                     <Button
                       accessibilityLabel={tr('Change avatar')}
-                      tooltip={textTooltip(() => tr('Change avatar'))}
+                      tooltip={renderTip(() => tr('Change avatar'))}
                       disabled={busy()}
                       onPress={() => void uploadAvatar({ kind: 'owner' })}
-                      style={{ ...controlStyle(), minHeight: 24 }}
-                      surface="filled"
-                      fill={C.raised}
+                      style={{
+                        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                        minHeight: 24,
+                        paddingVertical: 0,
+                      }}
+                      emphasis="bare"
+                      {...filledStateStyles(theme(), theme().colors.raised)}
                     >
-                      <Icon name="camera" size={13} color={C.muted} />
+                      <Icon name="camera" size={13} color={theme().colors.muted} />
                     </Button>
                   </If>
                   <If when={Boolean(props.ownerAvatarId?.())}>
                     <Button
                       accessibilityLabel={tr('Remove avatar')}
-                      tooltip={textTooltip(() => tr('Remove avatar'))}
+                      tooltip={renderTip(() => tr('Remove avatar'))}
                       disabled={busy()}
                       onPress={() => void clearAvatar({ kind: 'owner' })}
-                      style={{ ...controlStyle(), minHeight: 24 }}
-                      surface="filled"
-                      fill={C.raised}
+                      style={{
+                        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                        minHeight: 24,
+                        paddingVertical: 0,
+                      }}
+                      emphasis="bare"
+                      {...filledStateStyles(theme(), theme().colors.raised)}
                     >
-                      <Icon name="trash" size={13} color={C.muted} />
+                      <Icon name="trash" size={13} color={theme().colors.muted} />
                     </Button>
                   </If>
                   <Button
                     accessibilityLabel={tr('Rename')}
-                    tooltip={textTooltip(() => tr('Rename'))}
+                    tooltip={renderTip(() => tr('Rename'))}
                     disabled={busy()}
                     onPress={startRenameOwner}
-                    style={{ ...controlStyle(), minHeight: 24 }}
-                    surface="filled"
-                    fill={C.raised}
+                    style={{
+                      ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                      minHeight: 24,
+                      paddingVertical: 0,
+                    }}
+                    emphasis="bare"
+                    {...filledStateStyles(theme(), theme().colors.raised)}
                   >
-                    <Icon name="edit" size={13} color={C.muted} />
+                    <Icon name="edit" size={13} color={theme().colors.muted} />
                   </Button>
                 </>
               }
@@ -1943,49 +2250,59 @@ export function RoomMembersModal(props: {
                 }}
                 onSubmit={() => void saveOwnerRename()}
                 style={{
-                  ...inputTextStyle,
+                  ...inputStyleOf(theme(), isTouchIdiom()),
                   flex: 1,
                   minWidth: 0,
-                  color: C.text,
-                  placeholderColor: C.muted,
-                  backgroundColor: C.sheet,
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  borderRadius: inputBorderRadius(),
+                  color: theme().colors.text,
+                  placeholderColor: theme().colors.muted,
+                  backgroundColor: theme().surfaces.sheet.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.line,
+                  borderRadius: resolveInputBorderRadius(theme()),
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                 }}
-                focusStyle={{ borderColor: C.accent }}
+                focusStyle={{ borderColor: theme().colors.accent }}
               />
               <Button
                 accessibilityLabel={tr('Save')}
-                tooltip={textTooltip(() => tr('Save'))}
+                tooltip={renderTip(() => tr('Save'))}
                 disabled={busy()}
                 onPress={() => void saveOwnerRename()}
-                style={{ ...controlStyle(), minHeight: 24 }}
-                surface="filled"
-                fill={C.raised}
+                style={{
+                  ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                  minHeight: 24,
+                  paddingVertical: 0,
+                }}
+                emphasis="bare"
+                {...filledStateStyles(theme(), theme().colors.raised)}
               >
-                <Icon name="check" size={13} color={C.accentText} />
+                <Icon name="check" size={13} color={theme().colors.accentText} />
               </Button>
               <Button
                 accessibilityLabel={tr('Cancel')}
-                tooltip={textTooltip(() => tr('Cancel'))}
+                tooltip={renderTip(() => tr('Cancel'))}
                 disabled={busy()}
                 onPress={cancelRename}
-                style={{ ...controlStyle(), minHeight: 24 }}
-                surface="filled"
-                fill={C.raised}
+                style={{
+                  ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                  minHeight: 24,
+                  paddingVertical: 0,
+                }}
+                emphasis="bare"
+                {...filledStateStyles(theme(), theme().colors.raised)}
               >
-                <Icon name="close" size={13} color={C.muted} />
+                <Icon name="close" size={13} color={theme().colors.muted} />
               </Button>
             </If>
           </View>
         </If>
         <If when={activeMembers().length === 0}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
+          <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+            {tr('No members yet')}
+          </Text>
         </If>
-        <Each of={activeMembers()} key={roomMemberId}>
+        <Each of={activeMembers()} key={roomSeatId}>
           {(member) => (
             <View
               style={{
@@ -1994,25 +2311,26 @@ export function RoomMembersModal(props: {
                 gap: 8,
                 paddingHorizontal: 8,
                 paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: C.raised,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                backgroundColor: theme().colors.raised,
               }}
             >
               <RoomAvatar
                 id={() => roomMemberId(member())}
                 name={() => memberLabel(member())}
                 size={28}
-                fontSize={fontSizes.caption}
+                fontSize={FONT_SIZES.caption}
                 sessionId={props.sessionId}
                 avatarId={() => member().avatarId}
               />
               <If
-                when={editingId() === roomMemberId(member())}
+                when={editingId() === roomSeatId(member())}
                 else={
                   <>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={memberLabel(member())}
-                      tooltip={textTooltip(() =>
+                      tooltip={renderTip(() =>
                         (member().sharedRooms?.length ?? 0) > 0
                           ? member()
                               .sharedRooms!.map((r) => r.title)
@@ -2023,23 +2341,77 @@ export function RoomMembersModal(props: {
                         props.onClose();
                         props.onOpenAgent(roomMemberId(member()));
                       }}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 0,
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                      }}
                     >
-                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                        {memberLabel(member())}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text
+                          style={[
+                            { ...bodyStyleOf(theme()), color: theme().colors.text, flexShrink: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {memberLabel(member())}
+                        </Text>
+                        <If
+                          when={
+                            !isHumanRoomMember(member()) &&
+                            props.defaultResponder?.() === roomMemberId(member())
+                          }
+                        >
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 1,
+                              borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                              backgroundColor: theme().surfaces.panel.states.selected,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: FONT_SIZES.small,
+                                fontWeight: FONT_WEIGHTS.medium,
+                                color: theme().colors.accentText,
+                              }}
+                            >
+                              {tr('Default')}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
                       <If
-                        when={[member().roleName, member().backendLabel].filter(Boolean).length > 0}
+                        when={
+                          [
+                            lastCheckText(member()),
+                            member().roleName,
+                            member().backendLabel,
+                          ].filter(Boolean).length > 0
+                        }
                       >
                         <Text
-                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                          style={[
+                            { ...captionStyleOf(theme()), color: theme().colors.muted },
+                            { numberOfLines: 1 },
+                          ]}
                         >
-                          {[member().roleName, member().backendLabel].filter(Boolean).join(' · ')}
+                          {[lastCheckText(member()), member().roleName, member().backendLabel]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </Text>
                       </If>
                       <If when={(member().sharedRooms?.length ?? 0) > 0}>
                         <Text
-                          style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                          style={[
+                            { ...captionStyleOf(theme()), color: theme().colors.muted },
+                            { numberOfLines: 1 },
+                          ]}
                         >
                           {tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
                             count: member().sharedRooms!.length,
@@ -2047,75 +2419,175 @@ export function RoomMembersModal(props: {
                         </Text>
                       </If>
                     </Button>
+                    <If
+                      when={
+                        !props.guest &&
+                        !isHumanRoomMember(member()) &&
+                        Boolean(props.onSetDefaultResponder)
+                      }
+                    >
+                      {() => {
+                        const isDefault = () =>
+                          props.defaultResponder?.() === roomMemberId(member());
+                        return (
+                          <Button
+                            testID={`room-member-default-${roomMemberId(member())}`}
+                            accessibilityLabel={
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent')
+                            }
+                            tooltip={renderTip(() =>
+                              isDefault()
+                                ? tr('Remove as default Agent')
+                                : tr('Set as default Agent'),
+                            )}
+                            disabled={busy()}
+                            onPress={() => {
+                              busy.set(true);
+                              error.set('');
+                              void props.onSetDefaultResponder!(
+                                isDefault() ? null : roomMemberId(member()),
+                              )
+                                .catch((reason) => {
+                                  if (alive)
+                                    error.set(
+                                      reason instanceof Error ? reason.message : String(reason),
+                                    );
+                                })
+                                .finally(() => {
+                                  if (alive) busy.set(false);
+                                });
+                            }}
+                            style={{
+                              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                              minHeight: 24,
+                              backgroundColor: isDefault()
+                                ? theme().surfaces.panel.states.selected
+                                : theme().colors.raised,
+                            }}
+                            emphasis="bare"
+                            {...filledStateStyles(
+                              theme(),
+                              isDefault()
+                                ? theme().surfaces.panel.states.selected
+                                : theme().colors.raised,
+                            )}
+                          >
+                            <Icon
+                              name="bot"
+                              size={13}
+                              color={isDefault() ? theme().colors.accentText : theme().colors.muted}
+                            />
+                          </Button>
+                        );
+                      }}
+                    </If>
+                    <If when={props.guest ? null : member().plan}>
+                      {(plan) => (
+                        <RoomPlanChecks
+                          planId={plan().id}
+                          name={memberLabel(member())}
+                          onOpen={(id) => {
+                            props.onClose();
+                            props.onOpenAgent(id);
+                          }}
+                        />
+                      )}
+                    </If>
                     <If when={avatarTarget(member()) !== null}>
-                      <If when={platform.idiom !== 'terminal'}>
+                      <If when={!theme().terminal}>
                         <Button
                           accessibilityLabel={tr('Change avatar')}
-                          tooltip={textTooltip(() => tr('Change avatar'))}
+                          tooltip={renderTip(() => tr('Change avatar'))}
                           disabled={busy()}
                           onPress={() => {
                             const target = avatarTarget(member());
                             if (target) void uploadAvatar(target);
                           }}
-                          style={{ ...controlStyle(), minHeight: 24 }}
-                          surface="filled"
-                          fill={C.raised}
+                          style={{
+                            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                            minHeight: 24,
+                            paddingVertical: 0,
+                          }}
+                          emphasis="bare"
+                          {...filledStateStyles(theme(), theme().colors.raised)}
                         >
-                          <Icon name="camera" size={13} color={C.muted} />
+                          <Icon name="camera" size={13} color={theme().colors.muted} />
                         </Button>
                       </If>
                       <If when={Boolean(member().avatarId)}>
                         <Button
                           accessibilityLabel={tr('Remove avatar')}
-                          tooltip={textTooltip(() => tr('Remove avatar'))}
+                          tooltip={renderTip(() => tr('Remove avatar'))}
                           disabled={busy()}
                           onPress={() => {
                             const target = avatarTarget(member());
                             if (target) void clearAvatar(target);
                           }}
-                          style={{ ...controlStyle(), minHeight: 24 }}
-                          surface="filled"
-                          fill={C.raised}
+                          style={{
+                            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                            minHeight: 24,
+                            paddingVertical: 0,
+                          }}
+                          emphasis="bare"
+                          {...filledStateStyles(theme(), theme().colors.raised)}
                         >
-                          <Icon name="trash" size={13} color={C.muted} />
+                          <Icon name="trash" size={13} color={theme().colors.muted} />
                         </Button>
                       </If>
                     </If>
                     <If when={canRenameMember(member())}>
                       <Button
                         accessibilityLabel={tr('Rename')}
-                        tooltip={textTooltip(() => tr('Rename'))}
+                        tooltip={renderTip(() => tr('Rename'))}
                         disabled={props.guest ? guestMutationsDisabled() : busy()}
                         onPress={() => startRename(member())}
-                        style={{ ...controlStyle(), minHeight: 24 }}
-                        surface="filled"
-                        fill={C.raised}
+                        style={{
+                          ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                          minHeight: 24,
+                          paddingVertical: 0,
+                        }}
+                        emphasis="bare"
+                        {...filledStateStyles(theme(), theme().colors.raised)}
                       >
-                        <Icon name="edit" size={13} color={C.muted} />
+                        <Icon name="edit" size={13} color={theme().colors.muted} />
                       </Button>
                     </If>
                     <If when={isOwnGuestAgent(member())}>
                       <Button
                         accessibilityLabel={tr('Change Agent')}
-                        tooltip={textTooltip(() => tr('Change Agent'))}
+                        tooltip={renderTip(() => tr('Change Agent'))}
                         disabled={guestMutationsDisabled()}
                         onPress={() => openGuestAgentPicker(member())}
-                        style={{ ...controlStyle(), minHeight: 24 }}
-                        surface="filled"
-                        fill={C.raised}
+                        style={{
+                          ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                          minHeight: 24,
+                          paddingVertical: 0,
+                        }}
+                        emphasis="bare"
+                        {...filledStateStyles(theme(), theme().colors.raised)}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Change')}</Text>
+                        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
+                          {tr('Change')}
+                        </Text>
                       </Button>
                       <Button
                         accessibilityLabel={tr('Unbind Agent')}
-                        tooltip={textTooltip(() => tr('Unbind Agent'))}
+                        tooltip={renderTip(() => tr('Unbind Agent'))}
                         disabled={guestMutationsDisabled()}
                         onPress={() => void unbindGuestAgent()}
-                        style={{ ...controlStyle(), minHeight: 24 }}
-                        surface="filled"
-                        fill={C.raised}
+                        style={{
+                          ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                          minHeight: 24,
+                          paddingVertical: 0,
+                        }}
+                        emphasis="bare"
+                        {...filledStateStyles(theme(), theme().colors.raised)}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Unbind')}</Text>
+                        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.danger }}>
+                          {tr('Unbind')}
+                        </Text>
                       </Button>
                     </If>
                     <If
@@ -2131,11 +2603,15 @@ export function RoomMembersModal(props: {
                             rootId: member().rootId,
                           })
                         }
-                        style={{ ...controlStyle(), minHeight: 24 }}
-                        surface="filled"
-                        fill={C.raised}
+                        style={{
+                          ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                          minHeight: 24,
+                          paddingVertical: 0,
+                        }}
+                        emphasis="bare"
+                        {...filledStateStyles(theme(), theme().colors.raised)}
                       >
-                        <Icon name="close" size={13} color={C.muted} />
+                        <Icon name="close" size={13} color={theme().colors.muted} />
                       </Button>
                     </If>
                   </>
@@ -2152,43 +2628,51 @@ export function RoomMembersModal(props: {
                   }}
                   onSubmit={() => void saveRename(member())}
                   style={{
-                    ...inputTextStyle,
+                    ...inputStyleOf(theme(), isTouchIdiom()),
                     flex: 1,
                     minWidth: 0,
-                    color: C.text,
-                    placeholderColor: C.muted,
-                    backgroundColor: C.sheet,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    borderRadius: inputBorderRadius(),
+                    color: theme().colors.text,
+                    placeholderColor: theme().colors.muted,
+                    backgroundColor: theme().surfaces.sheet.background,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    borderRadius: resolveInputBorderRadius(theme()),
                     paddingHorizontal: 8,
                     paddingVertical: 4,
                   }}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
                 <Button
                   accessibilityLabel={tr('Save')}
-                  tooltip={textTooltip(() => tr('Save'))}
+                  tooltip={renderTip(() => tr('Save'))}
                   disabled={
                     busy() || (Boolean(guestMember(member().sessionId)) && !renameDraft().trim())
                   }
                   onPress={() => void saveRename(member())}
-                  style={{ ...controlStyle(), minHeight: 24 }}
-                  surface="filled"
-                  fill={C.raised}
+                  style={{
+                    ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                    minHeight: 24,
+                    paddingVertical: 0,
+                  }}
+                  emphasis="bare"
+                  {...filledStateStyles(theme(), theme().colors.raised)}
                 >
-                  <Icon name="check" size={13} color={C.accentText} />
+                  <Icon name="check" size={13} color={theme().colors.accentText} />
                 </Button>
                 <Button
                   accessibilityLabel={tr('Cancel')}
-                  tooltip={textTooltip(() => tr('Cancel'))}
+                  tooltip={renderTip(() => tr('Cancel'))}
                   disabled={busy()}
                   onPress={cancelRename}
-                  style={{ ...controlStyle(), minHeight: 24 }}
-                  surface="filled"
-                  fill={C.raised}
+                  style={{
+                    ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
+                    minHeight: 24,
+                    paddingVertical: 0,
+                  }}
+                  emphasis="bare"
+                  {...filledStateStyles(theme(), theme().colors.raised)}
                 >
-                  <Icon name="close" size={13} color={C.muted} />
+                  <Icon name="close" size={13} color={theme().colors.muted} />
                 </Button>
               </If>
             </View>
@@ -2196,7 +2680,14 @@ export function RoomMembersModal(props: {
         </Each>
 
         <If when={canManageGuestAgent() && (pickingGuestAgent() || !ownGuestAgent())}>
-          <View style={{ gap: 8, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+          <View
+            style={{
+              gap: 8,
+              paddingTop: 4,
+              borderTopWidth: 1,
+              borderTopColor: theme().colors.lineSoft,
+            }}
+          >
             <If
               when={pickingGuestAgent()}
               else={
@@ -2212,20 +2703,22 @@ export function RoomMembersModal(props: {
                       gap: 6,
                       paddingHorizontal: 12,
                       paddingVertical: 8,
-                      borderRadius: radius(8),
-                      backgroundColor: C.raised,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: theme().colors.raised,
                       opacity: guestMutationsDisabled() ? 0.5 : 1,
                     }}
-                    surface="filled"
-                    fill={C.raised}
+                    emphasis="bare"
+                    {...filledStateStyles(theme(), theme().colors.raised)}
                   >
-                    <Icon name="plus" size={14} color={C.accentText} />
-                    <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Add my Agent')}</Text>
+                    <Icon name="plus" size={14} color={theme().colors.accentText} />
+                    <Text style={{ ...bodyStyleOf(theme()), color: theme().colors.text }}>
+                      {tr('Add my Agent')}
+                    </Text>
                   </Button>
                 </If>
               }
             >
-              <Text style={sectionHeaderTextStyle()}>
+              <Text style={resolveSectionHeaderStyle(theme())}>
                 {ownGuestAgent() ? tr('Change Agent') : tr('Add my Agent')}
               </Text>
               <View style={{ gap: 4 }}>
@@ -2234,6 +2727,7 @@ export function RoomMembersModal(props: {
                     const selected = () => selectedGuestSession()?.id === baka().id;
                     return (
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Local Baka')}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
@@ -2247,27 +2741,29 @@ export function RoomMembersModal(props: {
                           gap: 8,
                           paddingHorizontal: 10,
                           paddingVertical: 7,
-                          borderRadius: radius(8),
-                          backgroundColor: selected() ? stateLayer('selected') : C.raised,
+                          borderRadius: resolveThemeNominalRadius(theme(), 8),
+                          backgroundColor: selected()
+                            ? theme().surfaces.panel.states.selected
+                            : theme().colors.raised,
                         }}
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
                       >
                         <Icon
                           name="baka"
                           size={15}
-                          color={selected() ? C.accentText : C.secondary}
+                          color={selected() ? theme().colors.accentText : theme().colors.secondary}
                         />
                         <Text
                           style={[
-                            { ...bodyTextStyle, color: C.text, flex: 1 },
+                            { ...bodyStyleOf(theme()), color: theme().colors.text, flex: 1 },
                             { numberOfLines: 1 },
                           ]}
                         >
                           {tr('Local Baka')}
                         </Text>
                         <If when={selected()}>
-                          <Icon name="check" size={14} color={C.accentText} />
+                          <Icon name="check" size={14} color={theme().colors.accentText} />
                         </If>
                       </Button>
                     );
@@ -2280,17 +2776,17 @@ export function RoomMembersModal(props: {
                   readonly={guestMutationsDisabled()}
                   onChange={({ value }) => guestAgentQuery.set(value)}
                   style={{
-                    ...inputTextStyle,
-                    color: C.text,
-                    placeholderColor: C.muted,
-                    backgroundColor: C.raised,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    borderRadius: inputBorderRadius(),
+                    ...inputStyleOf(theme(), isTouchIdiom()),
+                    color: theme().colors.text,
+                    placeholderColor: theme().colors.muted,
+                    backgroundColor: theme().colors.raised,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    borderRadius: resolveInputBorderRadius(theme()),
                     paddingHorizontal: 10,
                     paddingVertical: 7,
                   }}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
                 <Each
                   of={guestAgentCandidates().filter((s) => s.id !== guestAgentBaka()?.id)}
@@ -2301,6 +2797,7 @@ export function RoomMembersModal(props: {
                     const label = () => session().title || tr('Untitled conversation');
                     return (
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={label()}
                         accessibilityDescription={session().homeRoomTitle ?? undefined}
                         selected={selected()}
@@ -2315,15 +2812,17 @@ export function RoomMembersModal(props: {
                           gap: 8,
                           paddingHorizontal: 10,
                           paddingVertical: 7,
-                          borderRadius: radius(8),
-                          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                          borderRadius: resolveThemeNominalRadius(theme(), 8),
+                          backgroundColor: selected()
+                            ? theme().surfaces.panel.states.selected
+                            : 'transparent',
                         }}
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
                       >
                         <Text
                           style={[
-                            { ...bodyTextStyle, color: C.text, flex: 1 },
+                            { ...bodyStyleOf(theme()), color: theme().colors.text, flex: 1 },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -2331,7 +2830,7 @@ export function RoomMembersModal(props: {
                         </Text>
                         <RoomHomeLabel title={() => session().homeRoomTitle} />
                         <If when={selected()}>
-                          <Icon name="check" size={14} color={C.accentText} />
+                          <Icon name="check" size={14} color={theme().colors.accentText} />
                         </If>
                       </Button>
                     );
@@ -2339,7 +2838,7 @@ export function RoomMembersModal(props: {
                 </Each>
               </View>
               <View style={{ gap: 4 }}>
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
                   {tr('Agent display name')}
                 </Text>
                 <Input
@@ -2353,17 +2852,17 @@ export function RoomMembersModal(props: {
                   }}
                   onSubmit={() => void saveGuestAgent()}
                   style={{
-                    ...inputTextStyle,
-                    color: C.text,
-                    placeholderColor: C.muted,
-                    backgroundColor: C.raised,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    borderRadius: inputBorderRadius(),
+                    ...inputStyleOf(theme(), isTouchIdiom()),
+                    color: theme().colors.text,
+                    placeholderColor: theme().colors.muted,
+                    backgroundColor: theme().colors.raised,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    borderRadius: resolveInputBorderRadius(theme()),
                     paddingHorizontal: 10,
                     paddingVertical: 7,
                   }}
-                  focusStyle={{ borderColor: C.accent }}
+                  focusStyle={{ borderColor: theme().colors.accent }}
                 />
               </View>
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
@@ -2385,17 +2884,25 @@ export function RoomMembersModal(props: {
 
         <If when={!props.guest}>
           <If when={roles().length > 0}>
-            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+            <View
+              style={{
+                gap: 6,
+                paddingTop: 4,
+                borderTopWidth: 1,
+                borderTopColor: theme().colors.lineSoft,
+              }}
+            >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    ...sectionHeaderTextStyle(),
+                    ...resolveSectionHeaderStyle(theme()),
                     flex: 1,
                   }}
                 >
                   {tr('Add from role')}
                 </Text>
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('Use isolated worktree')}
                   onPress={() => useWorktree.set(!useWorktree())}
                   style={{
@@ -2404,24 +2911,30 @@ export function RoomMembersModal(props: {
                     gap: 4,
                     paddingHorizontal: 8,
                     paddingVertical: 3,
-                    borderRadius: radius(PILL),
-                    backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
-                    borderWidth: lineWidth(),
-                    borderColor: useWorktree() ? C.accent : C.line,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                    backgroundColor: useWorktree()
+                      ? theme().surfaces.panel.states.selected
+                      : 'transparent',
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: useWorktree() ? theme().colors.accent : theme().colors.line,
                   }}
                 >
-                  <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
+                  <Icon
+                    name="gitBranch"
+                    size={12}
+                    color={useWorktree() ? theme().colors.accentText : theme().colors.muted}
+                  />
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: useWorktree() ? C.accentText : C.muted,
+                      ...captionStyleOf(theme()),
+                      color: useWorktree() ? theme().colors.accentText : theme().colors.muted,
                     }}
                   >
                     {tr('Use isolated worktree')}
                   </Text>
                 </Button>
               </View>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                 {tr('Creates a new agent with its own context')}
               </Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -2450,7 +2963,7 @@ export function RoomMembersModal(props: {
                         accessibilityLabel={
                           role().name + ' · ' + roomRoleAccess(role().permissions)
                         }
-                        tooltip={textTooltip(tip)}
+                        tooltip={renderTip(tip)}
                         disabled={disabled()}
                         onPress={() => void spawnRole(role())}
                         style={{
@@ -2459,20 +2972,24 @@ export function RoomMembersModal(props: {
                           gap: 5,
                           paddingHorizontal: 10,
                           paddingVertical: 6,
-                          borderRadius: radius(PILL),
-                          backgroundColor: C.raised,
+                          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                          backgroundColor: theme().colors.raised,
                           opacity: unavailable() ? 0.5 : 1,
                         }}
-                        surface="filled"
-                        fill={C.raised}
+                        emphasis="bare"
+                        {...filledStateStyles(theme(), theme().colors.raised)}
                       >
                         <Icon
                           name="plus"
                           size={12}
-                          color={unavailable() ? C.muted : C.accentText}
+                          color={unavailable() ? theme().colors.muted : theme().colors.accentText}
                         />
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
+                          {role().name}
+                        </Text>
+                        <Text
+                          style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}
+                        >
                           {roomRoleAccess(role().permissions)}
                         </Text>
                       </Button>
@@ -2482,9 +2999,18 @@ export function RoomMembersModal(props: {
               </View>
             </View>
           </If>
-          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
-            <Text style={sectionHeaderTextStyle()}>{tr('Add existing conversation')}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <View
+            style={{
+              gap: 6,
+              paddingTop: 4,
+              borderTopWidth: 1,
+              borderTopColor: theme().colors.lineSoft,
+            }}
+          >
+            <Text style={resolveSectionHeaderStyle(theme())}>
+              {tr('Add existing conversation')}
+            </Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
               {tr('Shares context with that conversation')}
             </Text>
             <If when={remoteRoots().length > 0}>
@@ -2500,6 +3026,7 @@ export function RoomMembersModal(props: {
                         : roomRootLabel(roots(), props.directory!.rootId());
                     return (
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={label()}
                         disabled={busy()}
                         onPress={() => {
@@ -2507,15 +3034,20 @@ export function RoomMembersModal(props: {
                           candidateRoot.set(id());
                         }}
                         style={{
-                          ...controlStyle(),
+                          ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                           backgroundColor:
-                            selectedRoot() === id() ? stateLayer('selected') : 'transparent',
+                            selectedRoot() === id()
+                              ? theme().surfaces.panel.states.selected
+                              : 'transparent',
                         }}
                       >
                         <Text
                           style={{
-                            ...captionTextStyle,
-                            color: selectedRoot() === id() ? C.accentText : C.text,
+                            ...captionStyleOf(theme()),
+                            color:
+                              selectedRoot() === id()
+                                ? theme().colors.accentText
+                                : theme().colors.text,
                           }}
                         >
                           {label()}
@@ -2535,15 +3067,15 @@ export function RoomMembersModal(props: {
                 query.set(value);
               }}
               style={{
-                ...inputTextStyle,
-                color: C.text,
-                backgroundColor: C.raised,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: inputBorderRadius(),
+                ...inputStyleOf(theme(), isTouchIdiom()),
+                color: theme().colors.text,
+                backgroundColor: theme().colors.raised,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.line,
+                borderRadius: resolveInputBorderRadius(theme()),
                 padding: 8,
               }}
-              focusStyle={{ borderColor: C.accent }}
+              focusStyle={{ borderColor: theme().colors.accent }}
             />
             <Each
               of={addableSessions()}
@@ -2558,6 +3090,7 @@ export function RoomMembersModal(props: {
                 };
                 return (
                   <Button
+                    emphasis="quiet"
                     accessibilityLabel={label()}
                     accessibilityDescription={candidate().session.homeRoomTitle ?? undefined}
                     disabled={busy()}
@@ -2568,12 +3101,15 @@ export function RoomMembersModal(props: {
                       gap: 8,
                       paddingHorizontal: 8,
                       paddingVertical: 6,
-                      borderRadius: radius(8),
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
                     }}
                   >
-                    <Icon name="plus" size={13} color={C.accentText} />
+                    <Icon name="plus" size={13} color={theme().colors.accentText} />
                     <Text
-                      style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+                      style={[
+                        { ...bodyStyleOf(theme()), color: theme().colors.text, flex: 1 },
+                        { numberOfLines: 1 },
+                      ]}
                     >
                       {label()}
                     </Text>
@@ -2586,7 +3122,7 @@ export function RoomMembersModal(props: {
         </If>
       </Scroll>
       <If when={Boolean(error())}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.danger }}>{error()}</Text>
       </If>
     </ModalDialog>
   );
@@ -2620,6 +3156,8 @@ export function RoomInspectorPane(props: {
   onNewSchedule?: () => void;
   onEditSchedule?: (taskId: string) => void;
 }) {
+  const theme = () => useResolvedTheme();
+  const seat = RoomSeats();
   const localTab = signal<RoomInspectorTab>('members');
   const tab = () => props.tab?.() ?? localTab();
   const selectTab = (next: RoomInspectorTab) => {
@@ -2627,17 +3165,42 @@ export function RoomInspectorPane(props: {
     else localTab.set(next);
   };
   const inspectorTab = (id: RoomInspectorTab, label: () => string) => (
-    <ViewSegment
-      label={label()}
+    <Tab
+      accessibilityLabel={label()}
       selected={tab() === id}
       onPress={() => selectTab(id)}
-      style={{ height: 26, paddingHorizontal: 8, borderRadius: radius(6) }}
-      textStyle={{
-        ...captionTextStyle,
-        fontWeight: tab() === id ? fontWeights.medium : fontWeights.regular,
-        color: tab() === id ? C.text : C.muted,
+      hoverStyle={
+        tab() === id ? undefined : { backgroundColor: theme().surfaces.panel.states.hover }
+      }
+      activeStyle={
+        tab() === id ? undefined : { backgroundColor: theme().surfaces.panel.states.press }
+      }
+      focusVisibleStyle={
+        theme().terminal && tab() === id
+          ? { backgroundColor: theme().colors.pressed }
+          : resolveFocusRingStyle(theme())
+      }
+      style={{
+        height: 26,
+        minHeight: 26,
+        paddingHorizontal: 8,
+        paddingVertical: 0,
+        justifyContent: 'center',
+        borderRadius: resolveThemeNominalRadius(theme(), 6),
+        backgroundColor: theme().terminal && tab() === id ? theme().colors.raised : 'transparent',
       }}
-    />
+    >
+      <Text
+        style={{
+          ...captionStyleOf(theme()),
+          fontWeight: tab() === id ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+          color: tab() === id ? theme().colors.text : theme().colors.muted,
+          fontVariant: ['tabular-nums'],
+        }}
+      >
+        {label()}
+      </Text>
+    </Tab>
   );
   const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const humanMembers = () => activeMembers().filter(isHumanRoomMember);
@@ -2659,7 +3222,10 @@ export function RoomInspectorPane(props: {
       return tr('Delivery working');
     }
     if (!isHumanRoomMember(member))
-      return [member.roleName, member.backendLabel].filter(Boolean).join(' · ') || null;
+      return (
+        [lastCheckText(member), member.roleName, member.backendLabel].filter(Boolean).join(' · ') ||
+        null
+      );
     return null;
   };
 
@@ -2670,8 +3236,12 @@ export function RoomInspectorPane(props: {
     const isWorking = () => member().activity === 'working';
     const isWaiting = () =>
       member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-    const isInspected = () => !isHuman() && props.inspecting() === id();
+    const isInspected = () => {
+      const open = props.inspecting();
+      return !isHuman() && open !== null && seat(open) === roomSeatId(member());
+    };
     const status = () => memberStatusText(member());
+    const showsChecks = () => !props.guest && Boolean(member().plan);
     const content = (
       <>
         <View style={{ position: 'relative' }}>
@@ -2679,7 +3249,7 @@ export function RoomInspectorPane(props: {
             id={id}
             name={label}
             size={24}
-            fontSize={fontSizes.micro}
+            fontSize={FONT_SIZES.micro}
             sessionId={props.sessionId}
             avatarId={() => member().avatarId}
           />
@@ -2693,9 +3263,9 @@ export function RoomInspectorPane(props: {
                 width: 8,
                 height: 8,
                 borderRadius: 4,
-                backgroundColor: isWaiting() ? C.warning : C.accent,
+                backgroundColor: isWaiting() ? theme().colors.warning : theme().colors.accent,
                 borderWidth: 1.5,
-                borderColor: C.background,
+                borderColor: theme().colors.background,
               }}
             />
           </If>
@@ -2704,9 +3274,9 @@ export function RoomInspectorPane(props: {
           <Text
             style={[
               {
-                fontSize: fontSizes.secondary,
-                fontWeight: isInspected() ? fontWeights.medium : fontWeights.regular,
-                color: isInspected() ? C.accentText : C.text,
+                fontSize: FONT_SIZES.secondary,
+                fontWeight: isInspected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                color: isInspected() ? theme().colors.accentText : theme().colors.text,
               },
               { numberOfLines: 1 },
             ]}
@@ -2717,8 +3287,12 @@ export function RoomInspectorPane(props: {
             <Text
               style={[
                 {
-                  fontSize: fontSizes.caption,
-                  color: isWaiting() ? C.warning : isWorking() ? C.accentText : C.muted,
+                  fontSize: FONT_SIZES.caption,
+                  color: isWaiting()
+                    ? theme().colors.warning
+                    : isWorking()
+                      ? theme().colors.accentText
+                      : theme().colors.muted,
                 },
                 { numberOfLines: 1 },
               ]}
@@ -2727,7 +3301,12 @@ export function RoomInspectorPane(props: {
             </Text>
           </If>
           <If when={!isHuman() && (member().sharedRooms?.length ?? 0) > 0}>
-            <Text style={[{ fontSize: fontSizes.caption, color: C.muted }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { fontSize: FONT_SIZES.caption, color: theme().colors.muted },
+                { numberOfLines: 1 },
+              ]}
+            >
               {sharedRoomsLabel(member())}
             </Text>
           </If>
@@ -2740,25 +3319,48 @@ export function RoomInspectorPane(props: {
       gap: 10,
       paddingHorizontal: 8,
       paddingVertical: 6,
-      borderRadius: radius(6),
-      backgroundColor: isInspected() ? stateLayer('selected') : 'transparent',
+      borderRadius: resolveThemeNominalRadius(theme(), 6),
+      backgroundColor: isInspected() ? theme().surfaces.panel.states.selected : 'transparent',
     };
     return (
       <If when={!isHuman()} else={<View style={rowStyle}>{content}</View>}>
-        <Button
-          accessibilityLabel={label()}
-          tooltip={textTooltip(() =>
-            !isHuman() && (member().sharedRooms?.length ?? 0) > 0
-              ? sharedRoomsTip(member())
-              : undefined,
-          )}
-          selected={isInspected()}
-          onPress={() => props.onOpenAgent(id())}
-          style={rowStyle}
-          focusStyle={quietFocusStyle()}
-        >
-          {content}
-        </Button>
+        <View style={{ position: 'relative' }}>
+          <Button
+            emphasis="quiet"
+            accessibilityLabel={label()}
+            tooltip={renderTip(() =>
+              !isHuman() && (member().sharedRooms?.length ?? 0) > 0
+                ? sharedRoomsTip(member())
+                : undefined,
+            )}
+            selected={isInspected()}
+            onPress={() => props.onOpenAgent(id())}
+            style={{ ...rowStyle, paddingRight: showsChecks() ? 36 : 8 }}
+            focusStyle={resolveFocusRingStyle(theme())}
+          >
+            {content}
+          </Button>
+          <If when={props.guest ? null : member().plan}>
+            {(plan) => (
+              <View
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  top: 0,
+                  bottom: 0,
+                  justifyContent: 'center',
+                }}
+              >
+                <RoomPlanChecks
+                  planId={plan().id}
+                  name={label()}
+                  inspecting={props.inspecting}
+                  onOpen={props.onOpenAgent}
+                />
+              </View>
+            )}
+          </If>
+        </View>
       </If>
     );
   };
@@ -2768,9 +3370,9 @@ export function RoomInspectorPane(props: {
       style={{
         width: 264,
         flexShrink: 0,
-        borderLeftWidth: lineWidth(),
-        borderLeftColor: C.lineSoft,
-        backgroundColor: C.background,
+        borderLeftWidth: theme().geometry.lineWidth,
+        borderLeftColor: theme().colors.lineSoft,
+        backgroundColor: theme().colors.background,
         flexDirection: 'column',
       }}
     >
@@ -2782,14 +3384,14 @@ export function RoomInspectorPane(props: {
           gap: 4,
           paddingHorizontal: 10,
           paddingVertical: 8,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
         }}
         indicatorStyle={{
           top: 8,
           bottom: 8,
-          borderRadius: radius(6),
-          backgroundColor: stateLayer('selected'),
+          borderRadius: resolveThemeNominalRadius(theme(), 6),
+          backgroundColor: theme().surfaces.panel.states.selected,
         }}
       >
         {inspectorTab('members', () => tr('Members'))}
@@ -2809,43 +3411,56 @@ export function RoomInspectorPane(props: {
         <If when={tab() === 'members'}>
           <If when={humanMembers().length > 0}>
             <View style={{ gap: 2 }}>
-              <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
+              <Text
+                style={{
+                  ...resolveSectionHeaderStyle(theme()),
+                  paddingHorizontal: 8,
+                  paddingBottom: 4,
+                }}
+              >
                 {`${tr('Members')} · ${humanMembers().length}`}
               </Text>
-              <Each of={humanMembers()} key={roomMemberId}>
+              <Each of={humanMembers()} key={roomSeatId}>
                 {(member) => renderMemberRow(member)}
               </Each>
             </View>
           </If>
           <If when={agentMembers().length > 0}>
             <View style={{ gap: 2 }}>
-              <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
+              <Text
+                style={{
+                  ...resolveSectionHeaderStyle(theme()),
+                  paddingHorizontal: 8,
+                  paddingBottom: 4,
+                }}
+              >
                 {`${tr('Agent')} · ${agentMembers().length}`}
               </Text>
-              <Each of={agentMembers()} key={roomMemberId}>
+              <Each of={agentMembers()} key={roomSeatId}>
                 {(member) => renderMemberRow(member)}
               </Each>
             </View>
           </If>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Room members')}
             onPress={props.onOpenMembers}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'center',
               gap: 6,
               marginTop: 4,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
             }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
             <If when={!props.guest}>
-              <Icon name="plus" size={12} color={C.secondary} />
+              <Icon name="plus" size={12} color={theme().colors.secondary} />
             </If>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
               {props.guest ? tr('Room members') : tr('Invite')}
             </Text>
           </Button>
@@ -2857,8 +3472,8 @@ export function RoomInspectorPane(props: {
             else={
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.muted,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.muted,
                   paddingHorizontal: 8,
                   paddingVertical: 16,
                 }}
@@ -2872,6 +3487,7 @@ export function RoomInspectorPane(props: {
                 {(msg) => (
                   <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={
                         formatRoomPreviewText(msg().content.text) || tr('View replied message')
                       }
@@ -2880,30 +3496,37 @@ export function RoomInspectorPane(props: {
                         flex: 1,
                         paddingHorizontal: 8,
                         paddingVertical: 6,
-                        borderRadius: radius(6),
+                        borderRadius: resolveThemeNominalRadius(theme(), 6),
                       }}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
                       <Text
-                        style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 3 }]}
+                        style={[
+                          { ...captionStyleOf(theme()), color: theme().colors.secondary },
+                          { numberOfLines: 3 },
+                        ]}
                       >
                         {formatRoomPreviewText(msg().content.text)}
                       </Text>
                     </Button>
                     <If when={!props.guest}>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Unpin message')}
                         onPress={() => props.onUnpin(msg().id)}
                         style={{
                           width: 24,
+                          minHeight: 24,
                           height: 24,
-                          borderRadius: radius(6),
+                          paddingHorizontal: 0,
+                          paddingVertical: 0,
+                          borderRadius: resolveThemeNominalRadius(theme(), 6),
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="close" size={11} color={C.muted} />
+                        <Icon name="close" size={11} color={theme().colors.muted} />
                       </Button>
                     </If>
                   </View>
@@ -2917,10 +3540,12 @@ export function RoomInspectorPane(props: {
           <View style={{ gap: 10, paddingHorizontal: 4 }}>
             <If when={Boolean(props.hostName)}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Host')}</Text>
+                <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+                  {tr('Host')}
+                </Text>
                 <Text
                   style={[
-                    { ...captionTextStyle, color: C.text, flexShrink: 1 },
+                    { ...captionStyleOf(theme()), color: theme().colors.text, flexShrink: 1 },
                     { numberOfLines: 1 },
                   ]}
                 >
@@ -2929,7 +3554,9 @@ export function RoomInspectorPane(props: {
               </View>
             </If>
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Connection')}</Text>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+                {tr('Connection')}
+              </Text>
               <If
                 when={guestLink()}
                 else={
@@ -2939,10 +3566,10 @@ export function RoomInspectorPane(props: {
                         width: 6,
                         height: 6,
                         borderRadius: 3,
-                        backgroundColor: C.warning,
+                        backgroundColor: theme().colors.warning,
                       }}
                     />
-                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                    <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
                       {props.reconnecting?.() ? tr('Reconnecting…') : tr('Connecting…')}
                     </Text>
                   </View>
@@ -2955,10 +3582,10 @@ export function RoomInspectorPane(props: {
                         width: 6,
                         height: 6,
                         borderRadius: 3,
-                        backgroundColor: roomLinkTone(link()),
+                        backgroundColor: roomLinkTone(link(), theme()),
                       }}
                     />
-                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                    <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
                       {roomLinkLabel(link())}
                     </Text>
                   </View>
@@ -2981,5 +3608,186 @@ export function RoomInspectorPane(props: {
         </If>
       </Scroll>
     </View>
+  );
+}
+
+export function SubtleNumber(props: { value: number | string; style?: Record<string, unknown> }) {
+  const theme = () => useResolvedTheme();
+  const progress = createAnimatedValue(1);
+  const direction = signal<1 | -1>(1);
+  let last = untracked(() => props.value);
+  effect(() => {
+    const next = props.value;
+    if (next === last) return;
+    const prevNum = Number(last);
+    const nextNum = Number(next);
+    direction.set(
+      Number.isFinite(prevNum) && Number.isFinite(nextNum) && nextNum < prevNum ? -1 : 1,
+    );
+    last = next;
+    if (theme().terminal || reduceMotion()) {
+      progress.stop();
+      progress.set(1);
+      return;
+    }
+    progress.stop();
+    progress.set(0);
+    void progress.timing(1, {
+      duration: theme().motion.swapText,
+      easing: Easing.bezier(...theme().motion.easeCurve),
+    });
+  });
+  cleanup(() => progress.stop());
+  return (
+    <If
+      when={!theme().terminal}
+      else={
+        <Text style={[{ fontVariant: ['tabular-nums'] }, props.style]}>{String(props.value)}</Text>
+      }
+    >
+      <View
+        style={{
+          opacity: progress.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }),
+          transform: [
+            {
+              translateY: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [direction() * 3, 0],
+              }),
+            },
+          ],
+        }}
+      >
+        <Text style={[{ fontVariant: ['tabular-nums'] }, props.style]}>{String(props.value)}</Text>
+      </View>
+    </If>
+  );
+}
+
+export type RoomInfoTarget = {
+  readonly id: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly guest: boolean;
+  readonly muted?: boolean;
+};
+
+export function RoomInfo(props: {
+  host: Host;
+  room: RoomInfoTarget;
+  setMuted(sessionId: string, muted: boolean): Promise<boolean>;
+  close(): void;
+}) {
+  const theme = () => useResolvedTheme();
+  const room = props.room;
+  const state = signal<Output<'agent', 'roomState'> | null>(null);
+  const members = computed(() =>
+    state()
+      ?.members.filter((member) => !member.unavailable && !member.archived)
+      .map((member) =>
+        member.sessionId === 'human'
+          ? roomOwnerLabel(member.title, tr('Room owner'))
+          : member.title,
+      )
+      .join(' · '),
+  );
+  const error = signal('');
+  const mutedBusy = signal(false);
+  const muted = () => state()?.muted ?? room.muted === true;
+  const load = async () => {
+    error.set('');
+    try {
+      state.set(await props.host.query('agent', 'roomState', { sessionId: room.id }));
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const toggleMuted = async () => {
+    if (mutedBusy() || !state()) return;
+    mutedBusy.set(true);
+    error.set('');
+    try {
+      const next = await props.setMuted(room.id, !muted());
+      const current = state();
+      if (current) state.set({ ...current, muted: next });
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      mutedBusy.set(false);
+    }
+  };
+  void load();
+  return (
+    <ModalDialog
+      size="form"
+      accessibilityLabel={tr('Room info')}
+      dismissOnBackdrop
+      onCancel={props.close}
+    >
+      <DialogHeader title={room.title} wrapTitle detail={room.detail} />
+      <If when={error()}>
+        <InlineCallout
+          tone="danger"
+          message={error()}
+          action={{ label: tr('Retry'), onPress: () => void load() }}
+        />
+      </If>
+      <If when={!error() && !state()}>
+        <LoadingIndicator />
+      </If>
+      <If when={state()?.topic}>
+        <Text style={{ ...bodyStyleOf(theme()), color: theme().colors.text, numberOfLines: 4 }}>
+          {state()?.topic}
+        </Text>
+      </If>
+      <If when={!room.guest && Boolean(state())}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <Text style={{ ...bodyStyleOf(theme()), color: theme().colors.text }}>
+            {tr('Mute notifications')}
+          </Text>
+          <SettingsSwitchControl
+            accessibilityLabel={tr('Mute notifications')}
+            checked={muted()}
+            disabled={mutedBusy()}
+            onChange={() => void toggleMuted()}
+          />
+        </View>
+      </If>
+      <If when={members()}>
+        <View style={{ gap: 4 }}>
+          <Text style={resolveSectionHeaderStyle(theme())}>{tr('Room members')}</Text>
+          <Text style={{ ...bodyStyleOf(theme()), color: theme().colors.text, numberOfLines: 4 }}>
+            {members()}
+          </Text>
+        </View>
+      </If>
+      <DialogFooter>
+        <Button size="sm" emphasis="quiet" label={tr('Close')} onPress={props.close} />
+      </DialogFooter>
+    </ModalDialog>
+  );
+}
+
+export function RoomMenuItem(props: {
+  label: string;
+  hint?: string;
+  danger?: boolean;
+  select(): void;
+}) {
+  return (
+    <MenuItem
+      label={props.label}
+      shortcut={props.hint}
+      destructive={props.danger}
+      onSelect={props.select}
+      style={{ minWidth: 160 }}
+    />
   );
 }

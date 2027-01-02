@@ -209,7 +209,7 @@ impl Owner {
                 &input.session_id,
                 Some(preference),
                 operation.fingerprint.clone(),
-                crate::owner::send::PinCapture::Excluded,
+                crate::owner::send::PinCapture::None,
                 parent,
             )
             .await?;
@@ -326,22 +326,26 @@ impl super::driver::NativeDriver {
         let tools = ContentBlob::json(&selection)?;
         let _ = metadata;
         let writer = self.access.data_writer().map_err(RunError::InvalidInput)?;
-        let (memory, admission_kind) =
-            if view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded {
-                (None, maka_agent_facts::memory::MemoryAdmission::Excluded)
-            } else {
-                let memory = owner
-                    .capture_baka_memory_projection(session, true, true)
-                    .await
-                    .map_err(RunError::InvalidInput)?;
-                let kind = if memory.is_some() {
-                    maka_agent_facts::memory::MemoryAdmission::Enabled
-                } else {
-                    maka_agent_facts::memory::MemoryAdmission::Unknown
-                };
-                (memory, kind)
-            };
-        if let Some(memory) = &memory {
+        let memory = owner
+            .capture_baka_memory_projection(session, true, true)
+            .await
+            .map_err(RunError::InvalidInput)?;
+        let admission_kind = if memory.is_some() {
+            maka_agent_facts::memory::MemoryAdmission::Enabled
+        } else {
+            maka_agent_facts::memory::MemoryAdmission::Unknown
+        };
+        if let Some(memory) = &memory
+            && !memory.entries.is_empty()
+        {
+            let target_catalog = target_tools.as_catalog();
+            let target_catalog = target_catalog.select(|name| {
+                selection.direct_only.contains(name) == target_catalog.is_direct_only(name)
+                    && selection
+                        .definitions
+                        .binary_search_by(|tool| tool.name.as_str().cmp(name))
+                        .is_ok()
+            });
             let system: Option<SystemPrompt> = owner
                 .run_content(view.run, &view.spec.system_prompt)
                 .await?;
@@ -352,7 +356,8 @@ impl super::driver::NativeDriver {
                     owner.tool_catalog.fixed_schema_tokens(
                         &source.accepted,
                         view.spec.tool_discovery,
-                        selection.definitions.iter(),
+                        self.access.resources_only(),
+                        &target_catalog,
                     ),
                 )
                 .map_err(RunError::InvalidInput)?;

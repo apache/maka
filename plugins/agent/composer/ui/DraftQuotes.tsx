@@ -26,18 +26,23 @@ import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  singleLineText,
-  fontSizes,
-  fontWeights,
-} from '../../../../products/maka/workbench/app/ui';
+  resolveFocusRingStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
@@ -57,6 +62,7 @@ function DraftQuoteItem(props: {
   focusEditor(): void;
   send?(): void;
 }) {
+  const theme = () => useResolvedTheme();
   let inputRef: { focus(): void } | null = null;
   const open = signal(Boolean(props.quote().note));
   const localNote = signal(props.quote().note ?? '');
@@ -122,7 +128,7 @@ function DraftQuoteItem(props: {
               paddingLeft: 10,
               paddingVertical: 3,
               borderLeftWidth: 2,
-              borderLeftColor: props.focused() ? C.accentHover : C.accent,
+              borderLeftColor: props.focused() ? theme().colors.accentHover : theme().colors.accent,
             }
           : {}),
       }}
@@ -139,25 +145,31 @@ function DraftQuoteItem(props: {
         </If>
         <If when={!transcript()}>
           <Button
+            surface="sheet"
+            emphasis="quiet"
             accessibilityLabel={
               expanded() ? tr('Edit comment on quote') : tr('Add comment to quote')
             }
             disabled={!props.editable()}
             onPress={startComment}
             style={{
+              flexDirection: 'column',
               alignItems: 'flex-start',
               gap: 2,
-              borderRadius: radius(4),
+              minHeight: 22,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
             }}
           >
             <If when={quoteLabel(props.quote()) !== ''}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                 {quoteLabel(props.quote())}
               </Text>
             </If>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary },
+                { ...captionStyleOf(theme()), color: theme().colors.secondary },
                 { numberOfLines: expanded() ? 2 : 3, textOverflow: 'ellipsis' },
               ]}
             >
@@ -208,12 +220,12 @@ function DraftQuoteItem(props: {
               }
             }}
             style={{
-              ...bodyTextStyle,
-              fontSize: fontSizes.secondary,
+              ...bodyStyleOf(theme()),
+              fontSize: FONT_SIZES.secondary,
               lineHeight: 18,
               padding: 0,
-              color: C.text,
-              placeholderColor: C.muted,
+              color: theme().colors.text,
+              placeholderColor: theme().colors.muted,
               backgroundColor: 'transparent',
               borderWidth: 0,
               maxHeight: 96,
@@ -231,7 +243,16 @@ function DraftQuoteItem(props: {
       >
         <If when={!transcript() && !expanded()}>
           <IconButton
-            compact
+            surface="sheet"
+            emphasis="quiet"
+            size="sm"
+            style={{
+              width: 24,
+              height: 24,
+              minHeight: 24,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+            }}
             label={tr('Comment')}
             icon="squarePen"
             disabled={!props.editable()}
@@ -239,7 +260,10 @@ function DraftQuoteItem(props: {
           />
         </If>
         <IconButton
-          compact
+          surface="sheet"
+          emphasis="quiet"
+          size="sm"
+          style={{ width: 24, height: 24, minHeight: 24, paddingHorizontal: 0, paddingVertical: 0 }}
           label={tr('Remove quote')}
           icon="close"
           disabled={!props.editable()}
@@ -267,6 +291,7 @@ export function DraftQuotes(props: {
   focusEditor(): void;
   send?(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const replyEntry = () => {
     const list = props.owner.quotes();
     const index = list.findIndex((quote) => Boolean(quote.isReply));
@@ -303,10 +328,12 @@ export function DraftQuotes(props: {
                   paddingRight: 2,
                   paddingVertical: 3,
                   borderLeftWidth: 2,
-                  borderLeftColor: C.accent,
+                  borderLeftColor: theme().colors.accent,
                 }}
               >
                 <Button
+                  surface="sheet"
+                  emphasis="quiet"
                   accessibilityLabel={
                     label()
                       ? `${tr('Reply')} ${label()}: ${excerpt()}`
@@ -323,24 +350,24 @@ export function DraftQuotes(props: {
                     paddingVertical: 2,
                     paddingHorizontal: 3,
                     marginHorizontal: -3,
-                    borderRadius: radius(4),
+                    borderRadius: resolveThemeNominalRadius(theme(), 4),
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  hoverStyle={{ backgroundColor: theme().surfaces.sheet.states.hover }}
+                  activeStyle={{ backgroundColor: theme().surfaces.sheet.states.press }}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="reply" size={13} color={C.secondary} />
+                  <Icon name="reply" size={13} color={theme().colors.secondary} />
                   <Text
                     style={[
                       {
-                        fontSize: fontSizes.small,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 16,
-                        fontWeight: fontWeights.medium,
-                        color: C.secondary,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: theme().colors.secondary,
                         maxWidth: '45%',
                         flexShrink: 1,
                       },
-                      singleLineText,
+                      SINGLE_LINE_TEXT,
                     ]}
                   >
                     {label() ? `${tr('Reply')} ${label()}` : tr('Reply')}
@@ -348,20 +375,29 @@ export function DraftQuotes(props: {
                   <Text
                     style={[
                       {
-                        fontSize: fontSizes.small,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 16,
-                        color: C.muted,
+                        color: theme().colors.muted,
                         flex: 1,
                         minWidth: 0,
                       },
-                      singleLineText,
+                      SINGLE_LINE_TEXT,
                     ]}
                   >
                     {excerpt()}
                   </Text>
                 </Button>
                 <IconButton
-                  compact
+                  surface="sheet"
+                  emphasis="quiet"
+                  size="sm"
+                  style={{
+                    width: 24,
+                    height: 24,
+                    minHeight: 24,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                  }}
                   label={tr('Cancel reply')}
                   icon="close"
                   disabled={!props.owner.editable()}

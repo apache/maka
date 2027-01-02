@@ -32,7 +32,7 @@ import {
 import { hasAgentEndpoint, hostQuery, type ServiceMethods } from '../bridge';
 import { activeHostInfo, hostById, savedHosts, scopedHosts, selectedScopeRootId } from './hostPool';
 import { hapticSelection } from './preferences';
-import { isUnreadProjectSession } from './sessionCatalogCore';
+import { isUnreadChat } from './sessionCatalogCore';
 import { type ScopedSession, listHostProjects, showingArchivedSessions } from './sessions';
 
 type Revisions = ServiceMethods['agent']['gitRevisions']['output'];
@@ -186,7 +186,7 @@ export function createChatProjects(catalogSessions: () => ScopedSession[], unrea
   const catalogRows = (limit = Infinity, unreadOnly = false) => {
     const result: ScopedCatalogRow[] = [];
     for (const { rootId, session } of catalogSessions()) {
-      if (session.kind !== 'agent' || (unreadOnly && !isUnreadProjectSession(session))) continue;
+      if (session.kind !== 'agent' || (unreadOnly && !isUnreadChat(session))) continue;
       result.push({
         ref: { rootId, sessionId: session.id, kind: session.kind },
         session,
@@ -217,7 +217,7 @@ export function createChatProjects(catalogSessions: () => ScopedSession[], unrea
     );
   };
   const groups = computed(() =>
-    groupRows(unread() ? rows().filter(({ session }) => isUnreadProjectSession(session)) : rows()),
+    groupRows(unread() ? rows().filter(({ session }) => isUnreadChat(session)) : rows()),
   );
   const publish = () =>
     batch(() => {
