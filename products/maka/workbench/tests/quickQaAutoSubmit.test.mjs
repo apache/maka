@@ -787,3 +787,27 @@ test('history search matches keywords beyond the 80-char display truncation whil
   assert.ok(!matched[0].displayTitle.includes('\n'));
   assert.ok([...matched[0].displayTitle].length <= QUICK_QA_HISTORY_DETAIL_CHARS + 1);
 });
+
+test('a damaged Quick Q&A record leaves valid history readable and storage untouched', async () => {
+  const storage = createMemoryStorage();
+  const controller = createTestController({ storage });
+  const prefix = 'maka.quick-history.baka-1.';
+  const good = { id: 'good', updatedAt: 1, turns: [{ question: 'Q', answer: 'A' }] };
+  await storage.setItem(prefix + good.id, JSON.stringify(good));
+  for (const bad of [
+    '{truncated-json',
+    JSON.stringify({ ...good, id: 'bad', turns: [] }),
+    JSON.stringify({ ...good, id: 'bad', turns: [...good.turns, null] }),
+    JSON.stringify({ ...good, id: 'bad', turns: [{ ...good.turns[0], quote: {} }] }),
+    JSON.stringify(good),
+  ]) {
+    await storage.setItem(prefix + 'bad', bad);
+    const before = new Map(storage.map);
+    assert.deepEqual(await controller.list(), [good]);
+    assert.deepEqual(storage.map, before);
+  }
+  storage.getItem = async () => {
+    throw new Error('storage unavailable');
+  };
+  await assert.rejects(controller.list(), /storage unavailable/);
+});
