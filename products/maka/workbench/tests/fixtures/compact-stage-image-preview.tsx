@@ -29,47 +29,37 @@ import { C } from '../../app/ui';
 
 const sessionId = 'baka-session';
 
-type OpenImagePayload = {
-  uri: string;
-  title?: string;
-  width?: number;
-  height?: number;
-};
-
-type OpenRemoteImagePayload = {
-  uri: string;
-  title?: string;
-  externalUrl: string;
-  hostname: string;
-};
-
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const sessions = signal([sessionId]);
   const blocked = signal(false);
   const docked = signal(true);
-  const remoteLinks = new Map<string, OpenRemoteImagePayload>();
 
   const host = {
     openBrowser: async () => {},
-    openLink: async (target: string) => {
-      const remote = remoteLinks.get(target);
-      if (!remote) return null;
-      return {
-        kind: 'remote-image' as const,
-        uri: remote.uri,
-        title: remote.title,
-        externalUrl: remote.externalUrl,
-        hostname: remote.hostname,
-      };
-    },
+    openLink: async () => null,
+    readFile: async () => ({
+      readFile: async () => ({
+        kind: 'text' as const,
+        rows: {
+          length: 1,
+          slice: () => ['content'],
+          metadata: () => ({ kind: 'text', version: 'v1', digest: 'd1', bytes: 7 }),
+        },
+        version: 'v1',
+        digest: 'd1',
+        bytes: 7,
+      }),
+      close: async () => {},
+    }),
     session: (id: string) => ({
       sessionId: id,
       query: async () => ({ items: [] }),
       mutate: async () => ({}),
       subscribe: () => () => {},
     }),
-    pathLabel: (path: unknown) => String(path),
+    pathLabel: (path: { bytesBase64?: string }) =>
+      path.bytesBase64 ? Buffer.from(path.bytesBase64, 'base64').toString('utf8') : String(path),
   } as unknown as Host;
 
   const resources = createResources(host, {
@@ -96,28 +86,14 @@ function Fixture() {
     newTask: () => {},
   } as unknown as BakaWorkbench;
 
-  fixture.on('open-image', (payload: OpenImagePayload) => {
+  fixture.on('open-file', (title: string) => {
     panel.select('stage');
-    resources.openImage({
-      uri: payload.uri,
-      width: payload.width ?? 100,
-      height: payload.height ?? 100,
-      ...(payload.title !== undefined ? { title: payload.title } : {}),
-      source: {
-        kind: 'attachment-image',
-        read: {
-          sessionId,
-          source: { kind: 'artifact', id: payload.uri },
-          offset: 0,
-        },
-      },
+    resources.openFile({
+      sessionId,
+      path: { bytesBase64: Buffer.from(title, 'utf8').toString('base64') },
+      parent: null,
+      title,
     });
-  });
-
-  fixture.on('open-remote-image', (payload: OpenRemoteImagePayload) => {
-    panel.select('stage');
-    remoteLinks.set(payload.externalUrl, payload);
-    void resources.openLink(sessionId, payload.externalUrl, () => false);
   });
 
   fixture.on('set-docked', (value: boolean) => {

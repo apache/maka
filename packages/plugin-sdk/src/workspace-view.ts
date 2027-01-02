@@ -65,6 +65,19 @@ export interface WorkspaceAttachmentPreview {
   restoreFocus?(): boolean;
 }
 
+export interface WorkspaceResolvedFileTarget {
+  readonly sessionId: string;
+  readonly path:
+    | WorkspacePath
+    | { readonly absolute: string }
+    | { readonly attachment: AgentAttachmentImageRead['source'] };
+  readonly title?: string;
+  readonly line?: number;
+  readonly endLine?: number;
+  readonly column?: number;
+  readonly sourceSessionId?: string;
+}
+
 /** Session actions address the workspace owner's resources without retaining its models. */
 export interface WorkspacePullRequestTarget {
   readonly sessionId: string;
@@ -103,6 +116,11 @@ export interface WorkspaceActions {
     restoreFocus: () => boolean,
     sourceSessionId?: string,
   ): Promise<void>;
+  openResolvedFile?(
+    target: WorkspaceResolvedFileTarget,
+    restoreFocus?: () => boolean,
+    focus?: boolean,
+  ): void;
   attachOpener(sessionId: string, node: WorkspaceFocusTarget): void;
 }
 

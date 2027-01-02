@@ -20,79 +20,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildImageTabLabels,
   fitImageScale,
   INLINE_CANVAS_INSET,
   inlineFitViewport,
   inlineFrameBorderWidth,
   inlineInitialScale,
+  isRasterImagePath,
   nextInlineZoomKind,
+  stripAssetRetryFragment,
+  withAssetRetryAttempt,
 } from '../app/stage/imagePreviewCore.ts';
 
-test('single unnamed image keeps the fallback title without a badge', () => {
-  const only = { kind: 'image', instance: 1, image: {} };
-  const labels = buildImageTabLabels([only], 'Original image');
-  assert.deepEqual(labels.get(1), {
-    base: 'Original image',
-    ordinal: null,
-    badge: null,
-    full: 'Original image',
-  });
-});
-
-test('multiple unnamed images receive trailing badges while unique named images stay plain', () => {
-  const first = { kind: 'image', instance: 1, image: {} };
-  const named = { kind: 'image', instance: 2, image: { title: 'diagram.png' } };
-  const second = { kind: 'image', instance: 3, image: {} };
-  const third = { kind: 'image', instance: 4, image: { title: '  ' } };
-  const labels = buildImageTabLabels([first, named, second, third], 'Original image');
-
-  assert.deepEqual(labels.get(1), {
-    base: 'Original image',
-    ordinal: 1,
-    badge: '#1',
-    full: 'Original image #1',
-  });
-  assert.deepEqual(labels.get(2), {
-    base: 'diagram.png',
-    ordinal: null,
-    badge: null,
-    full: 'diagram.png',
-  });
-  assert.deepEqual(labels.get(3), {
-    base: 'Original image',
-    ordinal: 2,
-    badge: '#2',
-    full: 'Original image #2',
-  });
-  assert.deepEqual(labels.get(4), {
-    base: 'Original image',
-    ordinal: 3,
-    badge: '#3',
-    full: 'Original image #3',
-  });
-});
-
-test('duplicate long filenames keep separate unclipped badges without affecting non-image tabs', () => {
-  const longName = 'Screenshot 2026-12-29 at 18.37.54.png';
-  const a = { kind: 'image', instance: 10, image: { title: longName } };
-  const file = { kind: 'file', instance: 11 };
-  const b = { kind: 'image', instance: 12, image: { title: longName } };
-  const labels = buildImageTabLabels([a, file, b], 'Original image');
-
-  assert.equal(labels.has(11), false);
-  assert.deepEqual(labels.get(10), {
-    base: longName,
-    ordinal: 1,
-    badge: '#1',
-    full: `${longName} #1`,
-  });
-  assert.deepEqual(labels.get(12), {
-    base: longName,
-    ordinal: 2,
-    badge: '#2',
-    full: `${longName} #2`,
-  });
+test('isRasterImagePath matches supported raster extensions and rejects dotfiles or non-raster files', () => {
+  for (const valid of [
+    'shot.png',
+    'assets/hero.JPG',
+    'dir\\nested\\photo.jpeg',
+    'anim.gif',
+    'banner.webp',
+    '  trimmed.png  ',
+  ]) {
+    assert.equal(isRasterImagePath(valid), true, `expected raster: ${valid}`);
+  }
+  for (const invalid of [
+    '',
+    '   ',
+    '.png',
+    'dir/.png',
+    'icon.svg',
+    'photo.avif',
+    'notes.md',
+    'README',
+    'fake_png',
+  ]) {
+    assert.equal(isRasterImagePath(invalid), false, `expected non-raster: ${invalid}`);
+  }
 });
 
 test('inlineInitialScale leaves breathing inset on large images and caps small images at 100%', () => {
@@ -131,4 +93,25 @@ test('nextInlineZoomKind handles near-100% fit round-trips and low-fit single zo
   assert.equal(nextInlineZoomKind(1.5, 0.5), 'fit');
   assert.equal(nextInlineZoomKind(1, 1), 'fit');
   assert.equal(nextInlineZoomKind(2, 1), 'fit');
+});
+
+test('withAssetRetryAttempt appends or replaces #retry=<n> on asset:/ URIs only', () => {
+  assert.equal(withAssetRetryAttempt('asset:/remote-image/abc', 0), 'asset:/remote-image/abc');
+  assert.equal(
+    withAssetRetryAttempt('asset:/remote-image/abc', 1),
+    'asset:/remote-image/abc#retry=1',
+  );
+  assert.equal(
+    withAssetRetryAttempt('asset:/ui-image/xyz#retry=1', 2),
+    'asset:/ui-image/xyz#retry=2',
+  );
+  assert.equal(withAssetRetryAttempt('data:image/png;base64,AAA', 2), 'data:image/png;base64,AAA');
+  assert.equal(
+    stripAssetRetryFragment('asset:/remote-image/abc#retry=4'),
+    'asset:/remote-image/abc',
+  );
+  assert.equal(
+    stripAssetRetryFragment('asset:/remote-image/abc#retry=bad'),
+    'asset:/remote-image/abc#retry=bad',
+  );
 });

@@ -17,46 +17,13 @@
  * under the License.
  */
 
-export type ImageTabLike = {
-  kind: string;
-  instance: number;
-  image?: { title?: string };
-};
+const RASTER_IMAGE_EXT_RE = /^.+\.(?:png|jpe?g|gif|webp)$/i;
 
-export type ImageTabLabel = {
-  base: string;
-  ordinal: number | null;
-  badge: string | null;
-  full: string;
-};
-
-export function buildImageTabLabels(
-  tabs: readonly ImageTabLike[],
-  fallbackTitle: string,
-): Map<number, ImageTabLabel> {
-  const counts = new Map<string, number>();
-  const baseByInstance = new Map<number, string>();
-  for (const tab of tabs) {
-    if (tab.kind !== 'image') continue;
-    const base = tab.image?.title?.trim() || fallbackTitle;
-    baseByInstance.set(tab.instance, base);
-    counts.set(base, (counts.get(base) ?? 0) + 1);
-  }
-  const seen = new Map<string, number>();
-  const labels = new Map<number, ImageTabLabel>();
-  for (const tab of tabs) {
-    if (tab.kind !== 'image') continue;
-    const base = baseByInstance.get(tab.instance)!;
-    if ((counts.get(base) ?? 1) <= 1) {
-      labels.set(tab.instance, { base, ordinal: null, badge: null, full: base });
-      continue;
-    }
-    const ordinal = (seen.get(base) ?? 0) + 1;
-    seen.set(base, ordinal);
-    const badge = `#${ordinal}`;
-    labels.set(tab.instance, { base, ordinal, badge, full: `${base} ${badge}` });
-  }
-  return labels;
+export function isRasterImagePath(title: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) return false;
+  const leaf = trimmed.split(/[\\/]/).pop() ?? '';
+  return Boolean(leaf) && !leaf.startsWith('.') && RASTER_IMAGE_EXT_RE.test(leaf);
 }
 
 export const INLINE_CANVAS_INSET = 8;
@@ -103,4 +70,15 @@ export function nextInlineZoomKind(currentScale: number, initialScale: number): 
   if (initialScale >= 0.995) return 'fit';
   const tolerance = Math.min(initialScale * 0.02, (1 - initialScale) * 0.4);
   return Math.abs(currentScale - initialScale) <= tolerance ? 'actual' : 'fit';
+}
+
+const ASSET_RETRY_FRAGMENT_RE = /#retry=\d+$/;
+
+export function stripAssetRetryFragment(uri: string): string {
+  return uri.replace(ASSET_RETRY_FRAGMENT_RE, '');
+}
+
+export function withAssetRetryAttempt(uri: string, attempt: number): string {
+  if (attempt <= 0 || !uri.startsWith('asset:/')) return uri;
+  return `${stripAssetRetryFragment(uri)}#retry=${attempt}`;
 }

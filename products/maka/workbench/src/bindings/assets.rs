@@ -35,6 +35,35 @@ const SCOPED_PREFIX: &str = "asset:/ui-image/";
 const TOOL_PREFIX: &str = "asset:/tool-image/";
 const ATTACHMENT_PREFIX: &str = "asset:/attachment-image/";
 const REMOTE_PREFIX: &str = "asset:/remote-image/";
+const RETRY_FRAGMENT: &str = "#retry=";
+
+// NSH caches image load failures by (URI, reader_id) for 30s; ImageViewer appends
+// #retry=<attempt> to asset:/ URIs on explicit Retry to bypass only that failed entry.
+fn strip_asset_retry_fragment(uri: &str) -> &str {
+    match uri.rsplit_once(RETRY_FRAGMENT) {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => uri,
+    }
+}
+
+fn decode_scoped_asset(uri: &str) -> Result<Option<ScopedAsset>, String> {
+    let uri = strip_asset_retry_fragment(uri);
+    Ok(uri
+        .strip_prefix(SCOPED_PREFIX)
+        .map(|encoded| {
+            serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .map_err(|_| "Invalid UI image selector")?,
+            )
+            .map_err(|_| "Invalid UI image selector")
+        })
+        .transpose()?)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,17 +123,8 @@ impl Assets for HostAssets {
             let (root, id) = id.split_once('/').ok_or("Invalid staged image selector")?;
             return super::uploads::staged_image(self.0.asset_owner(root)?.as_ref(), id);
         }
-        let scoped: Option<ScopedAsset> = uri
-            .strip_prefix(SCOPED_PREFIX)
-            .map(|encoded| {
-                serde_json::from_slice(
-                    &URL_SAFE_NO_PAD
-                        .decode(encoded)
-                        .map_err(|_| "Invalid UI image selector")?,
-                )
-                .map_err(|_| "Invalid UI image selector")
-            })
-            .transpose()?;
+        let uri = strip_asset_retry_fragment(uri);
+        let scoped = decode_scoped_asset(uri)?;
         let source = AssetSource::parse(scoped.as_ref().map_or(uri, |scope| &scope.uri))?;
         let owner = match &scoped {
             Some(scoped) => self.0.asset_owner(&scoped.root_id)?,
@@ -189,6 +209,7 @@ enum AssetSource {
 
 impl AssetSource {
     fn parse(uri: &str) -> Result<Self, String> {
+        let uri = strip_asset_retry_fragment(uri);
         if let Some(encoded) = uri.strip_prefix(REMOTE_PREFIX) {
             let source: maka_agent_api::contract::RemoteImageRead = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
@@ -390,6 +411,85 @@ impl ImageSource {
                 json!({"sessionId":source.session_id,"source":source.source,"offset":0}),
                 json!({"source":source.source}),
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_fragment_strips_only_valid_digits_and_resolves_identical_selectors() {
+        let remote_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&maka_agent_api::contract::RemoteImageRead {
+                session_id: "sess-1".into(),
+                url: "https://cdn.example.com/chart.png".into(),
+            })
+            .unwrap(),
+        );
+        let remote_base = format!("{REMOTE_PREFIX}{remote_payload}");
+        let remote_retry = format!("{remote_base}#retry=1");
+
+        match AssetSource::parse(&remote_base).expect("base remote uri should parse") {
+            AssetSource::RemoteImage(base) => {
+                match AssetSource::parse(&remote_retry).expect("retry remote uri should parse") {
+                    AssetSource::RemoteImage(retry) => {
+                        assert_eq!(retry.session_id, base.session_id);
+                        assert_eq!(retry.url, base.url);
+                    }
+                    _ => panic!("expected RemoteImage"),
+                }
+            }
+            _ => panic!("expected RemoteImage"),
+        }
+
+        let attachment_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "sessionId": "sess-1",
+                "offset": 0,
+                "source": { "kind": "artifact", "id": "art-1" },
+            }))
+            .unwrap(),
+        );
+        let attachment_base = format!("{ATTACHMENT_PREFIX}{attachment_payload}");
+        let attachment_retry = format!("{attachment_base}#retry=2");
+        assert!(matches!(
+            AssetSource::parse(&attachment_retry).expect("retry attachment uri should parse"),
+            AssetSource::Image(ImageSource::Attachment(att)) if att.session_id == "sess-1"
+        ));
+
+        let scoped_uri_val = scoped_uri(
+            "root-1",
+            &serde_json::from_value::<InstanceId>(json!(["00000000-0000-0000-0000-000000000001"]))
+                .unwrap(),
+            "basis-1",
+            &remote_base,
+        )
+        .unwrap();
+        let scoped_retry = format!("{scoped_uri_val}#retry=3");
+        let decoded = decode_scoped_asset(&scoped_retry)
+            .expect("retry scoped uri should decode")
+            .expect("expected scoped asset");
+        assert_eq!(decoded.root_id, "root-1");
+        assert_eq!(decoded.uri, remote_base);
+        assert!(matches!(
+            AssetSource::parse(&decoded.uri).expect("inner remote uri should parse"),
+            AssetSource::RemoteImage(inner) if inner.url == "https://cdn.example.com/chart.png"
+        ));
+
+        // Malformed fragments must not be stripped.
+        for bad in [
+            format!("{remote_base}#retry="),
+            format!("{remote_base}#retry=abc"),
+            format!("{remote_base}#other=1"),
+            format!("{scoped_uri_val}#retry=nope"),
+        ] {
+            assert!(
+                AssetSource::parse(&bad).is_err()
+                    && decode_scoped_asset(&bad).map_or(true, |v| v.is_none()),
+                "malformed retry fragment must be rejected: {bad}"
+            );
         }
     }
 }

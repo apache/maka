@@ -169,8 +169,9 @@ function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
 
 async function resolveHostImageUri(
   rpc: Pick<MakaWebRpcClient, 'query' | 'openSubscription'>,
-  uri: string,
+  rawUri: string,
 ): Promise<string> {
+  const uri = rawUri.replace(/#retry=\d+$/, '');
   if (uri.startsWith(REMOTE_IMAGE_PREFIX)) {
     const read = decodeBase64UrlJson(uri.slice(REMOTE_IMAGE_PREFIX.length));
     const sub = await rpc.openSubscription('agent', 'readRemoteImage', read);

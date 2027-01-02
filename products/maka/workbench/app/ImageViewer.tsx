@@ -33,19 +33,21 @@ import {
 } from 'nsh';
 import type { FileActions } from './fileActions';
 import { fileActionItems } from './FileActionMenu';
-import { useHost } from './host';
+import { useOptionalHost } from './host';
+import { toast } from './toastStore';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { createText } from './text';
+import { createText, errorText, renderText } from './text';
 import {
   fitImageScale,
   inlineFitViewport,
   inlineFrameBorderWidth,
   inlineInitialScale,
   nextInlineZoomKind,
+  withAssetRetryAttempt,
 } from './stage/imagePreviewCore';
 import {
   Button,
@@ -65,13 +67,21 @@ export type ResolvedGalleryImage = {
   actions?: FileActions;
   dispose?(): void;
 };
+export type GalleryImageResolveSignal = {
+  readonly cancelled: boolean;
+  onCancel(listener: () => void): void;
+};
+
 /** An image the viewer can page to; one without a URI or size resolves and measures when shown. */
 export type GalleryImage = {
   id?: string;
   uri?: string;
   version?: string;
-  resolve?(): Promise<ResolvedGalleryImage>;
+  resolve?(signal?: GalleryImageResolveSignal): Promise<ResolvedGalleryImage>;
   title: string;
+  hostname?: string;
+  externalUrl?: string;
+  openExternal?: () => Promise<void>;
   width?: number;
   height?: number;
   actions?: FileActions;
@@ -92,6 +102,8 @@ const ZOOM_STEP = 1.25;
 const MIN_ZOOM_FLOOR = 0.1;
 const MAX_ZOOM_CEIL = 12;
 const KEY_PAN_STEP = 32;
+// Monotonic across viewer instances so reopening a failed image never reuses a cached #retry=<n> URI.
+let nextRetryToken = 0;
 
 // The viewer is dark in every appearance, so its controls take the dark colors.
 const DARK = defaultPaletteColors(true);
@@ -157,6 +169,7 @@ export function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
+    attempt?: () => number;
     loaded?(size: ImageSize, resolvedUri?: string): void;
     resolved?(key: string, resolved: ResolvedGalleryImage): void;
     failed(message: string): void;
@@ -324,39 +337,61 @@ export function createImageCanvas(
         }}
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
-          <Each of={[image()]} key={(item) => galleryResourceKey(item)}>
-            {(item) => {
-              const snapshot = item();
+          {/* NSH <Each> tracks `of`, not `key`, so `attempt` must be read in `of` for retry remounts. */}
+          <Each
+            of={[{ image: image(), attempt: options.attempt?.() ?? 0 }]}
+            key={(entry) => `${galleryResourceKey(entry.image)}\0${entry.attempt}`}
+          >
+            {(entry) => {
+              const snapshot = entry().image;
+              const attempt = entry().attempt;
               const originalResourceKey = galleryResourceKey(snapshot);
               const originalUri = snapshot.uri ?? null;
+              const requestUri =
+                originalUri !== null ? withAssetRetryAttempt(originalUri, attempt) : null;
               const isHostAsset =
                 originalUri !== null &&
                 (originalUri.startsWith('asset:/tool-image/') ||
                   originalUri.startsWith('asset:/attachment-image/') ||
                   originalUri.startsWith('asset:/remote-image/'));
-              const host = isHostAsset ? useHost() : null;
+              const host = isHostAsset ? useOptionalHost() : null;
               const needsHostResolve =
-                originalUri !== null && host !== null && typeof host.resolveImageUri === 'function';
+                requestUri !== null && host !== null && typeof host.resolveImageUri === 'function';
               const needsLazyResolve =
                 originalUri === null && typeof snapshot.resolve === 'function';
               const resolved = signal<string | null>(
-                needsHostResolve || needsLazyResolve ? null : originalUri,
+                needsHostResolve || needsLazyResolve ? null : requestUri,
               );
               let itemAlive = true;
               let disposeResolved: (() => void) | undefined;
+              const cancelListeners = new Set<() => void>();
+              const resolveSignal: GalleryImageResolveSignal = {
+                get cancelled() {
+                  return !itemAlive || !alive;
+                },
+                onCancel(listener: () => void) {
+                  if (!itemAlive || !alive) {
+                    listener();
+                    return;
+                  }
+                  cancelListeners.add(listener);
+                },
+              };
               cleanup(() => {
                 itemAlive = false;
+                for (const listener of cancelListeners) listener();
+                cancelListeners.clear();
                 disposeResolved?.();
                 disposeResolved = undefined;
               });
-              if (needsHostResolve && originalUri !== null) {
-                effect(() => {
-                  void host.resolveImageUri!(originalUri)
+              if (needsHostResolve && requestUri !== null) {
+                untracked(() => {
+                  void host.resolveImageUri!(requestUri)
                     .then((next) => {
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         resolved.set(next);
                       }
@@ -365,33 +400,33 @@ export function createImageCanvas(
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
                     });
                 });
               } else if (needsLazyResolve && snapshot.resolve) {
-                effect(() => {
-                  void snapshot.resolve!()
+                untracked(() => {
+                  void snapshot.resolve!(resolveSignal)
                     .then((next) => {
                       if (
                         !itemAlive ||
                         !alive ||
-                        galleryResourceKey(image()) !== originalResourceKey
+                        galleryResourceKey(untracked(image)) !== originalResourceKey
                       ) {
                         next.dispose?.();
                         return;
                       }
                       disposeResolved = next.dispose;
                       options.resolved?.(originalResourceKey, next);
-                      resolved.set(next.uri);
+                      resolved.set(withAssetRetryAttempt(next.uri, attempt));
                     })
                     .catch((reason) => {
                       if (
                         itemAlive &&
                         alive &&
-                        galleryResourceKey(image()) === originalResourceKey
+                        galleryResourceKey(untracked(image)) === originalResourceKey
                       ) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
@@ -419,7 +454,7 @@ export function createImageCanvas(
                     <Image
                       src={resolved()!}
                       role="image"
-                      accessibilityLabel={item().title}
+                      accessibilityLabel={entry().image.title}
                       onLoad={({ size: dimensions }) => {
                         if (!alive || galleryResourceKey(image()) !== originalResourceKey) return;
                         const unknown = !size();
@@ -486,6 +521,7 @@ export function ImageViewer(props: {
   /** The gallery key (`id` or `uri`) shown first; the first image when absent. */
   start?: string;
   selection?: Signal<string>;
+  onDismiss?(): void;
   close(): void;
 }) {
   const given = props.images;
@@ -508,17 +544,63 @@ export function ImageViewer(props: {
     const resolved = resolvedActions();
     return resolved?.resourceKey === galleryResourceKey(item) ? resolved.actions : undefined;
   };
+  const host = useOptionalHost();
   const error = createText();
+  const retryTokens = signal<ReadonlyMap<string, number>>(new Map());
+  const attempt = () => retryTokens().get(galleryResourceKey(image())) ?? 0;
+  const retry = () => {
+    const key = galleryResourceKey(untracked(image));
+    error.set('');
+    const next = new Map(untracked(retryTokens));
+    next.set(key, ++nextRetryToken);
+    retryTokens.set(next);
+  };
+  const openExternal = (): (() => void) | undefined => {
+    const item = image();
+    if (item.openExternal) {
+      const action = item.openExternal;
+      return () => {
+        void action().catch((reason) => {
+          toast.show({
+            id: 'image-viewer.open-browser',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open link in browser.')),
+          });
+        });
+      };
+    }
+    if (item.externalUrl && host) {
+      const url = item.externalUrl;
+      return () => {
+        void host.openBrowser(url).catch((reason) => {
+          toast.show({
+            id: 'image-viewer.open-browser',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open link in browser.')),
+          });
+        });
+      };
+    }
+    return undefined;
+  };
   let alive = true;
   let closeButton: ViewRef | undefined;
   const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
+    attempt,
     resolved(resourceKey, next) {
       if (alive) resolvedActions.set({ resourceKey, actions: next.actions });
     },
     failed: error.set,
   });
   const open = signal(true);
+  let dismissed = false;
+  const notifyDismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    props.onDismiss?.();
+  };
   const dismiss = () => {
+    notifyDismiss();
     if (platform.idiom === 'terminal') {
       props.close();
       return;
@@ -627,7 +709,10 @@ export function ImageViewer(props: {
       onOpenChange={({ open: next }) => {
         if (!next) dismiss();
       }}
-      onClose={props.close}
+      onClose={() => {
+        notifyDismiss();
+        props.close();
+      }}
       backdropStyle={
         platform.idiom === 'terminal' ? undefined : { backgroundColor: DARK.background }
       }
@@ -643,6 +728,97 @@ export function ImageViewer(props: {
         }}
       >
         <Canvas />
+        <If when={error()}>
+          <View
+            style={[
+              {
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 24,
+              },
+              { pointerEvents: 'box-none' },
+            ]}
+          >
+            <View
+              style={{
+                maxWidth: 420,
+                padding: 16,
+                gap: 12,
+                alignItems: 'center',
+                borderRadius: useResolvedTheme().terminal
+                  ? 0
+                  : lookRadius(useResolvedTheme().look, 12),
+                backgroundColor: DARK.raised,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                  color: DARK.danger,
+                  textAlign: 'center',
+                }}
+              >
+                {error()}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Button
+                  emphasis="bare"
+                  accessibilityLabel={tr('Retry image')}
+                  onPress={retry}
+                  style={{
+                    ...darkControlStyle(useResolvedTheme()),
+                    paddingHorizontal: 12,
+                    backgroundColor: DARK.background,
+                  }}
+                  hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
+                  focusStyle={darkFocusStyle}
+                >
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.secondary,
+                      lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                      color: DARK.text,
+                    }}
+                  >
+                    {tr('Retry image')}
+                  </Text>
+                </Button>
+                <If when={Boolean(openExternal())}>
+                  <Button
+                    emphasis="bare"
+                    accessibilityLabel={tr('Open in browser')}
+                    onPress={() => openExternal()?.()}
+                    style={{
+                      ...darkControlStyle(useResolvedTheme()),
+                      paddingHorizontal: 12,
+                      backgroundColor: DARK.background,
+                    }}
+                    hoverStyle={darkHoverStyle}
+                    activeStyle={darkActiveStyle}
+                    focusStyle={darkFocusStyle}
+                  >
+                    <Text
+                      style={{
+                        fontSize: FONT_SIZES.secondary,
+                        lineHeight: useResolvedTheme().terminal ? 16 : 20,
+                        color: DARK.text,
+                      }}
+                    >
+                      {tr('Open in browser')}
+                    </Text>
+                  </Button>
+                </If>
+              </View>
+            </View>
+          </View>
+        </If>
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
         <If when={ownTitleBar && !useResolvedTheme().dark && controlsRight(true) > 0}>
           <View
@@ -685,6 +861,7 @@ export function ImageViewer(props: {
             >
               {[
                 ...(images().length > 1 ? [`${index() + 1} / ${images().length}`] : []),
+                ...(image().hostname ? [image().hostname!] : []),
                 ...(size()
                   ? [`${size()!.width} × ${size()!.height}`, `${zoomPercent()}%`]
                   : error()
@@ -692,18 +869,26 @@ export function ImageViewer(props: {
                     : [tr('Loading image…')]),
               ].join(' · ')}
             </Text>
-            <If when={error()}>
-              <Text
-                style={{
-                  fontSize: FONT_SIZES.secondary,
-                  lineHeight: useResolvedTheme().terminal ? 16 : 20,
-                  color: DARK.danger,
-                }}
-              >
-                {error()}
-              </Text>
-            </If>
           </View>
+          <If when={Boolean(openExternal())}>
+            <Button
+              emphasis="bare"
+              accessibilityLabel={tr('Open in browser')}
+              tooltip={<Tooltip content={tr('Open in browser')} />}
+              onPress={() => openExternal()?.()}
+              style={{
+                ...darkControlStyle(useResolvedTheme()),
+                width: 36,
+                paddingHorizontal: 10,
+                backgroundColor: DARK.raised,
+              }}
+              hoverStyle={darkHoverStyle}
+              activeStyle={darkActiveStyle}
+              focusStyle={darkFocusStyle}
+            >
+              <Icon name="arrow" color={DARK.text} />
+            </Button>
+          </If>
           <Each of={fileActionItems(actions()).reverse()} key={(item) => item.id}>
             {(item) => (
               <Button

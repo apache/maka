@@ -52,7 +52,7 @@ export type SelectableStageTab =
       readonly tabKey: string;
       readonly params: () => unknown;
     }
-  | { readonly kind: 'image' | 'media' };
+  | { readonly kind: 'media' };
 
 export function pullRequestIdentity(
   target: Pick<WorkspacePullRequestTarget, 'repo' | 'number'>,

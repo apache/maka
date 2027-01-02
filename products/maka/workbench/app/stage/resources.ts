@@ -21,6 +21,7 @@ import {
   cleanup,
   computed,
   effect,
+  platform,
   signal,
   untracked,
   type JSX,
@@ -46,6 +47,7 @@ import type {
   WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
+  WorkspaceResolvedFileTarget,
   WorkspaceSourceItem,
   WorkspaceViewInput,
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
@@ -60,7 +62,8 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { BodyImageGallerySession } from '../bodyImageGallery';
 import type { ImagePreview } from '../ImageThumbnail';
-import { galleryImageKey, type GalleryImage } from '../ImageViewer';
+import type { GalleryImage, GalleryImageResolveSignal, ResolvedGalleryImage } from '../ImageViewer';
+import { diskFileActions } from '../fileActions';
 import type { PullRequestShown } from '../PullRequestTab';
 import { registerMediaOpener, type MediaPreview } from '../viewers/mediaOpener';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
@@ -74,6 +77,7 @@ import {
   resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
+import { isRasterImagePath } from './imagePreviewCore';
 import {
   appendNavStep,
   navStepForSelectedTab,
@@ -113,67 +117,6 @@ export type StageScope =
   | { readonly kind: 'session'; readonly sessionId: string }
   | { readonly kind: 'root' };
 
-type ImageSource = {
-  title?: string;
-  externalUrl?: string;
-  hostname?: string;
-  resolveGallery?: () => BodyImageGallerySession | null;
-};
-
-function createStageImage(uri: string) {
-  const source = signal<ImageSource | undefined>(undefined);
-  const gallery = signal<BodyImageGallerySession | null>(null);
-  const selection = signal('');
-  let lastIndex = 0;
-  const page = computed(() => {
-    const images = gallery()?.images();
-    if (!images?.length) return null;
-    const key = selection();
-    const found = images.findIndex((item) => galleryImageKey(item) === key);
-    const index = found < 0 ? Math.min(lastIndex, images.length - 1) : found;
-    return { images, index, item: images[index]! };
-  });
-  return {
-    uri,
-    visible: signal(false),
-    gallery,
-    selection,
-    page,
-    get title() {
-      return page()?.item.title ?? source()?.title;
-    },
-    get externalUrl() {
-      return source()?.externalUrl;
-    },
-    get hostname() {
-      return source()?.hostname;
-    },
-    open(next?: ImageSource) {
-      selection.set('');
-      source.set(next);
-    },
-    mountGallery() {
-      const resolve = source()?.resolveGallery;
-      if (!resolve) return;
-      const session = untracked(resolve);
-      if (!session) return;
-      if (!untracked(selection)) selection.set(session.start);
-      gallery.set(session);
-      cleanup(() => {
-        gallery.set(null);
-        session.release();
-      });
-      effect(() => {
-        const current = page();
-        if (!current) return;
-        lastIndex = current.index;
-        const key = galleryImageKey(current.item);
-        if (key !== selection()) selection.set(key);
-      });
-    },
-  };
-}
-
 export type ResourceTab = {
   instance: number;
   identity: string;
@@ -181,11 +124,6 @@ export type ResourceTab = {
 } & (
   | { kind: 'file'; sessionId: string; model: CurrentFileModel }
   | { kind: 'diff'; sessionId: string; model: CurrentDiffModel }
-  | {
-      kind: 'image';
-      sessionId: string;
-      image: ReturnType<typeof createStageImage>;
-    }
   | { kind: 'media'; sessionId: string; media: MediaPreview }
   | {
       kind: 'pr';
@@ -219,16 +157,23 @@ type StageOverlayEntry = {
 };
 
 type ImageViewerState = {
-  tab: ResourceTab;
+  sessionId: string | null;
+  tab?: ResourceTab;
   image: GalleryImage;
   gallery?: BodyImageGallerySession | null;
+  start?: string;
   selection?: Signal<string>;
+  dismiss(): void;
   close(): void;
+  dispose(): void;
 };
 
 type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
+
+const isKnownDirectoryPath = (path: WorkspaceFileTarget['path']): boolean =>
+  isExternalFilePath(path) && /[\\/]$/.test(path.absolute);
 
 const resolveUiText = (text: UiText, locale?: string): string =>
   (locale && text.translations?.[locale]) || text.fallback;
@@ -293,9 +238,16 @@ export function createResources(
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
 
+  const closeImageViewer = () => {
+    const current = untracked(imageViewer);
+    if (!current) return;
+    current.dismiss();
+    imageViewer.set(null);
+    current.dispose();
+  };
+
   const dispose = (tab: ResourceTab) => {
-    if (tab.kind !== 'image' && tab.kind !== 'media' && tab.kind !== 'pr' && tab.kind !== 'stage')
-      tab.model.dispose();
+    if (tab.kind !== 'media' && tab.kind !== 'pr' && tab.kind !== 'stage') tab.model.dispose();
   };
 
   const ensureSectionTab = (section: StageSectionTab) => {
@@ -330,7 +282,7 @@ export function createResources(
     pendingPreview = null;
     const prev = scope();
     if (!sameScope(next, prev)) {
-      imageViewer.set(null);
+      closeImageViewer();
       clearOverlays();
       fullscreen.set(false);
       openSections.set([]);
@@ -425,7 +377,7 @@ export function createResources(
         }
         const latest = available.get(stageContributionId(tab.contribution));
         if (!latest) {
-          if (imageViewer()?.tab === tab) imageViewer.set(null);
+          if (imageViewer()?.tab === tab) closeImageViewer();
           dispose(tab);
           if (active() === tab.instance) removedActive = true;
           changed = true;
@@ -498,14 +450,11 @@ export function createResources(
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
-  // Full screen can unmount the Stage dialog. Keep its session until both views are gone.
-  const activeImage = computed(() => {
-    const tab = activeTab();
-    return tab?.kind === 'image' && (tab.image.visible() || imageViewer()?.tab === tab)
-      ? tab.image
-      : null;
+  effect(() => {
+    const current = imageViewer();
+    if (!current?.sessionId) return;
+    if (!admits(current.sessionId)) closeImageViewer();
   });
-  effect(() => activeImage()?.mountGallery());
 
   const activeSelectionQuestion = () => {
     const tab = activeTab();
@@ -533,7 +482,7 @@ export function createResources(
       return;
     if (active() !== target.instance && deferSelectionLeave(() => select(target))) return;
     pendingPreview = null;
-    imageViewer.set(null);
+    closeImageViewer();
     active.set(target.instance);
     const chosen = tabs().find((t) => t.instance === target.instance);
     const step = navStepForSelectedTab(chosen, untracked);
@@ -578,7 +527,7 @@ export function createResources(
     if (!admitsScope(targetScope)) return undefined;
     const wasShown = shown();
     adoptScope(targetScope);
-    imageViewer.set(null);
+    closeImageViewer();
     let tab = tabs().find((candidate) => candidate.identity === identity);
     if (!tab) {
       tab = build(++nextInstance);
@@ -771,6 +720,7 @@ export function createResources(
     focus = true,
   ) => {
     if (!admits(displaySession)) return;
+    pendingPreview = null;
     const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     if (
       (session() !== displaySession || activeTab()?.identity !== identity) &&
@@ -813,6 +763,11 @@ export function createResources(
     focus = true,
   ) => {
     if (!admits(displaySession)) return;
+    pendingPreview = null;
+    if (!target.anchor && !isKnownDirectoryPath(target.path) && isRasterImagePath(target.title)) {
+      openLocalImageFile(target, restoreFocus, displaySession, focus);
+      return;
+    }
     // Dispatch workspace files to any registered Stage claiming their file extension
     // unless an explicit line anchor jump was requested for code review or the session
     // hides workspace tools (so Baka .md deliverables/attachments open in the raw file
@@ -885,47 +840,205 @@ export function createResources(
     };
   };
 
-  const showImage = (
+  const openStandaloneImageViewer = (
     sessionId: string,
-    uri: string,
+    image: GalleryImage,
+    viewerOptions?: {
+      resolveGallery?: () => BodyImageGallerySession | null;
+      restoreFocus?: () => boolean;
+      onDismiss?: () => void;
+    },
+  ): ImageViewerState | null => {
+    if (!admits(sessionId)) return null;
+    pendingPreview = null;
+    closeImageViewer();
+    const gallery = viewerOptions?.resolveGallery?.() ?? null;
+    const selection = gallery ? signal(gallery.start) : undefined;
+    let dismissed = false;
+    let disposed = false;
+    const dismissViewer = () => {
+      if (dismissed) return;
+      dismissed = true;
+      viewerOptions?.onDismiss?.();
+    };
+    const disposeViewer = () => {
+      dismissViewer();
+      if (disposed) return;
+      disposed = true;
+      gallery?.release();
+    };
+    const state: ImageViewerState = {
+      sessionId,
+      image,
+      gallery,
+      start: gallery?.start,
+      selection,
+      dismiss: dismissViewer,
+      dispose: disposeViewer,
+      close() {
+        if (!alive || imageViewer() !== state) return;
+        dismissViewer();
+        imageViewer.set(null);
+        disposeViewer();
+        viewerOptions?.restoreFocus?.();
+      },
+    };
+    imageViewer.set(state);
+    return state;
+  };
+  const openLocalImageFile = (
+    target: WorkspaceFileTarget,
     restoreFocus?: () => boolean,
-    meta?: ImageSource,
+    displaySession = target.sessionId,
     focus = true,
   ) => {
-    if (!admits(sessionId)) return;
-    if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta, focus))) return;
-    const tab = open(
-      sessionId,
-      uri,
-      (instance) => {
-        const image = createStageImage(uri);
-        return {
-          kind: 'image',
-          instance,
-          identity: uri,
-          sessionId,
-          image,
-          get title() {
-            return image.title || tr('Original image');
-          },
+    if (!admits(displaySession)) return;
+    const actions = diskFileActions(host, platform.idiom, target.sessionId, target.path);
+    const hasActions = Object.keys(actions).length > 0;
+    const key = `local-image:${target.sessionId}:${filePathKey(target.path)}`;
+    let viewerState: ImageViewerState | null = null;
+    let viewerDismissed = false;
+    let activeCancel: (() => void) | null = null;
+    const cancelInFlight = () => {
+      const cancel = activeCancel;
+      activeCancel = null;
+      cancel?.();
+    };
+    const image: GalleryImage = {
+      id: key,
+      title: target.title,
+      ...(hasActions ? { actions } : {}),
+      async resolve(signal?: GalleryImageResolveSignal) {
+        cancelInFlight();
+        let cancelled = Boolean(signal?.cancelled || viewerDismissed);
+        let activeStream: Awaited<ReturnType<Host['readFile']>> | null = null;
+        const cancelRead = () => {
+          if (cancelled) return;
+          cancelled = true;
+          const stream = activeStream;
+          activeStream = null;
+          if (stream) void stream.close().catch(() => {});
         };
+        activeCancel = cancelRead;
+        signal?.onCancel(cancelRead);
+        if (cancelled) return new Promise<ResolvedGalleryImage>(() => {});
+        const stream = await host.readFile({
+          sessionId: target.sessionId,
+          path: target.path,
+          imageOnly: true,
+        });
+        if (
+          cancelled ||
+          viewerDismissed ||
+          !alive ||
+          !viewerState ||
+          imageViewer() !== viewerState
+        ) {
+          await stream.close().catch(() => {});
+          return new Promise<ResolvedGalleryImage>(() => {});
+        }
+        activeStream = stream;
+        let keepOpen = false;
+        try {
+          const captured = await stream.readFile();
+          if (
+            cancelled ||
+            viewerDismissed ||
+            !alive ||
+            !viewerState ||
+            imageViewer() !== viewerState
+          ) {
+            return new Promise<ResolvedGalleryImage>(() => {});
+          }
+          if (captured.kind === 'image') {
+            keepOpen = true;
+            activeStream = null;
+            return {
+              uri: captured.uri,
+              ...(hasActions ? { actions } : {}),
+              dispose: () => {
+                void stream.close().catch(() => {});
+              },
+            };
+          }
+          if (
+            captured.kind === 'binary' ||
+            captured.kind === 'text' ||
+            (captured.kind === 'unsupported' && captured.fileKind === 'directory')
+          ) {
+            if (alive && !viewerDismissed && viewerState && imageViewer() === viewerState) {
+              closeImageViewer();
+              openFileRaw(target, restoreFocus, displaySession, focus);
+            }
+            return new Promise<ResolvedGalleryImage>(() => {});
+          }
+          if (captured.kind === 'absent') throw new UiError('This file no longer exists.');
+          if (captured.kind === 'changed')
+            throw new UiError(
+              'This file changed while it was being read. Refresh to capture it again.',
+            );
+          throw new UiError('This file is not a supported image.');
+        } finally {
+          if (activeCancel === cancelRead) activeCancel = null;
+          if (activeStream === stream) activeStream = null;
+          if (!keepOpen) await stream.close().catch(() => {});
+        }
       },
-      focus,
-    );
-    if (tab?.kind === 'image') tab.image.open(meta);
-    const fallback = headerOpener(sessionId);
-    opener = () => restoreFocus?.() || fallback();
+    };
+    viewerState = openStandaloneImageViewer(displaySession, image, {
+      restoreFocus,
+      onDismiss() {
+        viewerDismissed = true;
+        cancelInFlight();
+      },
+    });
   };
-  const openImage = (image: ImagePreview, focus = true) => {
-    const title = image.title?.trim();
-    const meta =
-      title || image.resolveGallery
+  const openResolvedFile = (
+    target: WorkspaceResolvedFileTarget,
+    restoreFocus?: () => boolean,
+    focus = true,
+  ) => {
+    const sourceSessionId = target.sourceSessionId ?? target.sessionId;
+    const anchor: WorkspaceFileAnchor | undefined =
+      typeof target.line === 'number'
         ? {
-            ...(title ? { title } : {}),
-            ...(image.resolveGallery ? { resolveGallery: image.resolveGallery } : {}),
+            line: target.line,
+            ...(typeof target.endLine === 'number' ? { endLine: target.endLine } : {}),
+            ...(typeof target.column === 'number' ? { column: target.column } : {}),
           }
         : undefined;
-    showImage(image.source.read.sessionId, image.uri, image.restoreFocus, meta, focus);
+    const title = isWorkspacePath(target.path)
+      ? host.pathLabel(target.path)
+      : isExternalFilePath(target.path)
+        ? externalBasename(target.path.absolute)
+        : target.title || tr('Attachment');
+    openFileRaw(
+      {
+        sessionId: sourceSessionId,
+        path: target.path,
+        parent: isWorkspacePath(target.path) ? parentPathOf(target.path) : null,
+        title,
+        ...(anchor ? { anchor } : {}),
+      },
+      restoreFocus,
+      target.sessionId,
+      focus,
+    );
+  };
+  const openImage = (image: ImagePreview, _focus = true) => {
+    openStandaloneImageViewer(
+      image.source.read.sessionId,
+      {
+        uri: image.uri,
+        width: image.width,
+        height: image.height,
+        title: image.title?.trim() || tr('Original image'),
+      },
+      {
+        resolveGallery: image.resolveGallery,
+        restoreFocus: image.restoreFocus,
+      },
+    );
   };
   const openAttachment = (attachment: WorkspaceAttachmentPreview, focus = true) => {
     if (!admits(attachment.sessionId)) return;
@@ -981,15 +1094,27 @@ export function createResources(
       const link = await host.openLink(target, sourceSessionId);
       if (link && pendingPreview === request && admits(sessionId)) {
         if (link.kind === 'remote-image') {
-          showImage(sessionId, link.uri, restoreFocus, {
-            title: link.title,
-            externalUrl: link.externalUrl,
-            hostname: link.hostname,
-          });
+          openStandaloneImageViewer(
+            sessionId,
+            {
+              uri: link.uri,
+              title: link.title || tr('Original image'),
+              externalUrl: link.externalUrl,
+              hostname: link.hostname,
+            },
+            { restoreFocus },
+          );
           return;
         }
         if (link.kind === 'image') {
-          showImage(sessionId, link.uri, restoreFocus);
+          openStandaloneImageViewer(
+            sessionId,
+            {
+              uri: link.uri,
+              title: tr('Original image'),
+            },
+            { restoreFocus },
+          );
           return;
         }
         const anchor: WorkspaceFileAnchor | undefined =
@@ -1018,7 +1143,7 @@ export function createResources(
         );
       }
     } catch (reason) {
-      if (admits(sessionId))
+      if (pendingPreview === request && admits(sessionId))
         options.report(
           new UiError('Could not open link: {reason}', {
             reason: errorText(reason, 'The link could not be opened'),
@@ -1040,7 +1165,7 @@ export function createResources(
     if (!admitsScope(targetScope)) return;
     if (deferSelectionLeave(() => inventory(target))) return;
     adoptScope(targetScope);
-    imageViewer.set(null);
+    closeImageViewer();
     ensureSectionTab(target.kind);
     active.set(target.kind);
     if (target.kind === 'launchpad' || target.kind === 'files' || target.kind === 'changes') {
@@ -1104,7 +1229,7 @@ export function createResources(
 
   const hide = () => {
     pendingPreview = null;
-    imageViewer.set(null);
+    closeImageViewer();
     clearOverlays();
     fullscreen.set(false);
     shown.set(false);
@@ -1211,7 +1336,7 @@ export function createResources(
       }
       if (tab.model.selectionQuestion?.hasText()) return void closeTab(target);
     }
-    if (imageViewer()?.tab === tab) imageViewer.set(null);
+    if (imageViewer()?.tab === tab) closeImageViewer();
     dispose(tab);
     tabs.set(tabs().filter((candidate) => candidate !== tab));
     if (active() === tab.instance) {
@@ -1638,21 +1763,22 @@ export function createResources(
   });
 
   const openImageViewer = (
-    target: { sessionId: string; instance: number; image: GalleryImage; sourceUri?: string },
+    target: { sessionId: string; instance: number; image: GalleryImage },
     restoreFocus: () => boolean,
   ) => {
     if (!admits(target.sessionId) || active() !== target.instance) return;
     const tab = tabs().find(
       (tab) => tab.instance === target.instance && tab.sessionId === target.sessionId,
     );
-    if (!tab || (tab.kind !== 'image' && tab.kind !== 'file')) return;
-    if (tab.kind === 'image' && tab.image.uri !== (target.sourceUri ?? target.image.uri)) return;
-    const gallery = tab.kind === 'image' ? tab.image.gallery() : null;
+    if (!tab || tab.kind !== 'file') return;
+    pendingPreview = null;
+    closeImageViewer();
     const state: ImageViewerState = {
+      sessionId: tab.sessionId,
       tab,
       image: target.image,
-      gallery,
-      selection: tab.kind === 'image' && gallery ? tab.image.selection : undefined,
+      dismiss() {},
+      dispose() {},
       close() {
         if (!alive || imageViewer() !== state || session() !== tab.sessionId) return;
         imageViewer.set(null);
@@ -1821,7 +1947,7 @@ export function createResources(
     unregisterMediaOpener();
     alive = false;
     clearOverlays();
-    imageViewer.set(null);
+    closeImageViewer();
     tabs().forEach(dispose);
     for (const drafts of parked.values()) drafts.forEach(dispose);
   });
@@ -1891,6 +2017,7 @@ export function createResources(
     openChanges,
     openFile,
     openFileRaw,
+    openResolvedFile,
     openDiff,
     openImage,
     openAttachment,

@@ -19,7 +19,11 @@
 
 import { Buffer } from 'buffer';
 import { effect, host as fixture, mount, Scroll, signal, Text, View } from 'nsh';
-import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentRoomMessage,
+  WorkspaceViewHandle,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { SessionSurface } from '../../../../../plugins/agent/conversations/ui/SessionSurface';
 import { appearance } from '../../app/appearance';
 import { HistoryAttachments } from '../../app/Attachments';
 import { BakaReply } from '../../app/BakaReply';
@@ -223,7 +227,29 @@ const roomMessages: AgentRoomMessage[] = [
   },
 ];
 
-function createFixtureHost(): Host {
+type FixtureCounters = {
+  onOpenBrowser(url: string): void;
+  onRemoteResolve(uri: string): void;
+  onStreamClose(): void;
+  onHostOpenLink(): void;
+  onImageOnlyRead(): void;
+  failNextRemoteResolve: () => boolean;
+  setPendingSlowLink(
+    deferred: {
+      resolve: (value: Awaited<ReturnType<Host['openLink']>>) => void;
+      reject: (reason: unknown) => void;
+    } | null,
+  ): void;
+  setPendingSlowRead(
+    deferred: {
+      resolve: (
+        value: Awaited<ReturnType<Awaited<ReturnType<Host['readFile']>>['readFile']>>,
+      ) => void;
+    } | null,
+  ): void;
+};
+
+function createFixtureHost(counters: FixtureCounters): Host {
   return {
     assetUri(asset: string) {
       const encoded = asset.split('/').pop() ?? '';
@@ -247,8 +273,219 @@ function createFixtureHost(): Host {
       if (target === 'attachment:room-md') return { kind: 'image' as const, uri: PNGS.roomMd };
       return { kind: 'image' as const, uri: PNGS.userAtt };
     },
-    openBrowser: async () => {},
-    openLink: async () => null,
+    resolveImageUri: async (uri: string) => {
+      const normalized = uri.replace(/#retry=\d+$/, '');
+      if (
+        normalized === 'asset:/remote-image/remote-chart' ||
+        normalized === 'asset:/remote-image/remote-chart-b'
+      ) {
+        counters.onRemoteResolve(uri);
+        if (counters.failNextRemoteResolve()) {
+          throw new Error('transient proxy timeout');
+        }
+        return normalized.endsWith('-b') ? PNGS.userAtt : PNGS.bakaMd;
+      }
+      return uri;
+    },
+    openBrowser: async (url: string) => {
+      counters.onOpenBrowser(url);
+    },
+    openLink: async (target: string) => {
+      counters.onHostOpenLink();
+      if (target === 'file:///work/maka/slow-link.png') {
+        return await new Promise((resolve, reject) => {
+          counters.setPendingSlowLink({ resolve, reject });
+        });
+      }
+      if (target === 'file:///work/maka/local-shot.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/local-shot.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'file:///work/maka/disguised.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/disguised.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'file:///work/maka/slow-disguised.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/slow-disguised.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'file:///work/maka/demo.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/demo.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'file:///work/maka/missing.png') {
+        return {
+          kind: 'file' as const,
+          path: { absolute: '/work/maka/missing.png' },
+          title: undefined,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (target === 'https://cdn.example.com/remote-chart.png') {
+        return {
+          kind: 'remote-image' as const,
+          uri: 'asset:/remote-image/remote-chart',
+          externalUrl: 'https://cdn.example.com/remote-chart.png',
+          title: 'remote-chart.png',
+          hostname: 'cdn.example.com',
+        };
+      }
+      return null;
+    },
+    readFile: async (input: { path: { absolute?: string }; imageOnly?: boolean }) => {
+      const abs = input.path?.absolute;
+      if (input.imageOnly) counters.onImageOnlyRead();
+      let closed = false;
+      return {
+        readFile: async () => {
+          if (abs === '/work/maka/local-shot.png') {
+            return {
+              kind: 'image' as const,
+              uri: PNGS.userAtt,
+              mimeType: 'image/png',
+              version: 'v1',
+              digest: 'd-local',
+              bytes: 64,
+            };
+          }
+          if (abs === '/work/maka/disguised.png') {
+            if (input.imageOnly) {
+              return { kind: 'binary' as const, bytes: 18 };
+            }
+            return {
+              kind: 'text' as const,
+              rows: {
+                length: 1,
+                at: () => ({ offset: 0, line: 1, text: 'not actually a png' }),
+                originalText: () => 'not actually a png',
+                metadata: () => ({ kind: 'text', version: 'v1', digest: 'd-fake', bytes: 18 }),
+              },
+              version: 'v1',
+              digest: 'd-fake',
+              bytes: 18,
+            };
+          }
+          if (abs === '/work/maka/slow-disguised.png') {
+            if (input.imageOnly) {
+              return await new Promise((resolve) => {
+                counters.setPendingSlowRead({ resolve });
+              });
+            }
+            return {
+              kind: 'text' as const,
+              rows: {
+                length: 1,
+                at: () => ({ offset: 0, line: 1, text: 'late slow disguised body' }),
+                originalText: () => 'late slow disguised body',
+                metadata: () => ({ kind: 'text', version: 'v1', digest: 'd-slow', bytes: 24 }),
+              },
+              version: 'v1',
+              digest: 'd-slow',
+              bytes: 24,
+            };
+          }
+          if (abs === '/work/maka/demo.png') {
+            return { kind: 'unsupported' as const, fileKind: 'directory' as const };
+          }
+          return { kind: 'absent' as const };
+        },
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          if (abs === '/work/maka/slow-disguised.png' && input.imageOnly) {
+            counters.onStreamClose();
+          }
+        },
+      };
+    },
+    subscribe: async () => ({
+      next: () => new Promise(() => {}),
+      close: async () => {},
+    }),
+    query: async (_endpoint: string, method: string) => {
+      if (method === 'listDirectory') {
+        return {
+          entries: [
+            {
+              name: 'nested.txt',
+              kind: 'file',
+              path: { absolute: '/work/maka/demo.png/nested.txt' },
+            },
+          ],
+          next: null,
+        };
+      }
+      if (method === 'history') {
+        const userText = 'User attachment message';
+        const assistantText = [
+          '[Remote Chart](https://cdn.example.com/remote-chart.png)',
+          '',
+          '[Disguised File](file:///work/maka/disguised.png)',
+          '',
+          '[Slow File](file:///work/maka/slow-link.png)',
+        ].join('\n');
+        return {
+          kind: 'ready',
+          through: 2,
+          chunks: [
+            {
+              position: userPosition,
+              order: { path: [1], itemIndex: 0 },
+              offset: 0,
+              totalBytes: Buffer.byteLength(userText, 'utf8'),
+              field: 'body',
+              messageId: 'float-u1',
+              turnId: 'float-t1',
+              timestamp: 1_735_000_000_000,
+              role: 'user',
+              text: userText,
+              attachments: userAttachments,
+            },
+            {
+              position: { kind: 'live', sequence: 2, fact: 0, itemIndex: 0 },
+              order: { path: [2], itemIndex: 0 },
+              offset: 0,
+              totalBytes: Buffer.byteLength(assistantText, 'utf8'),
+              field: 'body',
+              messageId: 'float-a1',
+              turnId: 'float-t1',
+              finalAnswer: true,
+              finalOutput: true,
+              timestamp: 1_735_000_001_000,
+              role: 'assistant',
+              text: assistantText,
+            },
+          ],
+        };
+      }
+      return { kind: 'ready', version: 'v1' };
+    },
     session: (id: string) => ({
       sessionId: id,
       query: async () => ({ items: [] }),
@@ -261,8 +498,52 @@ function createFixtureHost(): Host {
 
 function Harness() {
   installWorkbenchLocaleCatalog();
-  const host = createFixtureHost();
-  const mode = signal<'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource'>('agent');
+  const openedBrowser = signal('');
+  const remoteResolves = signal(0);
+  const lastResolveUri = signal('');
+  const streamCloses = signal(0);
+  const reportedErrors = signal(0);
+  const hostOpenLinks = signal(0);
+  const imageOnlyReads = signal(0);
+  const wsOpenLinks = signal(0);
+  const wsOpenResolved = signal(0);
+  const floatingFocusable = signal(false);
+  let failRemoteRemaining = 0;
+  let pendingSlowLink: {
+    resolve: (value: Awaited<ReturnType<Host['openLink']>>) => void;
+    reject: (reason: unknown) => void;
+  } | null = null;
+  let pendingSlowRead: {
+    resolve: (
+      value: Awaited<ReturnType<Awaited<ReturnType<Host['readFile']>>['readFile']>>,
+    ) => void;
+  } | null = null;
+  const host = createFixtureHost({
+    onOpenBrowser: (url) => openedBrowser.set(url),
+    onRemoteResolve: (uri) => {
+      lastResolveUri.set(uri);
+      remoteResolves.set(remoteResolves() + 1);
+    },
+    onStreamClose: () => streamCloses.set(streamCloses() + 1),
+    onHostOpenLink: () => hostOpenLinks.set(hostOpenLinks() + 1),
+    onImageOnlyRead: () => imageOnlyReads.set(imageOnlyReads() + 1),
+    failNextRemoteResolve: () => {
+      if (failRemoteRemaining > 0) {
+        failRemoteRemaining -= 1;
+        return true;
+      }
+      return false;
+    },
+    setPendingSlowLink: (next) => {
+      pendingSlowLink = next;
+    },
+    setPendingSlowRead: (next) => {
+      pendingSlowRead = next;
+    },
+  });
+  const mode = signal<
+    'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource' | 'floating'
+  >('agent');
   const conversationVisible = signal(true);
   const docked = signal(true);
   const stageHidden = signal(false);
@@ -286,7 +567,29 @@ function Harness() {
     sessions,
     blocked,
     directory: () => '/work/maka',
-    report: () => {},
+    report: () => {
+      reportedErrors.set(reportedErrors() + 1);
+    },
+  });
+  const floatingWorkspace = signal<WorkspaceViewHandle | null>({
+    shown: resources.shown,
+    hide: resources.hide,
+    close: resources.closePreview,
+    focused: resources.focused,
+    modalSuppressed: () => resources.imageViewer() !== null,
+    openFiles: resources.openFiles,
+    openAgentTerminal: resources.openAgentTerminal,
+    openImage: resources.openImage,
+    openAttachment: resources.openAttachment,
+    openLink: async (sid, target, restore, sourceSid) => {
+      wsOpenLinks.set(wsOpenLinks() + 1);
+      await resources.openLink(sid, target, restore, sourceSid);
+    },
+    openResolvedFile: (target, restore, focus) => {
+      wsOpenResolved.set(wsOpenResolved() + 1);
+      resources.openResolvedFile(target, restore, focus);
+    },
+    attachOpener: resources.attachOpener,
   });
   bindStageShortcuts(
     undefined,
@@ -450,10 +753,35 @@ function Harness() {
 
   fixture.on(
     'set-mode',
-    (next: 'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource') => {
+    (next: 'agent' | 'room' | 'details' | 'table' | 'streaming' | 'resource' | 'floating') => {
       mode.set(next);
     },
   );
+  fixture.on('fail-next-remote-resolves', (count: number) => {
+    failRemoteRemaining = count;
+  });
+  fixture.on('resolve-slow-link', () => {
+    const current = pendingSlowLink;
+    pendingSlowLink = null;
+    current?.resolve({
+      kind: 'file',
+      path: { absolute: '/work/maka/local-shot.png' },
+      title: undefined,
+      line: undefined,
+      endLine: undefined,
+      column: undefined,
+    });
+  });
+  fixture.on('reject-slow-link', () => {
+    const current = pendingSlowLink;
+    pendingSlowLink = null;
+    current?.reject(new Error('slow link failed'));
+  });
+  fixture.on('settle-slow-disguised', () => {
+    const current = pendingSlowRead;
+    pendingSlowRead = null;
+    current?.resolve({ kind: 'binary', bytes: 18 });
+  });
   fixture.on('set-appearance', (payload: { theme: 'dark' | 'light' }) => {
     appearance.chooseTheme(payload.theme);
   });
@@ -492,6 +820,9 @@ function Harness() {
   fixture.on('reset-room-messages', () => {
     roomMessagesState.set(roomMessages);
   });
+  fixture.on('open-link', (url: string) => {
+    void resources.openLink(SESSION_ID, url, () => false);
+  });
   fixture.on('bump-resource-version', () => {
     resourceImage.set({
       id: 'disk-img',
@@ -500,16 +831,89 @@ function Harness() {
       version: 'v2',
     });
   });
+  fixture.on('set-resource-desktop-asset', () => {
+    resourceImage.set({
+      id: 'desktop-asset-img',
+      uri: 'asset:/ui-image/desktop-retry-selector',
+      title: 'desktop-asset.png',
+      version: 'v1',
+    });
+  });
+  fixture.on('open-remote-gallery', () => {
+    const galleryImages: readonly GalleryImage[] = [
+      {
+        id: 'remote-a',
+        uri: 'asset:/remote-image/remote-chart',
+        title: 'remote-chart.png',
+        externalUrl: 'https://cdn.example.com/remote-chart.png',
+        hostname: 'cdn.example.com',
+      },
+      {
+        id: 'remote-b',
+        uri: 'asset:/remote-image/remote-chart-b',
+        title: 'remote-chart-b.png',
+        externalUrl: 'https://cdn.example.com/remote-chart-b.png',
+        hostname: 'cdn.example.com',
+      },
+    ];
+    resources.openImage({
+      uri: 'asset:/remote-image/remote-chart',
+      title: 'remote-chart.png',
+      source: {
+        kind: 'attachment',
+        read: {
+          sessionId: SESSION_ID,
+          offset: 0,
+          source: { kind: 'history', through: 1, position: userPosition, attachmentIndex: 0 },
+        },
+      },
+      resolveGallery: () => ({
+        start: 'remote-a',
+        images: () => galleryImages,
+        release: () => {},
+      }),
+    });
+  });
 
   return (
     <HostProvider value={host}>
       <View style={{ flex: 1, width: '100%', height: '100%', backgroundColor: C.panel }}>
-        <View style={{ flexDirection: 'row', gap: 12, paddingHorizontal: 8, height: 18 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 8 }}>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `collects:${collectReadout()}`}
           </Text>
           <Text style={{ fontSize: 10, color: C.inkMuted }}>
             {() => `term-toggles:${terminalToggles()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `opened-browser:${openedBrowser()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `remote-resolves:${remoteResolves()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `last-resolve-uri:${lastResolveUri()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `stream-closes:${streamCloses()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `reported-errors:${reportedErrors()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `floating-focusable:${floatingFocusable()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `ws-open-resolved:${wsOpenResolved()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `ws-open-link:${wsOpenLinks()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `host-open-link:${hostOpenLinks()}`}
+          </Text>
+          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+            {() => `image-only-reads:${imageOnlyReads()}`}
           </Text>
         </View>
         <If when={mode() === 'agent'}>
@@ -574,17 +978,23 @@ function Harness() {
                 close={agentGallery.close}
               />
             </If>
-            <If when={resources.imageViewer() !== null}>
-              <ImageViewer
-                images={
-                  resources.imageViewer()!.gallery
-                    ? resources.imageViewer()!.gallery!.images
-                    : [resources.imageViewer()!.image]
-                }
-                selection={resources.imageViewer()!.selection}
-                close={resources.imageViewer()!.close}
-              />
-            </If>
+            <Each
+              of={resources.imageViewer() ? [resources.imageViewer()!] : []}
+              key={(viewer) => viewer}
+            >
+              {(viewer) => {
+                const current = viewer();
+                return (
+                  <ImageViewer
+                    images={current.gallery ? current.gallery.images : [current.image]}
+                    start={current.start}
+                    selection={current.selection}
+                    onDismiss={current.dismiss}
+                    close={current.close}
+                  />
+                );
+              }}
+            </Each>
           </BodyImageGalleryProvider>
         </If>
 
@@ -658,6 +1068,23 @@ function Harness() {
               />
             </If>
           </BodyImageGalleryProvider>
+        </If>
+
+        <If when={mode() === 'floating'}>
+          <View style={{ flex: 1, minHeight: 0, padding: 12 }}>
+            <SessionSurface
+              host={host}
+              workspace={floatingWorkspace}
+              input={{
+                chrome: 'floating',
+                target: { kind: 'session', sessionId: SESSION_ID },
+                open: () => true,
+                editNote: async () => null,
+                engage: () => {},
+                onViewerOpenChange: (next) => floatingFocusable.set(next),
+              }}
+            />
+          </View>
         </If>
 
         <If when={mode() === 'resource'}>

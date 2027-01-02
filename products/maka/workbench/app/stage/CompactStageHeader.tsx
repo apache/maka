@@ -457,7 +457,7 @@ export function CompactStageHeader(props: {
                       badge={parts().badge}
                       fullTitle={parts().full}
                       icon={props.tabIcon(tab())}
-                      tooltip={tab().kind === 'image' ? parts().full : tab().title}
+                      tooltip={tab().title}
                       selected={resources.active() === tab().instance}
                       select={inputAction(resources.select, {
                         sessionId: tab().sessionId,
