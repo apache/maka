@@ -1310,15 +1310,38 @@ fn add_utterances(c: &Connection, run: RunId, count: usize) -> Result<(), StoreE
     Ok(())
 }
 
-fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
-    let admission_sequence: u64 = c
-        .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
-        .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
+/// Backfills or upgrades the `agent_runs` header row from a canonical `RunView`
+/// without touching child projection tables (used by 0131 cold-archive migration).
+pub(crate) fn ensure_run_header_from_view(
+    c: &Connection,
+    view: &RunView,
+    admission_sequence: u64,
+    utterance_count: usize,
+) -> Result<(), StoreError> {
+    let run_str = view.run.to_string();
+    let existing: Option<(i64, i64)> = c
+        .prepare_cached("SELECT schema_version, control_version FROM agent_runs WHERE run=?1")?
+        .query_row([&run_str], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
-    persist_known(c, view, Some((admission_sequence, &owner_json)))
+    let mut header_view = view.clone();
+    if let Some((schema_version, control_version)) = existing {
+        if schema_version == i64::from(HEADER_SCHEMA_VERSION) {
+            return Ok(());
+        }
+        header_view.control_version = u64::try_from(control_version.max(0)).unwrap_or(0);
+        write_run_header_row(c, &header_view, None)?;
+    } else {
+        write_run_header_row(c, &header_view, Some((admission_sequence, &owner_json)))?;
+    }
+    let utterances =
+        i64::try_from(utterance_count).map_err(|_| invalid("utterance count overflow"))?;
+    c.prepare_cached("UPDATE agent_runs SET utterance_count=?2 WHERE run=?1")?
+        .execute(params![&run_str, utterances])?;
+    Ok(())
 }
 
-fn persist_known(
+fn write_run_header_row(
     c: &Connection,
     view: &RunView,
     admission: Option<(u64, &str)>,
@@ -1372,6 +1395,23 @@ fn persist_known(
     } else {
         c.prepare_cached("UPDATE agent_runs SET schema_version=?2, revision=?3, control_version=?4, stopped=?5, terminal=?6, tokens=?7, retries=?8, retry_due_at=?9, retry_pending=?10, current_step=?11, current_attempt=?12, cancelled_by_risk=?13, replans=?14, baseline=?15, external=?16, stop_request=?17, stop_assessed=?18, retry_phase=?19, finish_requested=?20, proactive_summary=?21, output_limit_continuations=?22, retry_streak=?23 WHERE run=?1")?.execute(values)?;
     }
+    Ok(())
+}
+
+fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
+    let admission_sequence: u64 = c
+        .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
+        .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    persist_known(c, view, Some((admission_sequence, &owner_json)))
+}
+
+fn persist_known(
+    c: &Connection,
+    view: &RunView,
+    admission: Option<(u64, &str)>,
+) -> Result<(), StoreError> {
+    write_run_header_row(c, view, admission)?;
     for (key, value) in &view.steps {
         upsert(c, "agent_steps", view.run, key, false, value)?;
     }

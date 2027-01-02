@@ -254,6 +254,11 @@ pub(super) fn run_fact_through(
         .query_row([run], |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)))
         .optional()?
     else {
+        if let Ok(run_id) = identity::<RunId>(run.to_owned())
+            && let Some(reader) = ArchiveReader::for_run(c, run_id)?
+        {
+            return reader.run_fact_through(run, bound);
+        }
         return Ok(None);
     };
     if sequence <= bound {
@@ -405,6 +410,10 @@ struct HistoryRow {
 struct PageValidationCache {
     admissions: std::collections::HashMap<RunId, u64>,
     attempt_steps: std::collections::HashMap<(RunId, ModelAttemptId), StepId>,
+    cell_owners: std::collections::HashMap<
+        (RunId, maka_agent_facts::cells::CellId),
+        maka_agent_facts::cells::CellOwner,
+    >,
 }
 
 impl PageValidationCache {
@@ -462,6 +471,7 @@ fn decode_history_item(
     c: &Connection,
     prior: &str,
     row: HistoryRow,
+    predecoded: Option<RecordedFact>,
     cache: &mut PageValidationCache,
 ) -> Result<(HistoryItem, String), StoreError> {
     let HistoryRow {
@@ -493,7 +503,10 @@ fn decode_history_item(
         step: step.map(identity).transpose()?,
         attempt: attempt.map(identity).transpose()?,
     };
-    let recorded = decode_record(version, &bytes)?;
+    let recorded = match predecoded {
+        Some(recorded) => recorded,
+        None => decode_record(version, &bytes)?,
+    };
     let run_id: RunId = identity(run)?;
     let fact_id: FactId = identity(fact)?;
     if recorded.run != run_id || recorded.id != fact_id || recorded.schema_version != SCHEMA_VERSION
@@ -590,6 +603,130 @@ pub(super) fn window_items(
     }
     Ok(items)
 }
+fn build_cold_page(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut_through: u64,
+    after: u64,
+    reader: &ArchiveReader<'_>,
+    entries: Vec<crate::cold_archive::Entry>,
+    more: bool,
+) -> Result<HistoryPage, StoreError> {
+    let mut cache = PageValidationCache::default();
+    let prior = reader
+        .range(0, after, true, 1, |_| true)?
+        .pop()
+        .map(|e| e.0.prefix_digest);
+    let owner = scope_key(history)?;
+    let needed_attempts: std::collections::HashSet<(&str, &str)> = entries
+        .iter()
+        .filter_map(|e| {
+            e.0.attempt
+                .as_deref()
+                .map(|attempt| (e.0.run.as_str(), attempt))
+        })
+        .collect();
+    if !needed_attempts.is_empty() {
+        for ((run, attempt), step) in reader.attempt_steps_for(&needed_attempts)? {
+            cache
+                .attempt_steps
+                .insert((identity(run)?, identity(attempt)?), identity(step)?);
+        }
+    }
+    let mut run_owners: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut prepared_rows: Vec<(HistoryRow, Option<RecordedFact>)> =
+        Vec::with_capacity(entries.len());
+    let mut needed_cell_keys: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let run: RunId = identity(entry.0.run.clone())?;
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.admissions.entry(run) {
+            let admitted = reader
+                .at(entry.0.admission_sequence as u64)?
+                .ok_or_else(|| invalid("archive admission missing"))?;
+            if admitted.1.run != entry.0.run || admitted.1.revision != 1 {
+                return Err(invalid("foreign archive admission"));
+            }
+            slot.insert(admitted.sequence());
+        }
+        let (actual_owner, actual_session) = match run_owners.get(&entry.0.run) {
+            Some(pair) => pair.clone(),
+            None => {
+                let pair: (String, String) = c
+                    .prepare_cached("SELECT owner,session FROM agent_run_specs WHERE run=?")?
+                    .query_row([&entry.0.run], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                run_owners.insert(entry.0.run.clone(), pair.clone());
+                pair
+            }
+        };
+        let (bytes, digest) = reader.body(&entry)?;
+        let version = entry.version()?;
+        let predecoded = if entry.0.kind == "cell" {
+            let recorded = decode_record(version, &bytes)?;
+            if let Fact::Cell { event } = &recorded.fact
+                && !matches!(event, maka_agent_facts::cells::CellEvent::Started { .. })
+            {
+                needed_cell_keys.push((entry.0.run.clone(), event.cell().to_string()));
+            }
+            Some(recorded)
+        } else {
+            None
+        };
+        let h = entry.0;
+        prepared_rows.push((
+            HistoryRow {
+                sequence: h.sequence as u64,
+                admission_sequence: h.admission_sequence as u64,
+                step: h.step,
+                attempt: h.attempt,
+                version,
+                bytes,
+                digest,
+                expected: h.prefix_digest,
+                run: h.run,
+                fact: h.fact_id,
+                kind: h.kind,
+                locator: h.tool_use_id,
+                owner: owner.clone(),
+                session: history.session.clone(),
+                actual_owner,
+                actual_session,
+            },
+            predecoded,
+        ));
+    }
+    if !needed_cell_keys.is_empty() {
+        let needed_refs: std::collections::HashSet<(&str, &str)> = needed_cell_keys
+            .iter()
+            .map(|(r, cell)| (r.as_str(), cell.as_str()))
+            .collect();
+        for ((run, cell), cell_owner) in reader.cell_owners_for(&needed_refs)? {
+            cache
+                .cell_owners
+                .insert((identity(run)?, identity(cell)?), cell_owner);
+        }
+    }
+    let mut prefix = match prior {
+        Some(prior) => prior,
+        None => seed(&history.owner, &history.session)?,
+    };
+    let mut items = Vec::with_capacity(prepared_rows.len());
+    for (row, predecoded) in prepared_rows {
+        let (item, next_prefix) = decode_history_item(c, &prefix, row, predecoded, &mut cache)?;
+        items.push(item);
+        prefix = next_prefix;
+    }
+    if !more && after < cut_through && items.last().map(|item| item.sequence) != Some(cut_through) {
+        return Err(invalid("history projection is missing the captured tail"));
+    }
+    let next = if more {
+        items.last().map(|i| i.sequence)
+    } else {
+        None
+    };
+    Ok(HistoryPage { items, next })
+}
+
 pub(super) fn page(
     c: &Connection,
     history: &HistoryNamespace,
@@ -608,9 +745,8 @@ pub(super) fn page(
             next: None,
         });
     };
-    let mut cache = PageValidationCache::default();
-    let (rows, prior, more) = if let Some(reader) = ArchiveReader::open(c, ns_id.as_i64())? {
-        let entries = reader.range(
+    if let Some(reader) = ArchiveReader::open(c, ns_id.as_i64())? {
+        let mut entries = reader.range(
             after,
             cut.through_sequence,
             false,
@@ -618,58 +754,19 @@ pub(super) fn page(
             |_| true,
         )?;
         let more = entries.len() > size as usize;
-        let prior = reader
-            .range(0, after, true, 1, |_| true)?
-            .pop()
-            .map(|e| e.0.prefix_digest);
-        let mut rows = Vec::new();
-        let owner = scope_key(history)?;
-        if entries.iter().any(|e| e.0.attempt.is_some()) {
-            for a in reader.attempt_ids()? {
-                cache
-                    .attempt_steps
-                    .insert((identity(a.run)?, identity(a.attempt)?), identity(a.step)?);
-            }
-        }
-        for entry in entries.into_iter().take(size as usize) {
-            let run: RunId = identity(entry.0.run.clone())?;
-            if let std::collections::hash_map::Entry::Vacant(slot) = cache.admissions.entry(run) {
-                let admitted = reader
-                    .at(entry.0.admission_sequence as u64)?
-                    .ok_or_else(|| invalid("archive admission missing"))?;
-                if admitted.1.run != entry.0.run || admitted.1.revision != 1 {
-                    return Err(invalid("foreign archive admission"));
-                }
-                slot.insert(admitted.sequence());
-            }
-            let (actual_owner, actual_session) = c
-                .prepare_cached("SELECT owner,session FROM agent_run_specs WHERE run=?")?
-                .query_row([&entry.0.run], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let (bytes, digest) = reader.body(&entry)?;
-            let version = entry.version()?;
-            let h = entry.0;
-            rows.push(HistoryRow {
-                sequence: h.sequence as u64,
-                admission_sequence: h.admission_sequence as u64,
-                step: h.step,
-                attempt: h.attempt,
-                version,
-                bytes,
-                digest,
-                expected: h.prefix_digest,
-                run: h.run,
-                fact: h.fact_id,
-                kind: h.kind,
-                locator: h.tool_use_id,
-                owner: owner.clone(),
-                session: history.session.clone(),
-                actual_owner,
-                actual_session,
-            });
-        }
-        (rows, prior, more)
-    } else {
-        let rows: Vec<HistoryRow> = c
+        entries.truncate(size as usize);
+        return build_cold_page(
+            c,
+            history,
+            cut.through_sequence,
+            after,
+            &reader,
+            entries,
+            more,
+        );
+    }
+    let mut cache = PageValidationCache::default();
+    let rows: Vec<HistoryRow> = c
         .prepare_cached(
             "SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,ns.owner,ns.session,s.owner,s.session
              FROM agent_session_history h
@@ -685,8 +782,8 @@ pub(super) fn page(
             history_row,
         )?
         .collect::<Result<_, _>>()?;
-        let more = rows.len() > size as usize;
-        let prior: Option<String> = c
+    let more = rows.len() > size as usize;
+    let prior: Option<String> = c
         .prepare_cached(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
         )?
@@ -694,16 +791,13 @@ pub(super) fn page(
             read_prefix_digest(r, 0)
         })
         .optional()?;
-
-        (rows, prior, more)
-    };
     let mut prefix = match prior {
         Some(prior) => prior,
         None => seed(&history.owner, &history.session)?,
     };
     let mut items = Vec::with_capacity(rows.len().min(size as usize));
     for row in rows.into_iter().take(size as usize) {
-        let (item, next_prefix) = decode_history_item(c, &prefix, row, &mut cache)?;
+        let (item, next_prefix) = decode_history_item(c, &prefix, row, None, &mut cache)?;
         items.push(item);
         prefix = next_prefix;
     }
@@ -918,26 +1012,32 @@ fn fact_scope_inner(
                 CellEvent::Started { owner, .. } => owner.clone(),
                 _ => match cells.and_then(|map| map.get(&event.cell())) {
                     Some(cell) => cell.owner.clone(),
-                    None => {
-                        if let Some(reader) = ArchiveReader::for_run(c, record.run)? {
-                            reader.cell_owner(record.run, &event.cell().to_string())?
-                        } else {
-                            let sql = if encoded_cell_body {
-                                "SELECT json_extract(maka_content_text(c.body,c.body_encoding),'$.owner') FROM agent_cells c
-                             JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
-                             WHERE c.cell=? AND c.run=?"
+                    None => match cache
+                        .as_deref()
+                        .and_then(|c| c.cell_owners.get(&(record.run, event.cell())))
+                    {
+                        Some(owner) => owner.clone(),
+                        None => {
+                            if let Some(reader) = ArchiveReader::for_run(c, record.run)? {
+                                reader.cell_owner(record.run, &event.cell().to_string())?
                             } else {
-                                "SELECT json_extract(c.body,'$.owner') FROM agent_cells c
+                                let sql = if encoded_cell_body {
+                                    "SELECT json_extract(maka_content_text(c.body,c.body_encoding),'$.owner') FROM agent_cells c
                              JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
                              WHERE c.cell=? AND c.run=?"
-                            };
-                            let owner: String = c.prepare_cached(sql)?.query_row(
-                                params![event.cell().to_string(), record.run.to_string()],
-                                |row| row.get(0),
-                            )?;
-                            serde_json::from_str(&owner)?
+                                } else {
+                                    "SELECT json_extract(c.body,'$.owner') FROM agent_cells c
+                             JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
+                             WHERE c.cell=? AND c.run=?"
+                                };
+                                let owner: String = c.prepare_cached(sql)?.query_row(
+                                    params![event.cell().to_string(), record.run.to_string()],
+                                    |row| row.get(0),
+                                )?;
+                                serde_json::from_str(&owner)?
+                            }
                         }
-                    }
+                    },
                 },
             };
             if owner.run() != Some(record.run) {
@@ -2056,18 +2156,37 @@ pub(super) fn previous(
             next: None,
         });
     };
-    let cold = ArchiveReader::open(c, ns_id.as_i64())?;
-    let mut positions: Vec<u64> = if let Some(reader) = &cold {
-        reader
-            .range(0, bound, true, size as usize + 1, |_| true)?
-            .iter()
-            .map(|e| e.sequence())
-            .collect()
-    } else {
-        c.prepare_cached("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT ?")?
-        .query_map(params![ns_id,bind_u64(bound)?,size+1],|row|read_u64(row,0))?
-        .collect::<Result<_,_>>()?
-    };
+    if let Some(reader) = ArchiveReader::open(c, ns_id.as_i64())? {
+        let mut entries = reader.range(0, bound, true, size as usize + 1, |_| true)?;
+        let more = entries.len() > size as usize;
+        entries.truncate(size as usize);
+        if entries.is_empty() {
+            return Ok(HistoryPage {
+                items: vec![],
+                next: None,
+            });
+        }
+        entries.reverse();
+        let expected_len = entries.len();
+        let first = entries.first().unwrap().sequence();
+        let last = entries.last().unwrap().sequence();
+        let items = build_cold_page(c, history, last, first - 1, &reader, entries, false)?.items;
+        if items.len() != expected_len {
+            return Err(invalid("reverse history source is incomplete"));
+        }
+        return Ok(HistoryPage {
+            items,
+            next: if more { Some(first) } else { None },
+        });
+    }
+    let mut positions: Vec<u64> = c
+        .prepare_cached(
+            "SELECT sequence FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT ?",
+        )?
+        .query_map(params![ns_id, bind_u64(bound)?, size + 1], |row| {
+            read_u64(row, 0)
+        })?
+        .collect::<Result<_, _>>()?;
     let more = positions.len() > size as usize;
     positions.truncate(size as usize);
     let Some(&last) = positions.first() else {
@@ -2077,20 +2196,13 @@ pub(super) fn previous(
         });
     };
     let first = *positions.last().unwrap();
-    let digest = if let Some(reader) = cold {
-        reader
-            .at(last)?
-            .ok_or_else(|| invalid("missing archive boundary"))?
-            .0
-            .prefix_digest
-    } else {
-        c.prepare_cached(
+    let digest = c
+        .prepare_cached(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
         )?
         .query_row(params![ns_id, bind_u64(last)?], |row| {
             read_prefix_digest(row, 0)
-        })?
-    };
+        })?;
     let selected = HistoryCut {
         through_sequence: last,
         digest,
@@ -2292,13 +2404,19 @@ pub(super) fn latest(
     history: &HistoryNamespace,
     cut: &HistoryCut,
 ) -> Result<Option<RunSource>, StoreError> {
-    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+    let (owner, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
     let run: Option<String> = if let Some(reader) = ArchiveReader::open(c, ns_id.as_i64())? {
+        let mut realtime_stmt = c.prepare_cached(
+            "SELECT run FROM agent_runs WHERE session=?1 AND owner=?2 AND realtime=1",
+        )?;
+        let realtime_runs: std::collections::HashSet<String> = realtime_stmt
+            .query_map(params![&history.session, &owner], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
         reader
             .range(0, cut.through_sequence, true, 1, |e| {
-                e.0.kind == "run_admitted"
+                e.0.kind == "run_admitted" && !realtime_runs.contains(&e.0.run)
             })?
             .pop()
             .map(|e| e.0.run)
@@ -2848,6 +2966,34 @@ pub(super) fn tool_positions_batch(
     let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(Vec::new());
     };
+    if let Some(reader) = ArchiveReader::open(c, ns_id.as_i64())? {
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let entries = reader.range(0, cut.through_sequence, false, usize::MAX, |e| {
+            e.0.tool_start == 1
+                && e.0
+                    .tool_use_id
+                    .as_deref()
+                    .is_some_and(|id| id_set.contains(id))
+        })?;
+        let mut found = std::collections::HashMap::<String, u64>::with_capacity(ids.len());
+        for entry in entries {
+            let seq = entry.sequence();
+            if let Some(id) = entry.0.tool_use_id
+                && found.insert(id, seq).is_some()
+            {
+                return Err(invalid(
+                    "tool display identity has multiple original call sources",
+                ));
+            }
+        }
+        let mut seeds = Vec::with_capacity(found.len());
+        for id in ids {
+            if let Some(sequence) = found.get(id) {
+                seeds.push((id.clone(), *sequence));
+            }
+        }
+        return Ok(seeds);
+    }
     let encoded_ids = serde_json::to_string(ids)?;
     let mut statement = c.prepare_cached(
         "SELECT h.tool_use_id, h.sequence
@@ -3364,6 +3510,15 @@ pub(super) fn latest_compaction_id(
     let Some(ns) = crate::namespace::find_id(c, &scope_key(history)?, &history.session)? else {
         return Ok(None);
     };
+    if let Some(reader) = ArchiveReader::open(c, ns.as_i64())? {
+        return reader
+            .range(0, reader.tail_sequence(), true, 1, |e| {
+                e.0.kind == "context_compacted"
+            })?
+            .pop()
+            .map(|e| identity(e.0.fact_id))
+            .transpose();
+    }
     c.prepare_cached(
         "SELECT fact_id FROM agent_session_history INDEXED BY agent_session_history_kind
          WHERE namespace_id=? AND kind='context_compacted'

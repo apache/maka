@@ -5384,9 +5384,13 @@ mod tests {
 
         // Freeze adopt_session into agent_session_archives (moves adoptions out of hot table,
         // leaving hot agent_run_specs behind).
-        let outcome =
-            crate::cold_archive::freeze_session_sync(&db, &owner_json, adopt_session, 1_000_000)
-                .unwrap();
+        let outcome = crate::cold_archive::freeze_session_v1_for_test(
+            &db,
+            &owner_json,
+            adopt_session,
+            1_000_000,
+        )
+        .unwrap();
         assert!(
             matches!(outcome, crate::cold_archive::FreezeOutcome::Frozen { .. }),
             "expected adopt_session to freeze, got {outcome:?}"

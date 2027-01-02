@@ -25,8 +25,8 @@ use crate::{
     store::invalid,
 };
 pub use cache::set_frame_cache_budget;
-pub(crate) use format::ArchiveReader;
 use format::EncodedArchive;
+pub(crate) use format::{ArchiveReader, Entry};
 use maka_agent_facts::{configuration::policy::StorageLifecyclePolicy, durable::RunOwner};
 use maka_event_log::{
     StoreError,
@@ -75,6 +75,9 @@ pub enum FreezeOutcome {
     AlreadyArchived,
     SkippedIneligible,
     SkippedBusy,
+    SkippedOversized {
+        reason: String,
+    },
     DeferredRecall {
         reason: String,
     },
@@ -624,21 +627,38 @@ impl BlobCollector {
     }
 }
 
+enum CaptureFreezeOutcome {
+    Ready(Box<FreezeSnapshot>),
+    Ineligible,
+    Oversized(String),
+}
+
+#[cfg(test)]
+impl CaptureFreezeOutcome {
+    fn expect_ready(self, msg: &str) -> FreezeSnapshot {
+        match self {
+            Self::Ready(snap) => *snap,
+            Self::Ineligible => panic!("{msg}: ineligible"),
+            Self::Oversized(reason) => panic!("{msg}: oversized ({reason})"),
+        }
+    }
+}
+
 fn capture_freeze_snapshot(
     c: &Connection,
     owner_json: &str,
     session: &str,
-) -> Result<Option<FreezeSnapshot>, StoreError> {
+) -> Result<CaptureFreezeOutcome, StoreError> {
     let Some(ns_id) = crate::namespace::find_id(c, owner_json, session)? else {
-        return Ok(None);
+        return Ok(CaptureFreezeOutcome::Ineligible);
     };
     let ns_id = ns_id.as_i64();
     if !session_is_eligible_for_freeze(c, ns_id, owner_json, session)? {
-        return Ok(None);
+        return Ok(CaptureFreezeOutcome::Ineligible);
     }
 
     let Some((meta, cids, last_activity_ms)) = capture_rows(c, ns_id, owner_json, session)? else {
-        return Ok(None);
+        return Ok(CaptureFreezeOutcome::Ineligible);
     };
     let last_hist = meta
         .history
@@ -648,9 +668,14 @@ fn capture_freeze_snapshot(
     let tail_prefix_digest = encode_prefix_digest(&last_hist.prefix_digest)?;
     let fact_count = meta.history.len() as i64;
     let watermark = capture_freeze_watermark(c, ns_id, owner_json, session, &meta.runs)?;
-    let encoded = format::encode(c, &meta, &cids, watermark.generation)?;
+    let encoded = match format::encode(c, &meta, &cids, watermark.generation)? {
+        format::EncodeOutcome::Encoded(encoded) => *encoded,
+        format::EncodeOutcome::ExceedsCapacity { reason } => {
+            return Ok(CaptureFreezeOutcome::Oversized(reason.to_owned()));
+        }
+    };
     let runs = meta.runs;
-    Ok(Some(FreezeSnapshot {
+    Ok(CaptureFreezeOutcome::Ready(Box::new(FreezeSnapshot {
         ns_id,
         owner: owner_json.to_owned(),
         session: session.to_owned(),
@@ -661,7 +686,7 @@ fn capture_freeze_snapshot(
         tail_prefix_digest,
         watermark,
         encoded,
-    }))
+    })))
 }
 
 fn capture_rows(
@@ -1207,36 +1232,61 @@ fn commit_freeze_in_tx(
             reason: "Recall head does not match the history tail".into(),
         });
     }
-    denormalize_frozen_recall(c, ns_id)?;
+    // Guard the SQLite row write boundary with a savepoint: SQLITE_LIMIT_LENGTH applies
+    // to the entire encoded SQLite record (payload + metadata columns), so a payload just
+    // under the limit can still fail INSERT with SQLITE_TOOBIG. Roll back cleanly and skip.
+    c.execute_batch("SAVEPOINT cold_archive_write")?;
+    let write_result = (|| -> Result<(), StoreError> {
+        denormalize_frozen_recall(c, ns_id)?;
 
-    let archived_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
-    c.prepare_cached(
-        "INSERT INTO agent_session_archives(
-             namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
-             fact_count, recall_slimmed, uncompressed_bytes,
-             compressed_bytes, tail_sequence, tail_prefix_digest, archive_generation,payload
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12,zeroblob(?9))",
-    )?
-    .execute(params![
-        ns_id,
-        owner_json,
-        session,
-        i64::from(ARCHIVE_FORMAT_VERSION),
-        archived_at,
-        last_activity_ms.max(0),
-        expected_fact_count,
-        encoded.uncompressed_bytes,
-        encoded.compressed_bytes,
-        expected_tail_sequence,
-        &tail_prefix_digest[..],
-        encoded.generation,
-    ])?;
-    let next = encoded
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| invalid("archive generation overflow"))?;
-    c.execute("INSERT INTO agent_archive_generations(namespace_id,next_generation) VALUES(?1,?2) ON CONFLICT(namespace_id) DO UPDATE SET next_generation=excluded.next_generation,source_revision=source_revision+1",params![ns_id,next])?;
-    encoded.publish(c, ns_id)?;
+        let archived_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        c.prepare_cached(
+            "INSERT INTO agent_session_archives(
+                 namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
+                 fact_count, recall_slimmed, uncompressed_bytes,
+                 compressed_bytes, tail_sequence, tail_prefix_digest, archive_generation,payload
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12,zeroblob(?9))",
+        )?
+        .execute(params![
+            ns_id,
+            owner_json,
+            session,
+            i64::from(ARCHIVE_FORMAT_VERSION),
+            archived_at,
+            last_activity_ms.max(0),
+            expected_fact_count,
+            encoded.uncompressed_bytes,
+            encoded.compressed_bytes,
+            expected_tail_sequence,
+            &tail_prefix_digest[..],
+            encoded.generation,
+        ])?;
+        let next = encoded
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("archive generation overflow"))?;
+        c.execute(
+            "INSERT INTO agent_archive_generations(namespace_id,next_generation)
+             VALUES(?1,?2)
+             ON CONFLICT(namespace_id) DO UPDATE SET next_generation=excluded.next_generation,source_revision=source_revision+1",
+            params![ns_id, next],
+        )?;
+        encoded.publish(c, ns_id)?;
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => c.execute_batch("RELEASE cold_archive_write")?,
+        Err(error) if is_sqlite_too_big(&error) => {
+            c.execute_batch("ROLLBACK TO cold_archive_write; RELEASE cold_archive_write")?;
+            return Ok(FreezeOutcome::SkippedOversized {
+                reason: "compressed archive row exceeds SQLite row length limit".into(),
+            });
+        }
+        Err(error) => {
+            c.execute_batch("ROLLBACK TO cold_archive_write; RELEASE cold_archive_write")?;
+            return Err(error);
+        }
+    }
 
     release_hot_rows(c, runs)?;
     Ok(FreezeOutcome::Frozen {
@@ -1244,6 +1294,16 @@ fn commit_freeze_in_tx(
         uncompressed_bytes: u64::try_from(encoded.uncompressed_bytes).unwrap_or(0),
         compressed_bytes: u64::try_from(encoded.compressed_bytes).unwrap_or(0),
     })
+}
+
+pub(super) fn is_sqlite_too_big(error: &StoreError) -> bool {
+    match error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => {
+            err.code == rusqlite::ErrorCode::TooBig
+        }
+        StoreError::Shared(inner) => is_sqlite_too_big(inner),
+        _ => false,
+    }
 }
 
 fn release_hot_rows(c: &Connection, runs: &[String]) -> Result<(), StoreError> {
@@ -1469,8 +1529,12 @@ pub fn freeze_session_sync(
     if let Err(error) = catch_up_session_atomically(c, &owner, &canonical_owner, session) {
         return defer_catch_up_error(error);
     }
-    let Some(snap) = capture_freeze_snapshot(c, &canonical_owner, session)? else {
-        return Ok(FreezeOutcome::SkippedIneligible);
+    let snap = match capture_freeze_snapshot(c, &canonical_owner, session)? {
+        CaptureFreezeOutcome::Ready(snap) => *snap,
+        CaptureFreezeOutcome::Ineligible => return Ok(FreezeOutcome::SkippedIneligible),
+        CaptureFreezeOutcome::Oversized(reason) => {
+            return Ok(FreezeOutcome::SkippedOversized { reason });
+        }
     };
     let encoded = snap.encoded;
     commit_freeze_in_tx(
@@ -1987,6 +2051,36 @@ pub(crate) fn decode_v2_archive(
     ArchiveReader::open_verified(c, ns)?
         .ok_or_else(|| invalid("archive missing or foreign namespace"))?
         .decode(owner, session)
+}
+
+pub(crate) fn decode_archive_row(
+    c: &Connection,
+    ns: i64,
+    owner: &str,
+    session: &str,
+) -> Result<DecodedV1Archive, StoreError> {
+    let version: u32 = c.query_row(
+        "SELECT format_version FROM agent_session_archives WHERE namespace_id=?1",
+        [ns],
+        |r| r.get(0),
+    )?;
+    if version == ARCHIVE_FORMAT_VERSION_V1 {
+        let payload: Vec<u8> = c.query_row(
+            "SELECT payload FROM agent_session_archives WHERE namespace_id=?1",
+            [ns],
+            |r| r.get(0),
+        )?;
+        decode_archive(&payload)
+    } else {
+        let reader = ArchiveReader::open_verified(c, ns)?
+            .ok_or_else(|| invalid("archive missing or foreign namespace"))?;
+        let decoded = reader.decode(owner, session)?;
+        let blobs = reader.read_all_blobs()?;
+        Ok(DecodedV1Archive {
+            meta: decoded.meta,
+            blobs,
+        })
+    }
 }
 
 fn encode_archive_v1(archive: &DecodedV1Archive) -> Result<Option<EncodedV1Archive>, StoreError> {
@@ -2593,7 +2687,7 @@ struct ReadFreezeSnapshot {
 }
 
 impl Query for ReadFreezeSnapshot {
-    type Output = Option<FreezeSnapshot>;
+    type Output = CaptureFreezeOutcome;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         capture_freeze_snapshot(c, &self.owner_json, &self.session)
     }
@@ -2704,14 +2798,18 @@ pub async fn freeze_session(
             return defer_catch_up_error(error);
         }
     }
-    let Some(snap) = data
+    let snap = match data
         .query(ReadFreezeSnapshot {
             owner_json: owner_json.clone(),
             session: session.clone(),
         })
         .await?
-    else {
-        return Ok(FreezeOutcome::SkippedIneligible);
+    {
+        CaptureFreezeOutcome::Ready(snap) => *snap,
+        CaptureFreezeOutcome::Ineligible => return Ok(FreezeOutcome::SkippedIneligible),
+        CaptureFreezeOutcome::Oversized(reason) => {
+            return Ok(FreezeOutcome::SkippedOversized { reason });
+        }
     };
     let encoded = snap.encoded;
     data.write(CommitFreeze {
@@ -2946,7 +3044,9 @@ pub async fn apply_storage_lifecycle(
                     .deferred_recall_reasons
                     .push(format!("{session}: {reason}"));
             }
-            FreezeOutcome::AlreadyArchived | FreezeOutcome::SkippedIneligible => {}
+            FreezeOutcome::AlreadyArchived
+            | FreezeOutcome::SkippedIneligible
+            | FreezeOutcome::SkippedOversized { .. } => {}
         }
     }
 
@@ -3013,6 +3113,78 @@ impl Query for ReadArchiveLastActivity {
 pub(crate) struct ArchiveMigrationBatch {
     pub changed_any: bool,
     pub desc_remaps: crate::migrate_v115::ShaRemapMap,
+}
+
+#[cfg(test)]
+pub(crate) fn freeze_session_v1_for_test(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+    now_ms: u64,
+) -> Result<FreezeOutcome, StoreError> {
+    if is_archived_sync(c, owner_json, session)? {
+        return Ok(FreezeOutcome::AlreadyArchived);
+    }
+    let Some(ns_id) = crate::namespace::find_id(c, owner_json, session)? else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
+    let ns_id = ns_id.as_i64();
+    let Some((meta, cids, last_activity_ms)) = capture_rows(c, ns_id, owner_json, session)? else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
+    let last_hist = meta
+        .history
+        .last()
+        .ok_or_else(|| invalid("missing history tail"))?;
+    let tail_sequence = last_hist.sequence;
+    let tail_prefix_digest = encode_prefix_digest(&last_hist.prefix_digest)?;
+    let fact_count = meta.history.len() as i64;
+    let mut blobs = Vec::with_capacity(cids.len());
+    for cid in cids {
+        let digest: String = c.query_row(
+            "SELECT content_sha256 FROM contents WHERE id=?1",
+            [cid],
+            |r| r.get(0),
+        )?;
+        let bytes = content::read(c, &digest)?
+            .ok_or_else(|| invalid("missing content blob for v1 archive"))?;
+        blobs.push(ArchiveBlob {
+            sha256: digest,
+            bytes,
+        });
+    }
+    let runs = meta.runs.clone();
+    let decoded = DecodedV1Archive { meta, blobs };
+    let encoded = encode_archive_v1(&decoded)?
+        .ok_or_else(|| invalid("v1 test archive exceeds size limit"))?;
+    release_hot_rows(c, &runs)?;
+    c.execute("DELETE FROM pending_content_releases", [])?;
+    let archived_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    c.execute(
+        "INSERT INTO agent_session_archives(
+             namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
+             fact_count, recall_slimmed, uncompressed_bytes, compressed_bytes,
+             tail_sequence, tail_prefix_digest, payload
+         ) VALUES(?1,?2,?3,1,?4,?5,?6,0,?7,?8,?9,?10,?11)",
+        params![
+            ns_id,
+            owner_json,
+            session,
+            archived_at,
+            last_activity_ms.max(0),
+            fact_count,
+            encoded.uncompressed_bytes,
+            encoded.compressed_bytes,
+            tail_sequence,
+            &tail_prefix_digest[..],
+            &encoded.payload,
+        ],
+    )?;
+    Ok(FreezeOutcome::Frozen {
+        fact_count: fact_count as u64,
+        uncompressed_bytes: encoded.uncompressed_bytes as u64,
+        compressed_bytes: encoded.compressed_bytes as u64,
+    })
 }
 
 #[cfg(test)]
@@ -3367,7 +3539,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_freeze_aborts_when_non_history_archived_table_mutates() {
-        let (_temp, root, owner, session, _) = fixture(115).await;
+        let (_temp, root, owner, session, _) = fixture(131).await;
         let data = root.data_writer().unwrap();
         let owner_json = serde_json::to_string(&owner).unwrap();
         let t0 = 1_700_000_000_000u64;
@@ -3379,7 +3551,7 @@ mod tests {
             })
             .await
             .unwrap()
-            .expect("session must be eligible for freeze");
+            .expect_ready("session must be eligible for freeze");
         let encoded = snap.encoded;
 
         // 2. Concurrently mutate a non-history archived table (agent_diagnostic_coverage)
@@ -3403,7 +3575,7 @@ mod tests {
                 last_activity_ms: snap.last_activity_ms,
                 tail_prefix_digest: snap.tail_prefix_digest,
                 encoded,
-                now_ms: (t0 as u64) + 100 * MS_PER_DAY,
+                now_ms: t0 + 100 * MS_PER_DAY,
             })
             .await
             .unwrap();
@@ -3455,8 +3627,8 @@ mod tests {
         sha
     }
     #[tokio::test]
-    async fn migrate_114_atomically_and_release_external_media() {
-        let (_temp, c, owner, session, run) = offline(114).await;
+    async fn migrate_130_atomically_and_release_external_media() {
+        let (_temp, c, owner, session, run) = offline(130).await;
         let sha = media(&c, run);
         let ns = crate::namespace::find_id(&c, &owner, &session)
             .unwrap()
@@ -3532,7 +3704,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_freeze_and_same_tail_thaw_are_rejected() {
-        let (_temp, c, owner, session, run) = offline(115).await;
+        let (_temp, c, owner, session, run) = offline(131).await;
         let change = |key: &str| {
             c.execute(
                 "DELETE FROM agent_operation_pins WHERE run=?",
@@ -3548,7 +3720,7 @@ mod tests {
         change("one");
         let s = capture_freeze_snapshot(&c, &owner, &session)
             .unwrap()
-            .unwrap();
+            .expect_ready("session must be eligible for freeze");
         change("two");
         assert_eq!(
             commit_freeze_in_tx(
@@ -3617,5 +3789,1805 @@ mod tests {
             .0,
             ThawCommit::VersionChanged
         );
+    }
+
+    fn write_v1_archive_row(c: &Connection, owner: &str, session: &str) -> (i64, Vec<String>) {
+        let ns = crate::namespace::find_id(c, owner, session)
+            .unwrap()
+            .unwrap()
+            .as_i64();
+        let (meta, ids, _) = capture_rows(c, ns, owner, session).unwrap().unwrap();
+        let runs = meta.runs.clone();
+        let tail = meta.history.last().unwrap();
+        let json = serde_json::to_vec(&meta).unwrap();
+        let mut raw = (json.len() as u32).to_le_bytes().to_vec();
+        raw.extend(json);
+        raw.extend((ids.len() as u32).to_le_bytes());
+        for cid in ids {
+            let digest: String = c
+                .query_row(
+                    "SELECT content_sha256 FROM contents WHERE id=?",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let bytes = content::read(c, &digest).unwrap().unwrap();
+            raw.extend((digest.len() as u16).to_le_bytes());
+            raw.extend(digest.as_bytes());
+            raw.extend((bytes.len() as u32).to_le_bytes());
+            raw.extend(bytes);
+        }
+        let mut payload = b"MKSA\x01\0\0\0\x01".to_vec();
+        payload.extend((raw.len() as u64).to_le_bytes());
+        payload.extend(zstd::bulk::compress(&raw, 9).unwrap());
+        release_hot_rows(c, &runs).unwrap();
+        c.execute("DELETE FROM pending_content_releases", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO agent_session_archives(namespace_id,owner,session,archived_at_ms,last_activity_ms,fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload)
+             VALUES(?,?,?,1,1,?,?,?,?,?,?)",
+            params![
+                ns,
+                owner,
+                session,
+                meta.facts.len(),
+                raw.len(),
+                payload.len(),
+                tail.sequence,
+                encode_prefix_digest(&tail.prefix_digest).unwrap(),
+                payload
+            ],
+        )
+        .unwrap();
+        (ns, runs)
+    }
+
+    #[tokio::test]
+    async fn migrate_131_cleans_only_retired_remnants_and_fails_closed_without_retirement() {
+        let (_temp, c, owner, live_session, live_run) = offline(130).await;
+        let (live_ns, _) = write_v1_archive_row(&c, &owner, &live_session);
+
+        // Save the RunSpec row so we can delete it to simulate missing RunSpec without retirement,
+        // verify fail-closed rollback, and then restore it.
+        let saved_spec: (String, String, String, i64, i64) = c
+            .query_row(
+                "SELECT run, owner, session, schema_version, spec_content_id FROM agent_run_specs WHERE run=?1",
+                [live_run.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        // Disable FK momentarily to inject a crash-corrupted missing agent_run_specs row
+        // without a retirement record, then re-enable FK before running 0131.
+        c.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        c.execute(
+            "DELETE FROM agent_runs WHERE run=?1",
+            [live_run.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "DELETE FROM agent_run_specs WHERE run=?1",
+            [live_run.to_string()],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+
+        // 1. Without durable deletion proof (session_retirements.remove_session = 1),
+        //    0131 MUST fail closed and roll back without deleting the v1 archive.
+        let err = maka_event_log::migration::run(&c, &migrations).unwrap_err();
+        assert!(
+            err.to_string().contains("missing agent_run_specs"),
+            "expected missing agent_run_specs error, got: {err}"
+        );
+        let surviving: Vec<(String, u32)> = c
+            .prepare("SELECT session, format_version FROM agent_session_archives ORDER BY session")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            surviving,
+            vec![(live_session.clone(), 1)],
+            "failed 0131 must roll back and never silently delete non-retired archive"
+        );
+
+        // 2. Restore the healthy session's RunSpec and add a retired crash remnant
+        //    carrying session_retirements(remove_session=1).
+        c.execute(
+            "INSERT INTO agent_run_specs(run, owner, session, schema_version, spec_content_id)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![
+                saved_spec.0,
+                saved_spec.1,
+                saved_spec.2,
+                saved_spec.3,
+                saved_spec.4
+            ],
+        )
+        .unwrap();
+        let retired_sess = "retired-v1-crash";
+        c.execute(
+            "INSERT INTO agent_namespaces(owner,session) VALUES(?1,?2)",
+            params![&owner, retired_sess],
+        )
+        .unwrap();
+        let retired_ns: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![&owner, retired_sess],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (fact_count, uncomp, comp, tail_seq, tail_digest, payload): (
+            i64,
+            i64,
+            i64,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+        ) = c
+            .query_row(
+                "SELECT fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload
+                 FROM agent_session_archives WHERE namespace_id=?1",
+                [live_ns],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        c.execute(
+            "INSERT INTO agent_session_archives(namespace_id,owner,session,archived_at_ms,last_activity_ms,fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload)
+             VALUES(?1,?2,?3,1,1,?4,?5,?6,?7,?8,?9)",
+            params![
+                retired_ns,
+                &owner,
+                retired_sess,
+                fact_count,
+                uncomp,
+                comp,
+                tail_seq,
+                tail_digest,
+                payload
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?1,1,0)",
+            [retired_sess],
+        )
+        .unwrap();
+
+        maka_event_log::migration::run(&c, &migrations).unwrap();
+
+        let remaining: Vec<(String, u32)> = c
+            .prepare("SELECT session, format_version FROM agent_session_archives ORDER BY session")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec![(live_session.clone(), 2)]);
+        let gen_rows: usize = c
+            .query_row("SELECT count(*) FROM agent_archive_generations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(gen_rows, 1);
+        let decoded = decode_v2_archive(&c, live_ns, &owner, &live_session).unwrap();
+        assert_eq!(decoded.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn migrate_131_losslessly_thaws_valid_v1_archive_exceeding_v2_frame_limit() {
+        let (_temp, c, owner, session, run) = offline(130).await;
+        // Inject a >2 MiB tool projection row valid in MKSA v1 (512 MiB cap)
+        // but exceeding MKSA v2's 2 MiB single-frame limit.
+        let huge_payload = "x".repeat(2_200_000);
+        let huge_body = serde_json::json!({ "blob": huge_payload }).to_string();
+        let encoded = content::encode(huge_body.as_bytes()).unwrap();
+        c.execute(
+            "INSERT INTO agent_tools(run, key, pending, body, body_encoding)
+             VALUES(?1, 'huge-v1-tool', 0, ?2, ?3)",
+            params![run.to_string(), encoded.payload.as_ref(), encoded.encoding],
+        )
+        .unwrap();
+
+        let (_ns, _) = write_v1_archive_row(&c, &owner, &session);
+        // Verify hot rows were indeed evicted into the v1 archive.
+        let hot_facts_before: i64 = c
+            .query_row(
+                "SELECT count(*) FROM agent_facts WHERE run=?1",
+                [run.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hot_facts_before, 0);
+
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&c, &migrations).unwrap();
+
+        // Must have thawed losslessly into hot tables instead of deadlocking Root upgrade.
+        assert!(!is_archived_sync(&c, &owner, &session).unwrap());
+        let hot_facts_after: i64 = c
+            .query_row(
+                "SELECT count(*) FROM agent_facts WHERE run=?1",
+                [run.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(hot_facts_after >= 2);
+        let (restored_payload, restored_enc): (Vec<u8>, i64) = c
+            .query_row(
+                "SELECT body, body_encoding FROM agent_tools WHERE run=?1 AND key='huge-v1-tool'",
+                [run.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let restored_body =
+            content::decode(restored_payload, restored_enc, Some(huge_body.len() as i64)).unwrap();
+        assert_eq!(restored_body, huge_body.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn migrate_131_backfills_missing_agent_runs_so_cold_reads_work_without_thaw() {
+        let (temp, c, owner_json, session, run) = offline(130).await;
+        let owner: RunOwner = serde_json::from_str(&owner_json).unwrap();
+        write_v1_archive_row(&c, &owner_json, &session);
+        // Simulate legacy DB whose agent_runs header row was missing before 0131.
+        c.execute("DELETE FROM agent_runs WHERE run=?1", [run.to_string()])
+            .unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&c, &migrations).unwrap();
+
+        // agent_runs header must be backfilled while the session stays cold-archived.
+        let header_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM agent_runs WHERE run=?1",
+                [run.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(header_count, 1);
+        assert!(is_archived_sync(&c, &owner_json, &session).unwrap());
+        drop(c);
+
+        // Reopen via RootStore and verify all public cold read APIs succeed without thawing.
+        let base = temp.path();
+        let root_owner = RootOwner::open(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &migrations)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let history = crate::session_history::SessionHistory::new(
+            data.clone(),
+            owner.clone(),
+            session.clone(),
+        );
+        let cut = history.capture().await.unwrap();
+        let latest = history.latest(&cut).await.unwrap().expect("cold latest");
+        assert_eq!(latest.run, run);
+        let src = history.run_source(run).await.unwrap();
+        assert_eq!(src.run, run);
+        let before = history.capture_before(run).await.unwrap();
+        assert_eq!(before.through_sequence, 0);
+        let live_obs = history.live_observation().await.unwrap();
+        assert_eq!(live_obs.cut.through_sequence, cut.through_sequence);
+
+        // Still cold-archived (zero-thaw read path).
+        struct StillCold(String, String);
+        impl Query for StillCold {
+            type Output = bool;
+            fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+                is_archived_sync(c, &self.0, &self.1)
+            }
+        }
+        assert!(
+            data.query(StillCold(owner_json, session)).await.unwrap(),
+            "public cold reads must succeed without thawing"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_session_returns_skipped_oversized_and_does_not_abort_lifecycle_sweep() {
+        let (_temp, root, owner, normal_session, _) = fixture(131).await;
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let t0 = 1_700_000_000_000u64;
+        let t0_i64 = t0 as i64;
+
+        // Admit a second session with an oversized tool projection row (> MAX_FRAME = 2 MiB)
+        // so format::encode reports ExceedsCapacity without corrupting archive state.
+        let big_session = "oversized-session".to_owned();
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        let input_text = MessageInput::from("oversized");
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = crate::ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let blob = empty.reference().clone();
+        let big_run = RunId::new();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: big_session.clone(),
+            owner: owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: format!("m-{}", Uuid::new_v4()),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "conn-1".into(),
+                    connection_slug: "fixture".into(),
+                    model: "fixture".into(),
+                },
+                descriptor: blob.clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            work_facts_delta: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: blob.clone(),
+            tool_selection: blob,
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let head = store
+            .admit(crate::Admission::with_identity(
+                big_run,
+                spec,
+                UnixMillis(t0_i64),
+                vec![input, empty],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = store.claim(big_run).await.unwrap();
+        store
+            .append(
+                &claim,
+                head,
+                vec![crate::Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(t0_i64 + 10),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        struct InjectOversizedTool(RunId);
+        impl Statement for InjectOversizedTool {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+                let huge = "x".repeat((2 << 20) + 16_384);
+                let enc = content::encode(huge.as_bytes())?;
+                c.execute(
+                    "INSERT INTO agent_tools(run,key,pending,body,body_encoding) VALUES(?1,'huge',0,?2,?3)",
+                    params![self.0.to_string(), enc.payload.as_ref(), enc.encoding],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    notification: Default::default(),
+                    changed: true,
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        data.write(InjectOversizedTool(big_run)).await.unwrap();
+
+        let direct = freeze_session(
+            &data,
+            owner_json.clone(),
+            big_session.clone(),
+            t0 + 100 * MS_PER_DAY,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(direct, FreezeOutcome::SkippedOversized { .. }),
+            "expected SkippedOversized, got {direct:?}"
+        );
+
+        // A lifecycle sweep covering both sessions must skip the oversized session
+        // and still freeze the normal session without failing the sweep.
+        let policy = StorageLifecyclePolicy {
+            cold_archive_after_days: Some(30),
+            prune_stale_traces_after_days: None,
+            archive_explicitly_archived: false,
+        };
+        let report = apply_storage_lifecycle(&data, policy, t0 + 100 * MS_PER_DAY, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.frozen_sessions, 1);
+
+        struct CheckArchived(String, String);
+        impl Query for CheckArchived {
+            type Output = bool;
+            fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+                is_archived_sync(c, &self.0, &self.1)
+            }
+        }
+        assert!(
+            data.query(CheckArchived(owner_json.clone(), normal_session))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !data
+                .query(CheckArchived(owner_json, big_session))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_paging_and_tool_metadata_are_linear_not_quadratic() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            artifact::ToolReturn,
+            cells::{CellEvent, CellOwner, CellVmBinding, SessionPublication},
+            composition::CompositionSurface,
+            durable::{
+                AcceptedResult, AgentStepLink, ModelAttemptId, RequestSpec, StepId, ToolDecision,
+                ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tool_call::ToolSettlement,
+            tool_output::{
+                AcceptedToolResult, DurableToolProjection, ReturnedToolResult, StoredToolResult,
+                ToolOutput,
+            },
+            tools::ToolSemantics,
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        let _budget_lock = cache::lock_budget_for_test_async().await;
+        struct BudgetReset;
+        impl Drop for BudgetReset {
+            fn drop(&mut self) {
+                set_frame_cache_budget(cache::DEFAULT_BUDGET);
+            }
+        }
+        let _reset = BudgetReset;
+        set_frame_cache_budget(cache::DEFAULT_BUDGET);
+
+        let (_temp, root, owner, session, _seed_run) = fixture(131).await;
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+
+        // Build 12 runs x 24 steps = 288 cells, 288 attempts, and 864 tool_metadata rows
+        // so every auxiliary lookup index spans multiple MKSA v2 frames (>= 3 frames each).
+        let num_runs: usize = 12;
+        let steps_per_run: usize = 24;
+        let total_steps: usize = num_runs * steps_per_run;
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        let surface = crate::ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let base_t = 1_700_000_010_000i64;
+        let mut tool_result_seqs = Vec::with_capacity(total_steps);
+        let mut cell_completed_seqs = Vec::with_capacity(total_steps);
+
+        for r_idx in 0..num_runs {
+            let run_t = base_t + (r_idx as i64) * 100_000;
+            let input_text = MessageInput::from(format!("run-{r_idx}"));
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-perf-{r_idx}"),
+                    submitted_content_digest: input_text.content_digest().unwrap(),
+                    content: input_text.clone(),
+                    origin: None,
+                },
+                unprepared_content: input_text,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = crate::ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let binding = ModelBinding {
+                host_root_id: None,
+                connection_id: "conn-1".into(),
+                connection_slug: "fixture".into(),
+                model: "fixture".into(),
+            };
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session.clone(),
+                owner: owner.clone(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("m-perf-{r_idx}"),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: binding.clone(),
+                    descriptor: empty.reference().clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: empty.reference().clone(),
+                tool_selection: empty.reference().clone(),
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 2,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let run = RunId::new();
+            let head = store
+                .admit(crate::Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(run_t),
+                    vec![input, empty.clone()],
+                ))
+                .await
+                .unwrap()
+                .head;
+            let claim = store.claim(run).await.unwrap();
+
+            let mut changes = Vec::with_capacity(steps_per_run * 17 + 1);
+            let mut blobs = vec![surface.clone()];
+            for s_idx in 0..steps_per_run {
+                let global_i = r_idx * steps_per_run + s_idx;
+                let at = run_t + (s_idx as i64) * 1_000;
+                let step = StepId::new();
+                let req_spec: RequestSpec = serde_json::from_value(serde_json::json!({
+                    "schemaVersion": SCHEMA_VERSION,
+                    "step": step,
+                    "composition": {
+                        "surface": surface.reference(),
+                        "dynamicContext": [],
+                        "toolCatalogDigest": empty.reference().digest,
+                    },
+                    "sourceCapture": empty.reference(),
+                    "sourceDigest": empty.reference().digest,
+                    "effectiveSourceDigest": empty.reference().digest,
+                    "provenance": empty.reference(),
+                    "adjudications": [],
+                    "steering": [],
+                    "request": empty.reference(),
+                    "protocol": "maka.agent.native.model/v1",
+                    "protocolVersion": 1,
+                    "recoveryContract": empty.reference(),
+                    "requestContents": [empty.reference()],
+                    "accounting": {
+                        "binding": binding,
+                        "modelId": "fixture",
+                        "purpose": "main",
+                    }
+                }))
+                .unwrap();
+                let req = crate::ContentBlob::json(&req_spec).unwrap();
+                let attempt = ModelAttemptId::new();
+                let call = format!("call-{global_i}");
+                let tool = ToolKey {
+                    attempt,
+                    call: call.clone(),
+                };
+                let link = AgentStepLink { run, step, attempt };
+                let cell_owner = CellOwner::Agent {
+                    link,
+                    call: call.clone(),
+                };
+                let cell = cell_owner.cell_id().unwrap();
+                let child_op = Uuid::new_v4();
+                let evidence =
+                    crate::ContentBlob::json(&serde_json::json!({"turn": global_i})).unwrap();
+                let cell_result = crate::ContentBlob::json(&serde_json::json!({
+                    "state": "completed",
+                    "cell_id": cell,
+                    "content": [],
+                    "result": {"ok": true}
+                }))
+                .unwrap();
+                let tool_return = crate::ContentBlob::json(&ToolReturn {
+                    schema_version: SCHEMA_VERSION,
+                    artifacts: Vec::new(),
+                    body: StoredToolResult::Inline(Box::new(ReturnedToolResult {
+                        output: ToolOutput::Text(format!("result-{global_i}")),
+                        projection: DurableToolProjection::Text {
+                            text: format!("result-{global_i}"),
+                        },
+                        is_error: global_i % 3 == 0,
+                        loaded_tools: Default::default(),
+                        display_budget_chars: None,
+                    })),
+                })
+                .unwrap();
+                let tool_accepted = crate::ContentBlob::json(&AcceptedToolResult::Local {
+                    result: tool_return.reference().clone(),
+                })
+                .unwrap();
+
+                changes.extend([
+                    crate::Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: vec![],
+                        },
+                        UnixMillis(at + 10),
+                    ),
+                    crate::Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis(at + 20),
+                    ),
+                    crate::Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(at + 30),
+                    ),
+                    crate::Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(serde_json::json!({"code": global_i})),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(at + 40),
+                    ),
+                    crate::Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({}),
+                        },
+                        UnixMillis(at + 50),
+                    ),
+                    crate::Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(at + 55),
+                    ),
+                    crate::Change::new(
+                        Fact::ToolDecided {
+                            tool: tool.clone(),
+                            decision: ToolDecision::Approved {
+                                input: empty.reference().clone(),
+                                resources: vec![],
+                                approval: None,
+                                display: ToolDisplay::default(),
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(at + 60),
+                    ),
+                    crate::Change::new(
+                        Fact::ToolAdmitted { tool: tool.clone() },
+                        UnixMillis(at + 70),
+                    ),
+                    crate::Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(at + 80),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: cell_owner,
+                                source: evidence.reference().clone(),
+                            },
+                        },
+                    },
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell,
+                                binding: CellVmBinding {
+                                    runtime: "v8".into(),
+                                    version: 1,
+                                    descriptor: empty.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(at + 85),
+                    ),
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Read".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: evidence.reference().clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(at + 90),
+                    ),
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(at + 100),
+                    ),
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::LocalChildReturned {
+                                cell,
+                                operation: child_op,
+                                result: tool_return.reference().clone(),
+                                is_error: false,
+                                settlement: ToolSettlement::Returned,
+                            },
+                        },
+                        UnixMillis(at + 110),
+                    ),
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::Completed {
+                                cell,
+                                result: cell_result.reference().clone(),
+                                publication: SessionPublication {
+                                    values: Default::default(),
+                                    loaded_tools: Default::default(),
+                                },
+                            },
+                        },
+                        UnixMillis(at + 115),
+                    ),
+                    crate::Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ResultAccepted { cell },
+                        },
+                        UnixMillis(at + 118),
+                    ),
+                    crate::Change::new(
+                        Fact::LocalToolReturned {
+                            tool: tool.clone(),
+                            settlement: ToolSettlement::Returned,
+                            result: tool_return.reference().clone(),
+                            is_error: global_i % 3 == 0,
+                            cell_observation: None,
+                        },
+                        UnixMillis(at + 120),
+                    ),
+                    crate::Change::new(
+                        Fact::ToolResultAccepted {
+                            tool,
+                            result: tool_accepted.reference().clone(),
+                            outcome: if global_i % 3 == 0 {
+                                AcceptedResult::Failed
+                            } else {
+                                AcceptedResult::Succeeded
+                            },
+                        },
+                        UnixMillis(at + 130),
+                    ),
+                ]);
+                blobs.extend([req, evidence, cell_result, tool_return, tool_accepted]);
+            }
+            changes.push(crate::Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(run_t + (steps_per_run as i64) * 1_000 + 140),
+            ));
+            store.append(&claim, head, changes, blobs).await.unwrap();
+        }
+
+        let history = crate::session_history::SessionHistory::new(
+            data.clone(),
+            owner.clone(),
+            session.clone(),
+        );
+        let cut = history.capture().await.unwrap();
+
+        // Collect hot baseline: forward pages and tool result metadata.
+        let mut hot_forward = Vec::new();
+        let mut after = 0u64;
+        loop {
+            let p = history.page(&cut, after, 64).await.unwrap();
+            for item in &p.items {
+                if matches!(item.recorded.fact, Fact::ToolResultAccepted { .. }) {
+                    tool_result_seqs.push(item.sequence);
+                }
+                if matches!(
+                    item.recorded.fact,
+                    Fact::Cell {
+                        event: CellEvent::Completed { .. }
+                    }
+                ) {
+                    cell_completed_seqs.push(item.sequence);
+                }
+                hot_forward.push(item.sequence);
+            }
+            match p.next {
+                Some(next) => after = next,
+                None => break,
+            }
+        }
+        assert_eq!(tool_result_seqs.len(), total_steps);
+        assert_eq!(cell_completed_seqs.len(), total_steps);
+
+        // Sample tool_result_seqs evenly spanning from first to last frame.
+        let sample_seqs: Vec<u64> = tool_result_seqs
+            .iter()
+            .step_by(7)
+            .copied()
+            .chain(std::iter::once(*tool_result_seqs.last().unwrap()))
+            .collect();
+        let mut hot_meta = Vec::with_capacity(sample_seqs.len());
+        for &seq in &sample_seqs {
+            hot_meta.push(history.tool_result_metadata(&cut, seq).await.unwrap());
+        }
+
+        struct CountToolMeta(String, String);
+        impl Query for CountToolMeta {
+            type Output = usize;
+            fn execute(self, c: &Connection) -> Result<usize, StoreError> {
+                let ns = crate::namespace::find_id(c, &self.0, &self.1)?
+                    .ok_or_else(|| invalid("missing test namespace"))?;
+                c.query_row(
+                    "SELECT count(*) FROM agent_session_history h
+                     JOIN agent_history_tool_metadata m USING(sequence)
+                     WHERE h.namespace_id=?1",
+                    [ns],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            }
+        }
+        let total_meta_rows = data
+            .query(CountToolMeta(owner_json.clone(), session.clone()))
+            .await
+            .unwrap();
+        assert!(total_meta_rows >= total_steps * 3);
+
+        // Freeze session to MKSA v2.
+        let frozen = freeze_session(
+            &data,
+            owner_json.clone(),
+            session.clone(),
+            (base_t as u64) + 100 * MS_PER_DAY,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(frozen, FreezeOutcome::Frozen { .. }));
+
+        // Verify ALL THREE auxiliary lookup indexes genuinely span multiple frames.
+        struct InspectAuxFrameCounts(String, String);
+        impl Query for InspectAuxFrameCounts {
+            type Output = (usize, usize, usize);
+            fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+                let ns = crate::namespace::find_id(c, &self.0, &self.1)?
+                    .ok_or_else(|| invalid("missing test namespace"))?
+                    .as_i64();
+                let reader =
+                    ArchiveReader::open(c, ns)?.ok_or_else(|| invalid("missing archive reader"))?;
+                Ok((
+                    reader.aux_key_range_frame_count(
+                        format::TOOL_META_BASE,
+                        format::CELL_OWNERS_BASE,
+                    ),
+                    reader.aux_key_range_frame_count(
+                        format::CELL_OWNERS_BASE,
+                        format::ATTEMPT_STEPS_BASE,
+                    ),
+                    reader.aux_key_range_frame_count(format::ATTEMPT_STEPS_BASE, format::IDS),
+                ))
+            }
+        }
+        let (tool_meta_frames, cell_owner_frames, attempt_step_frames) = data
+            .query(InspectAuxFrameCounts(owner_json.clone(), session.clone()))
+            .await
+            .unwrap();
+        assert!(
+            tool_meta_frames >= 3 && cell_owner_frames >= 4 && attempt_step_frames >= 3,
+            "expected multi-frame aux indexes, got tool_meta={tool_meta_frames}, cell_owners={cell_owner_frames}, attempt_steps={attempt_step_frames}"
+        );
+
+        // 1. Cached mode: each aux index frame is decompressed at most once across full paging
+        //    (forward + reverse) and all tool_metadata queries.
+        format::perf_counters::reset();
+        let mut cold_forward = Vec::new();
+        let mut after = 0u64;
+        loop {
+            let p = history.page(&cut, after, 64).await.unwrap();
+            cold_forward.extend(p.items.iter().map(|i| i.sequence));
+            match p.next {
+                Some(next) => after = next,
+                None => break,
+            }
+        }
+        assert_eq!(cold_forward, hot_forward);
+
+        let mut cold_backward = Vec::new();
+        let mut before = None;
+        loop {
+            let p = history.previous_page(&cut, before, 64).await.unwrap();
+            let first = p.items.first().map(|i| i.sequence);
+            cold_backward.extend(p.items.iter().rev().map(|i| i.sequence));
+            if p.next.is_none() || first.is_none() {
+                break;
+            }
+            before = first;
+        }
+        cold_backward.reverse();
+        assert_eq!(cold_backward, hot_forward);
+
+        let mut cold_meta = Vec::with_capacity(sample_seqs.len());
+        for &seq in &sample_seqs {
+            cold_meta.push(history.tool_result_metadata(&cut, seq).await.unwrap());
+        }
+        assert_eq!(cold_meta, hot_meta);
+
+        let (cell_rows_cached, meta_rows_cached, attempt_rows_cached) =
+            format::perf_counters::counts();
+        let (aux_frames_cached, _, _, _) = format::perf_counters::frame_counts();
+        assert!(
+            cell_rows_cached <= total_steps,
+            "cached cold paging must deserialize each CellOwner at most once: got {cell_rows_cached} for {total_steps}"
+        );
+        assert!(
+            meta_rows_cached <= total_meta_rows,
+            "cached tool_metadata must deserialize each metadata row at most once: got {meta_rows_cached} for {total_meta_rows}"
+        );
+        assert!(
+            attempt_rows_cached <= total_steps,
+            "cached attempt_steps_for must deserialize each attempt at most once: got {attempt_rows_cached} for {total_steps}"
+        );
+        assert!(
+            aux_frames_cached <= tool_meta_frames + cell_owner_frames + attempt_step_frames,
+            "cached mode must decompress each aux index frame at most once: got {aux_frames_cached} vs total {}",
+            tool_meta_frames + cell_owner_frames + attempt_step_frames
+        );
+
+        // 2. Zero-cache mode (budget = 0): verify direct O(log F) key->frame positioning
+        //    actually decompresses ONLY the hit frame(s), never scanning from frame 0.
+        set_frame_cache_budget(0);
+
+        // 2a. Point lookup at the LAST tool_metadata sequence must decompress EXACTLY 1 aux frame.
+        let last_seq = *tool_result_seqs.last().unwrap();
+        format::perf_counters::reset();
+        let last_meta = history.tool_result_metadata(&cut, last_seq).await.unwrap();
+        assert_eq!(last_meta, *hot_meta.last().unwrap());
+        let (_, meta_rows_last, _) = format::perf_counters::counts();
+        let (aux_frames_last, aux_bytes_last, _, _) = format::perf_counters::frame_counts();
+        assert_eq!(
+            aux_frames_last, 1,
+            "uncached tool_metadata lookup at tail must decompress exactly 1 aux frame (not all {tool_meta_frames})"
+        );
+        assert_eq!(meta_rows_last, 1);
+        assert!(
+            aux_bytes_last <= 16 * 1024,
+            "single aux index frame should be ~8 KiB, got {aux_bytes_last} bytes"
+        );
+
+        // 2b. Single cold page containing a non-Started Cell event + attempt in the middle of the
+        //     session must decompress at most 1 cell_owner frame + 1 attempt_step frame (<= 2 aux
+        //     frames total), strictly less than scanning all cell_owner + attempt_step frames.
+        let mid_cell_seq = cell_completed_seqs[total_steps / 2];
+        format::perf_counters::reset();
+        let mid_page = history.page(&cut, mid_cell_seq - 2, 4).await.unwrap();
+        assert!(mid_page.items.iter().any(|i| i.sequence == mid_cell_seq));
+        let (aux_frames_page, aux_bytes_page, _, _) = format::perf_counters::frame_counts();
+        assert!(
+            aux_frames_page <= 2,
+            "single-cell cold page under budget=0 must decompress <= 2 aux frames (1 cell_owner + 1 attempt_step), got {aux_frames_page} (domain totals: cells={cell_owner_frames}, attempts={attempt_step_frames})"
+        );
+        assert!(
+            aux_bytes_page <= 32 * 1024,
+            "single-cell cold page aux decompression must stay bounded to hit frames, got {aux_bytes_page} bytes"
+        );
+
+        // 2c. Sampled tool_metadata lookups across all frames decompress exactly 1 aux frame each.
+        format::perf_counters::reset();
+        let mut uncached_meta = Vec::with_capacity(sample_seqs.len());
+        for &seq in &sample_seqs {
+            uncached_meta.push(history.tool_result_metadata(&cut, seq).await.unwrap());
+        }
+        assert_eq!(uncached_meta, hot_meta);
+        let (_, meta_rows_sample, _) = format::perf_counters::counts();
+        let (aux_frames_sample, _, _, _) = format::perf_counters::frame_counts();
+        assert_eq!(
+            aux_frames_sample,
+            sample_seqs.len(),
+            "uncached tool_metadata must decompress exactly 1 aux frame per lookup (got {aux_frames_sample} for {} lookups across {tool_meta_frames} frames)",
+            sample_seqs.len()
+        );
+        assert_eq!(meta_rows_sample, sample_seqs.len());
+
+        // Session stayed cold throughout all reads.
+        struct CheckCold(String, String);
+        impl Query for CheckCold {
+            type Output = bool;
+            fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+                is_archived_sync(c, &self.0, &self.1)
+            }
+        }
+        assert!(data.query(CheckCold(owner_json, session)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sqlite_limit_length_triggers_skipped_oversized_without_error() {
+        let (_temp, root, owner, small_session, _) = fixture(131).await;
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let t0 = 1_700_000_000_000u64;
+
+        // Build a second session with 12 small (~10 KiB) incompressible runs: every individual
+        // hot row stays well below the lowered 32 KiB SQLITE_LIMIT_LENGTH, while the cumulative
+        // compressed MKSA v2 archive exceeds it (mirroring real >1e9 byte sessions).
+        let big_session = "s-sqlite-blob-limit".to_string();
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        for idx in 0..12u64 {
+            let mut incompressible = String::with_capacity(10 * 1024);
+            for _ in 0..(5 * 1024) {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let byte = (rng_state & 0xFF) as u8;
+                use std::fmt::Write as _;
+                let _ = write!(&mut incompressible, "{byte:02x}");
+            }
+            let input_text = MessageInput::from(incompressible);
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-lim-{idx}"),
+                    submitted_content_digest: input_text.content_digest().unwrap(),
+                    content: input_text.clone(),
+                    origin: None,
+                },
+                unprepared_content: input_text,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = crate::ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let blob = empty.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: big_session.clone(),
+                owner: owner.clone(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("m-lim-{idx}"),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "conn-1".into(),
+                        connection_slug: "fixture".into(),
+                        model: "fixture".into(),
+                    },
+                    descriptor: blob.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: blob.clone(),
+                tool_selection: blob,
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 2,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let big_run = RunId::new();
+            let at = (t0 + idx * 100) as i64;
+            let head = store
+                .admit(crate::Admission::with_identity(
+                    big_run,
+                    spec,
+                    UnixMillis(at),
+                    vec![input, empty.clone()],
+                ))
+                .await
+                .unwrap()
+                .head;
+            let claim = store.claim(big_run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    head,
+                    vec![crate::Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at + 10),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Lower SQLITE_LIMIT_LENGTH on the SQLite connection to 32 KiB and verify that
+        // the cumulative >32 KiB session returns SkippedOversized while the small session freezes.
+        struct TestSqliteLimitSweep {
+            owner_json: String,
+            big_session: String,
+            small_session: String,
+            now_ms: u64,
+        }
+        impl Statement for TestSqliteLimitSweep {
+            type Value = (FreezeOutcome, bool, bool);
+            type Output = (FreezeOutcome, bool, bool);
+            fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+                let prev = c
+                    .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 32 * 1024)
+                    .map_err(StoreError::from)?;
+                let result = (|| -> Result<Self::Value, StoreError> {
+                    let big_outcome =
+                        freeze_session_sync(c, &self.owner_json, &self.big_session, self.now_ms)?;
+                    let small_outcome =
+                        freeze_session_sync(c, &self.owner_json, &self.small_session, self.now_ms)?;
+                    assert!(
+                        matches!(small_outcome, FreezeOutcome::Frozen { .. }),
+                        "small session must still freeze under 48 KiB limit, got {small_outcome:?}"
+                    );
+                    let big_archived = is_archived_sync(c, &self.owner_json, &self.big_session)?;
+                    let small_archived =
+                        is_archived_sync(c, &self.owner_json, &self.small_session)?;
+                    Ok((big_outcome, big_archived, small_archived))
+                })();
+                let _ = c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, prev);
+                Ok(Prepared {
+                    value: result?,
+                    notification: Default::default(),
+                    changed: true,
+                })
+            }
+            fn committed(value: Self::Value) -> Self::Output {
+                value
+            }
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        let (big_outcome, big_archived, small_archived) = data
+            .write(TestSqliteLimitSweep {
+                owner_json,
+                big_session,
+                small_session,
+                now_ms: t0 + 100 * MS_PER_DAY,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(big_outcome, FreezeOutcome::SkippedOversized { .. }),
+            "expected SkippedOversized when archive exceeds SQLITE_LIMIT_LENGTH, got {big_outcome:?}"
+        );
+        assert!(!big_archived);
+        assert!(small_archived);
+    }
+
+    #[tokio::test]
+    async fn migrate_131_backfills_missing_realtime_agent_runs_with_utterance_count() {
+        use maka_agent_facts::durable::{CallSpeaker, CallUtterance};
+
+        let (temp, root, owner, session, _text_run) = fixture(130).await;
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let t0 = 1_700_000_050_000i64;
+
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        let input_text = MessageInput::from("realtime-call");
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-rt-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = crate::ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let blob = empty.reference().clone();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session.clone(),
+            owner: owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Realtime,
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Realtime {
+                provider: "voice".into(),
+                model: "live".into(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            work_facts_delta: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: blob.clone(),
+            tool_selection: blob,
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let rt_run = RunId::new();
+        let head = store
+            .admit(crate::Admission::with_identity(
+                rt_run,
+                spec,
+                UnixMillis(t0),
+                vec![input, empty],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = store.claim(rt_run).await.unwrap();
+        store
+            .append(
+                &claim,
+                head,
+                vec![
+                    crate::Change::new(
+                        Fact::CallUtterance(CallUtterance {
+                            call_id: rt_run,
+                            sequence: 2,
+                            occurred_at: UnixMillis(t0 + 10),
+                            speaker: CallSpeaker::User,
+                            text: "hey maka".into(),
+                            interrupted: false,
+                            outbox_ref: None,
+                        }),
+                        UnixMillis(t0 + 10),
+                    ),
+                    crate::Change::new(
+                        Fact::CallUtterance(CallUtterance {
+                            call_id: rt_run,
+                            sequence: 3,
+                            occurred_at: UnixMillis(t0 + 20),
+                            speaker: CallSpeaker::Baka,
+                            text: "hello there".into(),
+                            interrupted: false,
+                            outbox_ref: None,
+                        }),
+                        UnixMillis(t0 + 20),
+                    ),
+                    crate::Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(t0 + 30),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+        drop(store);
+        drop(data);
+        root.shutdown().await.unwrap();
+        drop(root);
+
+        // Pack into MKSA v1 on the v130 DB, drop agent_runs to simulate missing headers, then run 0131.
+        let c = Connection::open(
+            temp.path()
+                .join("root")
+                .join(maka_event_log::root::ROOT_DATABASE),
+        )
+        .unwrap();
+        content::register_sql_functions(&c).unwrap();
+        for f in maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .filter_map(|m| m.configure)
+        {
+            f(&c).unwrap();
+        }
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        write_v1_archive_row(&c, &owner_json, &session);
+        c.execute("DELETE FROM agent_runs WHERE run=?1", [rt_run.to_string()])
+            .unwrap();
+
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&c, &migrations).unwrap();
+
+        // Backfilled agent_runs row must preserve realtime=1 and utterance_count=2 while cold.
+        let (realtime, utterance_count): (i64, i64) = c
+            .query_row(
+                "SELECT realtime, utterance_count FROM agent_runs WHERE run=?1",
+                [rt_run.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((realtime, utterance_count), (1, 2));
+        assert!(is_archived_sync(&c, &owner_json, &session).unwrap());
+        drop(c);
+
+        // Reopen RootStore and verify call history (which filters utterance_count > 0) returns the call.
+        let base = temp.path();
+        let root_owner = RootOwner::open(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &migrations)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let summaries = store
+            .call_summaries(owner.clone(), session.clone())
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].call_id, rt_run);
+        assert_eq!(summaries[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_toobig_at_write_boundary_skips_oversized_and_thaws_in_0131() {
+        // Part A: payload fits under SQLITE_LIMIT_LENGTH (passing format::encode) while the
+        // full SQLite record (payload + metadata columns) exceeds SQLITE_LIMIT_LENGTH on INSERT,
+        // triggering SQLITE_TOOBIG. Must roll back cleanly to SkippedOversized without breaking sweep.
+        let (_temp, root, owner, small_session, _) = fixture(131).await;
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let t0 = 1_700_000_000_000u64;
+
+        let edge_session = "s-sqlite-row-toobig-boundary".to_string();
+        let mut rng_state = 0xD1B5_4A32_D192_ED03u64;
+        let empty = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        for idx in 0..8u64 {
+            let mut incompressible = String::with_capacity(8 * 1024);
+            for _ in 0..(4 * 1024) {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let byte = (rng_state & 0xFF) as u8;
+                use std::fmt::Write as _;
+                let _ = write!(&mut incompressible, "{byte:02x}");
+            }
+            let input_text = MessageInput::from(incompressible);
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-edge-{idx}"),
+                    submitted_content_digest: input_text.content_digest().unwrap(),
+                    content: input_text.clone(),
+                    origin: None,
+                },
+                unprepared_content: input_text,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = crate::ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let blob = empty.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: edge_session.clone(),
+                owner: owner.clone(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("m-edge-{idx}"),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "conn-1".into(),
+                        connection_slug: "fixture".into(),
+                        model: "fixture".into(),
+                    },
+                    descriptor: blob.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: blob.clone(),
+                tool_selection: blob,
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 2,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let run = RunId::new();
+            let at = (t0 + idx * 100) as i64;
+            let head = store
+                .admit(crate::Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(at),
+                    vec![input, empty.clone()],
+                ))
+                .await
+                .unwrap()
+                .head;
+            let claim = store.claim(run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    head,
+                    vec![crate::Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at + 10),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Probe exact encoded compressed_bytes, then set SQLITE_LIMIT_LENGTH to compressed_bytes + 18
+        // (analogous to 32750B payload under 32768B limit): encoding passes, INSERT hits SQLITE_TOOBIG.
+        struct TestRowBoundaryTooBig {
+            owner_json: String,
+            edge_session: String,
+            small_session: String,
+            now_ms: u64,
+        }
+        impl Statement for TestRowBoundaryTooBig {
+            type Value = (FreezeOutcome, bool, bool, i64);
+            type Output = (FreezeOutcome, bool, bool, i64);
+            fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+                let ns = crate::namespace::find_id(c, &self.owner_json, &self.edge_session)?
+                    .ok_or_else(|| invalid("missing edge namespace"))?
+                    .as_i64();
+                let (meta, ids, _) = capture_rows(c, ns, &self.owner_json, &self.edge_session)?
+                    .ok_or_else(|| invalid("missing edge rows"))?;
+                let compressed_len = match format::encode(c, &meta, &ids, 1)? {
+                    format::EncodeOutcome::Encoded(enc) => enc.compressed_bytes,
+                    format::EncodeOutcome::ExceedsCapacity { reason } => {
+                        panic!("unexpected oversize during probe: {reason}");
+                    }
+                };
+                // Give only 18 bytes of headroom above payload so SQLite's whole-row record
+                // (payload + owner JSON + session + digest + columns) triggers SQLITE_TOOBIG.
+                let tight_limit = i32::try_from(compressed_len + 18).unwrap();
+                let prev = c
+                    .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, tight_limit)
+                    .map_err(StoreError::from)?;
+                let res = (|| -> Result<Self::Value, StoreError> {
+                    let edge_outcome =
+                        freeze_session_sync(c, &self.owner_json, &self.edge_session, self.now_ms)?;
+                    let small_outcome =
+                        freeze_session_sync(c, &self.owner_json, &self.small_session, self.now_ms)?;
+                    assert!(
+                        matches!(small_outcome, FreezeOutcome::Frozen { .. }),
+                        "small session must still freeze after edge session hits SQLITE_TOOBIG: {small_outcome:?}"
+                    );
+                    let edge_archived = is_archived_sync(c, &self.owner_json, &self.edge_session)?;
+                    let small_archived =
+                        is_archived_sync(c, &self.owner_json, &self.small_session)?;
+                    let hot_facts: i64 = c.query_row(
+                        "SELECT count(*) FROM agent_session_history WHERE namespace_id=?1",
+                        [ns],
+                        |r| r.get(0),
+                    )?;
+                    Ok((edge_outcome, edge_archived, small_archived, hot_facts))
+                })();
+                let _ = c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, prev);
+                Ok(Prepared {
+                    value: res?,
+                    notification: Default::default(),
+                    changed: true,
+                })
+            }
+            fn committed(value: Self::Value) -> Self::Output {
+                value
+            }
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        let (edge_outcome, edge_archived, small_archived, hot_facts) = data
+            .write(TestRowBoundaryTooBig {
+                owner_json,
+                edge_session,
+                small_session,
+                now_ms: t0 + 100 * MS_PER_DAY,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(edge_outcome, FreezeOutcome::SkippedOversized { .. }),
+            "whole-row SQLITE_TOOBIG must cleanly return SkippedOversized, got {edge_outcome:?}"
+        );
+        assert!(!edge_archived);
+        assert!(small_archived);
+        assert_eq!(
+            hot_facts, 16,
+            "rolled-back session must retain all hot facts"
+        );
+
+        // Part B: 0131 migration write boundary hitting SQLITE_TOOBIG on UPDATE falls back to
+        // lossless thaw instead of aborting Root upgrade.
+        let (_temp2, c2, owner2, session2, run2) = offline(130).await;
+        let ns2 = crate::namespace::find_id(&c2, &owner2, &session2)
+            .unwrap()
+            .unwrap()
+            .as_i64();
+        c2.execute_batch("SAVEPOINT probe_0131").unwrap();
+        c2.execute_batch(include_str!(
+            "../migrations/0131_cold_archive_v2_generation_and_pins.sql"
+        ))
+        .unwrap();
+        let (meta2, ids2, _) = capture_rows(&c2, ns2, &owner2, &session2).unwrap().unwrap();
+        let v2_len = match format::encode(&c2, &meta2, &ids2, 1).unwrap() {
+            format::EncodeOutcome::Encoded(enc) => enc.compressed_bytes,
+            format::EncodeOutcome::ExceedsCapacity { reason } => {
+                panic!("unexpected oversize during v130 probe: {reason}");
+            }
+        };
+        c2.execute_batch("ROLLBACK TO probe_0131; RELEASE probe_0131")
+            .unwrap();
+        write_v1_archive_row(&c2, &owner2, &session2);
+        let tight_limit2 = i32::try_from(v2_len + 18).unwrap();
+        let prev2 = c2
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, tight_limit2)
+            .unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        let mig_res = maka_event_log::migration::run(&c2, &migrations);
+        let _ = c2.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, prev2);
+        mig_res.expect("0131 must fall back to lossless thaw on whole-row SQLITE_TOOBIG");
+        assert!(!is_archived_sync(&c2, &owner2, &session2).unwrap());
+        let restored_facts: i64 = c2
+            .query_row(
+                "SELECT count(*) FROM agent_facts WHERE run=?1",
+                [run2.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(restored_facts >= 2);
     }
 }

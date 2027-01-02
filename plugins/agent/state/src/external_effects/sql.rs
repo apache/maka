@@ -124,11 +124,11 @@ pub(crate) struct ReadReturn(pub RunId, pub ContentRef);
 impl maka_event_log::connection::Query for ReadReturn {
     type Output = maka_agent_facts::external_effects::ExternalReturn;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let bytes = crate::sql::owned_content(c, self.0, &self.1)?;
+        let bytes = descriptor_content(c, self.0, &self.1)?;
         let stored: maka_agent_facts::external_effects::StoredExternalReturn =
             serde_json::from_slice(&bytes)?;
         let cell_observation = match stored.completed_cell_result() {
-            Some(result_ref) => Some(crate::sql::owned_content(c, self.0, result_ref)?),
+            Some(result_ref) => Some(descriptor_content(c, self.0, result_ref)?),
             None => None,
         };
         stored.resolve(cell_observation.as_deref()).map_err(invalid)
@@ -459,7 +459,7 @@ fn read_task_source(
         return Err(invalid("external task source belongs to a model Run"));
     };
     let original: maka_agent_facts::executor::TaskDescriptor<serde::de::IgnoredAny> =
-        serde_json::from_slice(&crate::sql::owned_content(c, run, &task.descriptor)?)?;
+        serde_json::from_slice(&descriptor_content(c, run, &task.descriptor)?)?;
     original.source.validate().map_err(invalid)?;
     if original.protocol != NATIVE_TASK_PROTOCOL
         || original.source.executor_id.as_str() != selection.executor
@@ -470,7 +470,7 @@ fn read_task_source(
     }
     if let Some(binding) = &task.binding {
         let bound: maka_agent_facts::executor::TaskDescriptor<serde::de::IgnoredAny> =
-            serde_json::from_slice(&crate::sql::owned_content(c, run, binding)?)?;
+            serde_json::from_slice(&descriptor_content(c, run, binding)?)?;
         if bound.protocol != original.protocol || bound.source != original.source {
             return Err(invalid(
                 "external task binding changed its original accepted source",

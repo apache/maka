@@ -800,7 +800,8 @@ impl SessionHistory {
         .await
     }
     pub async fn latest_compaction_id(&self) -> Result<Option<FactId>, StoreError> {
-        self.query_explicit_thaw_required(ReadLatestCompaction(self.namespace.clone()))
+        self.data
+            .query(ReadLatestCompaction(self.namespace.clone()))
             .await
     }
     pub async fn project_base_plan(&self, cut: &HistoryCut) -> Result<ProjectBasePlan, StoreError> {
@@ -1031,7 +1032,12 @@ impl Query for ReadLiveObservation {
                 } else {
                     #[cfg(test)]
                     LIVE_OBSERVATION_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if matches!(source.spec.backend, BackendSpec::Executor { .. }) {
+                    if let Some(reader) =
+                        crate::cold_archive::ArchiveReader::for_run(c, source.run)?
+                        && cut.through_sequence >= reader.tail_sequence()
+                    {
+                        std::sync::Arc::new(reader.run_view(source.run)?)
+                    } else if matches!(source.spec.backend, BackendSpec::Executor { .. }) {
                         sql::executor_view_at(
                             c,
                             self.0.data.store_instance_id(),
@@ -1144,7 +1150,7 @@ impl Query for ReadLiveObservation {
             let descriptor = match &backend {
                 BackendSpec::Model { descriptor, .. }
                 | BackendSpec::Executor { descriptor, .. } => {
-                    Some(crate::sql::owned_content(c, run, descriptor)?)
+                    Some(sql::content(c, &self.0.namespace, run, descriptor)?)
                 }
                 BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
             };

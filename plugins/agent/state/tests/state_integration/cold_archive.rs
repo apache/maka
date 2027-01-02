@@ -2872,3 +2872,718 @@ async fn large_content_survives_gc_range_reads_and_portable_snapshot() {
         );
     }
 }
+
+#[tokio::test]
+async fn cold_zero_thaw_reads_filter_realtime_latest_compaction_live_observation_and_paging() {
+    use maka_agent_facts::{
+        accounting::Outcome,
+        context::{
+            CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint,
+            ModelClosureProtocol, ModelPurpose, SummaryResult, TextSummary,
+        },
+        durable::{BackendSpec, Budget, ModelAttemptId, RunOrigin, RunSpec, Trigger},
+        execution::CollaborationMode,
+        input::RunInput,
+        language::Language,
+        model::{ModelFinishReason, ModelUsage},
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let fx = Fixture::open().await;
+    let session = "sess-cold-zero-thaw-main-align";
+    let t0 = 1_700_000_000_000u64;
+    let (msg_run, head, claim) = fx.admit_at(session, t0).await;
+
+    // Emit two model attempts plus a ContextCompacted fact on the normal message run so
+    // cold paging exercises attempt_steps_for() and latest_compaction_id() has a target.
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let step1 = StepId::new();
+    let attempt1 = ModelAttemptId::new();
+    let req1 = ContentBlob::json(&step_spec(
+        step1,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+    ))
+    .unwrap();
+    let head = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: step1,
+                        request: req1.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt: attempt1,
+                        step: step1,
+                    },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt1,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 30) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt: attempt1,
+                        outcome: Outcome::Success,
+                        diagnostic: None,
+                        usage: ModelUsage {
+                            input_tokens: Some(40),
+                            output_tokens: Some(10),
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                        },
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 40) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt: attempt1,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 50) as i64),
+                ),
+            ],
+            vec![surface.clone(), req1],
+        )
+        .await
+        .unwrap()
+        .head;
+
+    let history = fx.store.session_history(fx.owner.clone(), session.into());
+    let cut_before_compact = history.capture().await.unwrap();
+    let summary_step = StepId::new();
+    let summary_attempt = ModelAttemptId::new();
+    let source_capture = ContentBlob::json(&maka_agent_facts::history_snapshot::RequestSource {
+        cut: cut_before_compact.clone(),
+        current: cut_before_compact.clone(),
+        current_revision: head.revision,
+    })
+    .unwrap();
+    let provenance = ContentBlob::json(&json!({
+        "resumeModel": null,
+        "compactionRequest": null,
+        "codexPreflight": null,
+        "routeIdentity": null,
+        "requestCompression": null,
+        "estimatedInputTokens": 100,
+        "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+        "modelContext": null,
+        "previousCheckpointId": null,
+    }))
+    .unwrap();
+    let mut summary_spec = step_spec(
+        summary_step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+    );
+    summary_spec.source_capture = source_capture.reference().clone();
+    summary_spec.provenance = provenance.reference().clone();
+    summary_spec.accounting.purpose = ModelPurpose::Summary;
+    let summary_req = ContentBlob::json(&summary_spec).unwrap();
+    let summary_text = "compacted-summary".to_string();
+    let closure = serde_json::to_value(&ModelClosureProtocol {
+        model_time_ms: Some(10),
+        finish_reason: ModelFinishReason::Stop,
+        provider_options: None,
+        cache_read_reported: None,
+        response_id: None,
+        model: Some("fixture".into()),
+        timestamp: None,
+        compaction: None,
+        summary: Some(SummaryResult::Text {
+            summary: TextSummary {
+                text: summary_text.clone(),
+            },
+        }),
+    })
+    .unwrap();
+    let baseline = ContentBlob::json(&CompactedContext {
+        source_capture: source_capture.reference().clone(),
+        checkpoint: ContextCheckpoint {
+            mode: CheckpointMode::Standalone,
+            covered_through: cut_before_compact.through_sequence,
+            source_digest: fx.empty.reference().digest.clone(),
+            previous_checkpoint_id: None,
+            summary: CheckpointContent::Text(summary_text),
+            summary_step_id: summary_step,
+        },
+        native: None,
+        summary_origin: None,
+        memory_projection: None,
+        work_facts_delta: None,
+    })
+    .unwrap();
+    let compact_change = Change::new(
+        Fact::ContextCompacted {
+            baseline: baseline.reference().clone(),
+        },
+        UnixMillis((t0 + 100) as i64),
+    );
+    let expected_compaction_id = compact_change.id;
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: summary_step,
+                        request: summary_req.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 60) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt: summary_attempt,
+                        step: summary_step,
+                    },
+                    UnixMillis((t0 + 70) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt: summary_attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 80) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt: summary_attempt,
+                        outcome: Outcome::Success,
+                        diagnostic: None,
+                        usage: ModelUsage {
+                            input_tokens: Some(80),
+                            output_tokens: Some(15),
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                        },
+                        protocol: closure,
+                    },
+                    UnixMillis((t0 + 90) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt: summary_attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 95) as i64),
+                ),
+                compact_change,
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 110) as i64),
+                ),
+            ],
+            vec![source_capture, provenance, summary_req, baseline],
+        )
+        .await
+        .unwrap();
+
+    // Admit a newer realtime=1 voice run after the normal message run and terminate it.
+    let rt_input = ContentBlob::json(&RunInput::Realtime {
+        provider: "voice".into(),
+        model: "live".into(),
+    })
+    .unwrap();
+    let rt_spec = RunSpec {
+        schema_version: SCHEMA_VERSION,
+        session_id: session.into(),
+        owner: fx.owner.clone(),
+        turn_id: Uuid::new_v4().to_string(),
+        origin: RunOrigin::Local,
+        trigger: Trigger::Realtime,
+        workspace: "/tmp".into(),
+        permission_basis: maka_sandbox::workspace::PermissionBasis {
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
+        },
+        permission_ceiling: maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        },
+        host_capabilities: Default::default(),
+        network_approval_ceiling: None,
+        filesystem_approval_ceiling: None,
+        backend: BackendSpec::Realtime {
+            provider: "voice".into(),
+            model: "live".into(),
+        },
+        collaboration: CollaborationMode::Agent,
+        language: Language::EN,
+        tool_discovery: false,
+        allowed_tools: None,
+        mcp_revision: None,
+        compaction_prompt: None,
+        memory_projection: None,
+        work_facts_delta: None,
+        memory_admission: Default::default(),
+        automatic_memory_epoch: None,
+        system_prompt: fx.empty.reference().clone(),
+        tool_selection: fx.empty.reference().clone(),
+        input: rt_input.reference().clone(),
+        budget: Budget {
+            tokens: None,
+            retries: 0,
+            deadline: None,
+        },
+        budget_basis: None,
+    };
+    let rt_run = RunId::new();
+    let rt_head = fx
+        .store
+        .admit(maka_agent_state::Admission::with_identity(
+            rt_run,
+            rt_spec,
+            UnixMillis((t0 + 200) as i64),
+            vec![fx.empty.clone(), rt_input],
+        ))
+        .await
+        .unwrap()
+        .head;
+    let rt_claim = fx.store.claim(rt_run).await.unwrap();
+    fx.store
+        .append(
+            &rt_claim,
+            rt_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis((t0 + 210) as i64),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Capture hot baseline paging order before freezing.
+    let hot_cut = history.capture().await.unwrap();
+    let hot_all = history.page(&hot_cut, 0, 100).await.unwrap().items;
+    let hot_seqs: Vec<u64> = hot_all.iter().map(|i| i.sequence).collect();
+    assert!(hot_seqs.len() >= 10);
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let frozen = maka_agent_state::cold_archive::freeze_session(
+        &data,
+        owner_json.clone(),
+        session.into(),
+        t0 + 100 * MS_PER_DAY,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        frozen,
+        maka_agent_state::cold_archive::FreezeOutcome::Frozen { .. }
+    ));
+
+    // Zero-thaw checks:
+    // 1. latest() must skip the newer realtime=1 voice run and return msg_run.
+    let cold_cut = history.capture().await.unwrap();
+    assert_eq!(cold_cut, hot_cut);
+    let latest = history.latest(&cold_cut).await.unwrap().unwrap();
+    assert_eq!(latest.run, msg_run);
+
+    // 2. latest_compaction_id() must return the compaction fact without thawing.
+    assert_eq!(
+        history.latest_compaction_id().await.unwrap(),
+        Some(expected_compaction_id)
+    );
+
+    // 3. live_observation() must resolve latest terminal RunView + remembered_backend descriptor without thawing.
+    let obs = history.live_observation().await.unwrap();
+    let obs_latest = obs.latest.expect("latest run observation");
+    assert_eq!(obs_latest.source.run, msg_run);
+    assert_eq!(obs_latest.view.terminal, Some(Terminal::Completed));
+    let remembered = obs.remembered_backend.expect("remembered backend");
+    assert_eq!(remembered.run, msg_run);
+    assert!(remembered.descriptor.is_some());
+
+    // 4. Forward page() and backward previous_page() across small page sizes match hot sequences.
+    let mut fwd = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let p = history.page(&cold_cut, cursor, 3).await.unwrap();
+        fwd.extend(p.items.iter().map(|i| i.sequence));
+        match p.next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(fwd, hot_seqs);
+
+    let mut rev_pages = Vec::new();
+    let mut before = None;
+    loop {
+        let p = history.previous_page(&cold_cut, before, 3).await.unwrap();
+        rev_pages.push(p.items.iter().map(|i| i.sequence).collect::<Vec<_>>());
+        match p.next {
+            Some(next) => before = Some(next),
+            None => break,
+        }
+    }
+    rev_pages.reverse();
+    let bwd: Vec<u64> = rev_pages.into_iter().flatten().collect();
+    assert_eq!(bwd, hot_seqs);
+
+    // Verify zero-thaw invariant held across every read above.
+    let (facts, hist, archived, _) = data
+        .query(SessionTableCounts(owner_json, session.into()))
+        .await
+        .unwrap();
+    assert!(archived, "session must remain cold-archived");
+    assert_eq!((facts, hist), (0, 0));
+}
+
+#[tokio::test]
+async fn cold_archived_external_effect_resolves_descriptor_and_binding_without_thaw() {
+    use maka_agent_facts::{
+        durable::{
+            BackendSpec, Budget, ExecutionIdentity, ExternalTaskId, RunOrigin, RunSpec, Trigger,
+        },
+        execution::CollaborationMode,
+        executor::{Selection as ExecutorSelection, Settings as ExecutorSettings},
+        external_effects::{
+            ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+            StoredExternalEffectDescriptor, StoredExternalReturn,
+        },
+        input::{DeliveredMessage, MessageInput, RunInput},
+        language::Language,
+        message::{MessageDisposition, Placement, RootSourceMessage},
+        tool_call::ToolOrigin,
+        tool_output::{DurableToolProjection, ToolOutput},
+        tools::ToolDefinition,
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let fx = Fixture::open().await;
+    let session = "sess-cold-external-effect";
+    let t0 = 1_700_000_000_000u64;
+    let turn_id = Uuid::new_v4().to_string();
+    let run = RunId::new();
+
+    let input_text = MessageInput::from("run external tool");
+    let msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{}", Uuid::new_v4()),
+            submitted_content_digest: input_text.content_digest().unwrap(),
+            content: input_text.clone(),
+            origin: None,
+        },
+        unprepared_content: input_text,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let run_input = ContentBlob::json(&RunInput::Message {
+        content: msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![msg],
+    })
+    .unwrap();
+    let spec = RunSpec {
+        schema_version: SCHEMA_VERSION,
+        session_id: session.into(),
+        owner: fx.owner.clone(),
+        turn_id: turn_id.clone(),
+        origin: RunOrigin::Local,
+        trigger: Trigger::Message {
+            message_id: format!("m-{}", Uuid::new_v4()),
+        },
+        workspace: "/tmp".into(),
+        permission_basis: maka_sandbox::workspace::PermissionBasis {
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
+        },
+        permission_ceiling: maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        },
+        host_capabilities: Default::default(),
+        network_approval_ceiling: None,
+        filesystem_approval_ceiling: None,
+        backend: BackendSpec::Executor {
+            selection: ExecutorSelection {
+                host_root_id: None,
+                executor: "external".into(),
+                settings: ExecutorSettings::default(),
+            },
+            descriptor: fx.empty.reference().clone(),
+        },
+        collaboration: CollaborationMode::Agent,
+        language: Language::EN,
+        tool_discovery: false,
+        allowed_tools: None,
+        mcp_revision: None,
+        compaction_prompt: None,
+        memory_projection: None,
+        work_facts_delta: None,
+        memory_admission: Default::default(),
+        automatic_memory_epoch: None,
+        system_prompt: fx.empty.reference().clone(),
+        tool_selection: fx.empty.reference().clone(),
+        input: run_input.reference().clone(),
+        budget: Budget {
+            tokens: None,
+            retries: 0,
+            deadline: None,
+        },
+        budget_basis: None,
+    };
+    let head = fx
+        .store
+        .admit(maka_agent_state::Admission::with_identity(
+            run,
+            spec,
+            UnixMillis(t0 as i64),
+            vec![fx.empty.clone(), run_input],
+        ))
+        .await
+        .unwrap()
+        .head;
+    let claim = fx.store.claim(run).await.unwrap();
+
+    let task = ExternalTaskId::new();
+    let operation = Uuid::new_v4();
+    let activation = Uuid::new_v4().to_string();
+    let key = ExternalEffectKey { task, operation };
+    let task_descriptor = ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": activation
+        },
+        "payload": {"stage": "prepared"}
+    }))
+    .unwrap();
+    let task_binding = ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": activation
+        },
+        "payload": {"stage": "bound"}
+    }))
+    .unwrap();
+    let tool_def = ToolDefinition {
+        name: "Shell".into(),
+        description: "Run shell command".into(),
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        provider: None,
+        freeform: None,
+    };
+    let def_blob = ContentBlob::json(&tool_def).unwrap();
+    let effect_descriptor = ExternalEffectDescriptor {
+        schema_version: SCHEMA_VERSION,
+        protocol: "maka.external-host-effect".into(),
+        execution: ExecutionIdentity {
+            session_id: session.into(),
+            turn_id,
+            run_id: run,
+        },
+        key,
+        origin: ToolOrigin::External {
+            task,
+            operation,
+            package_id: "maka.agent.agent".into(),
+            entry_id: "external".into(),
+            activation,
+        },
+        operation_id: format!("external:{task}:{operation}"),
+        name: tool_def.name.clone(),
+        input: json!({"command": "echo cold"}),
+        definition: tool_def,
+        catalog_digest: fx.empty.reference().digest.clone(),
+        resources: vec![],
+    };
+    let stored_descriptor = StoredExternalEffectDescriptor::with_definition_ref(
+        &effect_descriptor,
+        def_blob.reference().clone(),
+    );
+    let descriptor_blob = ContentBlob::json(&stored_descriptor).unwrap();
+    let returned_blob = ContentBlob::json(&StoredExternalReturn::from_output(
+        &ToolOutput::Text("cold-ok".into()),
+        false,
+        &DurableToolProjection::Text {
+            text: "cold-ok".into(),
+        },
+        vec![],
+        None,
+    ))
+    .unwrap();
+
+    let head = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: task_descriptor.reference().clone(),
+                        live_workspace: true,
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalTaskAdmitted { task },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalTaskBound {
+                        task,
+                        descriptor: task_binding.reference().clone(),
+                    },
+                    UnixMillis((t0 + 25) as i64),
+                ),
+            ],
+            vec![task_descriptor, task_binding],
+        )
+        .await
+        .unwrap()
+        .head;
+    let returned_change = Change::new(
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Returned {
+                key,
+                output: returned_blob.reference().clone(),
+                finish_turn: false,
+            },
+        },
+        UnixMillis((t0 + 45) as i64),
+    );
+    let returned_fact_id = returned_change.id.to_string();
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Prepared {
+                            key,
+                            descriptor: descriptor_blob.reference().clone(),
+                        },
+                    },
+                    UnixMillis((t0 + 30) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Admitted {
+                            key,
+                            approval: None,
+                        },
+                    },
+                    UnixMillis((t0 + 35) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::CleanupObserved {
+                            key,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                    },
+                    UnixMillis((t0 + 40) as i64),
+                ),
+                returned_change,
+                Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 48) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalTaskClosed {
+                        task,
+                        outcome: Terminal::Failed,
+                        diagnostic: Some("finished".into()),
+                        final_message: None,
+                    },
+                    UnixMillis((t0 + 50) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Failed,
+                        diagnostic: Some("finished".into()),
+                    },
+                    UnixMillis((t0 + 60) as i64),
+                ),
+            ],
+            vec![def_blob, descriptor_blob, returned_blob],
+        )
+        .await
+        .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let frozen = maka_agent_state::cold_archive::freeze_session(
+        &data,
+        owner_json.clone(),
+        session.into(),
+        t0 + 100 * MS_PER_DAY,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        frozen,
+        maka_agent_state::cold_archive::FreezeOutcome::Frozen { .. }
+    ));
+
+    let history = fx.store.session_history(fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    let locator = returned_fact_id;
+    // Zero-thaw resolve_tool_result invokes external_effects::read_descriptor -> read_task_source,
+    // exercising both task.descriptor and task.binding reads from the cold archive.
+    let resolved = history
+        .resolve_tool_result(&cut, &locator)
+        .await
+        .unwrap()
+        .expect("resolved external effect tool result");
+    assert_eq!(resolved.tool_name, "Shell");
+
+    let (facts, hist, archived, _) = data
+        .query(SessionTableCounts(owner_json, session.into()))
+        .await
+        .unwrap();
+    assert!(archived, "session must remain cold-archived");
+    assert_eq!((facts, hist), (0, 0));
+}

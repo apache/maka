@@ -38,15 +38,102 @@ const CODEC_DICT: u32 = 3;
 const DICT_KEY: u64 = 1;
 const MAX_FACT: usize = 32 << 20;
 const MAX_FRAME: usize = 2 << 20;
-const MAX_INDEX: usize = 32 << 20;
+const MAX_INDEX: usize = 512 << 20;
+const MAX_AUX: usize = 512 << 20;
 const MAX_BLOBS: usize = 2_000_000;
+const AUX_INDEX_TARGET: usize = 8 << 10;
+const KEY_MASK_60: u64 = (1u64 << 60) - 1;
+pub(in crate::cold_archive) const TOOL_META_BASE: u64 = 1u64 << 60;
+pub(in crate::cold_archive) const CELL_OWNERS_BASE: u64 = 2u64 << 60;
+pub(in crate::cold_archive) const ATTEMPT_STEPS_BASE: u64 = 3u64 << 60;
+const CELL_OWNERS_CACHE_TAG: usize = usize::MAX - 6;
+const ATTEMPT_STEPS_CACHE_TAG: usize = usize::MAX - 9;
+const TOOL_METADATA_CACHE_TAG: usize = usize::MAX - 24;
+
+#[cfg(test)]
+pub(super) mod perf_counters {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CELL_OWNER_ROWS: AtomicUsize = AtomicUsize::new(0);
+    static TOOL_METADATA_ROWS: AtomicUsize = AtomicUsize::new(0);
+    static ATTEMPT_STEP_ROWS: AtomicUsize = AtomicUsize::new(0);
+    static AUX_FRAMES_DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
+    static AUX_BYTES_DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL_FRAMES_DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL_BYTES_DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(in crate::cold_archive) fn reset() {
+        CELL_OWNER_ROWS.store(0, Ordering::SeqCst);
+        TOOL_METADATA_ROWS.store(0, Ordering::SeqCst);
+        ATTEMPT_STEP_ROWS.store(0, Ordering::SeqCst);
+        AUX_FRAMES_DECOMPRESSED.store(0, Ordering::SeqCst);
+        AUX_BYTES_DECOMPRESSED.store(0, Ordering::SeqCst);
+        TOTAL_FRAMES_DECOMPRESSED.store(0, Ordering::SeqCst);
+        TOTAL_BYTES_DECOMPRESSED.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn inc_cell_owner_row() {
+        CELL_OWNER_ROWS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_tool_metadata_row() {
+        TOOL_METADATA_ROWS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_attempt_step_row() {
+        ATTEMPT_STEP_ROWS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_frame_decompress(section: usize, raw_bytes: usize) {
+        TOTAL_FRAMES_DECOMPRESSED.fetch_add(1, Ordering::Relaxed);
+        TOTAL_BYTES_DECOMPRESSED.fetch_add(raw_bytes, Ordering::Relaxed);
+        if section == 2 {
+            AUX_FRAMES_DECOMPRESSED.fetch_add(1, Ordering::Relaxed);
+            AUX_BYTES_DECOMPRESSED.fetch_add(raw_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(in crate::cold_archive) fn counts() -> (usize, usize, usize) {
+        (
+            CELL_OWNER_ROWS.load(Ordering::SeqCst),
+            TOOL_METADATA_ROWS.load(Ordering::SeqCst),
+            ATTEMPT_STEP_ROWS.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(in crate::cold_archive) fn frame_counts() -> (usize, usize, usize, usize) {
+        (
+            AUX_FRAMES_DECOMPRESSED.load(Ordering::SeqCst),
+            AUX_BYTES_DECOMPRESSED.load(Ordering::SeqCst),
+            TOTAL_FRAMES_DECOMPRESSED.load(Ordering::SeqCst),
+            TOTAL_BYTES_DECOMPRESSED.load(Ordering::SeqCst),
+        )
+    }
+}
+
+fn max_sqlite_blob_bytes(c: &Connection) -> Result<usize, StoreError> {
+    let limit = c.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?;
+    if limit <= 0 {
+        Ok(i32::MAX as usize)
+    } else {
+        Ok((limit as usize).min(i32::MAX as usize))
+    }
+}
 const HEADER: usize = 40 + 6 * 40 + 16;
 const DESC: usize = 44;
 const SLOT: usize = 48;
 const SLOTS: usize = 2048;
 const LARGE: usize = content::SEEKABLE_FRAME_BYTES;
 const VIEWS: u64 = 100;
-const IDS: u64 = 1 << 63;
+pub(in crate::cold_archive) const IDS: u64 = 1 << 63;
+
+fn cell_owner_key(run: &str, cell: &str) -> u64 {
+    CELL_OWNERS_BASE | (wide(&hash(format!("{run}\0{cell}").as_bytes()), 0) & KEY_MASK_60)
+}
+
+fn attempt_step_key(run: &str, attempt: &str) -> u64 {
+    ATTEMPT_STEPS_BASE | (wide(&hash(format!("{run}\0{attempt}").as_bytes()), 0) & KEY_MASK_60)
+}
 
 fn hash(data: &[u8]) -> [u8; 16] {
     Sha256::digest(data)[..16].try_into().unwrap()
@@ -79,6 +166,48 @@ fn small(n: usize) -> Result<[u8; 4], StoreError> {
         .map_err(|_| invalid("archive length overflow"))?
         .to_le_bytes())
 }
+pub(super) enum EncodeOutcome {
+    Encoded(Box<EncodedArchive>),
+    ExceedsCapacity { reason: &'static str },
+}
+
+enum EncodeError {
+    Store(StoreError),
+    Oversized(&'static str),
+}
+
+impl From<StoreError> for EncodeError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for EncodeError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<serde_json::Error> for EncodeError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<std::io::Error> for EncodeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+fn ensure_capacity(ok: bool, reason: &'static str) -> Result<(), EncodeError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(EncodeError::Oversized(reason))
+    }
+}
+
 fn check(ok: bool) -> Result<(), StoreError> {
     if ok {
         Ok(())
@@ -127,7 +256,7 @@ impl Section {
         key: u64,
         data: &[u8],
         compressor: &mut zstd::bulk::Compressor<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), EncodeError> {
         self.frame_with_codec(key, CODEC_ZSTD, data, compressor)
     }
     fn frame_with_codec(
@@ -136,11 +265,18 @@ impl Section {
         codec: u32,
         data: &[u8],
         compressor: &mut zstd::bulk::Compressor<'_>,
-    ) -> Result<(), StoreError> {
-        check(
-            !data.is_empty() && data.len() <= MAX_FRAME && self.directory.len() + DESC <= MAX_FRAME,
+    ) -> Result<(), EncodeError> {
+        check(!data.is_empty())?;
+        ensure_capacity(data.len() <= MAX_FRAME, "archive frame exceeds size limit")?;
+        ensure_capacity(
+            self.directory.len() + DESC <= MAX_FRAME,
+            "archive section directory exceeds size limit",
         )?;
         let compressed = compressor.compress(data)?;
+        ensure_capacity(
+            compressed.len() <= MAX_FRAME + 65536,
+            "compressed archive frame exceeds size limit",
+        )?;
         self.directory.extend(key.to_le_bytes());
         self.directory.extend((self.stored as u64).to_le_bytes());
         self.directory.extend(small(compressed.len())?);
@@ -157,7 +293,7 @@ impl Section {
         key: u64,
         rows: &[T],
         compressor: &mut zstd::bulk::Compressor<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), EncodeError> {
         let mut buf = Vec::new();
         for row in rows {
             serde_json::to_writer(&mut buf, row)?;
@@ -223,7 +359,7 @@ fn index(
     m: &SessionArchiveMeta,
     section: &mut Section,
     compressor: &mut zstd::bulk::Compressor<'_>,
-) -> Result<(), StoreError> {
+) -> Result<(), EncodeError> {
     check(m.facts.len() == m.history.len())?;
     let mut ids = Vec::new();
     let mut buf = Vec::new();
@@ -276,7 +412,10 @@ fn index(
             section.frame(prior as u64, &buf, compressor)?;
             buf.clear()
         }
-        check(section.raw + buf.len() <= MAX_INDEX)?;
+        ensure_capacity(
+            section.raw.saturating_add(buf.len()) <= MAX_INDEX,
+            "archive history index exceeds size limit",
+        )?;
     }
     if !buf.is_empty() {
         section.frame(prior as u64, &buf, compressor)?;
@@ -290,7 +429,10 @@ fn index(
         }
         section.frame(page.last().unwrap().0, &buf, compressor)?;
     }
-    check(section.raw <= MAX_INDEX)
+    ensure_capacity(
+        section.raw <= MAX_INDEX,
+        "archive history index exceeds size limit",
+    )
 }
 
 fn access_index(
@@ -298,7 +440,7 @@ fn access_index(
     m: &SessionArchiveMeta,
     keys: &[u64],
     compressor: &mut zstd::bulk::Compressor<'_>,
-) -> Result<(), StoreError> {
+) -> Result<(), EncodeError> {
     let cuts: HashMap<_, _> = m
         .history_content_refs
         .iter()
@@ -375,6 +517,50 @@ macro_rules! read_domains {
     ($reader:ident,$m:ident,$($key:literal => $field:ident),*)=>{{ $($m.$field=$reader.domain(2,$key)?;)* }};
 }
 
+pub(super) fn load_or_replay_run_view_status(
+    c: &Connection,
+    run: RunId,
+) -> Result<(crate::fold::RunView, Option<usize>), StoreError> {
+    match crate::sql::load(c, run, &[], false) {
+        Ok(view) => Ok((view, None)),
+        Err(StoreError::InvalidTransition(_)) => {
+            let (spec, _) = crate::sql::spec(c, run)?;
+            let mut view = crate::fold::RunView::admitted(run, spec)?;
+            let mut utterances = 0usize;
+            let mut stmt = c.prepare_cached(
+                "SELECT f.schema_version, maka_content_bytes(b.payload, b.encoding), b.content_sha256
+                 FROM agent_facts f JOIN contents b ON b.id=f.body_content_id
+                 WHERE f.run=?1 ORDER BY f.revision",
+            )?;
+            let mut rows = stmt.query([run.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let ver: u32 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let digest: String = row.get(2)?;
+                crate::session_history::check_bytes(&bytes, &digest)?;
+                let record: maka_agent_facts::durable::RecordedFact =
+                    serde_json::from_slice(&bytes)?;
+                if ver != maka_agent_facts::durable::SCHEMA_VERSION
+                    || record.schema_version != maka_agent_facts::durable::SCHEMA_VERSION
+                {
+                    return Err(invalid("unsupported canonical fact schema version"));
+                }
+                utterances += usize::from(matches!(
+                    record.fact,
+                    maka_agent_facts::durable::Fact::CallUtterance(_)
+                ));
+                view.apply(&record)?;
+            }
+            Ok((view, Some(utterances)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn load_or_replay_run_view(c: &Connection, run: RunId) -> Result<crate::fold::RunView, StoreError> {
+    load_or_replay_run_view_status(c, run).map(|(view, _)| view)
+}
+
 fn build_session_dict(
     c: &Connection,
     inline_samples: &[(i64, usize)],
@@ -417,8 +603,22 @@ pub(super) fn encode(
     m: &SessionArchiveMeta,
     cids: &[i64],
     generation: i64,
-) -> Result<EncodedArchive, StoreError> {
-    check(cids.len() <= MAX_BLOBS && generation > 0)?;
+) -> Result<EncodeOutcome, StoreError> {
+    match encode_inner(c, m, cids, generation) {
+        Ok(encoded) => Ok(EncodeOutcome::Encoded(Box::new(encoded))),
+        Err(EncodeError::Oversized(reason)) => Ok(EncodeOutcome::ExceedsCapacity { reason }),
+        Err(EncodeError::Store(error)) => Err(error),
+    }
+}
+
+fn encode_inner(
+    c: &Connection,
+    m: &SessionArchiveMeta,
+    cids: &[i64],
+    generation: i64,
+) -> Result<EncodedArchive, EncodeError> {
+    check(generation > 0)?;
+    ensure_capacity(cids.len() <= MAX_BLOBS, "archive blob count exceeds limit")?;
     let mut compressor = zstd::bulk::Compressor::new(LEVEL)?;
     let [
         mut history,
@@ -440,31 +640,12 @@ pub(super) fn encode(
         let io = (&mut aux, &mut compressor);
         domains!(write_domains, io, m);
     }
-    let metadata = c
-        .prepare_cached(
-            "SELECT m.sequence,m.is_error,m.image,m.images,m.external_settlement
-         FROM agent_session_history h JOIN agent_history_tool_metadata m USING(sequence)
-         WHERE h.namespace_id=? ORDER BY h.sequence",
-        )?
-        .query_map([crate::namespace::find_id(c, &m.owner, &m.session)?], |r| {
-            Ok((
-                r.get::<_, u64>(0)?,
-                (
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, u32>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    aux.domain(24, &metadata, &mut compressor)?;
     {
         let mut views_buf = Vec::new();
         let mut last_idx = 0u64;
         for (i, run) in m.runs.iter().enumerate() {
             let id: RunId = serde_json::from_value(serde_json::Value::String(run.clone()))?;
-            let view = crate::sql::load(c, id, &[], false)?;
+            let view = load_or_replay_run_view(c, id)?;
             let encoded = serde_json::to_vec(&view)?;
             let entry_len = 8 + encoded.len();
             if !views_buf.is_empty() && views_buf.len() + entry_len > TARGET {
@@ -480,6 +661,111 @@ pub(super) fn encode(
             aux.frame(VIEWS + last_idx, &views_buf, &mut compressor)?;
         }
     }
+    // Key-indexed auxiliary lookup tables (strictly ascending frame keys below IDS):
+    // 1) tool_metadata: key = TOOL_META_BASE | last_sequence
+    {
+        let metadata = c
+            .prepare_cached(
+                "SELECT m.sequence,m.is_error,m.image,m.images,m.external_settlement
+             FROM agent_session_history h JOIN agent_history_tool_metadata m USING(sequence)
+             WHERE h.namespace_id=? ORDER BY h.sequence",
+            )?
+            .query_map([crate::namespace::find_id(c, &m.owner, &m.session)?], |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    (
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, u32>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut buf = Vec::new();
+        let mut last_key = 0u64;
+        for row in &metadata {
+            check(row.0 <= KEY_MASK_60)?;
+            let key = TOOL_META_BASE | row.0;
+            if !buf.is_empty() && buf.len() >= AUX_INDEX_TARGET {
+                aux.frame(last_key, &buf, &mut compressor)?;
+                buf.clear();
+            }
+            serde_json::to_writer(&mut buf, row)?;
+            buf.push(b'\n');
+            last_key = key;
+        }
+        if !buf.is_empty() {
+            aux.frame(last_key, &buf, &mut compressor)?;
+        }
+    }
+    // 2) cell_owners: lightweight (run, cell) -> CellOwner index, key = CELL_OWNERS_BASE | hash60
+    {
+        #[derive(Deserialize)]
+        struct CellViewOwnerOnly {
+            owner: maka_agent_facts::cells::CellOwner,
+        }
+        let mut entries: Vec<(u64, &str, &str, maka_agent_facts::cells::CellOwner)> =
+            Vec::with_capacity(m.cells.len());
+        for cell in &m.cells {
+            let Some(run) = cell.run.as_deref() else {
+                continue;
+            };
+            let view: CellViewOwnerOnly = serde_json::from_str(&cell.body)?;
+            entries.push((
+                cell_owner_key(run, &cell.cell),
+                run,
+                cell.cell.as_str(),
+                view.owner,
+            ));
+        }
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        let mut buf = Vec::new();
+        let mut last_key = 0u64;
+        for (key, run, cell, owner) in &entries {
+            if !buf.is_empty() && buf.len() >= AUX_INDEX_TARGET {
+                aux.frame(last_key, &buf, &mut compressor)?;
+                buf.clear();
+            }
+            serde_json::to_writer(&mut buf, &(run, cell, owner))?;
+            buf.push(b'\n');
+            last_key = *key;
+        }
+        if !buf.is_empty() {
+            aux.frame(last_key, &buf, &mut compressor)?;
+        }
+    }
+    // 3) attempt_steps: lightweight (run, attempt) -> step index, key = ATTEMPT_STEPS_BASE | hash60
+    {
+        let mut entries: Vec<(u64, &AttemptIdRow)> = m
+            .attempt_ids
+            .iter()
+            .map(|r| (attempt_step_key(&r.run, &r.attempt), r))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.run.cmp(&b.1.run))
+                .then_with(|| a.1.attempt.cmp(&b.1.attempt))
+        });
+        let mut buf = Vec::new();
+        let mut last_key = 0u64;
+        for (key, row) in &entries {
+            if !buf.is_empty() && buf.len() >= AUX_INDEX_TARGET {
+                aux.frame(last_key, &buf, &mut compressor)?;
+                buf.clear();
+            }
+            serde_json::to_writer(&mut buf, row)?;
+            buf.push(b'\n');
+            last_key = *key;
+        }
+        if !buf.is_empty() {
+            aux.frame(last_key, &buf, &mut compressor)?;
+        }
+    }
     let mut bodies = vec![false; cids.len()];
     for fact in &m.facts {
         *bodies
@@ -492,9 +778,13 @@ pub(super) fn encode(
     let mut meta_list = Vec::with_capacity(cids.len());
     let mut inline_total = 0usize;
     let mut inline_samples = Vec::new();
+    let max_blob_bytes = max_sqlite_blob_bytes(c)?;
     for (i, &cid) in cids.iter().enumerate() {
         let (sha, len): (String, usize) = info.query_row([cid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        check(len <= i32::MAX as usize && (!bodies[i] || len <= MAX_FACT))?;
+        ensure_capacity(
+            len <= max_blob_bytes && (!bodies[i] || len <= MAX_FACT),
+            "archive fact or blob exceeds size limit",
+        )?;
         if len < LARGE {
             inline_total = inline_total.saturating_add(len);
             if len >= 256 {
@@ -591,7 +881,14 @@ pub(super) fn encode(
     }
     access_index(&mut aux, m, &keys, &mut compressor)?;
     manifest.domain(0, &pins, &mut compressor)?;
-    check(aux.raw <= 128 << 20 && manifest.raw <= MAX_BLOBS * 96)?;
+    ensure_capacity(
+        aux.raw <= MAX_AUX,
+        "archive auxiliary metadata exceeds size limit",
+    )?;
+    ensure_capacity(
+        manifest.raw <= MAX_BLOBS * 96,
+        "archive pin manifest exceeds size limit",
+    )?;
     let sections = [history, directory, aux, text, large, manifest];
     let mut header = ARCHIVE_MAGIC.to_vec();
     header.extend(ARCHIVE_FORMAT_VERSION.to_le_bytes());
@@ -607,7 +904,12 @@ pub(super) fn encode(
         header.extend((len as u64).to_le_bytes());
         header.extend((section.raw as u64).to_le_bytes());
         header.extend(hash(&section.directory));
-        total = bounds(total, len, i32::MAX as usize)?;
+        total = total
+            .checked_add(len)
+            .filter(|end| *end <= max_blob_bytes)
+            .ok_or(EncodeError::Oversized(
+                "compressed archive exceeds SQLite BLOB size limit",
+            ))?;
         logical += section.raw as i64;
     }
     header.extend(hash(&header));
@@ -626,9 +928,17 @@ struct Part {
     len: usize,
     dir: Arc<Frame>,
 }
+type RecentFrames = std::cell::RefCell<[Option<(usize, Arc<Frame>)>; 4]>;
+pub(crate) type ArchiveToolMetadata = (bool, bool, u32, Option<String>);
+
 impl Part {
     fn frames(&self) -> impl DoubleEndedIterator<Item = &[u8]> + ExactSizeIterator {
-        self.dir.bytes.chunks_exact(DESC)
+        self.dir
+            .bytes
+            .as_chunks::<DESC>()
+            .0
+            .iter()
+            .map(<[u8; DESC]>::as_slice)
     }
     fn position(&self, key: u64) -> usize {
         let mut low = 0;
@@ -653,7 +963,8 @@ pub(crate) struct ArchiveReader<'c> {
     facts: usize,
     tail: (i64, String),
     verify: bool,
-    recent: std::cell::RefCell<[Option<(usize, Arc<Frame>)>; 4]>,
+    recent: RecentFrames,
+    dict: std::cell::RefCell<Option<Arc<cache::CachedDict>>>,
 }
 impl<'c> ArchiveReader<'c> {
     pub fn for_run(c: &'c Connection, run: RunId) -> Result<Option<Self>, StoreError> {
@@ -733,7 +1044,7 @@ impl<'c> ArchiveReader<'c> {
         check(count <= MAX_BLOBS && facts <= MAX_INDEX / 84)?;
         let mut parts = Vec::new();
         let mut offset = HEADER;
-        for (i, d) in h[40..HEADER - 16].chunks_exact(40).enumerate() {
+        for (i, d) in h[40..HEADER - 16].as_chunks::<40>().0.iter().enumerate() {
             check(wide(d, 0) == offset as u64)?;
             let len = usize::try_from(wide(d, 8)).map_err(|_| invalid("oversized section"))?;
             let end = bounds(offset, len, stored)?;
@@ -742,7 +1053,7 @@ impl<'c> ArchiveReader<'c> {
             check(
                 (i != 0 || raw <= MAX_INDEX as u64)
                     && (i != 1 || raw == (count * SLOT) as u64)
-                    && (i != 2 || raw <= 128 << 20)
+                    && (i != 2 || raw <= MAX_AUX as u64)
                     && (i != 5 || raw <= (count * 96) as u64),
             )?;
             let sum: [u8; 16] = d[24..].try_into().unwrap();
@@ -750,7 +1061,7 @@ impl<'c> ArchiveReader<'c> {
                 let mut size = [0; 4];
                 blob.read_at_exact(&mut size, offset)?;
                 let n = num(&size, 0);
-                check(n <= MAX_FRAME && n % DESC == 0 && (i != 4 || n == 0))?;
+                check(n <= MAX_FRAME && n.is_multiple_of(DESC) && (i != 4 || n == 0))?;
                 let base = bounds(offset + 4, n, end)?;
                 let mut data = vec![0; n];
                 blob.read_at_exact(&mut data, offset + 4)?;
@@ -761,7 +1072,7 @@ impl<'c> ArchiveReader<'c> {
                 let frame_count = n / DESC;
                 let mut needs_dict = false;
                 let mut has_dict = false;
-                for (fidx, desc) in data.chunks_exact(DESC).enumerate() {
+                for (fidx, desc) in data.as_chunks::<DESC>().0.iter().enumerate() {
                     let key = wide(desc, 0);
                     let size = num(desc, 16);
                     let decoded = num(desc, 20);
@@ -832,9 +1143,13 @@ impl<'c> ArchiveReader<'c> {
             tail: (seq, tail),
             verify,
             recent: Default::default(),
+            dict: Default::default(),
         }))
     }
     fn text_dict(&self) -> Result<Arc<cache::CachedDict>, StoreError> {
+        if let Some(cached) = self.dict.borrow().as_ref() {
+            return Ok(Arc::clone(cached));
+        }
         let part = &self.parts[3];
         let idx = part.position(DICT_KEY);
         let d = part
@@ -862,11 +1177,14 @@ impl<'c> ArchiveReader<'c> {
             check(decoder.read(&mut [0])? == 0)?;
             Ok(data)
         };
-        if self.verify {
+        let loaded = if self.verify {
             let bytes = build()?;
-            return Ok(cache::uncached_dict(&bytes));
-        }
-        cache::load_dict(Key(self.id, start, sum), raw, build)
+            cache::uncached_dict(&bytes)
+        } else {
+            cache::load_dict(Key(self.id, start, sum), raw, build)?
+        };
+        *self.dict.borrow_mut() = Some(Arc::clone(&loaded));
+        Ok(loaded)
     }
     fn frame(&self, i: usize, index: usize) -> Result<Arc<Frame>, StoreError> {
         let part = &self.parts[i];
@@ -880,14 +1198,17 @@ impl<'c> ArchiveReader<'c> {
         let codec = num(d, 24) as u32;
         bounds(start, size, part.base + part.len)?;
         let sum = d[28..].try_into().unwrap();
-        if !self.verify
-            && i < 4
+        // Reuse verified frames within this reader instance (including open_verified)
+        // so sequential directory-page slot scans do not re-decompress 96 KiB pages per slot.
+        if i < 4
             && let Some((idx, frame)) = &self.recent.borrow()[i]
             && *idx == index
         {
             return Ok(Arc::clone(frame));
         }
         let decode_fn = || -> Result<Vec<u8>, StoreError> {
+            #[cfg(test)]
+            perf_counters::record_frame_decompress(i, raw);
             let mut compressed = vec![0; size];
             self.blob.read_at_exact(&mut compressed, start)?;
             check(
@@ -919,7 +1240,7 @@ impl<'c> ArchiveReader<'c> {
         } else {
             cache::load(Key(self.id, start, sum), Some(raw), size, decode_fn)?
         };
-        if !self.verify && i < 4 {
+        if i < 4 {
             self.recent.borrow_mut()[i] = Some((index, Arc::clone(&frame)))
         }
         Ok(frame)
@@ -955,7 +1276,7 @@ impl<'c> ArchiveReader<'c> {
             .frames()
             .nth(frame_idx)
             .ok_or_else(|| invalid("missing archive run view frame"))?;
-        check(wide(d, 0) >= VIEWS && wide(d, 0) < IDS)?;
+        check(wide(d, 0) >= VIEWS && wide(d, 0) < TOOL_META_BASE)?;
         let frame = self.frame(2, frame_idx)?;
         let mut slice = frame.bytes.as_slice();
         let mut found = None;
@@ -984,18 +1305,378 @@ impl<'c> ArchiveReader<'c> {
         )?;
         Ok(view)
     }
-    pub fn tool_metadata(
-        &self,
-        seq: u64,
-    ) -> Result<Option<(bool, bool, u32, Option<String>)>, StoreError> {
-        Ok(self
-            .domain::<(u64, _)>(2, 24)?
-            .into_iter()
-            .find(|r| r.0 == seq)
-            .map(|r| r.1))
+    fn aux_range_frames(&self, start_key: u64, end_key: u64) -> (Vec<usize>, usize, [u8; 16]) {
+        let p = &self.parts[2];
+        let mut frame_indices = Vec::new();
+        let mut total_raw = 0usize;
+        let mut hasher = Sha256::new();
+        for (idx, d) in p
+            .frames()
+            .enumerate()
+            .skip(p.position(start_key))
+            .take_while(|(_, d)| wide(d, 0) < end_key)
+        {
+            frame_indices.push(idx);
+            total_raw = total_raw.saturating_add(num(d, 20));
+            hasher.update(&d[28..44]);
+        }
+        let sum: [u8; 16] = hasher.finalize()[..16].try_into().unwrap();
+        (frame_indices, total_raw, sum)
     }
-    pub fn attempt_ids(&self) -> Result<Vec<AttemptIdRow>, StoreError> {
-        self.domain(2, 9)
+    #[cfg(test)]
+    pub(in crate::cold_archive) fn aux_key_range_frame_count(
+        &self,
+        start_key: u64,
+        end_key: u64,
+    ) -> usize {
+        self.aux_range_frames(start_key, end_key).0.len()
+    }
+    fn parse_seq_prefix(line: &[u8]) -> Option<u64> {
+        let rest = line.strip_prefix(b"[")?;
+        let comma = rest.iter().position(|&b| b == b',')?;
+        std::str::from_utf8(&rest[..comma]).ok()?.parse().ok()
+    }
+    pub fn tool_metadata(&self, seq: u64) -> Result<Option<ArchiveToolMetadata>, StoreError> {
+        if seq > KEY_MASK_60 {
+            return Ok(None);
+        }
+        let p = &self.parts[2];
+        let start_idx = p.position(TOOL_META_BASE);
+        let end_idx = p.position(CELL_OWNERS_BASE);
+        if start_idx >= end_idx {
+            return Ok(None);
+        }
+        let budget = cache::budget();
+        if !self.verify && budget > 0 {
+            let (frame_indices, total_raw, sum) =
+                self.aux_range_frames(TOOL_META_BASE, CELL_OWNERS_BASE);
+            let est_mem = total_raw.saturating_mul(2).saturating_add(4096);
+            if est_mem <= budget / 2 {
+                let map = cache::load_parsed::<HashMap<u64, ArchiveToolMetadata>>(
+                    Key(self.id, TOOL_METADATA_CACHE_TAG, sum),
+                    || {
+                        let mut map = HashMap::new();
+                        let mut mem = 0usize;
+                        for &idx in &frame_indices {
+                            let frame = self.frame(2, idx)?;
+                            for row in serde_json::Deserializer::from_slice(&frame.bytes)
+                                .into_iter::<(u64, ArchiveToolMetadata)>()
+                            {
+                                let (row_seq, meta) = row?;
+                                #[cfg(test)]
+                                perf_counters::inc_tool_metadata_row();
+                                mem =
+                                    mem.saturating_add(48 + meta.3.as_ref().map_or(0, String::len));
+                                map.insert(row_seq, meta);
+                            }
+                        }
+                        Ok((map, mem))
+                    },
+                )?;
+                return Ok(map.get(&seq).cloned());
+            }
+        }
+        // Direct O(log F) key->frame positioning: each tool_metadata frame key is
+        // TOOL_META_BASE | max_seq_in_frame, so at most 1 frame can contain seq.
+        let target_key = TOOL_META_BASE | seq;
+        let idx = p.position(target_key);
+        if idx >= end_idx {
+            return Ok(None);
+        }
+        let frame = self.frame(2, idx)?;
+        for line in frame.bytes.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(row_seq) = Self::parse_seq_prefix(line) {
+                if row_seq < seq {
+                    continue;
+                }
+                if row_seq > seq {
+                    return Ok(None);
+                }
+            }
+            #[cfg(test)]
+            perf_counters::inc_tool_metadata_row();
+            let (row_seq, meta): (u64, ArchiveToolMetadata) = serde_json::from_slice(line)?;
+            if row_seq == seq {
+                return Ok(Some(meta));
+            }
+            if row_seq > seq {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+    pub fn attempt_steps_for(
+        &self,
+        needed: &std::collections::HashSet<(&str, &str)>,
+    ) -> Result<HashMap<(String, String), String>, StoreError> {
+        if needed.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let p = &self.parts[2];
+        let start_idx = p.position(ATTEMPT_STEPS_BASE);
+        let end_idx = p.position(IDS);
+        if start_idx >= end_idx {
+            return Ok(HashMap::new());
+        }
+        let budget = cache::budget();
+        if !self.verify && budget > 0 {
+            let (frame_indices, total_raw, sum) = self.aux_range_frames(ATTEMPT_STEPS_BASE, IDS);
+            let est_mem = total_raw.saturating_mul(2).saturating_add(4096);
+            if est_mem <= budget / 2 {
+                let map = cache::load_parsed::<HashMap<(String, String), String>>(
+                    Key(self.id, ATTEMPT_STEPS_CACHE_TAG, sum),
+                    || {
+                        let mut map = HashMap::new();
+                        let mut mem = 0usize;
+                        for &idx in &frame_indices {
+                            let frame = self.frame(2, idx)?;
+                            for row in serde_json::Deserializer::from_slice(&frame.bytes)
+                                .into_iter::<AttemptIdRow>()
+                            {
+                                let row = row?;
+                                #[cfg(test)]
+                                perf_counters::inc_attempt_step_row();
+                                mem = mem.saturating_add(
+                                    row.run.len() + row.attempt.len() + row.step.len() + 96,
+                                );
+                                map.insert((row.run, row.attempt), row.step);
+                            }
+                        }
+                        Ok((map, mem))
+                    },
+                )?;
+                let mut out = HashMap::with_capacity(needed.len());
+                for &(run, attempt) in needed {
+                    let key = (run.to_owned(), attempt.to_owned());
+                    if let Some(step) = map.get(&key) {
+                        out.insert(key, step.clone());
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        // Direct O(log F) key->frame positioning for uncached/oversized readers:
+        // group needed keys by their exact target frame index so only hit frames are decompressed.
+        let mut by_frame: std::collections::BTreeMap<usize, Vec<(u64, &str, &str)>> =
+            std::collections::BTreeMap::new();
+        for &(run, attempt) in needed {
+            let key = attempt_step_key(run, attempt);
+            let idx = p.position(key);
+            if idx < end_idx {
+                by_frame.entry(idx).or_default().push((key, run, attempt));
+            }
+        }
+        let mut out = HashMap::with_capacity(needed.len());
+        let mut overflow_probes: Vec<(usize, u64, &str, &str)> = Vec::new();
+        for (idx, group) in by_frame {
+            let frame = self.frame(2, idx)?;
+            let frame_key = wide(&p.dir.bytes, idx * DESC);
+            for line in frame.bytes.split(|&b| b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if !group.iter().any(|(_, _, attempt)| {
+                    let needle = attempt.as_bytes();
+                    line.windows(needle.len()).any(|w| w == needle)
+                }) {
+                    continue;
+                }
+                #[cfg(test)]
+                perf_counters::inc_attempt_step_row();
+                let row: AttemptIdRow = serde_json::from_slice(line)?;
+                if needed.contains(&(row.run.as_str(), row.attempt.as_str())) {
+                    out.insert((row.run, row.attempt), row.step);
+                }
+            }
+            for (key, run, attempt) in group {
+                if frame_key == key && !out.contains_key(&(run.to_owned(), attempt.to_owned())) {
+                    overflow_probes.push((idx + 1, key, run, attempt));
+                }
+            }
+        }
+        for (mut idx, key, run, attempt) in overflow_probes {
+            while idx < end_idx {
+                let frame = self.frame(2, idx)?;
+                let needle = attempt.as_bytes();
+                for line in frame.bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() || !line.windows(needle.len()).any(|w| w == needle) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    perf_counters::inc_attempt_step_row();
+                    let row: AttemptIdRow = serde_json::from_slice(line)?;
+                    if row.run == run && row.attempt == attempt {
+                        out.insert((row.run, row.attempt), row.step);
+                        break;
+                    }
+                }
+                if out.contains_key(&(run.to_owned(), attempt.to_owned()))
+                    || wide(&p.dir.bytes, idx * DESC) > key
+                {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        Ok(out)
+    }
+    pub fn cell_owners_for(
+        &self,
+        needed: &std::collections::HashSet<(&str, &str)>,
+    ) -> Result<HashMap<(String, String), maka_agent_facts::cells::CellOwner>, StoreError> {
+        if needed.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let p = &self.parts[2];
+        let start_idx = p.position(CELL_OWNERS_BASE);
+        let end_idx = p.position(ATTEMPT_STEPS_BASE);
+        if start_idx >= end_idx {
+            return Ok(HashMap::new());
+        }
+        type CellOwnerEntry = (String, String, maka_agent_facts::cells::CellOwner);
+        let budget = cache::budget();
+        if !self.verify && budget > 0 {
+            let (frame_indices, total_raw, sum) =
+                self.aux_range_frames(CELL_OWNERS_BASE, ATTEMPT_STEPS_BASE);
+            let est_mem = total_raw.saturating_mul(2).saturating_add(4096);
+            if est_mem <= budget / 2 {
+                let map = cache::load_parsed::<
+                    HashMap<(String, String), maka_agent_facts::cells::CellOwner>,
+                >(Key(self.id, CELL_OWNERS_CACHE_TAG, sum), || {
+                    let mut map = HashMap::new();
+                    let mut mem = 0usize;
+                    for &idx in &frame_indices {
+                        let frame = self.frame(2, idx)?;
+                        for row in serde_json::Deserializer::from_slice(&frame.bytes)
+                            .into_iter::<CellOwnerEntry>()
+                        {
+                            let (run, cell, owner) = row?;
+                            #[cfg(test)]
+                            perf_counters::inc_cell_owner_row();
+                            mem = mem.saturating_add(run.len() + cell.len() + 128);
+                            map.insert((run, cell), owner);
+                        }
+                    }
+                    Ok((map, mem))
+                })?;
+                let mut out = HashMap::with_capacity(needed.len());
+                for &(run, cell) in needed {
+                    let key = (run.to_owned(), cell.to_owned());
+                    if let Some(owner) = map.get(&key) {
+                        out.insert(key, owner.clone());
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        // Direct O(log F) key->frame positioning on the lightweight cell_owners index:
+        // never opens domain 6 (full CellRow bodies) and never scans from frame 0.
+        let mut by_frame: std::collections::BTreeMap<usize, Vec<(u64, &str, &str)>> =
+            std::collections::BTreeMap::new();
+        for &(run, cell) in needed {
+            let key = cell_owner_key(run, cell);
+            let idx = p.position(key);
+            if idx < end_idx {
+                by_frame.entry(idx).or_default().push((key, run, cell));
+            }
+        }
+        let mut out = HashMap::with_capacity(needed.len());
+        let mut overflow_probes: Vec<(usize, u64, &str, &str)> = Vec::new();
+        for (idx, group) in by_frame {
+            let frame = self.frame(2, idx)?;
+            let frame_key = wide(&p.dir.bytes, idx * DESC);
+            for line in frame.bytes.split(|&b| b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if !group.iter().any(|(_, _, cell)| {
+                    let needle = cell.as_bytes();
+                    line.windows(needle.len()).any(|w| w == needle)
+                }) {
+                    continue;
+                }
+                #[cfg(test)]
+                perf_counters::inc_cell_owner_row();
+                let (run, cell, owner): CellOwnerEntry = serde_json::from_slice(line)?;
+                if needed.contains(&(run.as_str(), cell.as_str())) {
+                    out.insert((run, cell), owner);
+                }
+            }
+            for (key, run, cell) in group {
+                if frame_key == key && !out.contains_key(&(run.to_owned(), cell.to_owned())) {
+                    overflow_probes.push((idx + 1, key, run, cell));
+                }
+            }
+        }
+        for (mut idx, key, run, cell) in overflow_probes {
+            while idx < end_idx {
+                let frame = self.frame(2, idx)?;
+                let needle = cell.as_bytes();
+                for line in frame.bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() || !line.windows(needle.len()).any(|w| w == needle) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    perf_counters::inc_cell_owner_row();
+                    let (row_run, row_cell, owner): CellOwnerEntry = serde_json::from_slice(line)?;
+                    if row_run == run && row_cell == cell {
+                        out.insert((row_run, row_cell), owner);
+                        break;
+                    }
+                }
+                if out.contains_key(&(run.to_owned(), cell.to_owned()))
+                    || wide(&p.dir.bytes, idx * DESC) > key
+                {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        Ok(out)
+    }
+    fn parse_entry(data: &[u8], count: usize) -> Result<Entry, StoreError> {
+        let seq = wide(data, 0);
+        let (run, fact_id, kind, step, attempt, tool_use_id, tool_name): (
+            String,
+            String,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) = serde_json::from_slice(&data[84..])?;
+        let entry = Entry(
+            HistoryRow {
+                sequence: seq as i64,
+                run: run.clone(),
+                fact_id: fact_id.clone(),
+                admission_sequence: wide(data, 8) as i64,
+                step,
+                attempt,
+                kind,
+                prefix_digest: format!("sha256:{}", hex::encode(&data[44..76])),
+                tool_use_id,
+                tool_start: data[76] as i64,
+                opening_message: data[77] as i64,
+                result_source: data[78] as i64,
+                historical: data[79] as i64,
+                tool_name,
+            },
+            FactRow {
+                sequence: seq as i64,
+                id: fact_id,
+                run,
+                revision: wide(data, 16) as i64,
+                at: wide(data, 24) as i64,
+                schema_version: wide(data, 32) as i64,
+                body_blob: num(data, 40) as u32,
+            },
+        );
+        check(seq <= i64::MAX as u64 && (entry.1.body_blob as usize) < count)?;
+        Ok(entry)
     }
     pub fn range(
         &self,
@@ -1015,74 +1696,72 @@ impl<'c> ArchiveReader<'c> {
         for j in start..stop {
             let idx = if reverse { stop - 1 - (j - start) } else { j };
             let f = self.frame(0, idx)?;
-            let mut data = f.bytes.as_slice();
-            let mut page = Vec::new();
+            let bytes = f.bytes.as_slice();
+            let mut pos = 0usize;
             let mut last = if idx == 0 {
                 0
             } else {
                 wide(&p.dir.bytes, (idx - 1) * DESC)
             };
-            while !data.is_empty() {
-                check(data.len() >= 84)?;
-                let end = bounds(84, num(data, 80), data.len())?;
-                let seq = wide(data, 0);
-                check(
-                    seq > last
-                        && seq <= i64::MAX as u64
-                        && wide(data, 8) > 0
-                        && wide(data, 8) <= seq
-                        && data[76..80].iter().all(|&b| b <= 1),
-                )?;
-                last = seq;
-                if seq > after && seq <= through {
-                    let (run, fact_id, kind, step, attempt, tool_use_id, tool_name): (
-                        String,
-                        String,
-                        _,
-                        _,
-                        _,
-                        _,
-                        _,
-                    ) = serde_json::from_slice(&data[84..end])?;
-                    let entry = Entry(
-                        HistoryRow {
-                            sequence: seq as i64,
-                            run: run.clone(),
-                            fact_id: fact_id.clone(),
-                            admission_sequence: wide(data, 8) as i64,
-                            step,
-                            attempt,
-                            kind,
-                            prefix_digest: format!("sha256:{}", hex::encode(&data[44..76])),
-                            tool_use_id,
-                            tool_start: data[76] as i64,
-                            opening_message: data[77] as i64,
-                            result_source: data[78] as i64,
-                            historical: data[79] as i64,
-                            tool_name,
-                        },
-                        FactRow {
-                            sequence: seq as i64,
-                            id: fact_id,
-                            run,
-                            revision: wide(data, 16) as i64,
-                            at: wide(data, 24) as i64,
-                            schema_version: wide(data, 32) as i64,
-                            body_blob: num(data, 40) as u32,
-                        },
-                    );
-                    check(seq <= i64::MAX as u64 && (entry.1.body_blob as usize) < self.count)?;
-                    if keep(&entry) {
-                        page.push(entry);
+            if !reverse {
+                while pos < bytes.len() {
+                    check(bytes.len() - pos >= 84)?;
+                    let slice = &bytes[pos..];
+                    let end = bounds(84, num(slice, 80), slice.len())?;
+                    let seq = wide(slice, 0);
+                    check(
+                        seq > last
+                            && seq <= i64::MAX as u64
+                            && wide(slice, 8) > 0
+                            && wide(slice, 8) <= seq
+                            && slice[76..80].iter().all(|&b| b <= 1),
+                    )?;
+                    last = seq;
+                    if seq > after && seq <= through && out.len() < limit {
+                        let entry = Self::parse_entry(&slice[..end], self.count)?;
+                        if keep(&entry) {
+                            out.push(entry);
+                        }
+                    }
+                    pos += end;
+                    if !self.verify && (seq >= through || out.len() == limit) {
+                        break;
                     }
                 }
-                data = &data[end..];
+                if self.verify || pos == bytes.len() {
+                    check(last == wide(&p.dir.bytes, idx * DESC))?;
+                }
+            } else {
+                let mut window = Vec::new();
+                while pos < bytes.len() {
+                    check(bytes.len() - pos >= 84)?;
+                    let slice = &bytes[pos..];
+                    let end = bounds(84, num(slice, 80), slice.len())?;
+                    let seq = wide(slice, 0);
+                    check(
+                        seq > last
+                            && seq <= i64::MAX as u64
+                            && wide(slice, 8) > 0
+                            && wide(slice, 8) <= seq
+                            && slice[76..80].iter().all(|&b| b <= 1),
+                    )?;
+                    last = seq;
+                    if seq > after && seq <= through {
+                        window.push((pos, pos + end));
+                    }
+                    pos += end;
+                }
+                check(last == wide(&p.dir.bytes, idx * DESC))?;
+                for (rec_start, rec_end) in window.into_iter().rev() {
+                    let entry = Self::parse_entry(&bytes[rec_start..rec_end], self.count)?;
+                    if keep(&entry) {
+                        out.push(entry);
+                        if out.len() == limit {
+                            break;
+                        }
+                    }
+                }
             }
-            check(last == wide(&p.dir.bytes, idx * DESC))?;
-            if reverse {
-                page.reverse()
-            }
-            out.extend(page.into_iter().take(limit - out.len()));
             if out.len() == limit {
                 break;
             }
@@ -1099,8 +1778,14 @@ impl<'c> ArchiveReader<'c> {
         let p = &self.parts[0];
         for idx in p.position(key)..p.frames().len() {
             let f = self.frame(0, idx)?;
-            check(f.bytes.len() % 16 == 0)?;
-            for d in f.bytes.chunks_exact(16).filter(|d| wide(d, 0) == key) {
+            check(f.bytes.len().is_multiple_of(16))?;
+            for d in f
+                .bytes
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .filter(|d| wide(d.as_slice(), 0) == key)
+            {
                 if let Some(e) = self.at(wide(d, 8))?
                     && e.0.fact_id == id
                 {
@@ -1247,6 +1932,18 @@ impl<'c> ArchiveReader<'c> {
             Kind::ExternalPin => self.external(&s),
         }
     }
+    pub(super) fn read_all_blobs(&self) -> Result<Vec<ArchiveBlob>, StoreError> {
+        let mut blobs = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            let slot = self.slot(i)?;
+            let bytes = self.bytes(&slot, 0, slot.len)?;
+            blobs.push(ArchiveBlob {
+                sha256: slot.sha,
+                bytes,
+            });
+        }
+        Ok(blobs)
+    }
     pub(super) fn decode(&self, owner: &str, session: &str) -> Result<DecodedArchive, StoreError> {
         check(
             crate::namespace::find_id(self.c, owner, session)?.map(|id| id.as_i64())
@@ -1331,15 +2028,38 @@ impl ArchiveReader<'_> {
     pub fn tail(&self) -> (u64, String) {
         (self.tail.0 as u64, self.tail.1.clone())
     }
+    pub fn tail_sequence(&self) -> u64 {
+        self.tail.0 as u64
+    }
+    pub fn run_fact_through(
+        &self,
+        run: &str,
+        bound: u64,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let clamped = bound.min(self.tail_sequence());
+        Ok(self
+            .range(0, clamped, true, 1, |e| e.0.run == run)?
+            .pop()
+            .map(|e| (e.sequence(), e.1.revision as u64)))
+    }
     pub fn admission(&self, run: RunId) -> Result<Entry, StoreError> {
         let name = run.to_string();
-        let seq = self
+        let seq: Option<u64> = self
             .c
             .prepare_cached("SELECT admission_sequence FROM agent_runs WHERE run=?")?
-            .query_row([&name], |r| r.get(0))?;
-        self.at(seq)?
-            .filter(|e| e.1.revision == 1 && e.0.run == name)
-            .ok_or_else(|| invalid("missing archive admission"))
+            .query_row([&name], |r| r.get(0))
+            .optional()?;
+        if let Some(seq) = seq {
+            return self
+                .at(seq)?
+                .filter(|e| e.1.revision == 1 && e.0.run == name)
+                .ok_or_else(|| invalid("missing archive admission"));
+        }
+        self.range(0, self.tail_sequence(), false, 1, |e| {
+            e.0.run == name && e.1.revision == 1
+        })?
+        .pop()
+        .ok_or_else(|| invalid("missing archive admission"))
     }
     pub fn cell_owner(
         &self,
@@ -1347,12 +2067,11 @@ impl ArchiveReader<'_> {
         cell: &str,
     ) -> Result<maka_agent_facts::cells::CellOwner, StoreError> {
         let name = run.to_string();
-        let row = self
-            .domain::<CellRow>(2, 6)?
-            .into_iter()
-            .find(|r| r.cell == cell && r.run.as_ref() == Some(&name))
-            .ok_or_else(|| invalid("missing archive cell"))?;
-        Ok(serde_json::from_str::<maka_agent_facts::cells::CellView>(&row.body)?.owner)
+        let mut needed = std::collections::HashSet::with_capacity(1);
+        needed.insert((name.as_str(), cell));
+        self.cell_owners_for(&needed)?
+            .remove(&(name, cell.to_owned()))
+            .ok_or_else(|| invalid("missing archive cell"))
     }
     pub fn content(
         &self,
@@ -1374,8 +2093,8 @@ impl ArchiveReader<'_> {
         let part = &self.parts[2];
         for i in part.position(key)..part.frames().len() {
             let frame = self.frame(2, i)?;
-            check(frame.bytes.len() % 24 == 0)?;
-            for row in frame.bytes.chunks_exact(24) {
+            check(frame.bytes.len().is_multiple_of(24))?;
+            for row in frame.bytes.as_chunks::<24>().0 {
                 if wide(row, 0) != key
                     || num(row, 8) != run_idx
                     || through.is_some_and(|cut| wide(row, 16) > cut)
@@ -1423,7 +2142,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn malformed_archive_fails_closed() {
-        let (_temp, c, owner, session, _) = super::super::tests::offline(115).await;
+        let (_temp, c, owner, session, _) = super::super::tests::offline(131).await;
         let tx = c.unchecked_transaction().unwrap();
         assert!(matches!(
             freeze_session_sync(&tx, &owner, &session, 1).unwrap(),
