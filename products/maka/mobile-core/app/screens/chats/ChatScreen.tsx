@@ -146,6 +146,8 @@ import {
   disconnected,
   type Feedback,
 } from './bakaFeedback';
+import { ChatTitle } from './ChatTitle';
+import { workspaceLeaf } from '../../state/filePath';
 import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
@@ -197,7 +199,12 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
-import { resolveChatSubtitleLine, showChatFilesEntry } from './chatWorkspaceChrome';
+import {
+  chatHeaderMenu,
+  contextPinFolded,
+  resolveChatSubtitleLine,
+  showChatFilesEntry,
+} from './chatWorkspaceChrome';
 import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
@@ -1303,7 +1310,9 @@ export function ChatScreen(
     }
     if (props.bakaHome)
       return savedHosts().length > 1 ? tr('{name} Baka', { name: hostName() }) : 'Baka';
-    return side() && showContext() ? resolvedTitle() : backTitle();
+    if (!side()) return backTitle();
+    const labeled = platform.os === 'ios' ? titleDetail()?.side : showContext();
+    return labeled ? resolvedTitle() : backTitle();
   };
   const bakaWork = computed(() => {
     if (!isBaka()) return [];
@@ -3944,6 +3953,9 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(platform.os === 'ios' && canBringBack()
+          ? [{ id: 'bring-main', label: bringBackLabel(), icon: 'link' }]
+          : []),
         ...workMenu().items,
         ...(!isBaka() && familyAvailable()
           ? [
@@ -4045,6 +4057,7 @@ export function ChatScreen(
   );
   const selectNavigationAction = (id: string, zoomSource?: string) => {
     if (!props.active() || selection.active()) return;
+    if (id === 'bring-main' && canBringBack()) return void bringBack();
     if (id === 'new-chat' && !props.pendingSide && hostOnline()) {
       inputRef?.blur();
       return props.onNewChat();
@@ -4195,7 +4208,8 @@ export function ChatScreen(
     }
   };
   const titleStatus = computed(() => {
-    if (!hostOnline()) return props.bakaHome ? null : hostStatusText(rootId);
+    if (!hostOnline())
+      return props.bakaHome || platform.os === 'ios' ? null : hostStatusText(rootId);
     if (props.bakaHome && (choices().length || inlineInteractions().length))
       return tr('Waiting for your response');
     const run = ctrl.runTarget();
@@ -4208,10 +4222,35 @@ export function ChatScreen(
     windowSize().height >= windowSize().width &&
     (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
 
-  const barInsets = safeAreaInsets();
-  const barWidth = () => windowSize().width - barInsets().left - barInsets().right;
-  // Keep the member picker on compact bars, but put its counter in the menu.
-  const compactMembers = () => barWidth() < 640;
+  const primaryItem = computed(() => {
+    if (props.bakaHome) return [pendingButton(props.bakaHome.pending)];
+    if (ctrl.isRoom())
+      return [
+        {
+          key: 'info',
+          symbol: 'info.circle',
+          label: tr('Room info'),
+          onPress: () => openDetails(),
+        },
+      ];
+    if (workMembers().length > 1 && props.onFamily)
+      return [
+        {
+          key: 'work-members',
+          symbol: 'person.2',
+          label: tr('Switch conversation') + ' · ' + workMemberBadge(),
+          menu: workMemberItems().map((entry) => ({
+            label: entry.checked ? workMemberBadge() + ' · ' + entry.label : entry.label,
+            checked: entry.checked,
+            disabled: entry.disabled,
+            onSelect: () => switchWorkMember(entry),
+          })),
+        },
+      ];
+    return showChatFilesEntry({ isRoom: false, isBaka: bakaChrome() }).headerButton
+      ? [{ key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles }]
+      : [];
+  });
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
@@ -4224,87 +4263,37 @@ export function ChatScreen(
       sideDraft || selection.active()
         ? []
         : [
-            ...(props.bakaHome ? [pendingButton(props.bakaHome.pending)] : []),
-            ...(ctrl.isRoom()
-              ? [
-                  {
-                    key: 'info',
-                    symbol: 'info.circle',
-                    label: tr('Room info'),
-                    onPress: () => openDetails(),
-                  },
-                ]
-              : showChatFilesEntry({ isRoom: false, isBaka: bakaChrome() }).headerButton
-                ? [
-                    {
-                      key: 'files',
-                      symbol: 'folder',
-                      label: tr('Files & Changes'),
-                      onPress: openFiles,
-                    },
-                  ]
-                : []),
-            ...(workMembers().length > 1 && props.onFamily
-              ? [
-                  {
-                    key: 'work-members',
-                    symbol: 'person.2',
-                    title: compactMembers() ? undefined : workMemberBadge(),
-                    label: tr('Switch conversation') + ' · ' + workMemberBadge(),
-                    menu: workMemberItems().map((entry) => ({
-                      label:
-                        entry.checked && compactMembers()
-                          ? workMemberBadge() + ' · ' + entry.label
-                          : entry.label,
-                      checked: entry.checked,
-                      disabled: entry.disabled,
-                      onSelect: () => switchWorkMember(entry),
-                    })),
-                  },
-                ]
-              : []),
-            ...(canBringBack()
-              ? [
-                  {
-                    key: 'bring-main',
-                    symbol: 'link',
-                    label: bringBackLabel(),
-                    onPress: () => void bringBack(),
-                  },
-                ]
-              : []),
             {
               key: 'more',
               transitionId: 'chats-overflow',
               symbol: 'ellipsis.circle',
               label: tr('More'),
-              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-                label,
-                symbol: icon ?? undefined,
-                disabled: Boolean(disabled),
-                destructive,
-                onSelect: () => selectNavigationAction(id),
-              })),
+              menu: chatHeaderMenu(
+                navigationMenu(),
+                ctrl.isRoom() ? 'room' : isBaka() ? 'baka' : 'agent',
+                primaryItem()[0]?.key,
+                selectNavigationAction,
+                tr,
+              ),
             },
+            ...primaryItem(),
           ],
   }));
-  const titleDetail = () => {
+  const titleDetail = computed(() => {
     if (dropHint() || !fitsTitleStatus()) return null;
-    return (
-      titleStatus() ||
-      (platform.os === 'ios' && !pending && !ctrl.isRoom() && !bakaChrome() && !selection.active()
-        ? subtitleLine()
-        : null)
-    );
-  };
-  const titleWidth = () => {
-    // Reserve the back button, both margins and the trailing glass group before NSH measures text.
-    const button = Math.min(62, 55 + Math.max(0, fontScale() - 1) * 32);
-    const items = nativeHeader().headerRightItems;
-    const counter = !compactMembers() && items.some((item) => item.key === 'work-members');
-    const reserved = 2 * (spacing.pageX + 12) + (1 + items.length + Number(counter)) * button;
-    return Math.max(44, Math.min(320, barWidth() - reserved));
-  };
+    const status = titleStatus();
+    if (status) return { text: status, side: false };
+    if (platform.os !== 'ios' || pending || selection.active()) return null;
+    if (
+      !ctrl.isRoom() &&
+      (side() ||
+        ctrl.forking() ||
+        manualWorkMode() ||
+        (!bakaChrome() && workspaceLeaf(session().workspace?.path)))
+    )
+      return { text: subtitleLine(), side: side() && !ctrl.forking() };
+    return savedHosts().length > 1 ? { text: hostName(), side: false } : null;
+  });
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
@@ -4439,7 +4428,7 @@ export function ChatScreen(
     <NavPage
       style={{ flex: 1 }}
       title={headerTitle()}
-      headerBackTitle={backTitle()}
+      headerBackTitle={tr('Back')}
       headerTitle={
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
@@ -4453,40 +4442,13 @@ export function ChatScreen(
             onOpenAutomations={(id) => props.onOpenAutomations?.({ rootId: id })}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
-        ) : titleDetail() ? (
-          <View
-            accessible
-            role="header"
-            accessibilityLabel={headerTitle() + ' · ' + titleDetail()}
-            style={{
-              width: platform.os === 'ios' ? titleWidth() : undefined,
-              flexShrink: 1,
-              minWidth: 0,
-            }}
-          >
-            <Text
-              style={{
-                ...type.headline,
-                color: token('glass-foreground'),
-                textAlign: 'center',
-                numberOfLines: 1,
-                textOverflow: 'ellipsis',
-              }}
-            >
-              {headerTitle()}
-            </Text>
-            <Text
-              style={{
-                ...type.caption,
-                color: token('glass-muted'),
-                textAlign: 'center',
-                numberOfLines: 1,
-                textOverflow: 'ellipsis-middle',
-              }}
-            >
-              {titleDetail()}
-            </Text>
-          </View>
+        ) : titleDetail() || (platform.os === 'ios' && !hostOnline() && !selection.active()) ? (
+          <ChatTitle
+            title={headerTitle()}
+            detail={titleDetail()?.text}
+            rootId={rootId}
+            rightItems={nativeHeader().headerRightItems.length}
+          />
         ) : undefined
       }
       headerBackVisible={!selection.active() && !sideDraft?.busy()}
@@ -4639,18 +4601,25 @@ export function ChatScreen(
     const pillHeight = signal(26);
     const glassHeader = () => useLiquidGlass() && !ctrl.isRoom() && !pending;
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
+    const left = () => Math.max(spacing.pageX, insets().left);
+    const right = () => Math.max(spacing.pageX, insets().right);
+    const activePinId = computed(() => contextPins().items[contextPage()]?.id);
+    const contextFolded = computed(() =>
+      contextPinFolded(activePinId(), folded(), windowSize().width - left() - right(), fontScale()),
+    );
     const tuckedPin = () => {
       if (!glassHeader() || !showLatest() || dropHint()) return false;
-      const id = contextPins().items[contextPage()]?.id;
+      const id = activePinId();
       return id === 'baka-work' || id === 'goal';
     };
     const headerEdge = () =>
       showContext() && !tuckedPin() && !dropHint() && contextPins().items.length
-        ? transcriptLayout().overlayTop + contextPageHeight(folded())
+        ? transcriptLayout().overlayTop + contextPageHeight(contextFolded())
         : insets().top;
-    const titleOwnsContext = () => !contextPins().items.length && !titleStatus() && !!titleDetail();
+    const omitContextPill = () =>
+      platform.os === 'ios' && !contextPins().items.length && !dropHint();
     const contextHeight = () =>
-      titleOwnsContext()
+      omitContextPill()
         ? 0
         : contextPins().items.length
           ? contextPageHeight(false) + 2 * spacing.hairline
@@ -4667,11 +4636,11 @@ export function ChatScreen(
       if (!props.active() || !showContext()) reading.end();
     });
     const foldedStatus = () =>
-      folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
+      (activePinId() === 'baka-work' || folded()) && !ctrl.forking() && !fitsTitleStatus()
+        ? titleStatus()
+        : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
-    const left = () => Math.max(spacing.pageX, insets().left);
-    const right = () => Math.max(spacing.pageX, insets().right);
     effect(() => {
       left();
       right();
@@ -6486,7 +6455,7 @@ export function ChatScreen(
             />
           </View>
         </If>
-        <If when={showContext() && !titleOwnsContext() && !tuckedPin()}>
+        <If when={showContext() && !omitContextPill() && !tuckedPin()}>
           <View
             style={{
               position: 'absolute',
@@ -6541,9 +6510,11 @@ export function ChatScreen(
                       pointerEvents: 'none',
                     }}
                   >
-                    <View accessible accessibilityLabel={hostStatusText(rootId)}>
-                      <StatusDot kind={hostStatusKind(rootId)} size={7} />
-                    </View>
+                    <If when={platform.os !== 'ios'}>
+                      <View accessible accessibilityLabel={hostStatusText(rootId)}>
+                        <StatusDot kind={hostStatusKind(rootId)} size={7} />
+                      </View>
+                    </If>
                     <Text
                       testID="chat-context-label"
                       style={{
@@ -6565,7 +6536,7 @@ export function ChatScreen(
                   pins={contextPins().items}
                   working={contextPins().working}
                   active={props.active() && lifecycle() === 'active'}
-                  folded={folded()}
+                  folded={contextFolded()}
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
@@ -7004,6 +6975,7 @@ export function ChatScreen(
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
                 <If
                   when={
+                    platform.os !== 'ios' &&
                     !props.bakaHome &&
                     !hostOnline() &&
                     (!showContext() || (tuckedPin() && !fitsTitleStatus()))

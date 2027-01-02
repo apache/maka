@@ -19,7 +19,9 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { MenuItem } from 'nsh/desktop';
 import {
+  chatHeaderMenu,
   isActiveBakaOutboxHead,
   resolveChatSubtitleLine,
   showChatFilesEntry,
@@ -165,4 +167,101 @@ test('workspace subtitles distinguish a literal POSIX backslash from a UNC separ
     });
   assert.equal(subtitle('/home/demo/release\\weekly'), 'Lab · release\\weekly');
   assert.equal(subtitle('\\\\server\\share\\weekly'), 'Lab · weekly');
+});
+
+function menuSection(section: MenuItem) {
+  assert.ok('submenu' in section && section.inline && section.submenu?.length);
+  return section.submenu.map((item) => {
+    assert.ok(item && 'label' in item);
+    return item;
+  });
+}
+
+test('iOS overflow preserves scoped actions and flags in a shorter Baka menu', () => {
+  const selected: string[] = [];
+  const actions = [
+    'new-chat',
+    'search',
+    'preview:run:7',
+    'automations',
+    'select-messages',
+    'baka-work',
+    'goal',
+    'sides',
+    'pending',
+    'queue:run:7',
+    'thinking',
+    'turns',
+    'usage',
+    'message-details',
+    'refresh',
+    'stop:run:7',
+    'restart-baka:host:7',
+  ].map((id) => ({
+    id,
+    label: id === 'baka-work' ? 'Tasks · 2 need you' : id,
+    disabled: id === 'thinking',
+    destructive: id.startsWith('restart-baka:') || id.startsWith('stop:'),
+  }));
+  const menu = chatHeaderMenu(
+    actions,
+    'baka',
+    'pending',
+    (id) => selected.push(id),
+    (key) => key,
+  );
+  const top = menu.flatMap(menuSection);
+  assert.ok(top.length <= 9);
+  assert.ok(top.some((item) => item.label === 'Tasks · 2 need you'));
+  assert.equal(top.at(-1)?.label, 'stop:run:7');
+  assert.equal(top.at(-1)?.destructive, true);
+  assert.ok(!top.some((item) => item.label === 'restart-baka:host:7'));
+  for (const item of top) {
+    for (const leaf of item.submenu ?? [item]) {
+      assert.ok(leaf && 'onSelect' in leaf && leaf.onSelect);
+      if (leaf.label === 'restart-baka:host:7') assert.equal(leaf.destructive, true);
+      if (leaf.label === 'thinking') assert.equal(leaf.disabled, true);
+      leaf.onSelect();
+    }
+  }
+  assert.deepEqual(selected.sort(), actions.map((action) => action.id).sort());
+});
+
+test('files stay reachable with a member switcher and single actions need no submenu', () => {
+  const actions = ['files', 'fork'].map((id) => ({ id, label: id }));
+  const labels = (primary: string) =>
+    chatHeaderMenu(actions, 'agent', primary, assert.fail, (key) => key)
+      .flatMap(menuSection)
+      .map((item) => item.label);
+  assert.deepEqual(labels('files'), ['fork']);
+  assert.deepEqual(labels('work-members'), ['files', 'fork']);
+});
+
+test('only ordinary chats expose Automations directly without duplicating the action', () => {
+  const selected: string[] = [];
+  for (const scope of ['agent', 'baka', 'room'] as const) {
+    const label = scope === 'room' ? 'Scheduled messages' : 'Automations';
+    const menu = chatHeaderMenu(
+      [
+        { id: 'automations', label },
+        { id: 'goal', label: 'Goal' },
+      ],
+      scope,
+      undefined,
+      (id) => selected.push(id),
+      (key) => key,
+    ).flatMap(menuSection);
+    assert.equal(
+      menu.some((item) => item.label === label),
+      scope === 'agent',
+    );
+    const matches = menu
+      .flatMap((item) => item.submenu ?? [item])
+      .filter((item) => item && 'label' in item && item.label === label);
+    assert.equal(matches.length, 1);
+    const action = matches[0];
+    assert.ok(action && 'onSelect' in action && action.onSelect);
+    action.onSelect();
+  }
+  assert.deepEqual(selected, ['automations', 'automations', 'automations']);
 });

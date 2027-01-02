@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { contextPinFolded } from '../app/screens/chats/chatWorkspaceChrome.ts';
 import { createReadingDrag, firstVisibleReplyKey } from '../app/screens/chats/readingDrag.ts';
 
 test('only direct dragging folds context, with a shorter reverse stroke to restore', () => {
@@ -101,4 +102,22 @@ test('the first visible reply follows the current rows, even without a new range
   assert.equal(firstVisibleReplyKey(turns, [1, 1]), undefined);
   assert.equal(firstVisibleReplyKey(turns, [0, 3]), 'A');
   assert.equal(firstVisibleReplyKey(turns, undefined), undefined);
+});
+
+test('a Baka task keeps its line count through a slow reversal across the latest boundary', () => {
+  const drag = createReadingDrag();
+  let folded = false;
+  let distance = 80;
+  drag.start();
+  for (const target of [0, 65, 63, 66, 64, 20, 36, 65, 0]) {
+    while (distance !== target) {
+      const delta = Math.sign(distance - target);
+      distance -= delta;
+      folded = drag.move(folded, delta, 500 - distance, 1000, 500);
+      assert.equal(contextPinFolded('baka-work', folded, 343, 1), true);
+      assert.equal(contextPinFolded('baka-work', folded, 288, 1), false);
+      assert.equal(contextPinFolded('baka-work', folded, 358, 1.5), false);
+      assert.equal(contextPinFolded('goal', folded, 343, 1), folded);
+    }
+  }
 });

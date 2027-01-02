@@ -58,7 +58,10 @@ export function transcriptInsets(options: {
 }) {
   const gap = 6;
   const overlayTop = options.safeTop + gap;
-  const belowOverlay = overlayTop + (options.searchHeight ?? options.contextHeight) + gap;
+  const belowOverlay =
+    options.searchHeight === undefined && !options.contextHeight
+      ? options.safeTop
+      : overlayTop + (options.searchHeight ?? options.contextHeight) + gap;
   const headerTop = options.roomHeader && options.searchHeight === undefined ? belowOverlay : null;
   return { overlayTop, headerTop, listTop: headerTop === null ? belowOverlay : 8 };
 }

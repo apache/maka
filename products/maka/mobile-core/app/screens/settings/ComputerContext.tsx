@@ -71,7 +71,7 @@ export function ComputerTitle(props: { rootId: string; title: string }) {
   );
 }
 
-export function OfflineComputer(props: { rootId: string; source?: string }) {
+export function OfflineComputer(props: { compact?: boolean; rootId: string; source?: string }) {
   const host = () => hostById(props.rootId);
   const progress = () => {
     if (hostConnectionProgress(props.rootId)) return hostStatusText(props.rootId);
@@ -91,6 +91,15 @@ export function OfflineComputer(props: { rootId: string; source?: string }) {
     if (!computer) return;
     await connectSavedHost(computer.rootId);
   };
+  if (props.compact)
+    return (
+      <BannerNotice
+        tone={progress() ? 'info' : detail() ? 'destructive' : 'warning'}
+        title={progress() ?? detail() ?? tr('Offline')}
+        actionLabel={retryable() ? tr('Reconnect') : undefined}
+        onAction={() => void reconnect()}
+      />
+    );
   return (
     <BannerNotice
       source={props.source}

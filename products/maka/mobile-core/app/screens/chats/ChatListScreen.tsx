@@ -2420,6 +2420,7 @@ export function ChatListScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={title()}
+      headerBackTitle={tr('Chats')}
       headerLargeTitle={!selection.editingLayout()}
       headerTransparent={platform.os !== 'android'}
       headerBackgroundOnScroll={platform.os !== 'android'}
