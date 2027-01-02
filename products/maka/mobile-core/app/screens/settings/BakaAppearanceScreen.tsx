@@ -89,10 +89,11 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const basis = signal<(AppearanceBasis & { generation: number }) | undefined>();
   const photos = signal<Extract<Avatar, { kind: 'custom' }>>();
-  const preview = signal<Extract<Avatar, { kind: 'preset' }>>();
+  const selection = signal<'photos' | Extract<Avatar, { kind: 'preset' }>>();
   const draft = computed(() => {
     const original = basis()?.bakaAppearance.avatar;
-    return original && avatarChange(original, preview() ?? photos());
+    const selected = selection();
+    return original && avatarChange(original, selected === 'photos' ? photos() : selected);
   });
   const conflict = signal(false);
   const slot = signal<PhotoSlot>('defaultAsset');
@@ -116,10 +117,10 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       if (!work.canWrite()) return;
       const previous = basis()?.bakaAppearance.avatar;
       const edited = photos();
+      if (!draft()) selection.set(undefined);
       if (previous && edited && avatarChange(previous, edited)) {
         photos.set(rebaseAvatar(previous, edited, bakaAppearance.avatar));
       } else {
-        if (!draft()) preview.set(undefined);
         photos.set(undefined);
       }
       basis.set({ generation: started, revision, bakaAppearance });
@@ -148,7 +149,7 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       }
       if (result.kind !== 'committed')
         throw new LocalizedSettingsError('Could not read or update settings.');
-      preview.set(undefined);
+      selection.set(undefined);
       photos.set(undefined);
       props.onBack();
     });
@@ -170,12 +171,12 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       await Image.getSize(src);
       if (!work.canWrite()) return;
       photos.set(withPhoto(photos() ?? basis()!.bakaAppearance.avatar, slot(), src));
-      preview.set(undefined);
+      selection.set('photos');
     }, tr('Could not open the image.'));
   const choose = (next: Extract<Avatar, { kind: 'preset' }>) => {
     work.error.set('');
     slot.set('defaultAsset');
-    preview.set(next);
+    selection.set(next);
   };
   return (
     <SettingsForm
