@@ -3337,8 +3337,9 @@ mod maka_worker_and_offscreen {
     };
 
     use nsh_base::{
-        MarkdownPlugin, MarkdownPlugins, TextViewHeadingsEvent, text_view,
-        text_view::{Block, ParseContext, mdast},
+        MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins, TextViewHeadingsEvent,
+        text_view,
+        text_view::{Block, CustomNode, ParseContext, mdast},
     };
     use nsh_core::{
         ListContentStyle, MountItem, NodeId, Size,
@@ -3565,6 +3566,191 @@ mod maka_worker_and_offscreen {
         core.run_component_tasks();
         screen.apply(&core.commit().unwrap());
         assert!(screen.shows("Done"), "{:?}", screen.texts());
+    }
+
+    #[component]
+    fn StreamingCitedReply() -> impl IntoElement {
+        let finished = signal(false);
+        let initial_body = {
+            let mut md = String::from(
+                "## **Database Comparison**\n\n| Engine | Docs |\n| --- | --- |\n| Postgres | [Docs](https://example.com/pg) |\n\n",
+            );
+            for i in 0..80 {
+                md.push_str(&format!(
+                    "Paragraph {i:02} **bold** engine notes with enough detail to exceed the eight kilobyte synchronous threshold. {}\n\n",
+                    "detail ".repeat(14)
+                ));
+            }
+            SharedString::from(md)
+        };
+        let cite_offset = initial_body.find("Paragraph 40").expect("target paragraph") as u32 + 12;
+        let final_body = SharedString::from(format!("{initial_body}Final concluding line.\n"));
+        view()
+            .flex_col()
+            .w(px(500.0))
+            .h(px(300.0))
+            .child(
+                view()
+                    .test_id("finish")
+                    .h(px(20.0))
+                    .on_press(move || finished.set(true)),
+            )
+            .child(
+                list(2usize, move |at| {
+                    let initial_body = initial_body.clone();
+                    let final_body = final_body.clone();
+                    dynamic(move || {
+                        if at.index() == 0 {
+                            view()
+                                .h(px(120.0))
+                                .child(text("Previous reply tail"))
+                                .into_element()
+                        } else {
+                            let initial_body = initial_body.clone();
+                            let final_body = final_body.clone();
+                            text_view()
+                                .source_id("reply")
+                                .markdown(move || {
+                                    Some(if finished.get() {
+                                        final_body.clone()
+                                    } else {
+                                        initial_body.clone()
+                                    })
+                                })
+                                .options(move || MarkdownOptions {
+                                    streaming: !finished.get(),
+                                    preserve_line_breaks: true,
+                                    ..Default::default()
+                                })
+                                .extensions(move || {
+                                    if finished.get() {
+                                        vec![MarkdownExtension {
+                                            name: "source-0".into(),
+                                            after_byte: Some(cite_offset),
+                                            ..Default::default()
+                                        }]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                                .render_custom(|node: &CustomNode| text(format!("[{}]", node.name)))
+                                .into_element()
+                        }
+                    })
+                })
+                .test_id("chat-list")
+                .alignment(nsh_core::ListAlignment::Bottom)
+                .on_scroll(|_: &nsh_core::element::ScrollEvent| {})
+                .flex_1()
+                .min_h(px(0.0)),
+            )
+    }
+
+    #[test]
+    fn mapped_extension_update_on_stream_finish_keeps_display_and_reading_anchor() {
+        use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, geometry::point};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(500.0), px(300.0)));
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&nsh_testing::windowed_root_with::<StreamingCitedReply>(
+            || (),
+        ));
+        let mut screen = nsh_testing::Screen::default();
+        let drain_commit = |core: &mut Core<ApproxTextEngine>, screen: &mut nsh_testing::Screen| {
+            for _ in 0..8 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    screen.apply(&batch);
+                } else {
+                    break;
+                }
+            }
+        };
+        drain_commit(&mut core, &mut screen);
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        drain_commit(&mut core, &mut screen);
+        let list_id = screen.id("id:chat-list").unwrap();
+        let scroll_to =
+            |core: &mut Core<ApproxTextEngine>, screen: &mut nsh_testing::Screen, y: f32| {
+                core.set_scroll_offset(list_id, point(px(0.0), px(y)), u32::MAX);
+                drain_commit(core, screen);
+            };
+        let scroll_y_of =
+            |core: &Core<ApproxTextEngine>| core.scroll_listener(list_id).unwrap().1.y.0;
+        let content_h_of =
+            |core: &Core<ApproxTextEngine>| core.scroll_listener(list_id).unwrap().2.height.0;
+        let has_text = |screen: &nsh_testing::Screen, needle: &str| {
+            screen.texts().iter().any(|t| t.contains(needle))
+        };
+        scroll_to(&mut core, &mut screen, 0.0);
+        assert!(
+            has_text(&screen, "Database Comparison"),
+            "{:?}",
+            screen.texts()
+        );
+        assert!(!has_text(&screen, "**Database Comparison**"));
+
+        let mut target_y = None;
+        for step in 1..=120 {
+            let y = step as f32 * 150.0;
+            scroll_to(&mut core, &mut screen, y);
+            if has_text(&screen, "Paragraph 40") {
+                target_y = Some(y);
+                break;
+            }
+            let (_, offset, content, frame, _) = core.scroll_listener(list_id).unwrap();
+            if offset.y.0 + frame.height.0 >= content.height.0 {
+                break;
+            }
+        }
+        let scroll_y = target_y.unwrap_or_else(|| {
+            panic!(
+                "scrolled to Paragraph 40; listener={:?} texts={:?}",
+                core.scroll_listener(list_id),
+                screen.texts()
+            )
+        });
+        let before_content_h = content_h_of(&core);
+        assert!(has_text(&screen, "Paragraph 40"));
+
+        let (release, gate) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || gate.recv());
+        let finish = screen.id("id:finish").unwrap();
+        assert!(core.component_event(finish, EventKind::Press, &EventPayload::None));
+        drain_commit(&mut core, &mut screen);
+
+        assert!(
+            has_text(&screen, "Paragraph 40"),
+            "extension update on stream finish blanked visible reply: {:?}",
+            screen.texts()
+        );
+        assert!(!has_text(&screen, "**bold**"));
+        assert!(
+            (content_h_of(&core) - before_content_h).abs() < 1.0,
+            "reply collapsed while extension parse was pending: before {before_content_h}, during {}",
+            content_h_of(&core)
+        );
+        assert!(
+            (scroll_y_of(&core) - scroll_y).abs() < 1.0,
+            "reading offset jumped while extension parse was pending"
+        );
+
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap().unwrap();
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        drain_commit(&mut core, &mut screen);
+
+        assert!(has_text(&screen, "Paragraph 40"), "{:?}", screen.texts());
+        assert!(has_text(&screen, "[source-0]"), "{:?}", screen.texts());
+        assert!(!has_text(&screen, "**bold**"));
+        assert!(
+            (scroll_y_of(&core) - scroll_y).abs() < 40.0,
+            "reading position jumped away from Paragraph 40: before {scroll_y}, after {}",
+            scroll_y_of(&core)
+        );
     }
 
     struct Failing;

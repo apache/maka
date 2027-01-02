@@ -27,7 +27,7 @@ import {
   type BindSearchHighlight,
   type FindTextRange,
 } from './conversationFindCore';
-import { hasTextPrefix, messageBytes, type Row } from './history';
+import { hasTextPrefix, messageBytes, rowOwnerIdentity, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
@@ -329,13 +329,13 @@ export function MarkdownBody(props: {
   const makeLinkGuard = () => {
     const row = props.row();
     const sourceId = props.sourceId;
+    const owner = rowOwnerIdentity(row);
     return () => {
       const current = props.row();
       return (
         alive &&
         props.sourceId === sourceId &&
-        current.messageId === row.messageId &&
-        current.field === row.field &&
+        rowOwnerIdentity(current) === owner &&
         (props.text !== undefined || (hasTextPrefix(current) && current.text.startsWith(row.text)))
       );
     };
@@ -405,7 +405,7 @@ export function MarkdownBody(props: {
   });
   const ownerIdentity = computed(() => {
     const r = props.row();
-    return `${props.sourceId}\0${r.messageId}\0${r.field}`;
+    return `${props.sourceId}\0${rowOwnerIdentity(r)}`;
   });
   let lastOwnerIdentity = untracked(ownerIdentity);
   effect(() => {

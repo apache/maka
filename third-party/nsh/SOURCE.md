@@ -158,7 +158,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   byte offsets and reading anchors through Markdown rendering and repair.
   With `sourceId`, new Markdown sources up to 8 KiB without parser plugins
   share a synchronous parsing budget of 3 ms per 16 ms on the engine thread.
-  Background parsing keeps the previous display for appends and starts new
+  Background parsing keeps the previous display for appends, streaming-mode
+  transitions, and extension updates on the same `sourceId`, and starts new
   sources with empty provisional rows. Only a failure of the current request
   displays literal text.
   Passage marks highlight continuously across `Inline::Link` (suppressing

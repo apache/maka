@@ -76,9 +76,11 @@ impl Request {
             streaming: false,
             ..previous.options
         };
+        let same_or_mapped_extensions =
+            self.source_id.is_some() || self.extensions == previous.extensions;
         self.source_id == previous.source_id
             && same_non_streaming_options
-            && self.extensions == previous.extensions
+            && same_or_mapped_extensions
             && self.plugins == previous.plugins
             && match (&self.input, &previous.input) {
                 (Input::Markdown(current), Input::Markdown(old)) => {

@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { rowOwnerIdentity, stableRowId } from '../app/history.ts';
 import { TranscriptOverlay } from '../app/transcriptOverlay.ts';
 
 const obs = (through, runId, recovery) => ({
@@ -198,4 +199,79 @@ test('first tool_input_ready and cross-client stop_requested clear active recove
   assert.equal(ov.snapshot().recovery, null);
   ov.observe(obs(29, 'r1', 'transport_fallback'));
   assert.equal(ov.snapshot().recovery, null);
+});
+
+test('rowOwnerIdentity stays stable across native preview-to-canonical handoff', () => {
+  const modelPart = { stepId: 's2', attemptId: 'a2', ordinal: 0 };
+  const previewRow = {
+    key: 'live/model/s2/a2/0',
+    messageId: 'ephemeral-preview-id',
+    field: 'body',
+    modelPart,
+    preview: { stepOrder: 2, ordinal: 0, revision: 12 },
+  };
+  const canonicalRow = {
+    key: 'live:21:0/body',
+    position: { kind: 'live', sequence: 21, fact: 'fact-21', itemIndex: 0 },
+    messageId: 'fact-21',
+    field: 'body',
+    modelPart,
+  };
+  assert.equal(stableRowId(previewRow), stableRowId(canonicalRow));
+  assert.equal(rowOwnerIdentity(previewRow), rowOwnerIdentity(canonicalRow));
+
+  assert.notEqual(
+    rowOwnerIdentity(canonicalRow),
+    rowOwnerIdentity({ ...canonicalRow, field: 'thinking' }),
+  );
+  assert.notEqual(
+    rowOwnerIdentity(canonicalRow),
+    rowOwnerIdentity({ ...canonicalRow, modelPart: { ...modelPart, ordinal: 1 } }),
+  );
+  assert.notEqual(
+    rowOwnerIdentity({ messageId: 'm1', field: 'body' }),
+    rowOwnerIdentity({ messageId: 'm2', field: 'body' }),
+  );
+});
+
+test('TranscriptOverlay keeps preview row visible across finish until canonical handoff', () => {
+  const ov = new TranscriptOverlay();
+  const canonical = new Map();
+  ov.history(canonical, 18);
+  ov.page({
+    ...cut('r1', 'a2', '## Comparison\n\n| DB | Docs |\n| --- | --- |'),
+    stepId: 's2',
+    dependsOn: 18,
+  });
+
+  const expectedId = 'model/s2/a2/0';
+  assert.equal(ov.snapshot().rows.length, 1);
+  assert.equal(stableRowId(ov.snapshot().rows[0]), expectedId);
+
+  ov.event(
+    ev(21, 'r1', {
+      kind: 'part_committed',
+      stepId: 's2',
+      attemptId: 'a2',
+      messageId: 'fact-21',
+      ordinal: 0,
+    }),
+  );
+  ov.event(ev(22, 'r1', { kind: 'step_ended', stepId: 's2', attemptId: 'a2', completed: true }));
+  ov.event(ev(23, 'r1', { kind: 'ended', failed: false }));
+  assert.equal(ov.snapshot().rows.length, 1);
+  assert.equal(stableRowId(ov.snapshot().rows[0]), expectedId);
+
+  canonical.set(expectedId, {
+    key: 'live:21:0/body',
+    position: { kind: 'live', sequence: 21, fact: 'fact-21', itemIndex: 0 },
+    messageId: 'fact-21',
+    field: 'body',
+    role: 'assistant',
+    modelPart: { stepId: 's2', attemptId: 'a2', ordinal: 0 },
+    text: '## Comparison\n\n| DB | Docs |\n| --- | --- |',
+  });
+  ov.history(canonical, 23);
+  assert.equal(ov.snapshot().rows.length, 0);
+  assert.equal(canonical.has(expectedId), true);
 });

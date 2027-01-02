@@ -176,6 +176,13 @@ export function modelPartRowId({ stepId, attemptId, ordinal }: NonNullable<Row['
   return `model/${stepId}/${attemptId}/${ordinal}`;
 }
 
+/** Stable body owner identity across preview-to-canonical handoff, where messageId changes. */
+export function rowOwnerIdentity(row: Pick<Row, 'modelPart' | 'messageId' | 'field'>): string {
+  return row.modelPart
+    ? `${modelPartRowId(row.modelPart)}\0${row.field}`
+    : `${row.messageId ?? ''}\0${row.field}`;
+}
+
 /** One identity across streaming fragments, canonical handoff and tool result pairing. */
 export function stableRowId(
   row: Pick<Row, 'tool' | 'position' | 'modelPart' | 'messageId' | 'field' | 'work'>,
