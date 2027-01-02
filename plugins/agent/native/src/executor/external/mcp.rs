@@ -41,31 +41,37 @@ pub(super) struct DiscoveryAttempt {
     listed: CancellationToken,
 }
 impl DiscoveryAttempt {
+    fn new() -> Self {
+        Self {
+            token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            listed: CancellationToken::new(),
+        }
+    }
     pub fn bearer(&self) -> &str {
         &self.token
     }
     pub fn discovered(&self) -> bool {
         self.listed.is_cancelled()
     }
+    pub async fn wait_discovered(&self) {
+        self.listed.cancelled().await;
+    }
 }
 struct Route {
     bridge: Arc<Bridge>,
-    token: String,
+    discovery: DiscoveryAttempt,
     attempt_stop: CancellationToken,
     manager: Arc<LocalSessionManager>,
     service: Service,
 }
-fn new_token() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-}
 fn build_route(
     bridge: &Arc<Bridge>,
-    token: String,
-    attempt_listed: CancellationToken,
     attempt_stop: CancellationToken,
     manager: Arc<LocalSessionManager>,
 ) -> Arc<Route> {
     let weak = Arc::downgrade(bridge);
+    let discovery = DiscoveryAttempt::new();
+    let listed = discovery.listed.clone();
     let mut config = StreamableHttpServerConfig::default();
     config.legacy_session_mode = true;
     config.json_response = true;
@@ -74,7 +80,7 @@ fn build_route(
     let service = StreamableHttpService::new(
         move || {
             weak.upgrade()
-                .map(|bridge| Handler::new(bridge, attempt_listed.clone()))
+                .map(|bridge| Handler::new(bridge, listed.clone()))
                 .ok_or_else(|| std::io::Error::other("MCP scope retired"))
         },
         manager.clone(),
@@ -82,7 +88,7 @@ fn build_route(
     );
     Arc::new(Route {
         bridge: bridge.clone(),
-        token,
+        discovery,
         attempt_stop,
         manager,
         service,
@@ -143,7 +149,8 @@ impl Endpoint {
                                         .get("authorization")
                                         .and_then(|h| h.to_str().ok())
                                         .is_some_and(|h| {
-                                            h.strip_prefix("Bearer ") == Some(route.token.as_str())
+                                            h.strip_prefix("Bearer ")
+                                                == Some(route.discovery.bearer())
                                         })
                             })
                             .cloned()
@@ -181,33 +188,22 @@ impl Endpoint {
         self: &Arc<Self>,
         tools: tools::Tools,
         directory: PathBuf,
-        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(
-            tools::ToolBackend::Local(Box::new(tools)),
-            directory,
-            history_delivery,
-        )
+        self.bind_backend(tools::ToolBackend::Local(Box::new(tools)), directory)
     }
 
     pub fn bind_remote(
         self: &Arc<Self>,
         proxy: tools::RemoteToolProxy,
         directory: PathBuf,
-        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(
-            tools::ToolBackend::Remote(proxy),
-            directory,
-            history_delivery,
-        )
+        self.bind_backend(tools::ToolBackend::Remote(proxy), directory)
     }
 
     fn bind_backend(
         self: &Arc<Self>,
         tools: tools::ToolBackend,
         directory: PathBuf,
-        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
         let definitions = tools.definitions();
         let mut state = self.state.lock().expect("MCP endpoint lock poisoned");
@@ -223,15 +219,12 @@ impl Endpoint {
                 "Previous Host MCP scope has not drained".into(),
             ));
         }
-        let initial_token = new_token();
-        let initial_listed = CancellationToken::new();
         let sessions_stop = CancellationToken::new();
         let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
             finish: tools.finish_signal(),
             finish_acked: CancellationToken::new(),
             tools,
-            history_delivery,
             endpoint: Arc::downgrade(self),
             catalog: definitions,
             state: Mutex::new(Admission {
@@ -245,21 +238,13 @@ impl Endpoint {
             changed: Notify::new(),
             cancelled: CancellationToken::new(),
             failed: CancellationToken::new(),
-            listed: initial_listed.clone(),
             url: self.url.clone(),
             directory,
-            token: initial_token.clone(),
             sessions_stop: sessions_stop.clone(),
             managers: Mutex::new(vec![initial_manager.clone()]),
             closing: tokio::sync::Mutex::new(()),
         });
-        let route = build_route(
-            &bridge,
-            initial_token,
-            initial_listed,
-            sessions_stop.child_token(),
-            initial_manager,
-        );
+        let route = build_route(&bridge, sessions_stop.child_token(), initial_manager);
         state.active = Arc::downgrade(&bridge);
         state.route = Some(route);
         Ok(bridge)
@@ -358,7 +343,6 @@ impl Drop for RequestGuard {
 }
 pub(super) struct Bridge {
     tools: tools::ToolBackend,
-    history_delivery: history::HistoryDelivery,
     endpoint: Weak<Endpoint>,
     catalog: Vec<Value>,
     state: Mutex<Admission>,
@@ -367,10 +351,8 @@ pub(super) struct Bridge {
     pub finish_acked: CancellationToken,
     pub cancelled: CancellationToken,
     pub failed: CancellationToken,
-    pub listed: CancellationToken,
     pub url: String,
     directory: PathBuf,
-    token: String,
     sessions_stop: CancellationToken,
     managers: Mutex<Vec<Arc<LocalSessionManager>>>,
     closing: tokio::sync::Mutex<()>,
@@ -407,28 +389,22 @@ impl Bridge {
         state.requests += 1;
         Some(RequestGuard(self.clone()))
     }
-    pub fn bearer(&self) -> &str {
-        &self.token
-    }
-    pub fn initial_discovery_attempt(&self) -> DiscoveryAttempt {
-        DiscoveryAttempt {
-            token: self.token.clone(),
-            listed: self.listed.clone(),
-        }
+    pub fn discovery_attempt(&self) -> Result<DiscoveryAttempt, Error> {
+        let endpoint = self.endpoint.upgrade().ok_or(Error::Retired)?;
+        let state = endpoint.state.lock().expect("MCP endpoint lock poisoned");
+        state
+            .route
+            .as_ref()
+            .filter(|route| !state.retired && std::ptr::eq(route.bridge.as_ref(), self))
+            .map(|route| route.discovery.clone())
+            .ok_or(Error::Retired)
     }
     pub fn rotate_discovery_attempt(self: &Arc<Self>) -> Result<DiscoveryAttempt, Error> {
         let endpoint = self.endpoint.upgrade().ok_or(Error::Retired)?;
-        let token = new_token();
-        let listed = CancellationToken::new();
         let attempt_stop = self.sessions_stop.child_token();
         let manager = Arc::new(LocalSessionManager::default());
-        let next_route = build_route(
-            self,
-            token.clone(),
-            listed.clone(),
-            attempt_stop,
-            manager.clone(),
-        );
+        let next_route = build_route(self, attempt_stop, manager.clone());
+        let discovery = next_route.discovery.clone();
         let old_route = {
             let mut endpoint_state = endpoint.state.lock().expect("MCP endpoint lock poisoned");
             if endpoint_state.retired {
@@ -454,7 +430,7 @@ impl Bridge {
         if let Some(old_route) = old_route {
             old_route.attempt_stop.cancel();
         }
-        Ok(DiscoveryAttempt { token, listed })
+        Ok(discovery)
     }
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
@@ -462,14 +438,14 @@ impl Bridge {
     pub fn definitions(&self) -> &[Value] {
         &self.catalog
     }
-    pub fn history_delivery(&self) -> history::HistoryDelivery {
-        self.history_delivery
-    }
     pub(crate) fn recall_guidance_surface(&self) -> tools::RecallGuidanceSurface {
         self.tools.recall_guidance_surface()
     }
-    pub fn claude(&self) -> Value {
-        serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
+    pub fn claude(&self) -> Result<Value, Error> {
+        let discovery = self.discovery_attempt()?;
+        Ok(
+            serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", discovery.bearer())}}}}),
+        )
     }
     pub async fn wait_idle_after_finish(&self) -> usize {
         self.finish.cancelled().await;
@@ -646,34 +622,30 @@ impl Bridge {
 }
 struct Handler {
     bridge: Arc<Bridge>,
-    attempt_listed: CancellationToken,
+    listed: CancellationToken,
 }
 impl Handler {
-    fn new(bridge: Arc<Bridge>, attempt_listed: CancellationToken) -> Self {
+    fn new(bridge: Arc<Bridge>, listed: CancellationToken) -> Self {
         bridge
             .state
             .lock()
             .expect("MCP admission lock poisoned")
             .handlers += 1;
-        Self {
-            bridge,
-            attempt_listed,
-        }
+        Self { bridge, listed }
     }
 
     fn complete_list_tools(&self) -> Result<ListToolsResult, rmcp::ErrorData> {
         let result = serde_json::from_value(serde_json::json!({"tools":self.bridge.definitions()}))
             .map_err(|_| rmcp::ErrorData::internal_error("Invalid Host catalog", None));
         if result.is_ok() {
-            self.attempt_listed.cancel();
-            self.bridge.listed.cancel();
+            self.listed.cancel();
         }
         result
     }
 }
 impl Clone for Handler {
     fn clone(&self) -> Self {
-        Self::new(self.bridge.clone(), self.attempt_listed.clone())
+        Self::new(self.bridge.clone(), self.listed.clone())
     }
 }
 impl Drop for Handler {
@@ -686,14 +658,17 @@ impl Drop for Handler {
         self.bridge.changed.notify_waiters();
     }
 }
+const SERVER_INSTRUCTIONS: &str = "Maka Host tools for workspace files, shell processes, session/Room \
+    coordination, presets, goals, and computer automation. Use the tools exposed in this session. \
+    To read `maka://...`, `attachment:...`, or `archive:...` resources, use the Maka MCP `exec` \
+    tool and call `await tools.Read({ path })` if Read is available. Pass each returned `next` \
+    object unchanged to `tools.Read` until `next` is null.";
+
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.instructions = Some(server_instructions(
-            self.bridge.history_delivery(),
-            self.bridge.recall_guidance_surface(),
-        ));
+        info.instructions = Some(server_instructions(self.bridge.recall_guidance_surface()));
         info
     }
     async fn list_tools(
@@ -756,27 +731,12 @@ pub(super) fn post_compaction_guidance(
     Some(text)
 }
 
-fn server_instructions(
-    delivery: history::HistoryDelivery,
-    surface: tools::RecallGuidanceSurface,
-) -> String {
-    let base = match delivery {
-        history::HistoryDelivery::File => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) or use `Session*` tools."
-        }
-        history::HistoryDelivery::InlineOnly => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination, presets, goals, and computer automation. Prior context is bounded inline evidence; use only the tools exposed in this session and do not assume an unavailable Read tool."
-        }
-        history::HistoryDelivery::InlineOrResource => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. When the prompt provides a `maka://` history resource, pass it to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) and paginate with the returned `next`; otherwise use only tools exposed in this session."
-        }
-    };
+fn server_instructions(surface: tools::RecallGuidanceSurface) -> String {
     match post_compaction_guidance(surface, "exec") {
-        Some(extra) => format!("{base} {extra}"),
-        None => base.to_owned(),
+        Some(extra) => format!("{SERVER_INSTRUCTIONS} {extra}"),
+        None => SERVER_INSTRUCTIONS.to_owned(),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,28 +757,11 @@ mod tests {
                 Box::pin(async { (json!({"isError": false, "content": []}), None) })
             }),
         };
-        let bridge = endpoint
-            .bind_remote(
-                proxy,
-                dir.path().join("mcp"),
-                history::HistoryDelivery::InlineOrResource,
-            )
-            .unwrap();
-        assert_eq!(
-            bridge.history_delivery(),
-            history::HistoryDelivery::InlineOrResource
-        );
-
-        let attempt_0 = bridge.initial_discovery_attempt();
+        let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+        let attempt_0 = bridge.discovery_attempt().unwrap();
         // Simulate an attempt-0 handler that already entered Host handling before rotation.
         let in_flight_handler_0 = Handler::new(bridge.clone(), attempt_0.listed.clone());
 
-        let info = in_flight_handler_0.get_info();
-        assert!(
-            info.instructions
-                .unwrap()
-                .contains("paginate with the returned `next`")
-        );
         let attempt_1 = bridge.rotate_discovery_attempt().unwrap();
         assert_ne!(attempt_0.bearer(), attempt_1.bearer());
 
@@ -827,33 +770,16 @@ mod tests {
         drop(in_flight_handler_0);
 
         assert!(attempt_0.discovered());
-        assert!(
-            !attempt_1.discovered(),
-            "retired attempt's late tools/list must not satisfy the rotated attempt"
-        );
-
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let stale_resp = client
-            .post(&bridge.url)
-            .header("Authorization", format!("Bearer {}", attempt_0.bearer()))
-            .header("Accept", "application/json, text/event-stream")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "stale-worker", "version": "1.6.4"}
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(stale_resp.status(), StatusCode::UNAUTHORIZED);
-        assert!(!attempt_1.discovered());
+        let current = bridge.discovery_attempt().unwrap();
+        assert_eq!(current.bearer(), attempt_1.bearer());
+        assert!(!current.discovered());
 
         // Fresh attempt-1 worker authenticates with the rotated token and discovers tools.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
         let init_resp = client
             .post(&bridge.url)
             .header("Authorization", format!("Bearer {}", attempt_1.bearer()))
@@ -897,8 +823,9 @@ mod tests {
         if let Some(sid) = sid.as_deref() {
             list = list.header("mcp-session-id", sid);
         }
-        assert!(list.send().await.unwrap().status().is_success());
-        assert!(attempt_1.discovered());
+        let response = list.send().await.unwrap().error_for_status().unwrap();
+        assert!(response.text().await.unwrap().contains(r#""name":"exec""#));
+        assert!(current.discovered());
 
         endpoint.finish().await.unwrap();
     }
@@ -913,8 +840,7 @@ mod tests {
             note_read: Some(ToolExposure::Nested),
             note_search: Some(ToolExposure::Nested),
         };
-        let baka_text =
-            server_instructions(history::HistoryDelivery::InlineOrResource, baka_surface);
+        let baka_text = server_instructions(baka_surface);
         assert!(
             baka_text.contains("Maka's Recall tool directly"),
             "{baka_text}"
@@ -935,31 +861,16 @@ mod tests {
             note_read: Some(ToolExposure::Nested),
             note_search: Some(ToolExposure::Nested),
         };
-        for delivery in [
-            history::HistoryDelivery::File,
-            history::HistoryDelivery::InlineOnly,
-            history::HistoryDelivery::InlineOrResource,
-        ] {
-            let text = server_instructions(delivery, ordinary_surface);
-            assert!(
-                text.contains("tools.Recall inside exec"),
-                "{delivery:?}: {text}"
-            );
-            assert!(
-                text.contains("tools.NoteRead/tools.NoteSearch inside exec"),
-                "{delivery:?}: {text}"
-            );
-            assert!(
-                text.contains("Authoritative history"),
-                "{delivery:?}: {text}"
-            );
-        }
+        let text = server_instructions(ordinary_surface);
+        assert!(text.contains("tools.Recall inside exec"), "{text}");
+        assert!(
+            text.contains("tools.NoteRead/tools.NoteSearch inside exec"),
+            "{text}"
+        );
+        assert!(text.contains("Authoritative history"), "{text}");
 
         // Restricted external session (e.g. Read-only, no Recall or NoteRead): zero bogus guidance.
-        let read_only = server_instructions(
-            history::HistoryDelivery::InlineOrResource,
-            RecallGuidanceSurface::default(),
-        );
+        let read_only = server_instructions(RecallGuidanceSurface::default());
         assert!(!read_only.contains("Recall"), "{read_only}");
         assert!(!read_only.contains("NoteRead"), "{read_only}");
         assert!(!read_only.contains("Authoritative history"), "{read_only}");

@@ -343,6 +343,10 @@ fn check_transcript(transcript: &Transcript, ready: &Value, terminal: Option<&st
             .expect("original response");
         assert!(response.get("error").is_none());
         if method == "thread/start" {
+            assert_eq!(
+                sent[0]["params"]["config"]["mcp_servers"]["maka"]["required"],
+                true
+            );
             assert_eq!(response["result"]["thread"]["id"], ready["thread"]);
         }
         if method == "turn/start" {
@@ -1261,6 +1265,7 @@ async fn run_case(crash: bool) {
                     && row["params"]["items"][0]["role"] == "user"
                     && row["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("<maka_system_instructions>")));
                 let resume_request = resumed_wire.input.iter().find(|row| row["method"] == "thread/resume").unwrap();
+                assert_eq!(resume_request["params"]["config"]["mcp_servers"]["maka"]["required"], true);
                 assert_ne!(
                     resume_request["params"]["config"]["features"]["sleep_tool"], false,
                     "non-Baka Codex resume keeps Codex's built-in sleep tool"
@@ -7694,11 +7699,6 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
             .pointer("/params/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_str)
             .ok_or("missing systemPrompt.append")?;
-        assert!(
-            instructions.contains("maka://runtime/external-history/"),
-            "{instructions}"
-        );
-        assert!(instructions.contains("tools.Read(...)"), "{instructions}");
         assert!(instructions.contains("read_file"), "{instructions}");
         assert!(
             !instructions.contains("prior conversation context files"),

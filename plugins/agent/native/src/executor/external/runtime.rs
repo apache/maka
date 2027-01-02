@@ -688,20 +688,9 @@ fn codex_proxy_env(
     config: &NativeCommand,
     inherited: impl Fn(&str) -> Option<OsString>,
     system_bypass: Option<&str>,
-) -> Option<[(&'static str, OsString); 2]> {
-    let env = |names: &[&str]| configured_env(config, names, &inherited);
-    if system_bypass.is_none()
-        && ![
-            ["HTTP_PROXY", "http_proxy"],
-            ["HTTPS_PROXY", "https_proxy"],
-            ["ALL_PROXY", "all_proxy"],
-        ]
-        .iter()
-        .any(|names| env(names).is_some_and(|v| !v.is_empty()))
-    {
-        return None;
-    }
-    let exclusions = env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+) -> [(&'static str, OsString); 2] {
+    let exclusions =
+        configured_env(config, &["NO_PROXY", "no_proxy"], inherited).unwrap_or_default();
     // A nonempty NO_PROXY suppresses hyper-util's Windows ProxyOverride lookup.
     let exclusions = if exclusions.is_empty() {
         system_bypass
@@ -717,7 +706,7 @@ fn codex_proxy_env(
         exclusions
     };
     let value = codex_no_proxy(exclusions);
-    Some([("no_proxy", value.clone()), ("NO_PROXY", value)])
+    [("no_proxy", value.clone()), ("NO_PROXY", value)]
 }
 
 async fn foreground_codex(
@@ -731,14 +720,12 @@ async fn foreground_codex(
         .map_err(|e| Error::Provider(e.to_string()))?;
     #[cfg(not(windows))]
     let system_bypass: Option<String> = None;
-    if let Some(overrides) = codex_proxy_env(
+    for (name, value) in codex_proxy_env(
         config,
         |name| std::env::var_os(name),
         system_bypass.as_deref(),
     ) {
-        for (name, value) in overrides {
-            command.env(name, value);
-        }
+        command.env(name, value);
     }
     command.args(["app-server", "--listen", "stdio://"]);
     Ok(command)
@@ -2041,17 +2028,17 @@ fn codex_proxy_exclusions_follow_command_precedence_and_sync_both_spellings() {
         env: Default::default(),
     };
     let inherited = |key: &str| match key {
-        "http_proxy" => Some("http://proxy.test".into()),
         "NO_PROXY" => Some("host.test".into()),
+        "no_proxy" => Some("alternate.test".into()),
         _ => None,
     };
     let both = |value: &str| {
-        Some([
+        [
             ("no_proxy", OsString::from(value)),
             ("NO_PROXY", value.into()),
-        ])
+        ]
     };
-    assert_eq!(codex_proxy_env(&config, |_| None, None), None);
+    assert_eq!(codex_proxy_env(&config, |_| None, None), both("127.0.0.1"));
     assert_eq!(
         codex_proxy_env(&config, inherited, None),
         both("host.test,127.0.0.1")
