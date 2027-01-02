@@ -667,8 +667,13 @@ function HistoryImage(props: {
   const failed = signal<string>();
   const url = () => (loaded()?.url !== failed() ? loaded()?.url : undefined);
   const zoomSource = () => (url() ? zoom : undefined);
+  const identity = computed(() => JSON.stringify(sourceKey(props.source, false)));
+  let measured: { key: string; size: { width: number; height: number } } | undefined;
   const size = () => {
-    const image = loaded()?.size;
+    const key = identity();
+    const dimensions = loaded()?.size;
+    if (dimensions) measured = { key, size: dimensions };
+    const image = measured?.key === key ? measured.size : undefined;
     if (props.multiple) return { width: 104, height: 104 };
     if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
     const ratio = Math.max(0.5, Math.min(2, image.width / image.height));
@@ -685,7 +690,7 @@ function HistoryImage(props: {
     <AttachmentMenu
       name={props.item.name}
       detail={sizeLabel(props.item.bytes)}
-      identity={JSON.stringify(sourceKey(props.source, false))}
+      identity={identity()}
       image={url()}
       file={file()}
       open={() => props.open(zoomSource())}
