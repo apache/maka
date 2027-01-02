@@ -65,8 +65,7 @@ function QuickQaTool(props: {
   effect(() => {
     if (input.visible() && inHistory() && !panelOpen()) {
       void store.loadHistory(() => input.visible() && inHistory() && !panelOpen());
-    } else {
-      store.cancelHistoryLoad();
+      cleanup(store.cancelHistoryLoad);
     }
   });
 
