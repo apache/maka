@@ -18,17 +18,19 @@
  */
 
 use crate::{
-    Error, ExactContent, ExactPart, ExactRecord, ExactSink, ExactTranscript, Fingerprint,
-    access::ReadSource, exact::content,
+    Error, ExactContent, ExactPart, ExactSink, ExactTranscript,
+    access::ReadSource,
+    exact::{
+        content,
+        rows::{Evidence, Row},
+    },
 };
 use maka_agent_facts::{
     history_snapshot::HistoricalRole,
     model::{ModelPart, ModelToolCall, ToolInput},
 };
 use maka_capabilities::filesystem::database::{Cell, Query, Read, Table};
-use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub async fn read(
@@ -61,47 +63,42 @@ pub async fn read(
         .rows
         .try_into()
         .map_err(|_| Error::Invalid("OpenCode session missing or ambiguous"))?;
-    if text(field(&session.columns, &session_row, "id")?)? != expected {
+    let session = Row::new(&session.columns, &session_row);
+    if session.text("id")? != expected {
         return Err(Error::Invalid(
             "OpenCode snapshot differs from selected session",
         ));
     }
-    if optional_text(field(&session.columns, &session_row, "parent_id")?)?
+    if session
+        .optional_text("parent_id")?
         .is_some_and(|value| !value.is_empty())
     {
         return Err(Error::Unsupported(
             "OpenCode child session is not a root transcript".into(),
         ));
     }
-    let cwd = crate::transcript::source_cwd(
-        optional_text(field(&session.columns, &session_row, "directory")?)?.map(str::to_owned),
-    );
-    let source_title = optional_text(field(&session.columns, &session_row, "title")?)?
+    let cwd = crate::transcript::source_cwd(session.optional_text("directory")?.map(str::to_owned));
+    let source_title = session
+        .optional_text("title")?
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned);
-    let revert = optional_text(field(&session.columns, &session_row, "revert")?)?
+    let revert = session
+        .optional_text("revert")?
         .map(serde_json::from_str::<Value>)
         .transpose()?;
-    let mut evidence = Evidence::default();
-    emit(
-        sink,
-        &mut evidence,
-        "session",
-        &session.columns,
-        &session_row,
-        vec![],
-    )
-    .await?;
+    let mut evidence = Evidence::new(sink);
+    evidence.record("session", session, vec![]).await?;
     let mut by_message = BTreeMap::<String, Vec<Vec<Cell>>>::new();
     let mut part_ids = BTreeSet::new();
-    for row in parts.rows {
-        let id = text(field(&parts.columns, &row, "id")?)?;
+    for cells in parts.rows {
+        let row = Row::new(&parts.columns, &cells);
+        let id = row.text("id")?;
         crate::transcript::identity(id)?;
         if !part_ids.insert(id.to_owned()) {
             return Err(Error::Invalid("duplicate OpenCode part identity"));
         }
-        let message = text(field(&parts.columns, &row, "message_id")?)?.to_owned();
-        by_message.entry(message).or_default().push(row);
+        let message = row.text("message_id")?.to_owned();
+        by_message.entry(message).or_default().push(cells);
     }
     drop(part_ids);
     let mut turn = None;
@@ -110,13 +107,14 @@ pub async fn read(
     let mut saw_revert = revert.is_none();
     let mut title = source_title;
     let mut readable = false;
-    for message_row in messages.rows {
-        let id = text(field(&messages.columns, &message_row, "id")?)?;
+    for cells in messages.rows {
+        let message = Row::new(&messages.columns, &cells);
+        let id = message.text("id")?;
         crate::transcript::identity(id)?;
         if !seen.insert(id.to_owned()) {
             return Err(Error::Invalid("duplicate OpenCode message identity"));
         }
-        let data = decode_json(text(field(&messages.columns, &message_row, "data")?)?).await?;
+        let data = decode_json(message.text("data")?).await?;
         let role = content::string(&data, "role")?;
         if !matches!(role, "user" | "assistant") {
             return Err(Error::Unsupported(format!("OpenCode message role {role}")));
@@ -132,13 +130,7 @@ pub async fn read(
         {
             content::timestamp(Some(time), false)?
         } else {
-            match field(&messages.columns, &message_row, "time_created")? {
-                Cell::Integer(value) if (0..=9_007_199_254_740_991).contains(value) => {
-                    Some(*value as u64)
-                }
-                Cell::Null => None,
-                _ => return Err(Error::Invalid("invalid OpenCode original timestamp")),
-            }
+            message.optional_time("time_created")?
         };
         let at_revert = revert
             .as_ref()
@@ -154,24 +146,17 @@ pub async fn read(
                 keep_messages = false;
             }
         }
-        emit(
-            sink,
-            &mut evidence,
-            "message",
-            &messages.columns,
-            &message_row,
-            vec![],
-        )
-        .await?;
+        evidence.record("message", message, vec![]).await?;
         let mut keep_parts = keep_messages;
         let mut saw_part = revert_part.is_none();
-        for row in by_message.remove(id).unwrap_or_default() {
-            let part_id = text(field(&parts.columns, &row, "id")?)?;
+        for cells in by_message.remove(id).unwrap_or_default() {
+            let row = Row::new(&parts.columns, &cells);
+            let part_id = row.text("id")?;
             if revert_part == Some(part_id) {
                 keep_parts = false;
                 saw_part = true;
             }
-            let mut part = decode_json(text(field(&parts.columns, &row, "data")?)?).await?;
+            let mut part = decode_json(row.text("data")?).await?;
             let mut projected = Vec::new();
             if keep_parts {
                 let kind = content::string(&part, "type")?;
@@ -303,15 +288,7 @@ pub async fn read(
             let normalized =
                 content::messages(projected, Some(id), None, turn, timestamp, &metadata);
             readable |= !normalized.is_empty();
-            emit(
-                sink,
-                &mut evidence,
-                "part",
-                &parts.columns,
-                &row,
-                normalized,
-            )
-            .await?;
+            evidence.record("part", row, normalized).await?;
         }
         if !saw_part {
             return Err(Error::Invalid("OpenCode revert part is missing"));
@@ -338,73 +315,6 @@ pub async fn read(
         title: title.unwrap_or_else(|| expected.into()),
         fingerprint: evidence.finish(),
     })
-}
-fn field<'a>(columns: &[String], row: &'a [Cell], name: &str) -> Result<&'a Cell, Error> {
-    let index = columns
-        .iter()
-        .position(|column| column == name)
-        .ok_or(Error::Invalid("OpenCode source column is absent"))?;
-    row.get(index)
-        .ok_or(Error::Invalid("OpenCode source row width is invalid"))
-}
-fn text(cell: &Cell) -> Result<&str, Error> {
-    match cell {
-        Cell::Text(value) => Ok(value),
-        _ => Err(Error::Invalid("OpenCode source field is not text")),
-    }
-}
-fn optional_text(cell: &Cell) -> Result<Option<&str>, Error> {
-    match cell {
-        Cell::Null => Ok(None),
-        cell => text(cell).map(Some),
-    }
-}
-#[derive(Default)]
-struct Evidence {
-    digest: Sha256,
-    bytes: u64,
-}
-impl Evidence {
-    fn finish(self) -> Fingerprint {
-        Fingerprint {
-            bytes: self.bytes,
-            sha256: hex::encode(self.digest.finalize()),
-            incomplete_tail: false,
-        }
-    }
-}
-async fn emit(
-    sink: &mut dyn ExactSink,
-    evidence: &mut Evidence,
-    table: &str,
-    columns: &[String],
-    cells: &[Cell],
-    messages: Vec<crate::ExactMessage>,
-) -> Result<(), Error> {
-    #[derive(Serialize)]
-    struct Original<'a> {
-        table: &'a str,
-        columns: &'a [String],
-        cells: &'a [Cell],
-    }
-    let raw_record = serde_json::to_vec(&Original {
-        table,
-        columns,
-        cells,
-    })?;
-    let bytes = u64::try_from(raw_record.len())
-        .map_err(|_| Error::Invalid("OpenCode original row size overflows"))?;
-    evidence.digest.update(bytes.to_be_bytes());
-    evidence.digest.update(&raw_record);
-    evidence.bytes = evidence
-        .bytes
-        .checked_add(bytes)
-        .ok_or(Error::Invalid("OpenCode source size overflows"))?;
-    sink.record(ExactRecord {
-        raw_record,
-        messages,
-    })
-    .await
 }
 
 async fn decode_json(data: &str) -> Result<Value, Error> {

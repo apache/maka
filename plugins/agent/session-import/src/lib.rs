@@ -27,6 +27,7 @@ pub mod codex;
 mod deepseek_harness;
 pub mod exact;
 mod jsonl;
+mod maka02;
 pub mod opencode;
 pub mod source;
 mod synthetic;
