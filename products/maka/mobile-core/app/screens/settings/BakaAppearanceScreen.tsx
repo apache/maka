@@ -36,9 +36,11 @@ import {
   maxBakaAvatarBytes,
   readBakaAvatarImage,
 } from '../../../../../../packages/maka-ui/src/bakaAvatar';
+import { readable } from '@maka-agent/ui/tokens';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';
 import {
+  avatarChange,
   rebaseAvatar,
   saveAvatar,
   withPhoto,
@@ -85,7 +87,12 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
   const rpc = settingsRpc(rootId, work.writeGeneration, work.writeGeneration);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
   const basis = signal<(AppearanceBasis & { generation: number }) | undefined>();
-  const draft = signal<Avatar>();
+  const photos = signal<Extract<Avatar, { kind: 'custom' }>>();
+  const preview = signal<Extract<Avatar, { kind: 'preset' }>>();
+  const draft = computed(() => {
+    const original = basis()?.bakaAppearance.avatar;
+    return original && avatarChange(original, preview() ?? photos());
+  });
   const conflict = signal(false);
   const slot = signal<PhotoSlot>('defaultAsset');
   const ready = () => !!basis() && generation() === basis()?.generation;
@@ -107,9 +114,13 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       const { revision, bakaAppearance } = await rpc.query('settings', 'assistantPreferences', {});
       if (!work.canWrite()) return;
       const previous = basis();
-      const edited = draft();
-      if (previous && edited)
-        draft.set(rebaseAvatar(previous.bakaAppearance.avatar, edited, bakaAppearance.avatar));
+      const edited = photos();
+      if (!draft()) {
+        preview.set(undefined);
+        photos.set(undefined);
+      } else if (previous && edited) {
+        photos.set(rebaseAvatar(previous.bakaAppearance.avatar, edited, bakaAppearance.avatar));
+      }
       basis.set({ generation: started, revision, bakaAppearance });
       conflict.set(false);
     });
@@ -136,7 +147,8 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
       }
       if (result.kind !== 'committed')
         throw new LocalizedSettingsError('Could not read or update settings.');
-      draft.set(undefined);
+      preview.set(undefined);
+      photos.set(undefined);
       props.onBack();
     });
   };
@@ -153,19 +165,14 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
         throw new LocalizedSettingsError('Avatar image must be 1 MiB or smaller.');
       const src = await readBakaAvatarImage({ file: picked.file, type: picked.file.type });
       await Image.getSize(src);
-      if (work.canWrite()) draft.set(withPhoto(avatar(), slot(), src));
+      if (!work.canWrite()) return;
+      photos.set(withPhoto(photos() ?? basis()!.bakaAppearance.avatar, slot(), src));
+      preview.set(undefined);
     }, tr('Could not open the image.'));
-  const choose = (next: Avatar) => {
+  const choose = (next: Extract<Avatar, { kind: 'preset' }>) => {
+    work.error.set('');
     slot.set('defaultAsset');
-    const original = basis()!.bakaAppearance.avatar;
-    draft.set(
-      next.kind === 'preset' &&
-        original.kind === 'preset' &&
-        original.shape === next.shape &&
-        original.color === next.color
-        ? undefined
-        : next,
-    );
+    preview.set(next);
   };
   return (
     <SettingsForm
@@ -255,7 +262,11 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
                   }}
                 >
                   <If when={preset()?.color === color}>
-                    <Icon name="check" color={token('primary-foreground')} size={19} />
+                    <Icon
+                      name="check"
+                      color={readable(token('foreground'), avatarPalettes[color][1], 4.5)}
+                      size={19}
+                    />
                   </If>
                 </View>
               </Button>
