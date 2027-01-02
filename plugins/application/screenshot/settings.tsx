@@ -21,6 +21,8 @@ import {
   parseScreenshotObject,
   editableScreenshotObject,
   restorePreference,
+  runScreenshotPreferenceOp,
+  screenshotPatch,
 } from '../../shared/screenshotPreferences';
 import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
@@ -98,7 +100,7 @@ export function createSettings(): ScreenshotSettings {
   const pending: Partial<Preferences>[] = [];
   const refresh = () => current.set(Object.assign({}, committed, ...pending));
   let external: Partial<Preferences> = {};
-  let saving = Storage.getItem(KEY)
+  void runScreenshotPreferenceOp(() => Storage.getItem(KEY))
     .then((stored) => {
       committed = { ...parse(parseScreenshotObject(stored)), ...external };
       refresh();
@@ -107,9 +109,11 @@ export function createSettings(): ScreenshotSettings {
       failure.set(reason);
     });
   cleanup(
-    subscribeQuickToolsExternalApply((next) => {
-      external = next.screenshot;
-      committed = { ...committed, ...external };
+    subscribeQuickToolsExternalApply((next, fields) => {
+      const patch = screenshotPatch(next.screenshot, fields);
+      if (!patch) return;
+      external = { ...external, ...patch };
+      committed = { ...committed, ...patch };
       refresh();
     }),
   );
@@ -119,7 +123,7 @@ export function createSettings(): ScreenshotSettings {
     change(patch) {
       pending.push(patch);
       refresh();
-      saving = saving.then(async () => {
+      void runScreenshotPreferenceOp(async () => {
         try {
           const before = await Storage.getItem(KEY);
           const stored = editableScreenshotObject(before);

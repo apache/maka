@@ -17,6 +17,18 @@
  * under the License.
  */
 
+import type { QuickToolsScreenshotPreferences } from './quickToolsSettingsBus.ts';
+
+// A Quick Tools snapshot can predate a local edit. Apply only the fields it changed.
+export function screenshotPatch(
+  next: QuickToolsScreenshotPreferences,
+  fields?: ReadonlySet<string>,
+): Partial<QuickToolsScreenshotPreferences> | undefined {
+  if (!fields) return next;
+  const edits = Object.entries(next).filter(([key]) => fields.has('screenshot.' + key));
+  return edits.length ? Object.fromEntries(edits) : undefined;
+}
+
 export function parseScreenshotObject(raw: string | null): Record<string, unknown> {
   if (raw === null) return {};
   const parsed: unknown = JSON.parse(raw);
@@ -49,4 +61,18 @@ export async function restorePreference(
   if (before === value || (await storage.getItem(key)) !== value) return;
   if (before === null) await storage.removeItem(key);
   else await storage.setItem(key, before);
+}
+
+// The plugin and workbench can be separate bundles in one JS isolate.
+// A flush can fail after NSH updates memory, so include rollback in the turn.
+const SCREENSHOT_QUEUE = Symbol.for('maka.screenshot.preferences.queue');
+
+export function runScreenshotPreferenceOp<T>(op: () => Promise<T>): Promise<T> {
+  const shared = globalThis as { [SCREENSHOT_QUEUE]?: Promise<void> };
+  const result = (shared[SCREENSHOT_QUEUE] ?? Promise.resolve()).then(op);
+  shared[SCREENSHOT_QUEUE] = result.then(
+    () => {},
+    () => {},
+  );
+  return result;
 }

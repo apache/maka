@@ -55,6 +55,8 @@ import {
   parseScreenshotObject,
   editableScreenshotObject,
   restorePreference,
+  runScreenshotPreferenceOp,
+  screenshotPatch,
 } from '../../../../plugins/shared/screenshotPreferences.ts';
 
 export const QUICK_TOOLS_STORAGE_KEYS = {
@@ -257,7 +259,7 @@ export async function readQuickToolsPreferences(
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.commands),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit),
       storage.getItem(QUICK_TOOLS_STORAGE_KEYS.quickQaSyncQuestions),
-      storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot),
+      runScreenshotPreferenceOp(() => storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot)),
     ]);
 
   const toolsEnabled = rawEnabled === 'true';
@@ -302,6 +304,17 @@ export async function writeQuickToolsPreferences(
   next: QuickToolsPreferences,
   changedFields: ReadonlySet<string>,
 ): Promise<void> {
+  const screenshot = screenshotPatch(next.screenshot, changedFields);
+  const write = () => writePreferenceBatch(storage, next, changedFields, screenshot);
+  return screenshot ? runScreenshotPreferenceOp(write) : write();
+}
+
+async function writePreferenceBatch(
+  storage: StorageBackend,
+  next: QuickToolsPreferences,
+  changedFields: ReadonlySet<string>,
+  screenshot: Partial<QuickToolsScreenshotPreferences> | undefined,
+): Promise<void> {
   const keys = QUICK_TOOLS_STORAGE_KEYS;
   const writes = new Map<string, string>();
   if (changedFields.has('toolsEnabled')) writes.set(keys.toolsEnabled, String(next.toolsEnabled));
@@ -329,14 +342,13 @@ export async function writeQuickToolsPreferences(
       before: await storage.getItem(key),
     })),
   );
-  if ([...changedFields].some((field) => field.startsWith('screenshot.'))) {
+  if (screenshot) {
     const key = keys.screenshot;
     const before = await storage.getItem(key);
     const value = JSON.stringify({
+      ...DEFAULT_SCREENSHOT_PREFERENCES,
       ...editableScreenshotObject(before),
-      color: next.screenshot.color,
-      size: next.screenshot.size,
-      pictureBoxes: next.screenshot.pictureBoxes,
+      ...screenshot,
     });
     batch.push({ key, value, before });
   }
