@@ -336,6 +336,10 @@ pub(crate) struct Owner {
     baka_wake_stop: CancellationToken,
     #[cfg(test)]
     baka_wake_stopped: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    scheduler_stop: CancellationToken,
+    #[cfg(test)]
+    scheduler_stopped: tokio::sync::watch::Sender<bool>,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) star_changes: tokio::sync::broadcast::Sender<String>,
     pub(crate) progress: worker_progress::Registry,
@@ -881,6 +885,10 @@ impl Owner {
             baka_wake_stop: CancellationToken::new(),
             #[cfg(test)]
             baka_wake_stopped: tokio::sync::watch::channel(true).0,
+            #[cfg(test)]
+            scheduler_stop: CancellationToken::new(),
+            #[cfg(test)]
+            scheduler_stopped: tokio::sync::watch::channel(true).0,
             physical_changes: tokio::sync::watch::channel(()).0,
             star_changes: tokio::sync::broadcast::channel(64).0,
             prefix,

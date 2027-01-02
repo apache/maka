@@ -387,8 +387,6 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Open conversation Room reviewer").await;
     desktop.press("Focus message composer").await;
     desktop.expect_text("PRIVATE_AGENT_DRAFT").await;
-    desktop.right_click("Release review, unread").await;
-    desktop.press("Mark as read").await;
     desktop.press("Release review").await;
     desktop.control("Cancel reply").await;
     desktop = desktop

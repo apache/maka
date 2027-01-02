@@ -364,12 +364,46 @@ impl Owner {
                 network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
             }
         }
+        #[cfg(test)]
+        self.scheduler_stopped.send_replace(false);
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });
     }
 
+    #[cfg(test)]
+    pub(super) async fn stop_scheduler(&self) {
+        self.scheduler_stop.cancel();
+        let mut stopped = self.scheduler_stopped.subscribe();
+        let _ = stopped.wait_for(|done| *done).await;
+    }
+
+    async fn scheduler_cancelled(&self) {
+        #[cfg(test)]
+        {
+            self.scheduler_stop.cancelled().await;
+        }
+        #[cfg(not(test))]
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// The SQL levels choose runnable work. Notices only invalidate that read.
     async fn schedule(self: Arc<Self>) {
+        #[cfg(test)]
+        struct StopGuard(tokio::sync::watch::Sender<bool>);
+        #[cfg(test)]
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.send_replace(true);
+            }
+        }
+        #[cfg(test)]
+        let _stop_guard = StopGuard(self.scheduler_stopped.clone());
+        #[cfg(test)]
+        if self.scheduler_stop.is_cancelled() {
+            return;
+        }
         let mut queue = self
             .store
             .subscribe_topic(maka_event_log::CommitTopic::Queue);
@@ -413,6 +447,10 @@ impl Owner {
         let mut completed: Option<AdmissionResult> = None;
         loop {
             if self.stop.is_cancelled() {
+                return;
+            }
+            #[cfg(test)]
+            if self.scheduler_stop.is_cancelled() {
                 return;
             }
             // One commit usually publishes several topics. Consume them together
@@ -571,6 +609,7 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return,
+                _ = self.scheduler_cancelled() => return,
                 outcome = admissions.jobs.next(), if !admissions.jobs.is_empty() => {
                     completed = Some(outcome.expect("admission job is present"));
                 },

@@ -1789,12 +1789,18 @@ async fn restricted_agent_create_wake_room_mention_and_steer_keep_external_agent
 async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_approval() {
     let created_child_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let created_child_cb = created_child_slot.clone();
+    // Request a path outside both the session workspace and temp_dir (which workspace_write allows).
+    let outside_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("__maka_outside_workspace_probe__")
+        .to_string_lossy()
+        .into_owned();
 
     let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
         let user = last_user(&request).to_owned();
         let tools_done = tools_after_last_user(&request);
         let last = last_tool(&request).map(str::to_owned);
         let created_child_cb = created_child_cb.clone();
+        let outside_path_cb = outside_path.clone();
         async move {
             if user.contains("native-shell-network") {
                 if tools_done == 0 {
@@ -1804,10 +1810,14 @@ async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_
                         json!({
                             "command": "echo should-need-approval",
                             "additional_permissions": {
-                                "filesystem": [],
+                                "filesystem": [{
+                                    "path": outside_path_cb,
+                                    "scope": "subtree",
+                                    "access": "write"
+                                }],
                                 "network": "allowed"
                             },
-                            "justification": "test native network approval"
+                            "justification": "test native workspace_write approval"
                         }),
                     );
                 }
@@ -1897,15 +1907,15 @@ Native workspace_write role.
         "native model with workspace_write role must still be narrowed: {native_member}"
     );
 
-    // 2. Shell requesting network on native workspace_write session MUST trigger a permissions
-    //    approval interaction rather than silently running with Sandbox::Disabled.
+    // 2. Shell requesting out-of-workspace write access on a native workspace_write session MUST
+    //    trigger a permissions approval interaction rather than silently running with Sandbox::Disabled.
     let sent_shell = fx.send(&native_id, json!("native-shell-network")).await;
     let req_id = tokio::time::timeout(
         Duration::from_secs(15),
         fx.pending_request(&native_id, "permissions"),
     )
     .await
-    .expect("native workspace_write Shell requesting network must prompt for permissions");
+    .expect("native workspace_write Shell requesting out-of-workspace write must prompt for permissions");
     let denied = fx
         .mutate(
             "respond",

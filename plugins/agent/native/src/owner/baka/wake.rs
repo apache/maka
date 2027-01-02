@@ -1527,6 +1527,7 @@ mod tests {
                             {
                                 Ok(owner) => {
                                     if let Some(tx) = owner_tx.lock().expect("owner tx").take() {
+                                        owner.scheduler_stop.cancel();
                                         let _ = tx.send(owner.clone());
                                     }
                                     let service = Arc::new(crate::service::Agent(owner));
@@ -1683,6 +1684,7 @@ mod tests {
             .await
             .expect("open host");
             let owner = owner_rx.await.expect("agent owner");
+            owner.stop_scheduler().await;
             let services = svc_rx.await.expect("gateway services");
             Self {
                 _dir: dir,
@@ -1747,6 +1749,7 @@ mod tests {
                             {
                                 Ok(owner) => {
                                     if let Some(tx) = owner_tx.lock().expect("owner tx").take() {
+                                        owner.scheduler_stop.cancel();
                                         if pause_wake {
                                             owner.baka_wake_stop.cancel();
                                         }
@@ -1805,6 +1808,7 @@ mod tests {
             .await
             .expect("reopen host");
             self.owner = owner_rx.await.expect("reopened agent owner");
+            self.owner.stop_scheduler().await;
             self.services = svc_rx.await.expect("reopened gateway services");
         }
 
