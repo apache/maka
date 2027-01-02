@@ -168,6 +168,12 @@ export function parseChoices(
   return value as CommandChoices;
 }
 
+export function loadChoices(stored: string | null, damaged: Map<string, unknown>) {
+  const parsed = parseChoices(stored, damaged);
+  // A legacy key could otherwise migrate over an unreadable destination.
+  return damaged.size ? { value: parsed, migrated: false } : migrateChoices(parsed);
+}
+
 export function migrateChoices(choices: CommandChoices): {
   value: CommandChoices;
   migrated: boolean;

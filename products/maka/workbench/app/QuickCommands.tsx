@@ -37,9 +37,8 @@ import {
   choose,
   claimShortcutRecording,
   findShortcutConflict,
-  migrateChoices,
+  loadChoices,
   normalAlias,
-  parseChoices,
   recordable,
   resolveShortcut,
   sameShortcut,
@@ -136,11 +135,7 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
     loading = Storage.getItem(KEY)
       .then((stored) => {
         if (loaded) return;
-        const parsed = parseChoices(stored, damaged);
-        // A legacy key could otherwise migrate over an unreadable destination.
-        const { value, migrated } = damaged.size
-          ? { value: parsed, migrated: false }
-          : migrateChoices(parsed);
+        const { value, migrated } = loadChoices(stored, damaged);
         loaded = true;
         readFailure.set(damaged.size ? new Error('The quick tool shortcuts are damaged.') : null);
         choices.set(value);
