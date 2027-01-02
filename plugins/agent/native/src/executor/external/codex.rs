@@ -214,12 +214,14 @@ async fn run(
     io.notify("initialized", serde_json::json!({})).await?;
     let resume = journal.native_session();
     let fresh_thread = resume.is_none();
+    let discovery = bridge.discovery_attempt()?;
     let mut config = serde_json::json!({
         "mcp_servers": {
             "maka": {
                 "url": bridge.url,
-                "http_headers": {"Authorization": format!("Bearer {}", bridge.bearer())},
-                "enabled": true
+                "http_headers": {"Authorization": format!("Bearer {}", discovery.bearer())},
+                "enabled": true,
+                "required": true
             }
         }
     });

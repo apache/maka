@@ -496,7 +496,8 @@ pub(super) async fn submit(
             ))
         })??;
     // The prompt can draw before MCP discovery ends.
-    tokio::time::timeout(runtime::SETUP_TIMEOUT, bridge.listed.cancelled())
+    let discovery = bridge.discovery_attempt()?;
+    tokio::time::timeout(runtime::SETUP_TIMEOUT, discovery.wait_discovered())
         .await
         .map_err(|_| Error::Provider("Claude Host MCP discovery timed out".into()))?;
     bridge.admit()?;

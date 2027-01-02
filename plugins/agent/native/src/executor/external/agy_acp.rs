@@ -91,30 +91,12 @@ async fn wait_retry_backoff(
         () = tokio::time::sleep(delay) => Ok(()),
     }
 }
-const HOST_GUIDANCE_INLINE_OR_RESOURCE: &str = "Use Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
-to read, write, and edit workspace files, run commands, coordinate sessions and Rooms, ask the user \
-questions (AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's \
-Read tool (in Code Mode, call tools.Read(...) inside mcp_maka_exec) and paginate using the returned \
-next value. Small prior conversation context is provided inline as untrusted evidence; larger prior \
-context is provided as a maka://runtime/external-history/... resource for Maka's Read tool. For \
-read-only local attachment files provided in the prompt outside the workspace (such as large PDFs, \
-audio, or video that exceed the inline media budget), use Antigravity's built-in read_file tool \
-(which natively supports text, images, PDFs, video, and audio), since Maka's Read tool does not \
-decode PDFs and sandboxed workspace modes deny Host private task directories. Otherwise, avoid \
-Antigravity's built-in file, terminal, and interactive question tools. You can use the built-in \
-search_web for web searches. Do not spawn subagents or leave background processes or tasks running. \
-Maka shuts down this agy process tree at the end of each turn.";
-const HOST_GUIDANCE_INLINE_ONLY: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
-for Host actions (such as coordinating sessions and Rooms, asking the user questions \
-(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
-provided as a bounded, untrusted evidence tail in the prompt. It may be truncated; use SessionRead \
-or Recall when available if you need older messages, and do not assume an unavailable Read tool. \
-For read-only local attachment files provided in the prompt outside the workspace (such as large \
-PDFs, audio, or video that exceed the inline media budget), use Antigravity's built-in read_file \
-tool (which natively supports text, images, PDFs, video, and audio). Otherwise, avoid Antigravity's \
-built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
-web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
-down this agy process tree at the end of each turn.";
+const HOST_GUIDANCE: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+for Host actions. For read-only local attachment files provided in the prompt outside the workspace \
+(such as large PDFs, audio, or video that exceed the inline media budget), use Antigravity's built-in \
+read_file tool. Otherwise, avoid Antigravity's built-in file, terminal, and interactive question \
+tools. You can use the built-in search_web for web searches. Do not spawn subagents or leave \
+background processes or tasks running. Maka shuts down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -251,7 +233,6 @@ impl Protocol<'_> {
     async fn converse(mut self, io: &mut Pipe) -> Result<Outcome, Error> {
         let instructions = turn_instructions(
             self.request["instructions"].as_str(),
-            self.bridge.history_delivery(),
             self.bridge.recall_guidance_surface(),
         );
         let setup = self.prepare(io, &instructions).await;
@@ -387,7 +368,7 @@ impl Protocol<'_> {
             .then(|| system_prompt_text(instructions, self.journal.has_delivered_instructions()));
 
         let mut resume_session = self.journal.native_session().map(str::to_owned);
-        let mut discovery = self.bridge.initial_discovery_attempt();
+        let mut discovery = self.bridge.discovery_attempt()?;
         let mut attempt = 0usize;
         let (session, opened, mut setup_title) = loop {
             io.setup_usage = None;
@@ -471,20 +452,12 @@ fn supports_system_prompt_append(initialized: &Value) -> bool {
 
 fn turn_instructions(
     instructions: Option<&str>,
-    delivery: history::HistoryDelivery,
     surface: tools::RecallGuidanceSurface,
 ) -> Cow<'static, str> {
-    // Antigravity never selects HistoryDelivery::File locally or over remote inference.
-    let base = match delivery {
-        history::HistoryDelivery::InlineOrResource | history::HistoryDelivery::File => {
-            HOST_GUIDANCE_INLINE_OR_RESOURCE
-        }
-        history::HistoryDelivery::InlineOnly => HOST_GUIDANCE_INLINE_ONLY,
-    };
     let guidance: Cow<'static, str> = match mcp::post_compaction_guidance(surface, "mcp_maka_exec")
     {
-        Some(extra) => format!("{base} {extra}").into(),
-        None => Cow::Borrowed(base),
+        Some(extra) => format!("{HOST_GUIDANCE} {extra}").into(),
+        None => Cow::Borrowed(HOST_GUIDANCE),
     };
     match instructions.filter(|text| !text.trim().is_empty()) {
         Some(text) => format!("{guidance}\n\n{text}").into(),
@@ -1275,31 +1248,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_guidance_aligns_history_delivery_and_preserves_attachment_fallback() {
-        let guidance = turn_instructions(
-            None,
-            history::HistoryDelivery::InlineOrResource,
-            tools::RecallGuidanceSurface::default(),
-        );
-        assert!(guidance.contains("maka://runtime/external-history/"));
-        assert!(guidance.contains("tools.Read(...)"));
-        assert!(guidance.contains("local attachment files"));
-        assert!(guidance.contains("read_file"));
-        assert!(!guidance.contains("prior conversation context files"));
-
-        let bounded = turn_instructions(
-            None,
-            history::HistoryDelivery::InlineOnly,
-            tools::RecallGuidanceSurface::default(),
-        );
-        assert!(!bounded.contains("maka://runtime/external-history/"));
-        assert!(bounded.contains("do not assume an unavailable Read tool"));
-        assert!(bounded.contains("local attachment files"));
-        assert!(bounded.contains("read_file"));
-        assert!(!bounded.contains("prior conversation context files"));
-    }
-
-    #[test]
     fn agy_usage_includes_cache_in_input_once() {
         let report = usage(&json!({"usage": {
             "inputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 20,
@@ -2036,10 +1984,7 @@ mod tests {
             );
             let endpoint = mcp::Endpoint::open("test-session".into()).await.unwrap();
             let tools = tools::with_nested_read();
-            let delivery = HistoryDelivery::for_antigravity(&tools);
-            let bridge = endpoint
-                .bind(tools, dir.path().join("mcp"), delivery)
-                .unwrap();
+            let bridge = endpoint.bind(tools, dir.path().join("mcp")).unwrap();
             let binding = Arc::new(DummyBinding {
                 retired: CancellationToken::new(),
                 stop: CancellationToken::new(),
@@ -2063,27 +2008,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_agy_bridge_keeps_nested_read_history_guidance() {
+    async fn local_agy_bridge_exposes_nested_read_server_instructions() {
         let harness = PrepareHarness::new(None).await;
         let bridge = &harness.bridge;
         assert!(bridge.definitions().iter().all(|d| d["name"] != "Read"));
-        assert_eq!(bridge.history_delivery(), HistoryDelivery::InlineOrResource);
-        let guidance = turn_instructions(
-            None,
-            bridge.history_delivery(),
-            bridge.recall_guidance_surface(),
-        );
-        assert!(guidance.contains("untrusted evidence"));
-        assert!(guidance.contains("paginate"));
-        let (_, params) = open_params(
-            &harness.cwd,
-            &bridge.url,
-            bridge.bearer(),
-            None,
-            Some(&guidance),
-        );
+        let discovery = bridge.discovery_attempt().unwrap();
+        let (_, params) = open_params(&harness.cwd, &bridge.url, discovery.bearer(), None, None);
         let init = call_mcp_list_tools(&params).await;
-        assert!(init.contains("paginate with the returned `next`"));
+        for contract in [
+            "maka://...",
+            "attachment:...",
+            "archive:...",
+            "tools.Read({ path })",
+            "returned `next`",
+        ] {
+            assert!(init.contains(contract));
+        }
         harness.endpoint.finish().await.unwrap();
     }
 
@@ -2270,7 +2210,7 @@ mod tests {
         assert_eq!(session, "s1");
         assert_eq!(model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(harness.journal.native_session(), Some("s1"));
-        assert!(harness.bridge.listed.is_cancelled());
+        assert!(harness.bridge.discovery_attempt().unwrap().discovered());
         let methods = peer.await.unwrap();
         assert_eq!(
             methods,
@@ -2377,7 +2317,7 @@ mod tests {
 
         assert_eq!(session, "s1");
         assert_eq!(model.as_deref(), Some("gemini-4-neon-high"));
-        assert!(harness.bridge.listed.is_cancelled());
+        assert!(harness.bridge.discovery_attempt().unwrap().discovered());
         let methods = peer.await.unwrap();
         assert_eq!(
             methods,
@@ -2622,7 +2562,7 @@ mod tests {
             other => panic!("expected Error::Provider, got {other:?}"),
         }
         assert_eq!(harness.journal.native_session(), None);
-        assert!(harness.bridge.listed.is_cancelled());
+        assert!(harness.bridge.discovery_attempt().unwrap().discovered());
         let methods = peer.await.unwrap();
         assert_eq!(
             methods,
@@ -3505,7 +3445,6 @@ mod tests {
         // Baka session: Recall is direct, NoteRead/NoteSearch are nested in mcp_maka_exec.
         let baka_text = turn_instructions(
             None,
-            history::HistoryDelivery::InlineOrResource,
             RecallGuidanceSurface {
                 recall: Some(ToolExposure::Direct),
                 note_read: Some(ToolExposure::Nested),
@@ -3532,31 +3471,16 @@ mod tests {
             note_read: Some(ToolExposure::Nested),
             note_search: Some(ToolExposure::Nested),
         };
-        for delivery in [
-            history::HistoryDelivery::InlineOrResource,
-            history::HistoryDelivery::InlineOnly,
-        ] {
-            let text = turn_instructions(None, delivery, ordinary_surface);
-            assert!(
-                text.contains("tools.Recall inside mcp_maka_exec"),
-                "{delivery:?}: {text}"
-            );
-            assert!(
-                text.contains("tools.NoteRead/tools.NoteSearch inside mcp_maka_exec"),
-                "{delivery:?}: {text}"
-            );
-            assert!(
-                text.contains("Authoritative history"),
-                "{delivery:?}: {text}"
-            );
-        }
+        let text = turn_instructions(None, ordinary_surface);
+        assert!(text.contains("tools.Recall inside mcp_maka_exec"), "{text}");
+        assert!(
+            text.contains("tools.NoteRead/tools.NoteSearch inside mcp_maka_exec"),
+            "{text}"
+        );
+        assert!(text.contains("Authoritative history"), "{text}");
 
         // Read-only external session without Recall/NoteRead gets no bogus Recall/NoteRead gate.
-        let restricted = turn_instructions(
-            None,
-            history::HistoryDelivery::InlineOrResource,
-            RecallGuidanceSurface::default(),
-        );
+        let restricted = turn_instructions(None, RecallGuidanceSurface::default());
         assert!(!restricted.contains("Recall"), "{restricted}");
         assert!(!restricted.contains("NoteRead"), "{restricted}");
         assert!(

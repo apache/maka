@@ -1342,7 +1342,6 @@ impl External {
         request: &Request,
         tools: tools::Tools,
         directory: PathBuf,
-        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<mcp::Bridge>, Error> {
         let runtime = self.require_runtime(request.settings.runtime.as_deref())?;
         let endpoint = self
@@ -1355,7 +1354,7 @@ impl External {
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        endpoint.bind(tools, directory, history_delivery)
+        endpoint.bind(tools, directory)
     }
 
     #[expect(
@@ -1375,7 +1374,6 @@ impl External {
         images: Vec<Value>,
         files: Vec<Value>,
         proxy: tools::RemoteToolProxy,
-        history_delivery: history::HistoryDelivery,
         output: Arc<dyn OutputSink>,
         steering_notify: Arc<tokio::sync::Notify>,
         steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
@@ -1393,7 +1391,7 @@ impl External {
         tokio::fs::create_dir_all(&mcp_dir)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        let bridge = endpoint.bind_remote(proxy, mcp_dir, history_delivery)?;
+        let bridge = endpoint.bind_remote(proxy, mcp_dir)?;
         let command_basis = runtime::command_basis(config, launch_cwd)?;
         let synthetic_request = Request {
             task_id: maka_agent_facts::durable::ExternalTaskId::new(),
@@ -1982,12 +1980,7 @@ impl Call {
                 is_acp,
             );
             let bridge = owner
-                .bridge(
-                    &request,
-                    host_tools,
-                    material_root.join("mcp"),
-                    history_delivery,
-                )
+                .bridge(&request, host_tools, material_root.join("mcp"))
                 .await?;
             Ok((
                 runtime,

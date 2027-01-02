@@ -112,7 +112,7 @@ pub(in crate::executor::external) async fn execute(
         let mcp_path = bridge.directory().join("mcp.json");
         tokio::fs::write(
             &mcp_path,
-            serde_json::to_vec(&bridge.claude()).expect("MCP configuration is JSON"),
+            serde_json::to_vec(&bridge.claude()?).expect("MCP configuration is JSON"),
         )
         .await
         .map_err(|error| Error::Provider(format!("Claude MCP configuration failed: {error}")))?;

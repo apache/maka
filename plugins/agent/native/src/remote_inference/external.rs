@@ -1338,7 +1338,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
-                history_delivery,
+                history_delivery: _,
                 supports_turn_usage_timing,
                 supports_acp_protocol,
             })) => (
@@ -1351,7 +1351,6 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
-                history_delivery,
                 supports_turn_usage_timing,
                 supports_acp_protocol,
             ),
@@ -1369,7 +1368,6 @@ pub(crate) async fn handle_external_stream(
         workspace_path,
         tool_definitions,
         attachments,
-        history_delivery,
         supports_turn_usage_timing,
         supports_acp_protocol,
     ) = start;
@@ -1739,7 +1737,6 @@ pub(crate) async fn handle_external_stream(
             images,
             files,
             proxy,
-            history_delivery.unwrap_or(HistoryDelivery::InlineOnly),
             output_sink.clone(),
             steering_notify,
             steering_queue,

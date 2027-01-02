@@ -1590,9 +1590,10 @@ async fn run_v2(
     };
 
     let mcp_servers = if supports_http_mcp {
+        let discovery = bridge.discovery_attempt()?;
         vec![acp_v2::McpServer::Http(
             acp_v2::McpServerHttp::new("maka", bridge.url.clone()).headers(vec![
-                acp_v2::HttpHeader::new("Authorization", format!("Bearer {}", bridge.bearer())),
+                acp_v2::HttpHeader::new("Authorization", format!("Bearer {}", discovery.bearer())),
             ]),
         )]
     } else {
@@ -2811,9 +2812,10 @@ async fn run_v1(
     };
 
     let mcp_servers = if supports_http_mcp {
+        let discovery = bridge.discovery_attempt()?;
         vec![acp_v1::McpServer::Http(
             acp_v1::McpServerHttp::new("maka", bridge.url.clone()).headers(vec![
-                acp_v1::HttpHeader::new("Authorization", format!("Bearer {}", bridge.bearer())),
+                acp_v1::HttpHeader::new("Authorization", format!("Bearer {}", discovery.bearer())),
             ]),
         )]
     } else {
