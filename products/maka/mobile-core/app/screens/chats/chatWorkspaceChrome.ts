@@ -84,6 +84,7 @@ export function contextPinFolded(
 
 export function chatHeaderMenu(
   actions: readonly MenuButtonItem[],
+  scope: 'agent' | 'baka' | 'room',
   primaryKey: string | undefined,
   select: (id: string) => void,
   tr: (key: 'Manage conversation' | 'View') => string,
@@ -108,7 +109,10 @@ export function chatHeaderMenu(
     if (kind === 'stop') stop.push(item);
     else if (['new-chat', 'search', 'select-messages', 'files', 'bring-main'].includes(kind))
       quick.push(item);
-    else if (['baka-work', 'room-spaces', 'invite-room', 'pending', 'queue'].includes(kind))
+    else if (
+      (kind === 'automations' && scope === 'agent') ||
+      ['baka-work', 'room-spaces', 'invite-room', 'pending', 'queue'].includes(kind)
+    )
       work.push(item);
     else if (
       [

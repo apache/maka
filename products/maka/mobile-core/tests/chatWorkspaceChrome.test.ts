@@ -205,6 +205,7 @@ test('iOS overflow preserves scoped actions and flags in a shorter Baka menu', (
   }));
   const menu = chatHeaderMenu(
     actions,
+    'baka',
     'pending',
     (id) => selected.push(id),
     (key) => key,
@@ -229,9 +230,38 @@ test('iOS overflow preserves scoped actions and flags in a shorter Baka menu', (
 test('files stay reachable with a member switcher and single actions need no submenu', () => {
   const actions = ['files', 'fork'].map((id) => ({ id, label: id }));
   const labels = (primary: string) =>
-    chatHeaderMenu(actions, primary, assert.fail, (key) => key)
+    chatHeaderMenu(actions, 'agent', primary, assert.fail, (key) => key)
       .flatMap(menuSection)
       .map((item) => item.label);
   assert.deepEqual(labels('files'), ['fork']);
   assert.deepEqual(labels('work-members'), ['files', 'fork']);
+});
+
+test('only ordinary chats expose Automations directly without duplicating the action', () => {
+  const selected: string[] = [];
+  for (const scope of ['agent', 'baka', 'room'] as const) {
+    const label = scope === 'room' ? 'Scheduled messages' : 'Automations';
+    const menu = chatHeaderMenu(
+      [
+        { id: 'automations', label },
+        { id: 'goal', label: 'Goal' },
+      ],
+      scope,
+      undefined,
+      (id) => selected.push(id),
+      (key) => key,
+    ).flatMap(menuSection);
+    assert.equal(
+      menu.some((item) => item.label === label),
+      scope === 'agent',
+    );
+    const matches = menu
+      .flatMap((item) => item.submenu ?? [item])
+      .filter((item) => item && 'label' in item && item.label === label);
+    assert.equal(matches.length, 1);
+    const action = matches[0];
+    assert.ok(action && 'onSelect' in action && action.onSelect);
+    action.onSelect();
+  }
+  assert.deepEqual(selected, ['automations', 'automations', 'automations']);
 });

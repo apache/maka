@@ -4180,6 +4180,7 @@ export function ChatScreen(
               label: tr('More'),
               menu: chatHeaderMenu(
                 navigationMenu(),
+                ctrl.isRoom() ? 'room' : isBaka() ? 'baka' : 'agent',
                 primaryItem()[0]?.key,
                 selectNavigationAction,
                 tr,
