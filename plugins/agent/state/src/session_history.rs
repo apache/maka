@@ -20,6 +20,7 @@
 //! Session history is a scoped read of canonical Agent facts, not a second
 //! event sink. A captured prefix is immutable even when old work settles late.
 use maka_agent_facts::{
+    context::ModelClosureProtocol,
     durable::*,
     tool_call::{ToolStageReducer, ToolStageResolution},
 };
@@ -85,7 +86,10 @@ pub fn admission_input_count(input: &maka_agent_facts::input::RunInput) -> u64 {
     }
 }
 
-fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>, StoreError> {
+fn closure_protocol(
+    fact: Fact,
+    attempt: ModelAttemptId,
+) -> Result<Option<ModelClosureProtocol>, StoreError> {
     let Fact::ModelClosed {
         attempt: actual,
         outcome,
@@ -105,9 +109,7 @@ fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>,
     if outcome != maka_agent_facts::accounting::Outcome::Success {
         return Ok(None);
     }
-    let protocol: maka_agent_facts::context::ModelClosureProtocol =
-        serde::Deserialize::deserialize(&protocol)?;
-    Ok(protocol.model)
+    Ok(Some(serde::Deserialize::deserialize(&protocol)?))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -787,9 +787,10 @@ async fn project_model(
             row.chunk.message_id = Some(item.recorded.id.to_string());
             if let BackendSpec::Model { binding, .. } = &source.spec.backend {
                 let reported_model_id = reader
-                    .reported_model(item.recorded.run, step, *attempt)
+                    .closure_protocol(item.recorded.run, step, *attempt)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                    .and_then(|protocol| protocol.model);
                 row.chunk.model = Some(wire::HistoryModel::Native {
                     requested_model_id: binding.model.clone(),
                     reported_model_id,

@@ -559,15 +559,15 @@ impl Snapshot {
         })
         .await
     }
-    pub(super) async fn reported_model(
+    pub(super) async fn closure_protocol(
         &self,
         run: RunId,
         step: StepId,
         attempt: ModelAttemptId,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<ModelClosureProtocol>, StoreError> {
         run_with_snapshot_rebuild(None, || {
             self.data
-                .query(read::ReportedModel(self.clone(), run, step, attempt))
+                .query(read::ClosureProtocol(self.clone(), run, step, attempt))
         })
         .await
     }

@@ -173,16 +173,16 @@ impl HistoryDataSource {
             Self::Snapshot(_) => Ok(Vec::new()),
         }
     }
-    pub async fn reported_model(
+    pub async fn closure_protocol(
         &self,
         run: RunId,
         step: StepId,
         attempt: ModelAttemptId,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<ModelClosureProtocol>, StoreError> {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::ReportedModelAt(
+                    .query_hot(queries::ClosureProtocolAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -191,7 +191,7 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(snapshot) => snapshot.reported_model(run, step, attempt).await,
+            Self::Snapshot(snapshot) => snapshot.closure_protocol(run, step, attempt).await,
         }
     }
     pub async fn projected_tool(

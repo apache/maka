@@ -19,6 +19,7 @@
 
 mod anthropic;
 mod anthropic_documents;
+mod anthropic_messages;
 mod body;
 mod chat_completions;
 mod codex;
@@ -48,7 +49,10 @@ pub(crate) fn builtin(owner: SourceRevision) -> BTreeMap<String, Binding> {
     let providers: [(&str, Arc<dyn ProviderAdapter>); 5] = [
         ("responses", Arc::new(responses::Adapter::default())),
         ("chat-completions", http.clone()),
-        ("anthropic-messages", http),
+        (
+            "anthropic-messages",
+            Arc::new(anthropic_messages::Adapter(http)),
+        ),
         (
             maka_providers::codex::ADAPTER,
             Arc::new(codex::Adapter::default()),
