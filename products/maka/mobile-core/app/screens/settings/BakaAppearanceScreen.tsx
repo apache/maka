@@ -113,13 +113,13 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
         throw new LocalizedSettingsError('Unavailable');
       const { revision, bakaAppearance } = await rpc.query('settings', 'assistantPreferences', {});
       if (!work.canWrite()) return;
-      const previous = basis();
+      const previous = basis()?.bakaAppearance.avatar;
       const edited = photos();
-      if (!draft()) {
-        preview.set(undefined);
+      if (previous && edited && avatarChange(previous, edited)) {
+        photos.set(rebaseAvatar(previous, edited, bakaAppearance.avatar));
+      } else {
+        if (!draft()) preview.set(undefined);
         photos.set(undefined);
-      } else if (previous && edited) {
-        photos.set(rebaseAvatar(previous.bakaAppearance.avatar, edited, bakaAppearance.avatar));
       }
       basis.set({ generation: started, revision, bakaAppearance });
       conflict.set(false);
