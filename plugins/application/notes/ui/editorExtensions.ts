@@ -32,7 +32,7 @@ import {
   type RichPluginSpec,
 } from 'nsh/base';
 import type { IconName } from '../../../../products/maka/workbench/app/Icon';
-import { tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
+import { tr, type MessageKey } from '../../../shared/ui/locale';
 import { createCalloutBlockView, type CalloutBlockCallbacks } from './blocks/CalloutBlockView';
 import { createCanvasBlockView, type CanvasBlockCallbacks } from './blocks/CanvasBlockView';
 import { createCodeRefBlockView, type CodeRefCallbacks } from './blocks/CodeRefBlockView';

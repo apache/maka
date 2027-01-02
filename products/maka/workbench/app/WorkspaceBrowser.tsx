@@ -43,6 +43,7 @@ import {
   resolveSidebarSelectedRowStyle,
   resolveThemeNominalRadius,
   useResolvedTheme,
+  useUiOverlays,
   type ResolvedTheme,
 } from '@maka-agent/ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -429,6 +430,7 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
+  const overlays = useUiOverlays();
   const work = platform.idiom === 'terminal' ? undefined : props.fleet?.bakaWorkbench;
   const browser = props.browsing;
   const hovered = signal(false);
@@ -745,8 +747,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     );
     props.fleet?.catalog.refresh();
     if (result.kind === 'updated' && action.kind === 'archive')
-      showArchiveUndo([sessionActionTarget(result.session)], (restore) =>
-        runRemoteSessionAction(target, restore),
+      showArchiveUndo(
+        [sessionActionTarget(result.session)],
+        (restore) => runRemoteSessionAction(target, restore),
+        [],
+        overlays,
       );
     if (result.kind === 'forked') {
       props.fleet?.openSession({

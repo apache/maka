@@ -17,21 +17,4 @@
  * under the License.
  */
 
-import { Buffer } from 'buffer';
-import type {
-  AgentAttachmentImageRead,
-  AgentToolImageRead,
-} from '../../../../packages/plugin-sdk/src/index.js';
-
-// A selector for this same Host, never a local path or a byte store.
-export function immutableAsset(
-  kind: 'tool-image' | 'attachment-image' | 'remote-image',
-  source: AgentToolImageRead | AgentAttachmentImageRead | { sessionId: string; url: string },
-): string {
-  const encoded = Buffer.from(JSON.stringify(source))
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-  return `asset:/${kind}/${encoded}`;
-}
+export * from '../../../../plugins/shared/ui/immutableAsset.ts';

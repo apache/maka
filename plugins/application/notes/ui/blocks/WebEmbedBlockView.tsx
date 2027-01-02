@@ -19,8 +19,7 @@
 
 import { Clipboard, openUrl, platform, signal, Text, View, WebView } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -29,6 +28,7 @@ import {
   resolveButtonRecipe,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 
 const HEIGHTS = [280, 420, 600] as const;
@@ -134,7 +134,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                   borderBottomColor: theme().colors.lineSoft,
                 }}
               >
-                <Icon
+                <UiIcon
                   name="globe"
                   size={14}
                   color={theme().surfaces.group.foregrounds.accentText}
@@ -218,7 +218,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon
+                    <UiIcon
                       name="expand"
                       size={12}
                       color={theme().surfaces.group.foregrounds.secondary}
@@ -268,7 +268,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name="edit"
                     size={12}
                     color={theme().surfaces.group.foregrounds.secondary}
@@ -292,7 +292,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name={copied() ? 'check' : 'copy'}
                     size={12}
                     color={theme().surfaces.group.foregrounds.secondary}
@@ -316,7 +316,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name="link"
                     size={13}
                     color={theme().surfaces.group.foregrounds.secondary}
@@ -340,7 +340,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
+                  <UiIcon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
                 </Button>
               </View>
               <If when={live() && platform.idiom !== 'terminal'}>
@@ -357,7 +357,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
             style={{ padding: 10, gap: 8 }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="globe" size={14} color={theme().surfaces.group.foregrounds.muted} />
+              <UiIcon name="globe" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={urlDraft()}
                 onChange={({ value }) => {

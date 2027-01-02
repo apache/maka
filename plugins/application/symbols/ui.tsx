@@ -24,7 +24,7 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
 import { search } from '../../shared/quick-search';
 import { symbols } from './symbols';
 

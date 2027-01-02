@@ -30,7 +30,6 @@ import {
   type Signal,
 } from 'nsh';
 import { Input } from 'nsh/base';
-import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
   Button,
   contrast,
@@ -43,6 +42,7 @@ import {
   Tooltip,
   useResolvedTheme,
   useUiShared,
+  UiIcon,
 } from '@maka-agent/ui';
 import { currentWindow, displays, Menu, Window, type WindowRef } from 'nsh/desktop';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
@@ -50,7 +50,7 @@ import {
   quickToolView,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
 import {
   COLORS,
   createSettings,
@@ -178,7 +178,7 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
 
 function ToolButton(props: {
   label: string;
-  icon: Parameters<typeof Icon>[0]['name'];
+  icon: string;
   selected?: boolean;
   primary?: boolean;
   onPress(): void;
@@ -206,7 +206,7 @@ function ToolButton(props: {
       selectedStyle={props.primary ? undefined : { backgroundColor: theme().states.selected }}
       focusStyle={props.primary ? actionFocus() : quietFocus()}
     >
-      <Icon
+      <UiIcon
         name={props.icon}
         size={16}
         filled={props.selected}

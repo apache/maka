@@ -19,7 +19,7 @@
 
 import { Canvas, cleanup, Image, signal, Text, View } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../../shared/ui/SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -27,7 +27,7 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
-} from '../../../../products/maka/workbench/app/SettingsPage';
+} from '../../../shared/ui/SettingsKit';
 import {
   FONT_WEIGHTS,
   proportionalLineHeight,

@@ -27,14 +27,14 @@ import {
   type GestureResponderEvent,
 } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
   lookRadius,
   resolveButtonRecipe,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import type { CanvasStroke } from '../markdownCodec';
 
@@ -324,7 +324,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
             borderBottomColor: theme().colors.lineSoft,
           }}
         >
-          <Icon name="pen" size={13} color={theme().surfaces.group.foregrounds.secondary} />
+          <UiIcon name="pen" size={13} color={theme().surfaces.group.foregrounds.secondary} />
           <If
             when={editingTitle()}
             else={
@@ -393,7 +393,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon
+                    <UiIcon
                       name={item().icon}
                       size={12}
                       color={
@@ -484,7 +484,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               justifyContent: 'center',
             }}
           >
-            <Icon name="undo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+            <UiIcon name="undo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
           </Button>
           <Button
             emphasis="quiet"
@@ -504,7 +504,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               justifyContent: 'center',
             }}
           >
-            <Icon name="redo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+            <UiIcon name="redo" size={12} color={theme().surfaces.group.foregrounds.secondary} />
           </Button>
           <Button
             emphasis="quiet"
@@ -523,7 +523,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               justifyContent: 'center',
             }}
           >
-            <Icon
+            <UiIcon
               name={tall() ? 'minimize' : 'expand'}
               size={12}
               color={theme().surfaces.group.foregrounds.secondary}
@@ -575,7 +575,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               justifyContent: 'center',
             }}
           >
-            <Icon name="trash" size={12} color={theme().surfaces.group.foregrounds.muted} />
+            <UiIcon name="trash" size={12} color={theme().surfaces.group.foregrounds.muted} />
           </Button>
         </View>
 

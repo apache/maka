@@ -18,8 +18,8 @@
  */
 
 import type { Signal } from 'nsh';
-import type { BakaWorkbench } from '../../../../products/maka/workbench/app/bakaWorkbench';
-import type { OriginalMutation } from '../../../../products/maka/workbench/app/host';
+import type { BakaWorkbench } from '../../../shared/ui/bakaWorkbench';
+import type { OriginalMutation } from '../../../shared/ui/host';
 import type {
   AgentCreate,
   AgentCreated,
@@ -31,7 +31,7 @@ import type {
   AgentWorkspaceSelection,
   HostCapabilities,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
-import type { RoleSummary } from '../../../../products/maka/workbench/app/roleSettingsState';
+import type { RoleSummary } from '../../../shared/ui/roleSettingsState';
 
 export function clipAccessByRole(
   access: AgentWorkspaceAccess | null,

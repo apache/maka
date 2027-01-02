@@ -24,8 +24,8 @@ import {
   quickToolView,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { UiError } from '../../../products/maka/workbench/app/text';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
+import { UiError } from '../../shared/ui/text';
 import { calculate, calculatorQuery } from './calculate';
 import { convertCurrency, formatCurrencyDetail, parseCurrencyQuery } from './currency';
 import { createExchangeRatesStore, type ExchangeRatesStore } from './rates';

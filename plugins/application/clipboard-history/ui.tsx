@@ -26,13 +26,13 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { UiError } from '../../../products/maka/workbench/app/text';
+import { currentLocale, localizedKeywords, tr } from '../../shared/ui/locale';
+import { UiError } from '../../shared/ui/text';
 import { search } from '../../shared/quick-search';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
-} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
+} from '../../shared/quickToolsSettingsBus';
 import {
   bakaPayloadForEntry,
   canSendEntryToBaka,

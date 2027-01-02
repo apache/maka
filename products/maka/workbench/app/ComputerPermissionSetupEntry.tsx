@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { mount, View, Text, signal, host as shell } from 'nsh';
+import { cleanup, mount, View, Text, signal, host as shell } from 'nsh';
 import { Window } from 'nsh/desktop';
 import type { LanguagePreference } from '../../../../packages/plugin-sdk/src/index.js';
 import { createHost, HostProvider, uiHost } from './host';
@@ -36,12 +36,14 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MakaUiProvider,
+  registerHostUiRuntime,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import { workbenchUiRuntime } from './uiRuntime';
 
 function ComputerPermissionSetupEntry() {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
   const params = shell.params as {
     settingsGuide?: { application: string; grant: SystemPermissionDisplayGrant };
     systemPermission?: {

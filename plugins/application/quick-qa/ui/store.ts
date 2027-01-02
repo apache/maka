@@ -26,17 +26,14 @@ import type {
   UiMutation,
   UiService,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Output } from '../../../../products/maka/workbench/app/host';
-import { currentLocale, tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  formatQuickQaPrompt,
-  normalizeQuickQaQuote,
-} from '../../../../products/maka/workbench/app/quickQaSelection';
+import type { Output } from '../../../shared/ui/host';
+import { currentLocale, tr } from '../../../shared/ui/locale';
+import { formatQuickQaPrompt, normalizeQuickQaQuote } from '../../../shared/quickQaSelection';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
-} from '../../../../products/maka/workbench/app/quickToolsSettingsBus';
-import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
+} from '../../../shared/quickToolsSettingsBus';
+import { roomResult } from '../../../shared/ui/roomMessage';
 import {
   createQuickQuestionController,
   promoteQuickThread,

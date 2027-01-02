@@ -17,43 +17,4 @@
  * under the License.
  */
 
-import { signal } from 'nsh';
-
-/** Holds a settings page's exit while the user decides about its unsaved changes. */
-export function createSettingsDiscard(unsaved: () => boolean, discard: () => void) {
-  const asking = signal(false);
-  let next: (() => void) | null = null;
-  const ask = (exit: (() => void) | null) => {
-    next = exit;
-    asking.set(true);
-  };
-  const clear = () => {
-    next = null;
-    asking.set(false);
-  };
-  return {
-    asking,
-    /** Only the exit that opened the dialog can run after confirmation. */
-    leave(exit: () => void) {
-      if (asking()) return;
-      if (unsaved()) ask(exit);
-      else exit();
-    },
-    /** Back or Escape. True when the prompt took it: it keeps editing or starts asking. */
-    back() {
-      if (asking()) clear();
-      else if (unsaved()) ask(null);
-      else return false;
-      return true;
-    },
-    keep: clear,
-    discard() {
-      if (!asking()) return;
-      const exit = next;
-      clear();
-      discard();
-      exit?.();
-    },
-    clear,
-  };
-}
+export * from '../../../../plugins/shared/ui/settingsDiscard.ts';

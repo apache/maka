@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import { cleanup, effect, host, platform, signal, Storage } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
 import {
@@ -27,9 +27,9 @@ import {
   SettingsRow,
   SettingsSwitch,
   SettingsProblem,
-} from '../../../products/maka/workbench/app/SettingsPage';
-import { tr } from '../../../products/maka/workbench/app/locale';
-import { errorText, renderText } from '../../../products/maka/workbench/app/text';
+} from '../../shared/ui/SettingsKit';
+import { tr } from '../../shared/ui/locale';
+import { errorText, renderText } from '../../shared/ui/text';
 
 const KEY = 'maka.file-search.roots';
 export function createScopes(app: ApplicationHost) {

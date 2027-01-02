@@ -19,9 +19,7 @@
 
 import { computed, Scroll, signal, Text, View, type JSX } from 'nsh';
 import { Input } from 'nsh/base';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -29,12 +27,15 @@ import {
   PILL,
   Tooltip,
   lookRadius,
+  proportionalLineHeight,
   resolveButtonRecipe,
   resolveOpaqueLayer,
   resolveReadableToneForeground,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import { appendDailyTask, DailyNoteError, normalizeTaskText } from '../../../shared/dailyNote.ts';
 import { extractNoteFilterFacets, formatPriorityBadge } from '../../../shared/noteMeta.ts';
@@ -154,10 +155,19 @@ function smallBadgeForeground(theme: ResolvedTheme, selected = false): string {
 }
 
 export function NotesTasksView(props: NotesTasksViewProps) {
+  const overlays = useUiOverlays();
   const theme = () => useResolvedTheme();
   const caption = () => ({
     fontSize: FONT_SIZES.secondary,
     lineHeight: theme().terminal ? 16 : 20,
+  });
+  const badgeText = () => ({
+    fontSize: theme().typography.fontSizes.caption,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.caption, theme().terminal),
+  });
+  const metaText = () => ({
+    fontSize: theme().typography.fontSizes.small,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.small, theme().terminal),
   });
   const body = () => ({
     fontSize: FONT_SIZES.body,
@@ -254,9 +264,9 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     try {
       await appendDailyTask(store.dailyNoteClient, clean, props.todayDate());
       quickDraft.set('');
-      toast.show({ tone: 'info', message: tr("Added to today's tasks") });
+      overlays.toast({ tone: 'info', message: tr("Added to today's tasks") });
     } catch (reason) {
-      toast.show({ tone: 'danger', message: formatDailyError(reason) });
+      overlays.toast({ tone: 'danger', message: formatDailyError(reason) });
     } finally {
       addingTask.set(false);
     }
@@ -282,11 +292,11 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           res.reason === 'conflict'
             ? tr('Note changed externally — refresh and try again.')
             : tr('Task line changed in the note — list refreshed.');
-        toast.show({ tone: 'warning', message });
+        overlays.toast({ tone: 'warning', message });
         props.onRequestRefresh();
       }
     } catch (reason) {
-      toast.show({
+      overlays.toast({
         tone: 'danger',
         message: reason instanceof Error ? reason.message : tr('Unable to save note.'),
       });
@@ -307,7 +317,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
         nextStatus,
       );
       if (res.ok) {
-        toast.show({
+        overlays.toast({
           tone: 'info',
           message: nextStatus === 'done' ? tr('Marked note as done') : tr('Reopened note as To Do'),
         });
@@ -318,11 +328,11 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             : res.reason === 'conflict'
               ? tr('Note changed externally — refresh and try again.')
               : tr('This note no longer exists.');
-        toast.show({ tone: 'warning', message });
+        overlays.toast({ tone: 'warning', message });
         props.onRequestRefresh();
       }
     } catch (reason) {
-      toast.show({
+      overlays.toast({
         tone: 'danger',
         message: reason instanceof Error ? reason.message : tr('Unable to save note.'),
       });
@@ -350,7 +360,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
         onPress={onSend}
         style={iconBtnStyle(theme())}
       >
-        <Icon name="send" size={12} color={theme().surfaces.group.foregrounds.muted} />
+        <UiIcon name="send" size={12} color={theme().surfaces.group.foregrounds.muted} />
       </Button>
       <Button
         emphasis="quiet"
@@ -361,7 +371,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
         onPress={onOpen}
         style={iconBtnStyle(theme())}
       >
-        <Icon name="right" size={12} color={theme().surfaces.group.foregrounds.muted} />
+        <UiIcon name="right" size={12} color={theme().surfaces.group.foregrounds.muted} />
       </Button>
     </View>
   );
@@ -420,7 +430,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           onPress={() => void handleToggleCheckbox(task())}
           style={{ ...checkBtnStyle(theme()), marginTop: 1 }}
         >
-          <Icon
+          <UiIcon
             name={task().checked ? 'statusSuccess' : 'statusPending'}
             size={15}
             color={
@@ -463,7 +473,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
               <If when={showSourceNote}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Icon name="note" size={11} color={theme().surfaces.group.foregrounds.muted} />
+                  <UiIcon name="note" size={11} color={theme().surfaces.group.foregrounds.muted} />
                   <Text
                     style={[
                       { ...caption(), color: theme().surfaces.group.foregrounds.muted },
@@ -478,8 +488,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 <View style={smallBadgeStyle(theme())}>
                   <Text
                     style={{
-                      ...caption(),
-                      fontSize: 10,
+                      ...badgeText(),
                       color: smallBadgeForeground(theme()),
                     }}
                   >
@@ -491,8 +500,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 {(tag) => (
                   <Text
                     style={{
-                      ...caption(),
-                      fontSize: 11,
+                      ...metaText(),
                       color: theme().surfaces.group.foregrounds.muted,
                     }}
                   >
@@ -528,7 +536,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           onPress={() => void handleToggleTaskNote(note())}
           style={checkBtnStyle(theme())}
         >
-          <Icon
+          <UiIcon
             name={isDone() ? 'statusSuccess' : 'statusPending'}
             size={15}
             color={
@@ -554,7 +562,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, width: '100%' }}>
-            <Icon
+            <UiIcon
               name="note"
               size={12}
               color={
@@ -591,8 +599,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             >
               <Text
                 style={{
-                  ...caption(),
-                  fontSize: 10,
+                  ...badgeText(),
                   color: smallBadgeForeground(theme(), note().status === 'in-progress'),
                 }}
               >
@@ -603,8 +610,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               <View style={smallBadgeStyle(theme())}>
                 <Text
                   style={{
-                    ...caption(),
-                    fontSize: 10,
+                    ...badgeText(),
                     color: smallBadgeForeground(theme()),
                   }}
                 >
@@ -615,8 +621,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             <If when={note().isToday}>
               <Text
                 style={{
-                  ...caption(),
-                  fontSize: 11,
+                  ...metaText(),
                   color: theme().surfaces.group.foregrounds.accentText,
                 }}
               >
@@ -627,8 +632,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               {(tag) => (
                 <Text
                   style={{
-                    ...caption(),
-                    fontSize: 11,
+                    ...metaText(),
                     color: theme().surfaces.group.foregrounds.muted,
                   }}
                 >
@@ -695,7 +699,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 gap: 5,
               }}
             >
-              <Icon name="note" size={12} color={theme().surfaces.group.foregrounds.accentText} />
+              <UiIcon name="note" size={12} color={theme().surfaces.group.foregrounds.accentText} />
               <Text style={{ ...caption(), color: theme().surfaces.group.foregrounds.text }}>
                 {tr('Today')}
               </Text>
@@ -706,7 +710,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
 
           <View style={{ ...inputBoxStyle(theme()), paddingHorizontal: 10, height: 34 }}>
-            <Icon name="plus" size={13} color={theme().surfaces.group.foregrounds.muted} />
+            <UiIcon name="plus" size={13} color={theme().surfaces.group.foregrounds.muted} />
             <Input
               value={quickDraft()}
               onChange={({ value }) => quickDraft.set(value)}
@@ -814,7 +818,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 height: 28,
               }}
             >
-              <Icon name="search" size={12} color={theme().surfaces.group.foregrounds.muted} />
+              <UiIcon name="search" size={12} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={query()}
                 onChange={({ value }) => query.set(value)}
@@ -844,7 +848,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="close" size={11} color={theme().surfaces.group.foregrounds.muted} />
+                  <UiIcon name="close" size={11} color={theme().surfaces.group.foregrounds.muted} />
                 </Button>
               </If>
             </View>
@@ -867,8 +871,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                     >
                       <Text
                         style={{
-                          ...caption(),
-                          fontSize: 11,
+                          ...metaText(),
                           color: active()
                             ? selectedQuietBtn('panel').foregroundColor
                             : theme().surfaces.panel.foregrounds.secondary,
@@ -895,8 +898,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                     >
                       <Text
                         style={{
-                          ...caption(),
-                          fontSize: 11,
+                          ...metaText(),
                           color: active()
                             ? selectedQuietBtn('panel').foregroundColor
                             : theme().surfaces.panel.foregrounds.secondary,
@@ -925,8 +927,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 >
                   <Text
                     style={{
-                      ...caption(),
-                      fontSize: 11,
+                      ...metaText(),
                       color: theme().surfaces.panel.foregrounds.secondary,
                     }}
                   >
@@ -951,8 +952,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 >
                   <Text
                     style={{
-                      ...caption(),
-                      fontSize: 11,
+                      ...metaText(),
                       color: theme().surfaces.panel.foregrounds.accentText,
                     }}
                   >
@@ -980,7 +980,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-              <Icon
+              <UiIcon
                 name="warning"
                 size={13}
                 color={resolveSurfaceStatusForeground(theme(), 'group', 'danger')}
@@ -1034,7 +1034,11 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           <View
             style={{ paddingVertical: 32, paddingHorizontal: 16, alignItems: 'center', gap: 10 }}
           >
-            <Icon name="statusSuccess" size={24} color={theme().surfaces.panel.foregrounds.muted} />
+            <UiIcon
+              name="statusSuccess"
+              size={24}
+              color={theme().surfaces.panel.foregrounds.muted}
+            />
             <Text style={{ ...body(), color: theme().surfaces.panel.foregrounds.secondary }}>
               {hasFilters()
                 ? tr('No matching tasks')
