@@ -382,6 +382,20 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
 }
 
 #[test]
+fn quick_notes_discards_a_preview_that_arrives_after_an_edit() {
+    let mut app = fixture_app("tests/fixtures/quick-note-preview/index.tsx");
+    app.wait_for("text:waiting:true").unwrap();
+    app.send_host_event("edit-note", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:title:New").unwrap();
+    app.send_host_event("release-old-read", serde_json::Value::Null)
+        .unwrap();
+    assert!(app.settle());
+    assert!(app.screen().shows("title:New"));
+    assert!(!app.screen().shows("preview:stale body"));
+}
+
+#[test]
 fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
     let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
     for own in ["Quick Links", "Text Snippets"] {
