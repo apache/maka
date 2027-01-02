@@ -28,6 +28,7 @@ export interface InputSourceChoice {
 }
 
 export interface InputSourceStorage {
+  removeItem(key: string): Promise<void>;
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
 }
@@ -121,13 +122,91 @@ interface SavedLauncherSource {
   readonly appliedId: string;
 }
 
+// A reloaded bundle can reuse the existing store. Serialize the launcher key
+// across module instances in the same isolate, through external notification.
+const LAUNCHER_QUEUE = Symbol.for('maka.inputSourcePreferences.launcherWrites');
+
+export function enqueueLauncherPreference<T>(work: () => Promise<T>): Promise<T> {
+  const shared = globalThis as { [LAUNCHER_QUEUE]?: Promise<void> };
+  const result = (shared[LAUNCHER_QUEUE] ?? Promise.resolve()).then(work);
+  shared[LAUNCHER_QUEUE] = result.then(
+    () => {},
+    () => {},
+  );
+  return result;
+}
+
+async function savePreference(storage: InputSourceStorage, key: string, value: string) {
+  const before = await storage.getItem(key);
+  try {
+    await storage.setItem(key, value);
+  } catch (reason) {
+    // NSH can reject a flush after changing the in-memory value.
+    try {
+      if (before !== value && (await storage.getItem(key)) === value) {
+        if (before === null) await storage.removeItem(key);
+        else await storage.setItem(key, before);
+      }
+    } catch (rollback) {
+      throw new AggregateError([reason, rollback], 'Input source write and rollback failed');
+    }
+    throw reason;
+  }
+}
+
 export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
-  const mainWindowCell = options.createCell<string | null>(null);
-  const quickLauncherCell = options.createCell<string | null>(null);
+  const preference = (key: string, notify?: () => void) => {
+    const cell = options.createCell<string | null>(null);
+    let committed: string | null = null;
+    let dirty = false;
+    let pending = 0;
+    let writes = Promise.resolve();
+
+    return {
+      get: () => cell.get(),
+      initialize(raw: string | null) {
+        if (dirty) return;
+        committed = normalizeInputSourceId(raw);
+        if (!pending) cell.set(committed);
+      },
+      sync(raw: string | null) {
+        if (!options.supported) return;
+        dirty = true;
+        committed = normalizeInputSourceId(raw);
+        if (!pending) cell.set(committed);
+      },
+      set(raw: string | null): Promise<void> {
+        if (!options.supported) return Promise.resolve();
+        const next = normalizeInputSourceId(raw);
+        pending += 1;
+        cell.set(next);
+        const save = async () => {
+          try {
+            await savePreference(options.storage, key, next ?? KEEP_INPUT_SOURCE_VALUE);
+            dirty = true;
+            committed = next;
+            notify?.();
+          } finally {
+            pending -= 1;
+            if (!pending) cell.set(committed);
+          }
+        };
+        const result =
+          key === INPUT_SOURCE_STORAGE_KEYS.quickLauncher
+            ? enqueueLauncherPreference(save)
+            : writes.then(save);
+        writes = result.catch((reason) => console.error('Saving input source', reason));
+        return result;
+      },
+    };
+  };
+  const mainWindowCell = preference(INPUT_SOURCE_STORAGE_KEYS.mainWindow);
+  const quickLauncherCell = preference(
+    INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
+    options.onQuickLauncherLocalChange,
+  );
   const sourcesCell = options.createCell<readonly InputSourceInfo[]>([]);
 
-  let mainWindowDirty = false;
-  let quickLauncherDirty = false;
   let initPromise: Promise<void> | null = null;
 
   let mainWindowFocused = false;
@@ -176,8 +255,6 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
 
   const initialize = (): Promise<void> => {
     if (!options.supported) {
-      mainWindowCell.set(null);
-      quickLauncherCell.set(null);
       sourcesCell.set([]);
       return Promise.resolve();
     }
@@ -187,43 +264,10 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
       options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.quickLauncher).catch(() => null),
       refreshSources(),
     ]).then(([storedMain, storedQuick]) => {
-      if (!mainWindowDirty) {
-        mainWindowCell.set(normalizeInputSourceId(storedMain));
-      }
-      if (!quickLauncherDirty) {
-        quickLauncherCell.set(normalizeInputSourceId(storedQuick));
-      }
+      mainWindowCell.initialize(storedMain);
+      quickLauncherCell.initialize(storedQuick);
     });
     return initPromise;
-  };
-
-  const setMainWindow = async (next: string | null): Promise<void> => {
-    if (!options.supported) return;
-    const normalized = normalizeInputSourceId(next);
-    mainWindowDirty = true;
-    mainWindowCell.set(normalized);
-    await options.storage.setItem(
-      INPUT_SOURCE_STORAGE_KEYS.mainWindow,
-      normalized ?? KEEP_INPUT_SOURCE_VALUE,
-    );
-  };
-
-  const setQuickLauncher = async (next: string | null): Promise<void> => {
-    if (!options.supported) return;
-    const normalized = normalizeInputSourceId(next);
-    quickLauncherDirty = true;
-    quickLauncherCell.set(normalized);
-    await options.storage.setItem(
-      INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
-      normalized ?? KEEP_INPUT_SOURCE_VALUE,
-    );
-    options.onQuickLauncherLocalChange?.();
-  };
-
-  const syncQuickLauncherFromExternal = (next: string | null): void => {
-    if (!options.supported) return;
-    quickLauncherDirty = true;
-    quickLauncherCell.set(normalizeInputSourceId(next));
   };
 
   const onMainWindowFocus = (): void => {
@@ -312,9 +356,9 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
     sources: () => sourcesCell.get(),
     initialize,
     refreshSources,
-    setMainWindow,
-    setQuickLauncher,
-    syncQuickLauncherFromExternal,
+    setMainWindow: mainWindowCell.set,
+    setQuickLauncher: quickLauncherCell.set,
+    syncQuickLauncherFromExternal: quickLauncherCell.sync,
     onMainWindowFocus,
     onMainWindowBlur,
     onApplicationDeactivate,
