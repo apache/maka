@@ -104,6 +104,7 @@ enum LiveActivity {
         avatar_source: Option<crate::platform::ActivityPortraitSource>,
         avatar_preset: Option<u8>,
         avatar_png: Option<Vec<u8>>,
+        host_group: Option<crate::platform::ActivityHostGroup>,
     },
     Reconcile,
     HidePortrait,
@@ -1062,17 +1063,38 @@ impl Bridge {
                         avatar_source,
                         avatar_preset,
                         avatar_png,
+                        host_group,
                     } if running >= 0
                         && waiting >= 0
                         && observed_at.is_finite()
                         && observed_at >= 0.0 =>
                     {
                         use crate::platform::ActivityPortrait;
-                        let portrait = match (avatar_source, avatar_preset, avatar_png.as_deref()) {
-                            (Some(source), Some(id @ 1..=64), None) => {
+                        let portrait = match (
+                            avatar_source,
+                            avatar_preset,
+                            avatar_png.as_deref(),
+                            host_group,
+                        ) {
+                            (None, None, None, Some(group))
+                                if !partial
+                                    && !offline_waiting
+                                    && group.count >= 2
+                                    && group.count <= running.saturating_add(waiting)
+                                    && group.presets.len() == group.count.min(3) as usize
+                                    && group.presets.iter().all(|id| (1..=64).contains(id))
+                                    && usize::from(group.waiting) <= group.presets.len()
+                                    && i32::from(group.waiting) <= waiting
+                                    && (group.waiting > 0) == (waiting > 0)
+                                    && (group.waiting == 3
+                                        || group.count - i32::from(group.waiting) <= running) =>
+                            {
+                                Some(ActivityPortrait::Hosts(group))
+                            }
+                            (Some(source), Some(id @ 1..=64), None, None) => {
                                 Some(ActivityPortrait::Preset(id, source))
                             }
-                            (Some(source), None, Some(png))
+                            (Some(source), None, Some(png), None)
                                 if png.len() <= 2304
                                     && png.starts_with(
                                         b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x14\0\0\0\x14",
@@ -1080,7 +1102,7 @@ impl Bridge {
                             {
                                 Some(ActivityPortrait::Photo(png, source))
                             }
-                            (None, None, None) => None,
+                            (None, None, None, None) => None,
                             _ => return Err("invalid Live Activity portrait".into()),
                         };
                         platform.live_activity_update(

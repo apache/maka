@@ -54,15 +54,19 @@ static void *activityLibrary(void) {
     return NULL;
 }
 
-void maka_activity_update(int32_t running, int32_t waiting, double observedAt, bool partial,
-                          bool offlineWaiting, bool devicePortrait, uint8_t preset, const uint8_t *bytes, size_t length) {
+void maka_activity_update_hosts(int32_t running, int32_t waiting, double observedAt, bool partial,
+                          bool offlineWaiting, bool devicePortrait, uint8_t preset, int32_t hosts,
+                          uint8_t waitingSlots, uint8_t first, uint8_t second, uint8_t third,
+                          const uint8_t *bytes, size_t length) {
     NSData *png = length ? [NSData dataWithBytes:bytes length:length] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         void *library = activityLibrary();
         if (!library) return;
-        void (*update)(int32_t, int32_t, double, bool, bool, bool, uint8_t, const uint8_t *, size_t) =
-            dlsym(library, "maka_live_activity_update_sourced_portrait");
-        if (update) update(running, waiting, observedAt, partial, offlineWaiting, devicePortrait, preset, png.bytes, png.length);
+        void (*update)(int32_t, int32_t, double, bool, bool, bool, uint8_t, int32_t,
+                       uint8_t, uint8_t, uint8_t, uint8_t, const uint8_t *, size_t) =
+            dlsym(library, "maka_live_activity_update_hosts");
+        if (update) update(running, waiting, observedAt, partial, offlineWaiting, devicePortrait, preset,
+                           hosts, waitingSlots, first, second, third, png.bytes, png.length);
         else NSLog(@"Live Activity library has no update entry point");
     });
 }

@@ -48,7 +48,16 @@ pub enum ActivityPortraitSource {
     Device,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityHostGroup {
+    pub count: i32,
+    pub waiting: u8,
+    pub presets: Vec<u8>,
+}
+
 pub enum ActivityPortrait<'a> {
+    Hosts(ActivityHostGroup),
     Preset(u8, ActivityPortraitSource),
     Photo(&'a [u8], ActivityPortraitSource),
 }

@@ -23,7 +23,7 @@ import { customAvatarImage } from '../../../workbench/app/bakaAvatarState';
 import { drawAvatarStill } from '../../../workbench/app/BakaAvatarArt';
 import { presetID } from './avatarPresets';
 import { activityPortrait } from './activityPortrait';
-import { activityOwner, activityAppearance } from './sessions';
+import { selectActivityHosts, activityAppearances } from './sessions';
 import {
   hasAgentEndpoint,
   hostSnapshot,
@@ -114,7 +114,8 @@ function thumbnail(host: Pick<ActivityHost, 'rootId' | 'generation'> | undefined
 
 function publish(hosts = connected()) {
   const fixed = activityPortrait();
-  const host = fixed === null ? activityAppearance() : undefined;
+  const appearances = fixed === null ? activityAppearances() : [];
+  const host = appearances[0];
   let requested = false;
   function portrait(avatar: BakaAvatar, state: Expression, owner?: typeof host) {
     if (avatar.kind === 'preset') return presetID(avatar);
@@ -131,14 +132,21 @@ function publish(hosts = connected()) {
           thumbnail: (state) => portrait(host.avatar, state, host),
         }
       : undefined;
+  function groupPreset({ rootId, generation }: { rootId: string; generation: number }) {
+    const current = appearances.find((entry) => entry?.rootId === rootId);
+    return current?.generation === generation && current.avatar.kind === 'preset'
+      ? presetID(current.avatar)
+      : 1;
+  }
   const output = model.publish(
     hosts,
     hostSnapshot()?.server?.sync,
     Date.now() / 1000,
     avatar,
     (state) => portrait(defaultBakaAppearance.avatar, state),
+    fixed === null ? groupPreset : undefined,
   );
-  activityOwner.set(fixed === null ? model.owner()?.rootId : undefined);
+  selectActivityHosts(fixed === null ? model.selected() : []);
   if (!requested) rendering = undefined;
   if (output) submit(output);
 }
@@ -234,7 +242,7 @@ export function startLiveActivityStore() {
     );
     if (!plan) return;
     if (plan.clear) {
-      activityOwner.set(undefined);
+      selectActivityHosts([]);
       rendering = undefined;
       submit({ kind: 'clear' });
     }

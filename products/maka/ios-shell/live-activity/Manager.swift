@@ -42,7 +42,8 @@ final class ActivityManager {
     @discardableResult
     func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false,
                 offlineWaiting: Bool = false, devicePortrait: Bool = false,
-                avatarPreset: UInt8? = nil, avatarPNG: Data? = nil) -> Task<Void, Never> {
+                avatarPreset: UInt8? = nil, avatarPNG: Data? = nil,
+                hostGroup: MakaActivity.HostGroup? = nil) -> Task<Void, Never> {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             let now = Date()
@@ -81,9 +82,11 @@ final class ActivityManager {
                 }
             }
             let showPortrait = !idle && (!partial || devicePortrait)
+            let showGroup = showPortrait && !devicePortrait && !offlineWaiting && avatarPreset == nil && avatarPNG == nil
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observation,
                                                  finished: false, offlineWaiting: idle,
-                                                 avatarPreset: showPortrait ? avatarPreset : nil, avatarPNG: showPortrait ? avatarPNG : nil)
+                                                 avatarPreset: showPortrait ? avatarPreset : nil, avatarPNG: showPortrait ? avatarPNG : nil,
+                                                 hostGroup: showGroup ? hostGroup : nil)
             await Self.end(activities.filter { $0.id != activity?.id })
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: state.expiresAt)
@@ -138,9 +141,10 @@ final class ActivityManager {
                 expired.append(activity)
             } else {
                 // On launch the new process hasn't verified the previous image's owner.
-                if (recovering || hidePortrait) && (state.avatarPreset != nil || state.avatarPNG != nil) {
+                if (recovering || hidePortrait) && (state.avatarPreset != nil || state.avatarPNG != nil || state.hostGroup != nil) {
                     state.avatarPreset = nil
                     state.avatarPNG = nil
+                    state.hostGroup = nil
                     if #available(iOS 16.2, *) {
                         await activity.update(ActivityContent(state: state, staleDate: state.expiresAt))
                     } else {
@@ -206,10 +210,11 @@ final class ActivityManager {
     }
 }
 
-@_cdecl("maka_live_activity_update_sourced_portrait")
+@_cdecl("maka_live_activity_update_hosts")
 public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double,
                                    _ partial: Bool, _ offlineWaiting: Bool, _ devicePortrait: Bool,
-                                   _ preset: UInt8,
+                                   _ preset: UInt8, _ hosts: Int32, _ waitingSlots: UInt8,
+                                   _ first: UInt8, _ second: UInt8, _ third: UInt8,
                                    _ bytes: UnsafePointer<UInt8>?, _ length: Int) {
     let png = bytes.map { Data(bytes: $0, count: length) }
     guard #available(iOS 16.1, *) else { return }
@@ -217,7 +222,10 @@ public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observe
         ActivityManager.shared.update(
             running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt),
             partial: partial, offlineWaiting: offlineWaiting, devicePortrait: devicePortrait,
-            avatarPreset: preset == 0 ? nil : preset, avatarPNG: png
+            avatarPreset: preset == 0 ? nil : preset, avatarPNG: png,
+            hostGroup: hosts > 1 ? MakaActivity.HostGroup(
+                count: Int(hosts), waiting: Int(waitingSlots), presets: third == 0 ? [first, second] : [first, second, third]
+            ) : nil
         )
     }
 }

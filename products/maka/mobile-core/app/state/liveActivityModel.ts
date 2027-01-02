@@ -47,8 +47,8 @@ export function liveActivityModel() {
   const hosts = new Map<string, ActivityHost>();
   const waitingObservedAt = new Map<string, number>();
   let saved: Map<string, boolean> | undefined;
-  let owner: Connected | undefined;
-  let lastPublished: { key: string; portrait?: Portrait } | undefined;
+  let selected: Connected[] = [];
+  let lastPublished: { key: string; portrait?: Portrait; grouped?: boolean } | undefined;
 
   function current({ host, sequence }: Request) {
     return hosts.get(host.rootId) === host && host.sequence === sequence;
@@ -56,7 +56,8 @@ export function liveActivityModel() {
 
   return {
     current,
-    owner: () => owner,
+    owner: () => (selected.length === 1 ? selected[0] : undefined),
+    selected: () => selected,
     reconcile(environment: Environment | undefined) {
       if (!environment) return;
       const { connected, directory, revoked } = environment;
@@ -85,7 +86,8 @@ export function liveActivityModel() {
         (environment.saved.length === 0 && authoritative);
       if (clear) {
         lastPublished = undefined;
-        owner = undefined;
+
+        selected = [];
       }
       const generations = new Map(connected.map(({ rootId, generation }) => [rootId, generation]));
       const stop: ActivityHost[] = [];
@@ -137,12 +139,15 @@ export function liveActivityModel() {
       now: number,
       avatar?: ActivityAvatar,
       publicDefault?: ActivityAvatar['thumbnail'],
+      groupPreset?: (host: Connected) => number,
     ): LiveActivityInput | undefined {
-      owner = undefined;
+      selected = [];
       if (!connected.length) return;
       let contributors = 0;
       let trustedWork = false;
-      let candidate: Connected | undefined;
+      const pending: Connected[] = [];
+      const working: Connected[] = [];
+      const seen = new Set<string>();
       const missing = new Set(saved?.keys());
       let initializing = false;
       let running = 0;
@@ -152,6 +157,8 @@ export function liveActivityModel() {
       const directoryReady = directory == null || directory === 'ready';
       let partial = !directoryReady;
       for (const { rootId, generation, pendingReady } of connected) {
+        if (seen.has(rootId)) continue;
+        seen.add(rootId);
         const entry = hosts.get(rootId);
         const snapshot = entry?.generation === generation ? entry.snapshot : 'failed';
         if (!snapshot || snapshot === 'failed' || now - snapshot.observedAt >= 300) {
@@ -175,13 +182,14 @@ export function liveActivityModel() {
         latest = Math.max(latest, snapshot.observedAt);
         if (snapshot.running || (pendingReady && snapshot.waiting)) {
           contributors++;
-          candidate = { rootId, generation };
+          const bucket = snapshot.waiting ? pending : working;
+          if (bucket.length < 3) bucket.push({ rootId, generation });
           oldestActive = Math.min(oldestActive, snapshot.observedAt);
         }
       }
       if (initializing && !running && !waiting && lastPublished) {
-        if (!lastPublished.portrait) return;
-        lastPublished = { key: lastPublished.key };
+        if (!lastPublished.portrait && !lastPublished.grouped) return;
+        lastPublished = { key: 'hidden' };
         return { kind: 'hidePortrait' };
       }
       if (!Number.isFinite(latest)) {
@@ -202,8 +210,13 @@ export function liveActivityModel() {
       const active = running > 0 || waiting > 0;
       const offlineWaiting = !active && Number.isFinite(historical);
       const observedAt = active ? oldestActive : offlineWaiting ? historical : latest;
-      if (!partial && contributors === 1) owner = candidate;
+      if (!partial) selected = pending.concat(working).slice(0, 3);
+      const owner = selected.length === 1 ? selected[0] : undefined;
       const device = avatar?.kind === 'device';
+      const hostGroup =
+        !device && groupPreset && selected.length > 1
+          ? { count: contributors, waiting: pending.length, presets: selected.map(groupPreset) }
+          : undefined;
       const eligible =
         device ||
         (owner &&
@@ -213,13 +226,13 @@ export function liveActivityModel() {
           (connected.length === 1 || avatar.kind === 'preset'));
       const thumbnail = eligible ? avatar?.thumbnail : publicDefault;
       const portrait =
-        trustedWork && (device || !partial)
+        !hostGroup && trustedWork && (device || !partial)
           ? thumbnail?.(waiting ? 'waiting' : 'working')
           : undefined;
       const source = portrait === undefined ? undefined : device ? 'device' : 'automatic';
-      const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}:${source}`;
+      const key = `${JSON.stringify(hostGroup)}:${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}:${source}`;
       if (lastPublished?.key === key && lastPublished.portrait === portrait) return;
-      lastPublished = { key, portrait };
+      lastPublished = { key, portrait, grouped: !!hostGroup };
       return {
         kind: 'update',
         running,
@@ -227,6 +240,7 @@ export function liveActivityModel() {
         observedAt,
         partial,
         offlineWaiting,
+        ...(hostGroup && { hostGroup }),
         ...(source && { avatarSource: source }),
         ...(typeof portrait === 'number'
           ? { avatarPreset: portrait }
