@@ -67,6 +67,58 @@ export function createReadingDrag() {
   };
 }
 
+export const nearTranscriptEnd = (offset: number, end: number) => end - offset <= 64;
+
+export function createPromptReveal(show: (visible: boolean) => void) {
+  let travel: number | undefined;
+  let phase: 'hidden' | 'scrolling' | 'idle' | 'scrubbing' = 'hidden';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reset = () => {
+    clearTimeout(timer);
+    travel = undefined;
+    phase = 'hidden';
+    show(false);
+  };
+  const linger = () => {
+    phase = 'idle';
+    timer = setTimeout(reset, 1800);
+  };
+  return {
+    reset,
+    start() {
+      if (phase === 'scrubbing') return;
+      clearTimeout(timer);
+      if (phase === 'idle') phase = 'scrolling';
+      travel = 0;
+    },
+    move(delta: number, offset: number, end: number) {
+      if (phase === 'scrubbing') return;
+      if (phase !== 'hidden') {
+        if (nearTranscriptEnd(offset, end)) reset();
+        return;
+      }
+      if (travel === undefined || end <= 0) return;
+      const clamp = (y: number) => Math.max(0, Math.min(y, end));
+      travel = Math.max(0, travel + clamp(offset - delta) - clamp(offset));
+      if (travel < 44 || nearTranscriptEnd(offset, end)) return;
+      phase = 'scrolling';
+      show(true);
+    },
+    release() {
+      travel = undefined;
+    },
+    stop() {
+      if (phase === 'scrolling') linger();
+    },
+    scrub(active: boolean) {
+      if (active) {
+        clearTimeout(timer);
+        phase = 'scrubbing';
+      } else if (phase === 'scrubbing') linger();
+    },
+  };
+}
+
 export function firstVisibleReplyKey(
   turns: readonly { key: string; role: 'user' | 'assistant' }[],
   range: readonly [number, number] | undefined,

@@ -235,11 +235,15 @@ import {
   RoomReplyBar,
   RoomTranscriptItem,
 } from './RoomMessage';
+import { PromptRail, railTrackWidth } from './PromptRail';
 import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
   activityIncludesBodyRow,
   groupHistoryTurns,
+  hasRailPrompts,
+  promptReadingRow,
+  isHumanPrompt,
   groupBakaActivity,
   createOpeningPages,
   workerReceipt,
@@ -328,6 +332,8 @@ import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
 import {
   createReadingDrag,
+  createPromptReveal,
+  nearTranscriptEnd,
   firstVisibleReplyKey,
   outlineBodyKey,
   outlineTurnIndex,
@@ -2544,19 +2550,15 @@ export function ChatScreen(
     guest: false,
   });
   const tocOpen = signal(false);
-  const entries = computed(() =>
-    tocOpen()
-      ? turns().flatMap((turn) => {
-          if (turn.role !== 'user' || turn.goalObjective !== undefined) return [];
-          const label =
-            turn.bodies[0]?.text.trim() ||
-            turn.attachments?.items[0]?.name ||
-            turn.quotes?.[0]?.text ||
-            tr('Question');
-          return [{ key: turn.key, label: label.slice(0, 240) }];
-        })
-      : [],
-  );
+  effect(() => {
+    generation();
+    tocOpen.set(false);
+  });
+  const openTurns = () => {
+    closeThinking();
+    pagingDrag = undefined;
+    tocOpen.set(true);
+  };
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
   const chatUnobstructed = () =>
@@ -2644,9 +2646,13 @@ export function ChatScreen(
   });
 
   type SentTarget = { quote: SentQuote; from: AgentHistoryChunk };
-  type QuoteJump =
-    | { kind: 'seeking'; draftId?: number; generation: number | undefined }
-    | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
+  type QuoteJump = {
+    generation: number | undefined;
+    prompt?: { selectedKey?: string };
+  } & (
+    | { kind: 'seeking'; draftId?: number }
+    | { kind: 'position'; key: string; offset: number; fromEnd: boolean }
+  );
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
@@ -2674,7 +2680,8 @@ export function ChatScreen(
     const restoreShortTail = !reading.canScroll() && followLatest();
     const connection = generation();
     followLatest.set(false);
-    void ctrl.loadEarlier(retry).then(async () => {
+    const onePage = tocOpen() ? { seek: { reached: () => true, current: tocOpen } } : undefined;
+    void ctrl.loadEarlier(retry, onePage).then(async () => {
       if (!restoreShortTail || !props.active() || searching() || generation() !== connection)
         return;
       const position = await transcriptRef()?.measureScrollPosition();
@@ -3515,7 +3522,7 @@ export function ChatScreen(
           )}
         </If>
         <View
-          testID={props.turn.role === 'user' ? 'chat-user' : undefined}
+          testID={isHumanPrompt(props.turn) ? 'chat-user' : undefined}
           style={{ flex: 1, minWidth: 0, pointerEvents: strokeMode() ? 'none' : 'auto' }}
         >
           <SwipeReply
@@ -4161,9 +4168,7 @@ export function ChatScreen(
       case 'thinking':
         return openThinking();
       case 'turns':
-        closeThinking();
-        tocOpen.set(true);
-        return;
+        return openTurns();
       case 'room-spaces':
         if (ctrl.isRoom()) roomSpace.openSpaces();
         return;
@@ -4934,9 +4939,10 @@ export function ChatScreen(
       if (!jump) return;
       if (
         !props.active() ||
+        generation() !== jump.generation ||
         (jump.kind === 'seeking' &&
-          (generation() !== jump.generation ||
-            (jump.draftId != null && !quotes().some(({ id }) => id === jump.draftId))))
+          jump.draftId != null &&
+          !quotes().some(({ id }) => id === jump.draftId))
       )
         cancelJump();
     });
@@ -4945,24 +4951,33 @@ export function ChatScreen(
         | DraftQuote
         | SentTarget
         | { turnId: string; workerKey: string }
-        | { requestId: string },
+        | { requestId: string }
+        | { promptKey: string },
     ) => {
       const list = transcriptRef();
-      if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      const previous = quoteJump();
+      if (!props.active() || !list || previous?.kind === 'seeking') return;
       const unavailable = () => showToast(tr('Source unavailable'));
       const draft = 'reference' in target ? target : undefined;
       const anchor = draft?.anchor;
-      let matches: (row: AgentHistoryChunk) => boolean;
+      let matches: ((row: AgentHistoryChunk) => boolean) | undefined;
       let findSource: () => number;
       let publication: string | undefined;
-      if ('workerKey' in target) {
+      if ('promptKey' in target) {
+        tocOpen.set(false);
+        detailsOpen.set(null);
+        clearSections();
+        findSource = () =>
+          turns().findIndex((turn) => turn.key === target.promptKey && isHumanPrompt(turn));
+      } else if ('workerKey' in target) {
         matches = (row) => row.position.kind === 'live' && row.turnId === target.turnId;
         findSource = () => turns().findLastIndex((turn) => turn.key === target.workerKey);
       } else if ('requestId' in target) {
-        matches = (row) =>
+        const requestMatches = (row: AgentHistoryChunk) =>
           row.position.kind === 'live' && row.role === 'user' && row.messageId === target.requestId;
+        matches = requestMatches;
         findSource = () =>
-          turns().findLastIndex((turn) => turn.role === 'user' && matches(turn.first));
+          turns().findLastIndex((turn) => turn.role === 'user' && requestMatches(turn.first));
       } else {
         const quote: SentQuote =
           'quote' in target
@@ -4997,17 +5012,23 @@ export function ChatScreen(
           if (!source) return unavailable();
           matches = (row) => source(row) && before(row);
         }
-        findSource = () => quoteTurnIndex(turns(), matches, publication);
+        const sourceMatches = matches;
+        findSource = () => quoteTurnIndex(turns(), sourceMatches, publication);
       }
       closeSearch();
       clearHighlight();
-      const pending = { kind: 'seeking', draftId: draft?.id, generation: generation() } as const;
+      const pending = {
+        kind: 'seeking',
+        draftId: draft?.id,
+        generation: generation(),
+        prompt: 'promptKey' in target ? previous?.prompt : undefined,
+      } as const;
       const current = () =>
         quoteJump() === pending &&
         generation() === pending.generation &&
         props.active() &&
         transcriptRef() === list;
-      const keepOrigin = !!sectionOrigin() || showLatest();
+      const keepOrigin = 'promptKey' in target || !!sectionOrigin() || showLatest();
       pagingDrag = undefined;
       composerSheet.set(null);
       sectionRequest++;
@@ -5027,13 +5048,15 @@ export function ChatScreen(
             ? headSize.height
             : undefined;
         const reached = (row: AgentHistoryChunk) => {
+          if (!matches) return true;
           if (!anchor) return matches(row);
           const order = compareHistoryRows(row, anchor);
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
         let index = findSource();
-        const turnLoaded = index < 0 && publication && turns().some(({ first }) => matches(first));
+        const turnLoaded =
+          index < 0 && publication && turns().some(({ first }) => matches?.(first));
         if (index < 0 && !turnLoaded && head && hasMoreBefore() && !reached(head)) {
           if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();
           const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), {
@@ -5056,7 +5079,12 @@ export function ChatScreen(
           if (page === bakaLoad) break;
         }
         if (index < 0) return unavailable();
-        list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
+        if ('promptKey' in target) followLatest.set(false);
+        list.scrollToIndex({
+          index,
+          viewOffset: transcriptTop(),
+          animated: !reduceMotion() && !screenReaderEnabled(),
+        });
         highlighted.set(turns()[index].key);
         if (platform.os === 'ios') {
           if (draft) focusPassage.set({ kind: 'draft', id: draft.id });
@@ -5067,20 +5095,35 @@ export function ChatScreen(
           }
         }
         highlightTimer = setTimeout(clearHighlight, 1800);
-        // Let onScroll detach when the jump actually moves away from the tail.
         if (!origin || !position) return;
         const fromEnd = headHeight !== undefined;
         quoteJump.set({
           kind: 'position',
+          generation: pending.generation,
           key: origin.key,
           fromEnd,
+          prompt: 'promptKey' in target ? { selectedKey: target.promptKey } : undefined,
           offset: fromEnd ? position.offset - headHeight : position.offset,
         });
       } catch (cause) {
         if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        if (quoteJump() === pending) cancelJump();
+        if (quoteJump() === pending) {
+          if (pending.prompt && current()) quoteJump.set(previous);
+          else cancelJump();
+        }
       }
+    };
+    const jumpToPrompt = (promptKey: string) => void locateQuote({ promptKey });
+    const promptReturn = () => {
+      const jump = quoteJump();
+      return (
+        jump?.kind === 'position' &&
+        !!jump.prompt &&
+        !workerJump() &&
+        fontScale() <= 1.2 &&
+        latestControl() !== 'unread'
+      );
     };
     const returnFromQuote = () => {
       clearHighlight();
@@ -5095,7 +5138,7 @@ export function ChatScreen(
         index,
         viewPosition: jump.fromEnd ? 1 : 0,
         viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
-        animated: !reduceMotion(),
+        animated: !reduceMotion() && !screenReaderEnabled(),
       });
     };
 
@@ -5243,6 +5286,11 @@ export function ChatScreen(
       (searching() &&
         pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight);
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
+    const promptRow = () => {
+      const target = screenReaderEnabled() ? quoteJump()?.prompt?.selectedKey : highlighted();
+      return promptReadingRow(visibleRows(), target);
+    };
+    const railHeight = () => Math.max(0, pageHeight() - transcriptTop() - transcriptBottom() - 40);
     let transcriptOffset = 0;
     const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
     effect(() => {
@@ -5704,6 +5752,35 @@ export function ChatScreen(
       if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
     });
     const showPending = () => !!pendingDirection();
+    const railAvailable = computed(
+      () =>
+        platform.os === 'ios' &&
+        !ctrl.isRoom() &&
+        !props.covered &&
+        chatUnobstructed() &&
+        !searching() &&
+        !suggestions.visible() &&
+        !computer() &&
+        !dictation.active() &&
+        !strokeMode() &&
+        !showPending() &&
+        keyboardHeight() === 0 &&
+        (screenReaderEnabled() || right() - insets().right >= railTrackWidth) &&
+        railHeight() >= 160,
+    );
+    const railVisible = signal(false);
+    const rail = createPromptReveal(railVisible.set);
+    const showRail = computed(
+      () => railAvailable() && (railVisible() || screenReaderEnabled()) && hasRailPrompts(turns()),
+    );
+    effect(() => {
+      generation();
+      rail.reset();
+    });
+    effect(() => {
+      if (!railAvailable()) rail.reset();
+    });
+    cleanup(rail.reset);
     const showTasks = () =>
       platform.os !== 'ios' &&
       canShowBakaTasksBar() &&
@@ -5904,6 +5981,7 @@ export function ChatScreen(
             endStroke();
             if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
+            if (railAvailable() && !screenReaderEnabled()) rail.start();
             sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
@@ -5913,7 +5991,10 @@ export function ChatScreen(
             // UIKit reports a drag even when a short transcript only bounces.
             if (offset.y <= 1 && !reading.canScroll()) loadEarlierFromDrag();
           }}
-          onScrollDragEnd={reading.end}
+          onScrollDragEnd={() => {
+            reading.end();
+            rail.release();
+          }}
           onScroll={({ offset, delta, size, contentSize }) => {
             transcriptOffset = offset.y;
             stroke?.scroll(offset.y);
@@ -5921,8 +6002,14 @@ export function ChatScreen(
             if (props.bakaHome) scrollY.set(offset.y);
             if (platform.os === 'android' || fontScale() >= 2) pastStart.set(offset.y > 1);
             const end = contentSize.height - size.height;
+            if (delta.y && end > 0 && offset.y >= 0 && offset.y <= end && screenReaderEnabled()) {
+              const jump = quoteJump();
+              if (jump?.kind === 'position' && jump.prompt?.selectedKey)
+                quoteJump.set({ ...jump, prompt: {} });
+            }
+            rail.move(delta.y, offset.y, end);
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
-            const nearEnd = end - offset.y <= 64;
+            const nearEnd = nearTranscriptEnd(offset.y, end);
             if (nearEnd) awaySince.set(null);
             else if (!ctrl.roomWindow() && !showLatest() && ctrl.historyLoaded()) {
               awaySince.set(
@@ -5938,6 +6025,7 @@ export function ChatScreen(
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
           onScrollEnd={() => {
+            rail.stop();
             pagingDrag = undefined;
           }}
           contentStyle={{
@@ -6580,6 +6668,35 @@ export function ChatScreen(
           </View>
         </If>
 
+        <Presence
+          when={showRail()}
+          class={`transition-opacity duration-${motion.indicatorIn} motion-reduce:transition-none`}
+          startingClass="opacity-0"
+          endingClass={`opacity-0 duration-${motion.overlayExit}`}
+          accessibilityElementsHidden={!showRail()}
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+            pointerEvents: showRail() && !screenReaderEnabled() ? 'box-none' : 'none',
+          }}
+        >
+          <PromptRail
+            shown={showRail()}
+            turns={turns()}
+            currentRow={promptRow()}
+            generation={generation()}
+            top={transcriptTop() + 20}
+            height={railHeight()}
+            left={left()}
+            right={insets().right}
+            onOpen={openTurns}
+            onJump={jumpToPrompt}
+            onScrub={rail.scrub}
+          />
+        </Presence>
         <If when={computer() || showJumps() || !!exporting()}>
           <View
             style={{
@@ -6653,7 +6770,7 @@ export function ChatScreen(
             <If when={showJumps()}>
               <View
                 style={{
-                  alignSelf: 'flex-end',
+                  alignSelf: promptReturn() ? 'center' : 'flex-end',
                   flexDirection: 'row',
                   gap: 20,
                   glassContainerSpacing: 16,
@@ -6716,6 +6833,7 @@ export function ChatScreen(
                 </If>
                 <If when={!!quoteJump() || !!sectionOrigin()}>
                   <QuoteReturnButton
+                    expanded={promptReturn()}
                     latest={latestControl()}
                     seeking={quoteJump()?.kind === 'seeking'}
                     onPress={() => (quoteJump() ? returnFromQuote() : returnFromSection())}
@@ -7480,13 +7598,17 @@ export function ChatScreen(
 
         <If when={tocOpen() && props.active()}>
           <TurnTocSheet
-            entries={entries()}
-            hasEarlier={hasMoreBefore()}
+            turns={turns()}
+            currentRow={promptRow()}
+            hasEarlier={hasMoreBefore() || bakaCursor() != null}
             busy={loadingEarlier() || ctrl.loading()}
-            failed={ctrl.earlierFailed()}
-            onEarlier={() => startEarlier(ctrl.earlierFailed())}
+            offline={!hostOnline()}
+            failed={ctrl.earlierFailed() || !!bakaEarlierFailed()}
+            onEarlier={() =>
+              bakaEarlierFailed() ? bakaFailure.set(undefined) : startEarlier(ctrl.earlierFailed())
+            }
             onClose={() => tocOpen.set(false)}
-            onJump={(key) => void jumpTo(key)}
+            onJump={jumpToPrompt}
           />
         </If>
         <If when={ctrl.isRoom() && roomSpace.pluginSpaceActive()}>

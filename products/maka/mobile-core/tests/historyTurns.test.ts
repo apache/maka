@@ -28,6 +28,10 @@ import {
 import {
   activityIncludesBodyRow,
   groupHistoryTurns,
+  hasRailPrompts,
+  promptReadingRow,
+  promptEntries,
+  promptAt,
   groupBakaActivity,
   needsOpeningPage,
   createOpeningPages,
@@ -446,4 +450,67 @@ test('a user seek releases the opening page synchronously without refunding its 
   for (let n = 0; n < 3; n++) assert.equal(pages.next(1, [])?.aborted, false);
   assert.equal(pages.next(1, []), undefined);
   assert.equal(pages.next(2, [])?.aborted, false);
+});
+
+test('the loaded question index follows human rows across Baka grouping and page boundaries', () => {
+  function input(key: string, fields: Partial<HistoryRow['first']> = {}): HistoryRow {
+    const message = row(key, key, 'user');
+    const first = { ...message.first, offset: 0, field: 'body' as const, ...fields };
+    return { ...message, first, last: first };
+  }
+  const rows = [
+    input('partial', { offset: 12 }),
+    input('wake', { origin: { kind: 'baka_worker', sessionId: 'worker' } }),
+    input('scheduled', { origin: { kind: 'automation', automationId: 'a', title: 'daily' } }),
+    input('<work_facts_delta>'),
+    row('reply', 'reply'),
+    {
+      ...input('file', {
+        attachments: [{ name: '草图.png', kind: 'image', bytes: 32, mimeType: 'image/png' }],
+      }),
+      text: '',
+    },
+  ];
+  const turns = groupHistoryTurns(rows);
+  for (const list of [turns, groupBakaActivity(turns, new Set(), new Set())]) {
+    assert.equal(hasRailPrompts(list), false);
+    assert.equal(hasRailPrompts([...list, ...groupHistoryTurns([input('third')])]), true);
+    const entries = promptEntries(list, 'Question');
+    assert.deepEqual(
+      entries.map(({ label }) => label),
+      ['<work_facts_delta>', '草图.png'],
+    );
+    assert.deepEqual(
+      entries.map(({ index }) => list[index].key),
+      ['<work_facts_delta>', 'file'],
+    );
+  }
+});
+
+test('the reading cursor stays on its prompt through replies and earlier page insertion', () => {
+  const entries = [2, 6, 9].map((index) => ({ key: String(index), label: 'question', index }));
+  assert.equal(promptAt(entries, 1), -1);
+  assert.equal(promptAt(entries, 2), 0);
+  assert.equal(promptAt(entries, 8), 1);
+  assert.equal(promptAt(entries, 100), 2);
+  const earlier = { key: 'before', index: 0, label: 'earlier' };
+  const prepended = [earlier, ...entries.map((item) => ({ ...item, index: item.index + 4 }))];
+  assert.equal(prepended[promptAt(prepended, 12)].key, entries[promptAt(entries, 8)].key);
+});
+
+test('a selected question can advance while the entire chat stays visible', () => {
+  const entries = ['first', 'second', 'third'].map((key, index) => ({ key, index, label: key }));
+  const current = (key?: string) => promptAt(entries, promptReadingRow(entries, key));
+  const second = entries[current() + 1];
+  assert.equal(second.key, 'second');
+  assert.equal(entries[current(second.key) + 1].key, 'third');
+  assert.equal(entries[current(second.key) - 1].key, 'first');
+  assert.equal(promptReadingRow(entries.slice(2), second.key), 2);
+  assert.equal(
+    promptReadingRow(
+      entries.map((row) => ({ ...row, index: row.index + 8 })),
+      second.key,
+    ),
+    9,
+  );
 });

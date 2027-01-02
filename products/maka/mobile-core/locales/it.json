@@ -888,6 +888,7 @@
   "Trust project MCP servers?": "Considerare attendibili i server MCP del progetto?",
   "Turn off flashlight": "Spegni torcia",
   "Turn on flashlight": "Accendi torcia",
+  "Loaded questions: {count}": "Domande caricate: {count}",
   "Turns": "Turni",
   "URL parameters": "Parametri URL",
   "URL query": "Query URL",

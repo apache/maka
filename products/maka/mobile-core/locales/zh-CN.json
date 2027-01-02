@@ -888,6 +888,7 @@
   "Trust project MCP servers?": "信任项目的 MCP 服务器？",
   "Turn off flashlight": "关闭手电筒",
   "Turn on flashlight": "开启手电筒",
+  "Loaded questions: {count}": "已加载 {count} 条提问",
   "Turns": "轮次",
   "URL parameters": "URL 参数",
   "URL query": "URL 查询参数",

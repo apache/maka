@@ -19,7 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReadingDrag, firstVisibleReplyKey } from '../app/screens/chats/readingDrag.ts';
+import {
+  createPromptReveal,
+  createReadingDrag,
+  firstVisibleReplyKey,
+} from '../app/screens/chats/readingDrag.ts';
 
 test('only direct dragging folds context, with a shorter reverse stroke to restore', () => {
   const drag = createReadingDrag();
@@ -101,4 +105,70 @@ test('the first visible reply follows the current rows, even without a new range
   assert.equal(firstVisibleReplyKey(turns, [1, 1]), undefined);
   assert.equal(firstVisibleReplyKey(turns, [0, 3]), 'A');
   assert.equal(firstVisibleReplyKey(turns, undefined), undefined);
+});
+
+test('only sustained direct travel toward history reveals the index', () => {
+  const changes: boolean[] = [];
+  const rail = createPromptReveal((visible) => changes.push(visible));
+  rail.move(-500, 100, 600);
+  rail.start();
+  rail.move(-80, -80, 0);
+  rail.move(-100, 600, 600);
+  rail.move(-80, -60, 600);
+  rail.release();
+  rail.move(-500, 100, 600);
+  rail.stop();
+  assert.deepEqual(changes, []);
+  rail.start();
+  rail.move(90, 400, 600);
+  rail.move(-30, 370, 600);
+  rail.move(20, 390, 600);
+  rail.move(0, 700, 1200);
+  rail.move(-30, 670, 1200);
+  assert.deepEqual(changes, []);
+  rail.move(-10, 660, 1200);
+  assert.deepEqual(changes, [true]);
+  rail.reset();
+});
+
+test('a reader can catch the index after momentum and scrub past its idle timeout', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const changes: boolean[] = [];
+  const rail = createPromptReveal((visible) => changes.push(visible));
+  rail.start();
+  rail.move(-80, 420, 500);
+  rail.release();
+  t.mock.timers.tick(3000);
+  rail.stop();
+  t.mock.timers.tick(1600);
+  rail.scrub(true);
+  rail.stop();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(changes, [true]);
+  rail.scrub(false);
+  t.mock.timers.tick(1600);
+  rail.start();
+  t.mock.timers.tick(1000);
+  rail.release();
+  rail.stop();
+  t.mock.timers.tick(1600);
+  assert.deepEqual(changes, [true]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(changes, [true, false]);
+});
+
+test('near the tail the rail stays out of the way and a return cancels its timeout', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const changes: boolean[] = [];
+  const rail = createPromptReveal((visible) => changes.push(visible));
+  rail.start();
+  rail.move(-50, 450, 500);
+  assert.deepEqual(changes, []);
+  rail.move(-40, 410, 500);
+  rail.release();
+  rail.stop();
+  rail.move(26, 436, 500);
+  assert.deepEqual(changes, [true, false]);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(changes, [true, false]);
 });

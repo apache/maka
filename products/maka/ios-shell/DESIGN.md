@@ -99,3 +99,20 @@ Use named menu and row actions for touch and keyboard, with native back.
 | Entry, back, share sheet and menus | Native navigation and menu transitions follow system motion settings. |
 | Filter, copy and clear | Existing row press feedback, menu checkmark, copy toast and destructive confirmation. No custom motion. |
 | Event arrival, expiry, details and filtering | Keep dense timestamped rows stable by event sequence. Update text and detail rows without a per-event animation in either mode. |
+
+### Loaded question index
+
+ChatScreen owns the reading anchor. The trailing index scrubs loaded human prompts
+only; a tap, VoiceOver activation or the Turns menu opens the same keyboard-operable
+sheet for exact selection and explicit paging. Keep the 14 pt track in the existing safe gutter. If it won't fit,
+leave navigation to Turns and VoiceOver. The 44 pt touch target exists only
+while revealed; do not attach a recognizer to the transcript. VoiceOver steps
+from the selected question until reading moves, independent of the highlight.
+
+| Change | Motion |
+| --- | --- |
+| Direct drag toward older messages | After 44 pt of travel fade the ticks in with indicatorIn outside the latest 64 pt. Keep them through momentum and scrubbing, then allow 1.8 seconds to reach them. Disable hit testing as overlayExit starts and unmount after the fade. Reduce Motion skips both fades. |
+| Press and scrub | Tick length and preview follow the finger immediately, without tweening live text |
+| Release / cancel | Remove preview immediately; scroll on commit only, highlight the target and reuse Back to reading position |
+| Directory / earlier page | Native page sheet, standard row press wash, loading label; prepend without moving the current row |
+| Reduce Motion | Instant positioning and sheet, no press transition; tracking and the highlight remain |
