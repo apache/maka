@@ -76,10 +76,10 @@ export function ConnectionFormScreen(
   const compaction = signal(false);
   const overlay = signal('');
   const advanced = signal(false);
-  const key = signal('');
-  const usageId = signal('');
-  const usageSecret = signal('');
-  const team = signal('');
+  const key = work.secret();
+  const usageId = work.secret();
+  const usageSecret = work.secret();
+  const team = work.secret();
   const progress = signal('');
   const discoveryNote = signal('');
   const login = signal<SettingsLoginPrompt | null>(null);
@@ -88,10 +88,6 @@ export function ConnectionFormScreen(
   let connectionId = 'connectionId' in target ? target.connectionId : undefined;
 
   cleanup(() => {
-    key.set('');
-    usageId.set('');
-    usageSecret.set('');
-    team.set('');
     login.set(null);
   });
   const configuration = () =>
@@ -230,6 +226,7 @@ export function ConnectionFormScreen(
         secret,
         isUsage,
       );
+      if (!work.canWrite()) return;
       if (isUsage) {
         usageId.set('');
         usageSecret.set('');
@@ -489,6 +486,7 @@ export function ConnectionFormScreen(
               label={tr('Team ID')}
               value={team()}
               edit={team.set}
+              secret
               disabled={!canOperate()}
               divider
             />

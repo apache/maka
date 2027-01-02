@@ -42,8 +42,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
   const draft = signal<NetworkProxy | null>(null);
   const port = signal('');
   const bypass = signal('');
-  const password = signal('');
-  cleanup(() => password.set(''));
+  const password = work.secret();
   const accept = (value: SettingsNetworkSnapshot) => {
     basis.set(value);
     draft.set(value.proxy);
@@ -103,6 +102,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           },
           secret,
         );
+        if (!work.canWrite()) return;
         password.set('');
         basis.set(null);
         draft.set(null);
