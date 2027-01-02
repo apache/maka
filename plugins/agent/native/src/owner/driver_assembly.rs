@@ -465,15 +465,20 @@ impl Owner {
                 let state = self.durable.with_data_writer(writer)?;
                 publication_store = state.clone();
                 preflight_stage = Some(AuthorityStage::InputCodec);
-                let (basis, selection) = self.restored_data(&view).await.map_err(|failure| { preflight_stage = failure.stage; failure.cause })?;
+                let (mut basis, selection) = self.restored_data(&view).await.map_err(|failure| { preflight_stage = failure.stage; failure.cause })?;
                 preflight_stage = Some(AuthorityStage::ToolBindings);
                 let catalog = self.run_catalog(access.clone(), basis.mcp_catalog.as_ref().ok_or_else(|| RunError::InvalidInput("current MCP capability is unavailable".into()))?, &selection)?;
                 if let (Some(memory), Some(model)) = (&basis.memory, &basis.model)
-                    && !memory.entries.is_empty()
+                    && !memory.is_empty()
                 {
                     preflight_stage = None;
                     let tokens = self.tool_catalog.fixed_schema_tokens(model, basis.tool_discovery, access.resources_only(), &catalog);
-                    memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens).map_err(RunError::InvalidInput)?;
+                    let fitted = memory
+                        .fit_for_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens)
+                        .map_err(RunError::InvalidInput)?;
+                    if fitted.note_index.len() != memory.note_index.len() {
+                        basis.memory = Some(Arc::new(fitted));
+                    }
                 }
                 preflight_stage = Some(AuthorityStage::BackendScope);
                 let cleanup = Evidence::default();

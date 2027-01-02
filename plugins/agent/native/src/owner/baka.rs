@@ -3914,11 +3914,26 @@ pub(super) fn ordinary_prompt(
     let mut text = String::new();
     if settings.assistant.is_some() {
         text.push_str(assistant::main_prompt(language));
-        if settings.scheduled_tasks
-            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
-        {
+        let has =
+            |name: &str| allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == name));
+        if settings.scheduled_tasks && has("ScheduledTask") {
             text.push('\n');
             text.push_str(assistant::scheduled_task(language));
+        }
+        match (has("Recall"), has("NoteRead")) {
+            (true, true) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_recall_both(language));
+            }
+            (true, false) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_recall_only(language));
+            }
+            (false, true) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_note_read_only(language));
+            }
+            (false, false) => {}
         }
     }
     if inherited_baka_history {
@@ -4184,8 +4199,35 @@ pub(super) mod prompt_tests {
                 "{ordinary}"
             );
             assert!(
-                restricted.contains("Maka") && !restricted.contains("ScheduledTask"),
+                restricted.contains("Maka")
+                    && !restricted.contains("ScheduledTask")
+                    && !restricted.contains("Recall")
+                    && !restricted.contains("NoteRead"),
                 "{restricted}"
+            );
+            let recall_only = ordinary_prompt(language, &settings, Some(&held(&["Recall"])), false);
+            assert!(
+                recall_only.contains("Recall") && !recall_only.contains("NoteRead"),
+                "{language:?}: {recall_only}"
+            );
+            let note_only = ordinary_prompt(language, &settings, Some(&held(&["NoteRead"])), false);
+            assert!(
+                note_only.contains("NoteRead")
+                    && !note_only.contains("NoteSearch")
+                    && !note_only.contains("Recall"),
+                "{language:?}: {note_only}"
+            );
+            assert!(
+                ordinary.contains("Recall")
+                    && ordinary.contains("NoteRead")
+                    && ordinary.contains("tools.Recall")
+                    && ordinary.contains("tools.NoteRead"),
+                "{language:?}: {ordinary}"
+            );
+            assert!(
+                prompt.contains("note://..."),
+                "{language:?}: baka prompt should guide note:// delegation
+{prompt}"
             );
             for name in [
                 "Baka",
@@ -4230,13 +4272,22 @@ pub(super) mod prompt_tests {
         let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
         let notes = baka_prompt(Language::ZH_CN, &tools, None);
         assert!(notes.contains("背景不明时先查笔记，"));
-        assert!(notes.ends_with("升级整理进笔记。"));
+        assert!(notes.contains("必须先用 NoteRead 或 NoteSearch 核对原始设计文档。"));
         assert!(!notes.contains("Recall"));
         assert!(!notes.contains("ScheduledTask"));
         tools.extend(held(&["Recall", "ScheduledTask"]));
         let full = baka_prompt(Language::ZH_CN, &tools, None);
-        assert!(full.contains("升级整理进笔记。（需要翻历史对话原话再用 Recall）"));
-        assert!(full.contains("（需要翻历史对话原话再用 Recall）\n需要定时提醒"));
+        let recall_line = baka_i18n::prompt_recall(Language::ZH_CN);
+        assert!(
+            full.contains(&format!(
+                "必须先用 NoteRead 或 NoteSearch 核对原始设计文档。{recall_line}"
+            )),
+            "{full}"
+        );
+        assert!(
+            full.contains(&format!("{recall_line}\n需要定时提醒")),
+            "{full}"
+        );
         for index in 0..3 {
             let mut partial = tools.clone();
             partial.remove(index);
@@ -4279,11 +4330,11 @@ pub(super) mod prompt_tests {
         };
         let full = baka_prompt(Language::ZH_CN, &tools, Some(all));
         assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
-        assert!(full.contains("不授予这些能力）。\n\n个人记忆（ManageMemory）与个人笔记"));
+        assert!(full.contains("减少转述失真。\n\n个人记忆（ManageMemory）与个人笔记"));
         assert!(!full.contains("当前模型"));
         let partial = baka_prompt(Language::ZH_CN, &tools, Some(image));
         assert!(partial.contains(
-            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
+            "减少转述失真。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
         ));
         let text_only = baka_prompt(Language::EN, &[], Some(text));
         assert!(text_only.contains("cannot delegate"));
@@ -4295,7 +4346,12 @@ pub(super) mod prompt_tests {
         let mut settings = prompt_settings();
         let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
         assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
-        assert_eq!(ordinary.lines().count(), 3);
+        assert_eq!(ordinary.lines().count(), 4);
+        assert!(ordinary.contains("Recall") && ordinary.contains("NoteRead"));
+        let minimal_ordinary =
+            ordinary_prompt(Language::ZH_CN, &settings, Some(&held(&["Read"])), false);
+        assert_eq!(minimal_ordinary.lines().count(), 2);
+        assert!(!minimal_ordinary.contains("Recall") && !minimal_ordinary.contains("NoteRead"));
         let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(fork.starts_with(&ordinary));
         assert!(!fork.contains("Maka Baka"));

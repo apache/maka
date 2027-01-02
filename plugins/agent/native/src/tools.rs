@@ -64,6 +64,7 @@ use uuid::Uuid;
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
     pub(crate) baka_memory_tool: bool,
+    pub(crate) notes_search_tool: bool,
     pub(crate) requires_turn: bool,
     selection: ServiceTool,
     binding: String,
@@ -113,6 +114,27 @@ impl SelectedTool {
             return Err("original native tool binding changed".into());
         }
         services.select_method(&self.selection.target, &self.selection.method)
+    }
+    pub(crate) async fn query_json(
+        &self,
+        services: &NativeServices,
+        stop: CancellationToken,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let services = self.services(services)?;
+        let request = services.request(Identity::Native, stop)?;
+        let result = request
+            .call_target(
+                &self.selection.target,
+                self.selection.method.clone(),
+                payload,
+                Attachments::default(),
+            )?
+            .await;
+        let cleanup = request.finish().await;
+        let value = result?;
+        cleanup?;
+        Ok(value)
     }
 }
 
@@ -900,6 +922,9 @@ pub(crate) fn catalog(
                     || (contract == agent_contract && selection.method == "manageMemory"),
                 baka_memory_tool: contract == agent_contract
                     && selection.method == "manageMemory",
+                notes_search_tool: contract.name == "maka.notes.Notes"
+                    && contract.version == 1
+                    && selection.method == "search",
                 discovery_group,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
@@ -2136,6 +2161,7 @@ mod tests {
                             nestable: bool| {
             SelectedTool {
                 baka_memory_tool: false,
+                notes_search_tool: false,
                 requires_turn: false,
                 selection: ServiceTool {
                     nestable,

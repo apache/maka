@@ -354,6 +354,14 @@ pub(crate) fn search_notes_sync(
             {
                 return false;
             }
+            if input.exclude_inactive
+                && matches!(
+                    cached.summary.status.trim().to_ascii_lowercase().as_str(),
+                    "archived" | "archive" | "deleted" | "trash" | "done" | "completed"
+                )
+            {
+                return false;
+            }
             if let Some(ref q) = query
                 && !cached.search_haystack.contains(q.as_str())
             {
@@ -363,10 +371,25 @@ pub(crate) fn search_notes_sync(
         })
         .collect();
 
+    let is_pinned = |summary: &maka_notes_api::NoteSummary| {
+        summary.status.eq_ignore_ascii_case("pinned")
+            || summary
+                .tags
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case("pinned"))
+            || summary
+                .priority
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("pinned"))
+    };
     matched.sort_by(|a, b| {
-        b.summary
-            .updated_at
-            .cmp(&a.summary.updated_at)
+        let pinned_ord = if input.pinned_first {
+            is_pinned(&b.summary).cmp(&is_pinned(&a.summary))
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        pinned_ord
+            .then_with(|| b.summary.updated_at.cmp(&a.summary.updated_at))
             .then_with(|| a.summary.id.cmp(&b.summary.id))
     });
 
@@ -1097,6 +1120,7 @@ mod tests {
                 status: Some("in-progress".into()),
                 limit: None,
                 offset: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1545,5 +1569,56 @@ mod tests {
                 "expected Foo.md casing preserved on disk, found {foo_entries:?}"
             );
         }
+    }
+
+    #[test]
+    fn search_exclude_inactive_and_pinned_first_keeps_old_pinned_notes_under_small_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Mutex::new(SummaryMap::new());
+        // Write an older pinned note first.
+        fs::write(
+            dir.path().join("pinned-spec.md"),
+            "---\ntitle: Core Architecture Spec\nstatus: active\ntags: [pinned]\n---\nBody",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Write 20 newer active notes and 25 even newer archived/done notes.
+        for i in 0..20 {
+            fs::write(
+                dir.path().join(format!("active-{i:02}.md")),
+                format!("---\ntitle: Active {i:02}\nstatus: active\n---\nBody"),
+            )
+            .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        for i in 0..25 {
+            let status = if i % 2 == 0 { "archived" } else { "done" };
+            fs::write(
+                dir.path().join(format!("inactive-{i:02}.md")),
+                format!("---\ntitle: Inactive {i:02}\nstatus: {status}\n---\nBody"),
+            )
+            .unwrap();
+        }
+
+        let out = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                limit: Some(12),
+                exclude_inactive: true,
+                pinned_first: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.notes.len(), 12);
+        assert_eq!(out.notes[0].summary.id, "pinned-spec");
+        assert!(
+            out.notes
+                .iter()
+                .all(|n| !matches!(n.summary.status.as_str(), "archived" | "done")),
+            "inactive notes must be excluded before truncation"
+        );
     }
 }

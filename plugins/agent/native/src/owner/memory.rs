@@ -25,8 +25,9 @@ use crate::contract::{
     MemoriesFilter, MemoriesRead, MemoryChange, MemoryCounts, MemoryRead, MemoryResult,
 };
 use maka_agent_facts::memory::{
-    ActiveMemory, HOT_MEMORY_IDLE_REFRESH_MS, LoadedMemory, MemoryAdmission, MemoryPage,
-    MemoryProjection, MemoryRecord, MemorySource, short_memory_id, utc_date_from_ms,
+    ActiveMemory, ActiveNoteIndexEntry, HOT_MEMORY_IDLE_REFRESH_MS, LoadedMemory,
+    MAX_NOTE_INDEX_ITEMS, MemoryAdmission, MemoryPage, MemoryProjection, MemoryRecord,
+    MemorySource, NoteIndexCandidate, build_note_index, short_memory_id, utc_date_from_ms,
 };
 use maka_agent_state::memory::{
     CreateMemory, DeleteMemory, GetMemory, ListMemories, LoadHotMemorySnapshot, MemoryCountsState,
@@ -39,6 +40,8 @@ const DEFAULT_MANAGE_LIST_LIMIT: usize = 30;
 const MAX_MANAGE_LIST_LIMIT: usize = 50;
 const MAX_EXPIRES_IN_DAYS: u32 = 3_650;
 const MILLIS_PER_DAY: u64 = 86_400_000;
+const NOTE_INDEX_FETCH_LIMIT: usize = MAX_NOTE_INDEX_ITEMS;
+const NOTE_INDEX_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn failed(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -140,6 +143,8 @@ pub(super) fn projection_from_snapshot(
         .collect();
     MemoryProjection {
         entries,
+        note_index: Vec::new(),
+        note_index_incomplete: false,
         data_version: snapshot.meta.data_version,
         force_refresh_epoch: snapshot.meta.force_refresh_epoch,
         memory_policy_epoch: policy_epoch,
@@ -183,6 +188,36 @@ impl Owner {
         force_refresh: bool,
         consume_external_refresh: bool,
     ) -> Result<Option<Arc<MemoryProjection>>, String> {
+        self.capture_baka_memory_projection_inner(
+            session_id,
+            force_refresh,
+            consume_external_refresh,
+            true,
+            now(),
+        )
+        .await
+    }
+
+    /// Preflight variant for `send.rs` (which only checks model window before discarding
+    /// `basis.memory` and deferring canonical freezing to `queue.rs`): skips live note
+    /// fetches so cold starts and refreshes never query the notes service twice.
+    pub(super) async fn capture_baka_memory_projection_preflight(
+        &self,
+        session_id: &str,
+        force_refresh: bool,
+    ) -> Result<Option<Arc<MemoryProjection>>, String> {
+        self.capture_baka_memory_projection_inner(session_id, force_refresh, false, false, now())
+            .await
+    }
+
+    async fn capture_baka_memory_projection_inner(
+        &self,
+        session_id: &str,
+        force_refresh: bool,
+        consume_external_refresh: bool,
+        fetch_notes: bool,
+        now_ms: u64,
+    ) -> Result<Option<Arc<MemoryProjection>>, String> {
         if !self.is_baka_memory_session(session_id) {
             return Ok(None);
         }
@@ -191,7 +226,6 @@ impl Owner {
             return Ok(None);
         }
         let writer = self.store.data_writer().map_err(failed)?;
-        let now_ms = now();
         let external_cliff_refresh = if let Some(refresh) = self.executors.memory_refresh() {
             if consume_external_refresh {
                 refresh.take(session_id).await
@@ -221,9 +255,14 @@ impl Owner {
             let force_changed = prev.force_refresh_epoch != meta.force_refresh_epoch
                 || prev.memory_policy_epoch != policy_epoch;
             let expired = prev.earliest_expiry.is_some_and(|exp| exp <= now_ms);
-            let idle_stale = now_ms.saturating_sub(last_activity) >= HOT_MEMORY_IDLE_REFRESH_MS
-                && prev.data_version != meta.data_version;
+            let idle_elapsed = now_ms.saturating_sub(last_activity) >= HOT_MEMORY_IDLE_REFRESH_MS;
+            let idle_stale = idle_elapsed && prev.data_version != meta.data_version;
             if !force_changed && !expired && !idle_stale {
+                if fetch_notes && (idle_elapsed || prev.note_index_incomplete) {
+                    let (note_index, incomplete) = self.load_baka_note_index().await;
+                    prev.note_index = note_index;
+                    prev.note_index_incomplete = incomplete;
+                }
                 prev.last_used_at = now_ms;
                 return Ok(Some(Arc::new(prev)));
             }
@@ -233,11 +272,68 @@ impl Owner {
             .query(LoadHotMemorySnapshot { now_ms })
             .await
             .map_err(failed)?;
-        Ok(Some(Arc::new(projection_from_snapshot(
-            snapshot,
-            policy_epoch,
-            now_ms,
-        ))))
+        let mut projection = projection_from_snapshot(snapshot, policy_epoch, now_ms);
+        if fetch_notes {
+            let (note_index, incomplete) = self.load_baka_note_index().await;
+            projection.note_index = note_index;
+            projection.note_index_incomplete = incomplete;
+        }
+        Ok(Some(Arc::new(projection)))
+    }
+
+    async fn load_baka_note_index(&self) -> (Vec<ActiveNoteIndexEntry>, bool) {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawNoteHit {
+            id: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            tags: Vec<String>,
+            #[serde(default)]
+            priority: Option<String>,
+            #[serde(default)]
+            updated_at: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawSearchOutput {
+            #[serde(default)]
+            notes: Vec<RawNoteHit>,
+        }
+        let Some(tool) = self.tool_basis.iter().find(|tool| tool.notes_search_tool) else {
+            return (Vec::new(), false);
+        };
+        let payload = serde_json::json!({
+            "limit": NOTE_INDEX_FETCH_LIMIT,
+            "excludeInactive": true,
+            "pinnedFirst": true
+        });
+        let Ok(Ok(value)) = tokio::time::timeout(
+            NOTE_INDEX_FETCH_TIMEOUT,
+            tool.query_json(&self.services, self.stop.child_token(), payload),
+        )
+        .await
+        else {
+            return (Vec::new(), true);
+        };
+        let Ok(parsed) = serde_json::from_value::<RawSearchOutput>(value) else {
+            return (Vec::new(), true);
+        };
+        let candidates = parsed
+            .notes
+            .into_iter()
+            .map(|hit| NoteIndexCandidate {
+                id: hit.id,
+                title: hit.title,
+                status: hit.status,
+                tags: hit.tags,
+                priority: hit.priority,
+                updated_at: hit.updated_at,
+            })
+            .collect();
+        (build_note_index(candidates), false)
     }
 
     pub(super) fn check_pinned_model(
@@ -248,7 +344,7 @@ impl Owner {
         let (Some(memory), Some(model)) = (&basis.memory, &basis.model) else {
             return Ok(());
         };
-        if memory.entries.is_empty() {
+        if memory.is_empty() {
             return Ok(());
         }
         if model.input_limit.is_none() {
@@ -721,6 +817,8 @@ mod tests {
         let now_ms = 1_766_700_000_000u64;
         let prev = MemoryProjection {
             entries: vec![],
+            note_index: vec![],
+            note_index_incomplete: false,
             data_version: 5,
             force_refresh_epoch: 2,
             memory_policy_epoch: 1,
@@ -1543,6 +1641,8 @@ mod tests {
             bytes: 1,
         };
         let proj = MemoryProjection {
+            note_index: vec![],
+            note_index_incomplete: false,
             entries: vec![ActiveMemory {
                 id: "m_11112222333344445555666677778888".into(),
                 content: "Refreshed post-compaction fact".into(),
@@ -1981,5 +2081,288 @@ mod tests {
             let reserialized = serde_json::to_value(&parsed).expect("reserialize");
             assert!(reserialized.get("allowBakaMemory").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn baka_note_index_freezes_on_warm_reuse_and_refreshes_on_idle_compaction_or_retry() {
+        use maka_host_runtime::application::{Context, Handler, HandlerResult, HandlerValue};
+        use maka_plugin_core::contract::{Contract, Interface, Method, MethodMode, Transport};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+
+        struct MockNotes {
+            calls: Arc<AtomicUsize>,
+            fail_next: Arc<AtomicBool>,
+            last_input: Arc<std::sync::Mutex<Option<Value>>>,
+            notes: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        impl Handler for MockNotes {
+            fn call(
+                &self,
+                method: String,
+                input: Value,
+                _ctx: Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                assert_eq!(method, "search");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_input.lock().unwrap() = Some(input);
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Box::pin(async move { Err("temporary notes error".into()) });
+                }
+                let notes = self.notes.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(HandlerValue::Json(json!({
+                        "notes": notes,
+                        "folders": [],
+                        "totalMatches": notes.len(),
+                        "truncated": false
+                    })))
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let last_input = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let notes = Arc::new(std::sync::Mutex::new(vec![
+            json!({
+                "id": "specs/v1",
+                "title": "Initial Architecture Spec",
+                "uri": "note://specs/v1",
+                "status": "active",
+                "tags": ["pinned"],
+                "links": [],
+                "revision": "r1",
+                "updatedAt": 100
+            }),
+            json!({
+                "id": "archived/drop",
+                "title": "Should Be Filtered",
+                "uri": "note://archived/drop",
+                "status": "archived",
+                "tags": [],
+                "links": [],
+                "revision": "r2",
+                "updatedAt": 200
+            }),
+        ]));
+        let methods = BTreeMap::from([(
+            "search".to_owned(),
+            Method {
+                mode: MethodMode::Query,
+                input: json!({ "type": "object" }).into(),
+                output: json!({ "type": "object" }).into(),
+                progress: None,
+                resources: BTreeMap::new(),
+            },
+        )]);
+        let extra = ExtraService {
+            import_name: "notes".into(),
+            contract: Contract {
+                name: "maka.notes.Notes".into(),
+                version: 1,
+                transport: Transport::Local,
+                interface: Interface::Service { methods },
+            },
+            handler: Arc::new(MockNotes {
+                calls: Arc::clone(&calls),
+                fail_next: Arc::clone(&fail_next),
+                last_input: Arc::clone(&last_input),
+                notes: Arc::clone(&notes),
+            }),
+            tools: vec![json!({
+                "name": "NoteSearch",
+                "description": "Search notes",
+                "method": "search",
+                "input": "json",
+                "target": { "kind": "import", "name": "notes" },
+                "result": "json",
+                "confirmation": "preapproved",
+                "nestable": true
+            })],
+        };
+
+        let captured_prefixes =
+            Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let captured_prefixes_clone = Arc::clone(&captured_prefixes);
+        let mock = mock_ai(Arc::new(Script::default()), move |_, req, n| {
+            let captured_prefixes = Arc::clone(&captured_prefixes_clone);
+            async move {
+                let first_user = req
+                    .messages
+                    .iter()
+                    .find(|m| matches!(m.role, maka_mock_ai::NormalizedRole::User))
+                    .map(|m| m.text.clone());
+                captured_prefixes
+                    .lock()
+                    .await
+                    .push((req.system_text.clone(), first_user));
+                tool_call(format!("sleep-{n}"), crate::owner::baka::SLEEP, json!({}))
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_extra_service(mock, extra).await;
+        enable_memory(&fx).await;
+        let baka = open_baka(&fx).await;
+
+        // Turn 1 (cold start): must query notes exactly ONCE (no send.rs + queue.rs double fetch)
+        // with excludeInactive=true & pinnedFirst=true.
+        let _ = send_and_wait(
+            &fx,
+            &baka,
+            json!({ "message": "turn one", "backend": fx.backend() }),
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cold start send+queue admission must fetch notes exactly once"
+        );
+        let req_payload = last_input.lock().unwrap().clone().expect("notes payload");
+        assert_eq!(req_payload["excludeInactive"], json!(true));
+        assert_eq!(req_payload["pinnedFirst"], json!(true));
+
+        // Mutate notes while conversation is warm, then run real Turn 2 through send_and_wait.
+        notes.lock().unwrap().push(json!({
+            "id": "specs/v2",
+            "title": "Post Compaction Spec",
+            "uri": "note://specs/v2",
+            "status": "active",
+            "tags": ["pinned"],
+            "links": [],
+            "revision": "r3",
+            "updatedAt": 300
+        }));
+        let _ = send_and_wait(
+            &fx,
+            &baka,
+            json!({ "message": "turn two", "backend": fx.backend() }),
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "warm second turn must not re-query notes even after notes mutated"
+        );
+        let prefixes = captured_prefixes.lock().await;
+        assert_eq!(prefixes.len(), 2, "expected 2 real model requests");
+        assert_eq!(
+            prefixes[0], prefixes[1],
+            "warm consecutive turns must send byte-identical system + pinned prefix for KV cache"
+        );
+        let first_pinned = prefixes[0]
+            .1
+            .as_deref()
+            .expect("pinned note index user message");
+        assert!(first_pinned.contains("specs/v1: Initial Architecture Spec"));
+        assert!(!first_pinned.contains("archived/drop"));
+        assert!(!first_pinned.contains("specs/v2"));
+        drop(prefixes);
+
+        // Idle >= 1h with ONLY note changes (memory data_version unchanged) refreshes note_index.
+        let after_idle = fx
+            .owner
+            .capture_baka_memory_projection_inner(
+                &baka,
+                false,
+                false,
+                true,
+                now() + HOT_MEMORY_IDLE_REFRESH_MS + 1,
+            )
+            .await
+            .expect("idle refresh")
+            .expect("projection");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let idle_block = after_idle
+            .active_memories_block()
+            .expect("idle refreshed block");
+        assert!(idle_block.contains("specs/v2: Post Compaction Spec"));
+
+        // External internal compaction cliff drop also refreshes and picks up new notes.
+        let refresh = fx
+            .owner
+            .executors
+            .memory_refresh()
+            .expect("external memory refresh tracker");
+        assert!(
+            !refresh
+                .observe_remote_context_usage(&baka, 24_000, 24_000)
+                .await
+        );
+        assert!(
+            refresh
+                .observe_remote_context_usage(&baka, 6_000, 6_000)
+                .await
+        );
+        let refreshed = fx
+            .owner
+            .capture_baka_memory_projection(&baka, false, true)
+            .await
+            .expect("post-compaction capture")
+            .expect("projection");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let refreshed_block = refreshed
+            .active_memories_block()
+            .expect("refreshed note block");
+        assert!(refreshed_block.contains("specs/v2: Post Compaction Spec"));
+        assert!(
+            refreshed_block.len() <= maka_agent_facts::memory::MAX_NOTE_INDEX_BYTES,
+            "note block must stay within strict byte budget"
+        );
+
+        // A failed fetch marks note_index_incomplete=true so the next turn retries instead of
+        // sticking to an empty snapshot.
+        fail_next.store(true, Ordering::SeqCst);
+        let failed_proj = fx
+            .owner
+            .capture_baka_memory_projection(&baka, true, false)
+            .await
+            .expect("failed fetch degrades gracefully")
+            .expect("projection");
+        assert!(failed_proj.note_index.is_empty());
+        assert!(failed_proj.note_index_incomplete);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Persist an incomplete snapshot via a real turn with fail_next=true, then verify
+        // the very next warm turn retries automatically without waiting 1h.
+        fail_next.store(true, Ordering::SeqCst);
+        let refresh2 = fx
+            .owner
+            .executors
+            .memory_refresh()
+            .expect("refresh tracker");
+        assert!(
+            !refresh2
+                .observe_remote_context_usage(&baka, 20_000, 20_000)
+                .await
+        );
+        assert!(
+            refresh2
+                .observe_remote_context_usage(&baka, 4_000, 4_000)
+                .await
+        );
+        let _ = send_and_wait(
+            &fx,
+            &baka,
+            json!({ "message": "turn after failed fetch", "backend": fx.backend() }),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let recovered = fx
+            .owner
+            .capture_baka_memory_projection(&baka, false, false)
+            .await
+            .expect("retry after incomplete")
+            .expect("projection");
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(!recovered.note_index_incomplete);
+        assert!(
+            recovered
+                .active_memories_block()
+                .unwrap()
+                .contains("specs/v2: Post Compaction Spec")
+        );
+
+        fx.shutdown().await;
     }
 }

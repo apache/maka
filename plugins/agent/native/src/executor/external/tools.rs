@@ -112,12 +112,87 @@ pub(crate) struct RemoteToolProxy {
     pub invoke: RemoteToolInvoker,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolExposure {
+    Direct,
+    Nested,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecallGuidanceSurface {
+    pub recall: Option<ToolExposure>,
+    pub note_read: Option<ToolExposure>,
+    pub note_search: Option<ToolExposure>,
+}
+
+fn catalog_exposure(catalog: &ToolCatalog, name: &str) -> Option<ToolExposure> {
+    if !catalog.contains(name) {
+        return None;
+    }
+    if catalog.is_direct_only(name) {
+        Some(ToolExposure::Direct)
+    } else if catalog.nested().contains(name) {
+        Some(ToolExposure::Nested)
+    } else {
+        None
+    }
+}
+
+fn exec_declares_nested_tool(description: &str, name: &str) -> bool {
+    let js_prefix = format!("{name}(");
+    let py_prefix = format!("def {name}(");
+    let py_async_prefix = format!("async def {name}(");
+    for line in description.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(&js_prefix)
+            || trimmed.starts_with(&py_prefix)
+            || trimmed.starts_with(&py_async_prefix)
+        {
+            return true;
+        }
+        if let Some((_, list)) =
+            trimmed.split_once("Deferred tools callable via tools.<name>(input)")
+            && let Some((_, names)) = list.split_once(':')
+            && names.split(',').any(|entry| entry.trim() == name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn remote_exposure(definitions: &[Value], name: &str) -> Option<ToolExposure> {
+    if definitions
+        .iter()
+        .any(|def| def.get("name").and_then(Value::as_str) == Some(name))
+    {
+        return Some(ToolExposure::Direct);
+    }
+    let exec_desc = definitions
+        .iter()
+        .find(|def| def.get("name").and_then(Value::as_str) == Some("exec"))
+        .and_then(|def| def.get("description"))
+        .and_then(Value::as_str)?;
+    exec_declares_nested_tool(exec_desc, name).then_some(ToolExposure::Nested)
+}
+
 pub(crate) enum ToolBackend {
     Local(Box<Tools>),
     Remote(RemoteToolProxy),
 }
 
 impl ToolBackend {
+    pub(crate) fn recall_guidance_surface(&self) -> RecallGuidanceSurface {
+        match self {
+            Self::Local(tools) => tools.recall_guidance_surface(),
+            Self::Remote(proxy) => RecallGuidanceSurface {
+                recall: remote_exposure(&proxy.definitions, "Recall"),
+                note_read: remote_exposure(&proxy.definitions, "NoteRead"),
+                note_search: remote_exposure(&proxy.definitions, "NoteSearch"),
+            },
+        }
+    }
+
     pub fn finish_signal(&self) -> CancellationToken {
         match self {
             Self::Local(tools) => tools.finish_signal(),
@@ -205,6 +280,17 @@ impl Tools {
             task: request.task_id,
             source,
         })
+    }
+
+    pub(crate) fn recall_guidance_surface(&self) -> RecallGuidanceSurface {
+        let Some(bound) = self.tools.as_ref() else {
+            return RecallGuidanceSurface::default();
+        };
+        RecallGuidanceSurface {
+            recall: catalog_exposure(&bound.catalog, "Recall"),
+            note_read: catalog_exposure(&bound.catalog, "NoteRead"),
+            note_search: catalog_exposure(&bound.catalog, "NoteSearch"),
+        }
     }
 
     pub fn has_tool(&self, name: &str) -> bool {

@@ -326,7 +326,7 @@ impl super::driver::NativeDriver {
         let tools = ContentBlob::json(&selection)?;
         let _ = metadata;
         let writer = self.access.data_writer().map_err(RunError::InvalidInput)?;
-        let memory = owner
+        let mut memory = owner
             .capture_baka_memory_projection(session, true, true)
             .await
             .map_err(RunError::InvalidInput)?;
@@ -335,8 +335,8 @@ impl super::driver::NativeDriver {
         } else {
             maka_agent_facts::memory::MemoryAdmission::Unknown
         };
-        if let Some(memory) = &memory
-            && !memory.entries.is_empty()
+        if let Some(captured) = &memory
+            && !captured.is_empty()
         {
             let target_catalog = target_tools.as_catalog();
             let target_catalog = target_catalog.select(|name| {
@@ -349,8 +349,8 @@ impl super::driver::NativeDriver {
             let system: Option<SystemPrompt> = owner
                 .run_content(view.run, &view.spec.system_prompt)
                 .await?;
-            memory
-                .check_admitted_window(
+            let fitted = captured
+                .fit_for_admitted_window(
                     source.accepted.input_limit,
                     system.as_ref(),
                     owner.tool_catalog.fixed_schema_tokens(
@@ -361,6 +361,9 @@ impl super::driver::NativeDriver {
                     ),
                 )
                 .map_err(RunError::InvalidInput)?;
+            if fitted.note_index.len() != captured.note_index.len() {
+                memory = Some(Arc::new(fitted));
+            }
         }
         let memory = memory.as_deref().map(ContentBlob::json).transpose()?;
         let mut spec = view.spec.clone();

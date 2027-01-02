@@ -2812,7 +2812,7 @@ impl DriverModel {
             return Ok(None);
         }
         match self.cached_memory_for_baseline(baseline) {
-            Some(memory) if !memory.entries.is_empty() => Ok(Some(maka_agent_engine::digest(
+            Some(memory) if !memory.is_empty() => Ok(Some(maka_agent_engine::digest(
                 &memory.pinned_message().map_err(RunError::Json)?,
             )?)),
             _ => Ok(Some("baka:recalled-only".into())),
@@ -3504,7 +3504,7 @@ impl DriverModel {
     ) -> Result<(), RunError> {
         if self.allows_memory_replay()
             && let Some(memory) = &self.memory
-            && !memory.entries.is_empty()
+            && !memory.is_empty()
         {
             messages
                 .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
@@ -3520,7 +3520,7 @@ impl DriverModel {
         baseline: Option<&ContentRef>,
     ) -> Result<(), RunError> {
         if let Some(memory) = self.active_memory_for_baseline(run, baseline).await?
-            && !memory.entries.is_empty()
+            && !memory.is_empty()
         {
             messages
                 .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
@@ -3648,7 +3648,7 @@ impl DriverModel {
         .await?;
         if let Err(original) = async {
             if let Some(memory) = memory
-                && !memory.entries.is_empty()
+                && !memory.is_empty()
             {
                 messages
                     .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)

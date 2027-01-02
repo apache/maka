@@ -173,7 +173,7 @@ impl RunAccess {
             ));
         }
         if let Some(memory) = memory
-            && !memory.entries.is_empty()
+            && !memory.is_empty()
             && request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
         {
             let limit = model.context.as_ref().and_then(|c| {
