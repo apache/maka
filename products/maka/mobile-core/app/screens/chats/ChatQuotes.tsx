@@ -83,6 +83,8 @@ import { moreReplyMenuItems } from './replyActions';
 import { motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
+  GroupDivider,
+  InsetGroup,
   glassContentPressStyle,
   glassSurfaceStyle,
   useLiquidGlass,
@@ -1521,7 +1523,10 @@ export function DraftQuoteStrip(props: {
   );
   const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
   const count = () => props.items.filter((item) => 'reference' in item).length;
-  const row = (read: () => DraftItem) => {
+  const grouped = platform.os === 'ios' && props.sheet;
+  const rowPressStyle = () =>
+    grouped ? { backgroundColor: token('row-pressed') } : glassContentPressStyle();
+  const row = (read: () => DraftItem, position: () => number) => {
     const item = read();
     const note = () => {
       const current = read();
@@ -1536,35 +1541,49 @@ export function DraftQuoteStrip(props: {
       (quote.anchor ||
         (platform.os === 'ios' &&
           (quote.reference.sourceMessageId || quote.reference.sourceTurnId)));
+    const editable = grouped && quote && props.onEditQuote;
+    const edit = () => {
+      const current = read();
+      if ('reference' in current) props.onEditQuote?.(current);
+    };
     const preview = () => (
-      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: grouped ? 4 : 1 }}>
         <Text
           style={{
             ...type.caption,
-            color: token('glass-accent'),
+            color: token(grouped ? 'muted-foreground' : 'glass-accent'),
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}
         >
-          {title}
+          {editable ? '#' + formatCount(position() + 1) + ' · ' + title : title}
         </Text>
         <Text
           style={{
             ...type.footnote,
-            color: token(props.sheet && note() ? 'muted-foreground' : 'glass-foreground'),
+            color: token(
+              editable || (props.sheet && note())
+                ? 'muted-foreground'
+                : grouped
+                  ? 'foreground'
+                  : 'glass-foreground',
+            ),
             numberOfLines: props.sheet ? 2 : 1,
             textOverflow: 'ellipsis',
           }}
         >
           {props.sheet ? text : note() || text}
         </Text>
+        <If when={editable && !note()}>
+          <Text style={{ ...type.body, color: token('primary') }}>{tr('Add comment')}</Text>
+        </If>
         <If when={props.sheet && note()}>
           {(note) => (
             <Text
               style={{
                 ...type.body,
                 color: token('foreground'),
-                numberOfLines: 4,
+                numberOfLines: editable ? 3 : 4,
                 textOverflow: 'ellipsis',
               }}
             >
@@ -1574,11 +1593,101 @@ export function DraftQuoteStrip(props: {
         </If>
       </View>
     );
+
+    if (editable) {
+      let previous = untracked(note);
+      const highlight = createAnimatedValue(0);
+      effect(() => {
+        const next = note();
+        if (next === previous) return;
+        previous = next;
+        if (reduceMotion()) return;
+        void highlight.timing(1, { duration: motion.hoverOut }).then(({ finished }) => {
+          if (finished) void highlight.timing(0, { duration: motion.feedbackMin });
+        });
+      });
+      return (
+        <ContextMenu
+          disabled={props.disabled}
+          items={[
+            {
+              id: 'remove',
+              label: tr('Remove quote: {text}', { text: text.slice(0, 80) }),
+              icon: 'trash',
+              destructive: true,
+              disabled: props.requireQuote && count() === 1,
+            },
+          ]}
+          onSelect={() => props.onRemoveQuote(quote.id)}
+          trigger={
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  pointerEvents: 'none',
+                  backgroundColor: token('primary-tint'),
+                  opacity: highlight,
+                }}
+              />
+              <Button
+                testID="chat-edit-quote-comment"
+                accessibilityLabel={[
+                  note() ? tr('Edit comment') : tr('Add comment'),
+                  formatCount(position() + 1),
+                  title,
+                  text.slice(0, 80),
+                  note()?.slice(0, 80),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+                disabled={props.disabled}
+                onPress={edit}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: spacing.rowMinHeight,
+                  padding: 12,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+              >
+                <View
+                  style={{
+                    width: 3,
+                    alignSelf: 'stretch',
+                    borderRadius: 2,
+                    backgroundColor: token(note() ? 'primary' : 'separator'),
+                  }}
+                />
+                {preview()}
+                <Icon name="chevronRight" size={16} color={token('muted-foreground')} />
+              </Button>
+              <If when={jump()}>
+                <Button
+                  accessibilityLabel={tr('Show original: {text}', { text: text.slice(0, 80) })}
+                  disabled={props.disabled}
+                  onPress={() => props.onLocate?.(quote)}
+                  style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+                >
+                  <Icon name="arrowUpRight" size={18} color={token('primary')} />
+                </Button>
+              </If>
+            </View>
+          }
+        />
+      );
+    }
     return (
       <View
         style={{
           width: props.sheet ? '100%' : width(),
           minHeight: draftQuoteHeight(),
+          padding: grouped ? 12 : undefined,
           flexDirection: 'row',
           alignItems: 'center',
         }}
@@ -1587,10 +1696,10 @@ export function DraftQuoteStrip(props: {
           style={{
             width: 3,
             alignSelf: 'stretch',
-            marginVertical: 5,
+            marginVertical: grouped ? 0 : 5,
             marginRight: 8,
             borderRadius: 2,
-            backgroundColor: token('glass-accent'),
+            backgroundColor: token(grouped ? 'primary' : 'glass-accent'),
           }}
         />
         <If when={jump() || !props.sheet} else={preview()}>
@@ -1603,7 +1712,7 @@ export function DraftQuoteStrip(props: {
             accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
             onPress={() => (jump() ? props.onLocate!(quote!) : props.onShowAll())}
-            activeStyle={glassContentPressStyle()}
+            activeStyle={rowPressStyle()}
             style={{
               flex: 1,
               minWidth: 0,
@@ -1621,11 +1730,8 @@ export function DraftQuoteStrip(props: {
             testID="chat-edit-quote-comment"
             accessibilityLabel={note() ? tr('Edit comment') : tr('Add comment')}
             disabled={props.disabled}
-            onPress={() => {
-              const current = read();
-              if ('reference' in current) props.onEditQuote?.(current);
-            }}
-            activeStyle={glassContentPressStyle()}
+            onPress={edit}
+            activeStyle={rowPressStyle()}
             style={{
               width: 44,
               height: 44,
@@ -1647,7 +1753,7 @@ export function DraftQuoteStrip(props: {
           onPress={() =>
             'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
           }
-          activeStyle={glassContentPressStyle()}
+          activeStyle={rowPressStyle()}
           style={{
             width: 44,
             height: 44,
@@ -1656,16 +1762,35 @@ export function DraftQuoteStrip(props: {
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={16} color={token('glass-muted')} />
+          <Icon
+            name="close"
+            size={16}
+            color={token(grouped ? 'muted-foreground' : 'glass-muted')}
+          />
         </Button>
       </View>
     );
   };
+  if (grouped)
+    return (
+      <InsetGroup>
+        <Each of={props.items} key={(item) => item.id}>
+          {(item, index) => (
+            <>
+              <If when={index() > 0}>
+                <GroupDivider />
+              </If>
+              {row(item, index)}
+            </>
+          )}
+        </Each>
+      </InsetGroup>
+    );
   if (props.sheet)
     return (
       <View style={{ gap: 8 }}>
         <Each of={props.items} key={(item) => item.id}>
-          {(item) => row(item)}
+          {(item, index) => row(item, index)}
         </Each>
         <View
           style={{
@@ -1735,7 +1860,7 @@ export function DraftQuoteStrip(props: {
                 }}
               >
                 <Each of={props.items} key={(item) => item.id}>
-                  {(item) => row(item)}
+                  {(item, index) => row(item, index)}
                 </Each>
               </Scroll>
             )}
@@ -1745,6 +1870,7 @@ export function DraftQuoteStrip(props: {
       <Button
         testID="chat-quote-overview"
         accessibilityLabel={tr('Quote') + ' · ' + pageLabel()}
+        pressScale={platform.os === 'ios' ? 'default' : 'none'}
         onPress={props.onShowAll}
         activeStyle={glassContentPressStyle()}
         style={{
@@ -1759,7 +1885,34 @@ export function DraftQuoteStrip(props: {
           when={props.items.length > 1}
           else={<Icon name="more" size={18} color={token('glass-muted')} />}
         >
-          <Text style={{ ...type.caption, color: token('glass-accent') }}>{pageLabel()}</Text>
+          {platform.os === 'ios' ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: 28,
+                borderRadius: spacing.pillRadius,
+                paddingHorizontal: 8,
+                backgroundColor: token('surface-muted'),
+                borderWidth: spacing.hairline,
+                borderColor: token('separator'),
+              }}
+            >
+              <Text
+                style={{
+                  ...type.caption,
+                  fontVariant: ['tabular-nums'],
+                  color: token('glass-accent'),
+                }}
+              >
+                {pageLabel()}
+              </Text>
+              <Icon name="sections" size={14} color={token('glass-accent')} />
+            </View>
+          ) : (
+            <Text style={{ ...type.caption, color: token('glass-accent') }}>{pageLabel()}</Text>
+          )}
         </If>
       </Button>
     </View>

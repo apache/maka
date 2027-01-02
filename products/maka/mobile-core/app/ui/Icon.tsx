@@ -276,6 +276,7 @@ const glyphs = {
   ],
   sections: [{ tag: 'path', d: 'M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10' }],
   returnToReading: [{ tag: 'path', d: 'M4 5v7a4 4 0 0 0 4 4h12m-5-5 5 5-5 5' }],
+  arrowUpRight: [{ tag: 'path', d: 'M5 19 19 5M6 5h13v13' }],
   arrowDown: [
     { tag: 'line', x1: 12, y1: 6, x2: 12, y2: 18 },
     { tag: 'path', d: 'm7 13 5 5 5-5' },
