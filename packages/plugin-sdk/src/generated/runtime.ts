@@ -312,6 +312,8 @@ export type RuntimeProtocol =
   | AgentHistoryLandmarksRead
   | AgentHistoryLandmarks
   | AgentHistoryLandmark
+  | AgentSetReplyStarred
+  | AgentStarredReplies
   | AgentHistoryPromptRead
   | AgentHistoryPrompt
   | AgentDeliveryPage
@@ -9939,6 +9941,21 @@ export interface AgentRoomReply {
 export interface HistoryOrder {
   path: number[];
   itemIndex: number;
+}
+export interface AgentSetReplyStarred {
+  sessionId: string;
+  position: HistoryRowAddress;
+  starred: boolean;
+}
+export interface AgentStarredReplies {
+  replies: AgentStarredReply[];
+}
+export interface AgentStarredReply {
+  position: HistoryRowAddress;
+  order: HistoryOrder;
+  turnId?: string | null;
+  importedTurn: number | null;
+  label: string;
 }
 export interface AgentHistoryPromptRead {
   sessionId: string;

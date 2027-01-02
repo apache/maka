@@ -88,8 +88,10 @@ export const railWidth = () =>
   platform.idiom === 'terminal' ? 24 : pixelTerminal() ? markPitch() : 36;
 const markerScale = [1, 20 / 26, 14 / 26, 10 / 26];
 
-function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
+function TurnMark(props: { active: boolean; important: boolean; busy: boolean; distance: number }) {
   const active = () => props.active;
+  const ink = () =>
+    props.important ? theme().surfaces.panel.foregrounds.accentText : theme().colors.text;
   if (platform.idiom === 'terminal')
     return (
       <Text
@@ -100,12 +102,12 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             height: markPitch(),
             lineHeight: markPitch(),
             textAlign: 'center',
-            color: props.active ? theme().colors.text : theme().colors.pressed,
+            color: props.active || props.important ? ink() : theme().colors.pressed,
           },
           { pointerEvents: 'none' },
         ]}
       >
-        {props.busy ? '◌' : props.active ? '●' : '━'}
+        {props.busy ? '◌' : props.important ? '★' : props.active ? '●' : '━'}
       </Text>
     );
   if (pixelTerminal())
@@ -116,8 +118,8 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
         draw={(cx) => {
           const end = railWidth() - 1;
           const y = markPitch() / 2;
-          cx.strokeStyle = props.active ? theme().colors.text : theme().colors.pressed;
-          cx.lineWidth = 2;
+          cx.strokeStyle = props.active || props.important ? ink() : theme().colors.pressed;
+          cx.lineWidth = props.important ? 3 : 2;
           cx.lineCap = 'round';
           cx.beginPath();
           if (props.busy) cx.arc(end - 5, y, 3, 0, Math.PI * 2);
@@ -154,13 +156,25 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             }
             style={{
               width: 26,
-              height: 2,
+              height: props.important ? 3 : 2,
               backgroundColor:
-                props.distance === 0 || active() ? theme().colors.text : theme().colors.secondary,
-              opacity: active() || props.distance === 0 ? 1 : props.distance <= 2 ? 0.5 : 0.24,
+                props.important || props.distance === 0 || active()
+                  ? ink()
+                  : theme().colors.secondary,
+              opacity:
+                props.important || active() || props.distance === 0
+                  ? 1
+                  : props.distance <= 2
+                    ? 0.5
+                    : 0.24,
               transformOrigin: 'left',
               transform: [
-                { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
+                {
+                  scaleX: Math.max(
+                    markerScale[props.distance] ?? 0,
+                    active() ? 14 / 26 : props.important ? 10 / 26 : 6 / 26,
+                  ),
+                },
               ],
             }}
           />
@@ -172,7 +186,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             height: 6,
             borderRadius: 3,
             borderWidth: 1,
-            borderColor: theme().colors.text,
+            borderColor: ink(),
           }}
         />
       </If>
@@ -218,9 +232,12 @@ function RailFade(props: { bottom: boolean; height: number }) {
 
 export type { TurnNavigationItem };
 
+type StarredTarget = 'reply' | 'turn';
+
 function NavigationMark(props: {
   item(): TurnNavigationItem;
   active: boolean;
+  starredTarget: StarredTarget | undefined;
   busy: boolean;
   distance: number;
   select(item: TurnNavigationItem): void;
@@ -337,9 +354,14 @@ function NavigationMark(props: {
       ref={(node) => {
         trigger = node;
       }}
-      accessibilityLabel={tr('Jump to turn: {label}', {
-        label: props.item().label || tr('Recorded turn'),
-      })}
+      accessibilityLabel={tr(
+        props.starredTarget === 'reply'
+          ? 'Jump to important reply: {label}'
+          : 'Jump to turn: {label}',
+        {
+          label: props.item().label || tr('Recorded turn'),
+        },
+      )}
       tooltip={props.sections ? undefined : tooltip()}
       selected={props.active}
       onPress={() => {
@@ -358,7 +380,12 @@ function NavigationMark(props: {
       }}
       focusVisibleStyle={resolveFocusRingStyle(theme())}
     >
-      <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
+      <TurnMark
+        active={props.active}
+        important={props.starredTarget !== undefined}
+        busy={props.busy}
+        distance={props.distance}
+      />
     </Button>
   );
   return (
@@ -445,6 +472,7 @@ function NavigationMark(props: {
 /** Host landmarks and the loaded window retain one native, independently scrolling rail. */
 export function TurnNavigation(props: {
   items(): readonly TurnNavigationItem[];
+  starredTarget?(turnKey: string): StarredTarget | undefined;
   active(): string | null;
   visible?(): ReadonlySet<string>;
   busy(): string | null;
@@ -568,6 +596,7 @@ export function TurnNavigation(props: {
               owner={previewOwner}
               own={(key) => previewOwner.set(key)}
               active={(props.visible?.().has(item().turnKey) ?? false) || activeIndex() === index()}
+              starredTarget={props.starredTarget?.(item().turnKey)}
               busy={props.busy() === item().turnKey}
               sections={props.sections}
               reply={props.reply}

@@ -344,6 +344,8 @@ pub fn catalog() -> Value {
         root::<maka_agent_api::contract::HistoryLandmarksRead>(&mut g),
         root::<maka_agent_api::contract::HistoryLandmarks>(&mut g),
         root::<maka_agent_api::contract::HistoryLandmark>(&mut g),
+        root::<maka_agent_api::contract::SetReplyStarred>(&mut g),
+        root::<maka_agent_api::contract::StarredReplies>(&mut g),
         root::<maka_agent_api::contract::HistoryPromptRead>(&mut g),
         root::<maka_agent_api::contract::HistoryPrompt>(&mut g),
         root::<maka_agent_api::contract::DeliveryPage>(&mut g),

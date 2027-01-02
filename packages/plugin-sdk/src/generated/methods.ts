@@ -8583,6 +8583,11 @@ export interface ServiceMethods {
             kind: 'changed';
           };
     };
+    setReplyStarred: {
+      mode: 'mutation';
+      input: Runtime.AgentSetReplyStarred;
+      output: boolean;
+    };
     setSystemPrompt: {
       mode: 'mutation';
       input: {
@@ -8630,6 +8635,11 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentHistorySourceRead;
       output: Runtime.AgentHistorySourcePage;
+    };
+    starredReplies: {
+      mode: 'query';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     stop: {
       mode: 'mutation';
@@ -8924,6 +8934,11 @@ export interface ServiceMethods {
         sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
         [k: string]: unknown | undefined;
       };
+    };
+    watchStarredReplies: {
+      mode: 'subscription';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     watchWorkerProgress: {
       mode: 'subscription';

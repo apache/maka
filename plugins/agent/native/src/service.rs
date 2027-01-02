@@ -527,6 +527,18 @@ impl Handler for Agent {
             "historyLandmarks" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::landmarks(&owner, context.scope(), decode(input)?).await?)
             }),
+            "starredReplies" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionRead = decode(input)?;
+                encode(history::stars::read(&owner, context.scope(), &input.session_id).await?)
+            }),
+            "watchStarredReplies" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionRead = decode(input)?;
+                history::stars::watch(&owner, &context, input.session_id).await
+            }),
+            "setReplyStarred" => handler_rpc(&mut args, |owner, input, context| async move {
+                let change = history::stars::set(&owner, context.scope(), decode(input)?).await?;
+                context.complete_change(Value::Bool(true), change)
+            }),
             "historyPrompt" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::prompt(&owner, context.scope(), decode(input)?).await?)
             }),

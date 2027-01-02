@@ -37,6 +37,7 @@ const icons = {
   copy: { material: 'content_copy', glyph: '⧉' },
   archive: { material: 'archive', glyph: '▤' },
   pin: { material: 'keep', glyph: '📌' },
+  star: { material: 'star', glyph: '☆' },
   trash: { material: 'delete', glyph: '⌫' },
   wrap: { material: 'wrap_text', glyph: '↵' },
   nowrap: { material: 'arrow_right_alt', glyph: '→' },
@@ -234,7 +235,7 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           { userSelect: 'none', pointerEvents: 'none' },
         ]}
       >
-        {icons[props.name].glyph}
+        {props.name === 'star' && props.filled ? '★' : icons[props.name].glyph}
       </Text>
     );
   return (

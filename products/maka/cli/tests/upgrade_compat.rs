@@ -1250,6 +1250,8 @@ struct CapsuleManifest {
     connection_slug: String,
     primary_session_id: String,
     #[serde(default)]
+    starred_reply_position: Option<Value>,
+    #[serde(default)]
     session_system_prompt: Option<String>,
     #[serde(default)]
     keyed_message_id: Option<String>,
@@ -4438,6 +4440,13 @@ async fn produce_capsule(
         let row = source_history["chunks"].as_array().unwrap().iter()
             .find(|row| row["role"] == "assistant" && row["text"] == body)
             .expect("pre-upgrade assistant reply");
+        let starred_reply_position = row["position"].clone();
+        let starred = call(
+            &client, "agent", "setReplyStarred",
+            json!({"sessionId":primary_session_id,"position":starred_reply_position,"starred":true}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(starred, true);
         let forwarded_transcript = json!({
             "id": Uuid::new_v4(),
             "source": {"sessionId": primary_session_id, "sessionName": "Compatibility",
@@ -4838,6 +4847,7 @@ async fn produce_capsule(
             forked_session_id,
             side_session_id: Some(side_session_id),
             forwarded_imported_image: Some(forwarded_image),
+            starred_reply_position: Some(starred_reply_position),
             annotated_quote_note: Some(annotated_quote_note),
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
@@ -6412,6 +6422,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "post-upgrade Code Mode cell did not observe pre-upgrade SessionData"
         );
         let pre_continuation_through = observed["through"].as_u64().unwrap();
+        let stars = call(
+            &client, "agent", "starredReplies",
+            json!({"sessionId":manifest.primary_session_id}), Attachments::new(),
+        ).await;
+        let positions: Vec<_> = stars["replies"].as_array().unwrap().iter()
+            .map(|reply| &reply["position"]).collect();
+        assert_eq!(positions, manifest.starred_reply_position.iter().collect::<Vec<_>>());
         let continuation_history = call(
             &client,
             "agent",
