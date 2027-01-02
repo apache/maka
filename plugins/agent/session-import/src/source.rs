@@ -189,12 +189,16 @@ impl Source {
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;
-        let result = match format {
+        let mut result = match format {
             catalog::Format::DeepseekHarness => {
                 crate::deepseek_harness::read_exact(&dir, &file, selection, sink).await
             }
             catalog::Format::Codex => {
-                crate::codex::read_exact(views, &file, &selection.session_id, sink).await
+                let id = &selection.session_id;
+                match crate::codex::Lineage::resolve(&dir, &file, &selection.path, id).await {
+                    Ok(lineage) => crate::codex::read_exact(views, lineage, id, sink).await,
+                    Err(error) => Err(error),
+                }
             }
             catalog::Format::ClaudeCode => {
                 match crate::claude::read_exact(views, &file, &selection.session_id, sink).await {
@@ -216,6 +220,19 @@ impl Source {
                 crate::antigravity::read_exact(views, &file, &selection.session_id, sink).await
             }
         };
+        if format == catalog::Format::Codex
+            && let Ok(transcript) = &mut result
+            && let Err(error) = catalog::apply_codex_name(
+                views,
+                &dir,
+                root,
+                &selection.session_id,
+                &mut transcript.title,
+            )
+            .await
+        {
+            result = Err(error);
+        }
         match (result, file.close().await) {
             (Err(primary), Err(cleanup)) => Err(Error::Cleanup {
                 primary: Box::new(primary),
@@ -256,11 +273,17 @@ impl Source {
             }
         };
         let (dir, file) = open_log(views, root, format, selection).await?;
-        let result = match format {
+        let mut result = match format {
             catalog::Format::DeepseekHarness => {
                 crate::deepseek_harness::read(&file, selection).await
             }
-            catalog::Format::Codex => crate::codex::read(&file, &selection.session_id).await,
+            catalog::Format::Codex => {
+                let id = &selection.session_id;
+                match crate::codex::Lineage::resolve(&dir, &file, &selection.path, id).await {
+                    Ok(lineage) => crate::codex::read(lineage, id).await,
+                    Err(error) => Err(error),
+                }
+            }
             catalog::Format::ClaudeCode => {
                 match crate::claude::read(&file, &selection.session_id).await {
                     Ok(mut transcript) => {
@@ -281,6 +304,19 @@ impl Source {
                 crate::antigravity::read(&file, &selection.session_id).await
             }
         };
+        if format == catalog::Format::Codex
+            && let Ok(transcript) = &mut result
+            && let Err(error) = catalog::apply_codex_name(
+                views,
+                &dir,
+                root,
+                &selection.session_id,
+                &mut transcript.title,
+            )
+            .await
+        {
+            result = Err(error);
+        }
         file.close().await?;
         result
     }

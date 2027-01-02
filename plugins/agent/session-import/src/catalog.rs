@@ -23,8 +23,9 @@ mod claude_desktop;
 mod codex;
 mod database;
 mod summary;
-use crate::{Error, transcript::source_cwd};
+use crate::{Error, codex::lineage::Reverted, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
+pub(crate) use codex::apply_name as apply_codex_name;
 pub use codex::list as codex;
 pub use database::opencode;
 use maka_capabilities::filesystem::FileRevision;
@@ -271,6 +272,11 @@ fn scan(
         if format == Format::Codex && query.include_archived {
             roots.push(("archived_sessions".into(), true));
         }
+        let reverted = if format == Format::Codex {
+            Reverted::find(&reader)?
+        } else {
+            Reverted::default()
+        };
         let mut has_projects = false;
         for (root, archived) in roots {
             let mut has_segments = false;
@@ -309,6 +315,10 @@ fn scan(
                         _ => None,
                     };
                     if let Some(path) = selected {
+                        let reverted = reverted.get(&path);
+                        if matches!(reverted, Some((_, false))) {
+                            return Ok(());
+                        }
                         let input = OpenFile {
                             path: path.clone(),
                             symlinks: Symlinks::Reject,
@@ -361,6 +371,11 @@ fn scan(
                             }
                             Err(error) => return Err(error),
                         };
+                        if let Some((rollouts, _)) = reverted
+                            && let Some(title) = summary::kept_title(&reader, rollouts, &entry.id)
+                        {
+                            entry.title = title;
+                        }
                         if archived_ids.contains(&entry.id) {
                             if !query.include_archived {
                                 return Ok(());
