@@ -17,7 +17,9 @@
  * under the License.
  */
 
-use super::{Entry, Format, Page, Query, matches_query, page, prepare, query_hash, summary};
+use super::{
+    Entry, Format, Page, Query, database::Key, matches_query, page, prepare, query_hash, summary,
+};
 use crate::{
     Error,
     transcript::{source_cwd, title},
@@ -56,13 +58,6 @@ const COLUMNS: [&str; 13] = [
     "source",
 ];
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Key {
-    updated_at: u64,
-    id: String,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Cursor {
@@ -85,7 +80,7 @@ pub async fn list(
 ) -> Result<Page, Error> {
     let mut query = prepare(query)?;
     let view = views.directory(root.clone()).await?;
-    let hash = query_hash(&view, Format::Codex, &query)?;
+    let hash = query_hash(Format::Codex, view.location(), &query)?;
     let cursor = query
         .cursor
         .as_ref()
