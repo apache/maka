@@ -141,6 +141,21 @@ pub(super) fn request(snapshot: &InteractionRecord) -> Result<Callback, crate::E
             offer.tool_id = Some(tool_use_id.clone());
             offer.options = vec![choice("reject_once", "Cancel", RejectOnce)];
         }
+        InteractionRequest::HumanHandover {
+            tool_use_id,
+            reason,
+            ..
+        } => {
+            offer.title = "Terminal input required".into();
+            offer.description = Some(format!(
+                "{reason}. Enter input directly in the terminal; the run continues automatically once input completes."
+            ));
+            offer.tool_id = Some(tool_use_id.clone());
+            offer.options = vec![
+                choice("allow_once", "Done", AllowOnce),
+                choice("reject_once", "Cancel", RejectOnce),
+            ];
+        }
         _ => return Err("Expected a permission interaction".into()),
     }
     Ok(Callback::Permission(offer))
@@ -216,6 +231,18 @@ pub(super) fn answer(
             }
             Some(_) => {
                 return Err("Client selected an unoffered system permission option".into());
+            }
+        },
+        InteractionRequest::HumanHandover { .. } => match response {
+            None => InteractionAnswer::HumanHandoverCancel {},
+            Some(selected) if selected.as_str() == "allow_once" => {
+                InteractionAnswer::HumanHandoverConfirm {}
+            }
+            Some(selected) if selected.as_str() == "reject_once" => {
+                InteractionAnswer::HumanHandoverCancel {}
+            }
+            Some(_) => {
+                return Err("Client selected an unoffered human handover option".into());
             }
         },
         _ => return Err("Expected a permission interaction".into()),

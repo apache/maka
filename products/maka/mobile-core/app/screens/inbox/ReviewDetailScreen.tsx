@@ -200,7 +200,11 @@ export function ReviewDetailScreen(props: {
 
   const scopeDetail = () => {
     const request = req();
-    if (request?.kind === 'form' || request?.kind === 'system_permission')
+    if (
+      request?.kind === 'form' ||
+      request?.kind === 'system_permission' ||
+      request?.kind === 'human_handover'
+    )
       return { permissions: tr('Review on Desktop'), command: undefined };
     return request ? approvalDetail(request) : {};
   };

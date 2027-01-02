@@ -4120,7 +4120,8 @@ export type AgentInteractionKind =
   | 'permissions'
   | 'form'
   | 'client_capability'
-  | 'system_permission';
+  | 'system_permission'
+  | 'human_handover';
 export type InteractionAnswer =
   | {
       kind: 'session_approval';
@@ -4164,6 +4165,12 @@ export type InteractionAnswer =
     }
   | {
       kind: 'system_permission_cancel';
+    }
+  | {
+      kind: 'human_handover_confirm';
+    }
+  | {
+      kind: 'human_handover_cancel';
     };
 export type Decision = 'allow' | 'deny';
 export type PermissionDecision =
@@ -4256,6 +4263,13 @@ export type InteractionRequest =
        */
       application: string;
       applicationLocation?: SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'human_handover';
+      toolUseId: string;
+      processRef: string;
+      reason: string;
+      promptKind: HumanHandoverPromptKind;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4381,6 +4395,7 @@ export type GrantScope =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type HumanHandoverPromptKind = 'secret_prompt' | 'suspected_prompt' | 'explicit_handover';
 export type InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4435,6 +4450,10 @@ export type InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'human_handover_completed';
       committedAt: number;
     }
   | {
@@ -4661,6 +4680,21 @@ export type ShellOutput =
       redacted: boolean;
     };
 export type PipeStream = 'stdout' | 'stderr';
+/**
+ * Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.
+ */
+export type AwaitingInput =
+  | {
+      kind: 'secret_prompt';
+    }
+  | {
+      kind: 'suspected_prompt';
+      prompt?: string | null;
+    }
+  | {
+      kind: 'explicit_handover';
+      reason: string;
+    };
 export type TerminalOutcome_TerminalPage =
   | {
       kind: 'completed';
@@ -9738,6 +9772,7 @@ export interface ShellSnapshot {
   failureMessage?: string;
   revision: number;
   output?: ShellOutput;
+  awaitingInput?: AwaitingInput;
 }
 export interface TerminalCursor {
   x: number;

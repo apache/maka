@@ -55,7 +55,7 @@ impl Handler for Service {
     ) -> BoxFuture<'static, HandlerResult> {
         let owner = self.0.clone();
         let result = async move {
-            if matches!(name.as_str(), "start" | "stop" | "control" | "release")
+            if matches!(name.as_str(), "start" | "stop" | "release")
                 && context.operation().is_none()
             {
                 return Err("terminal_mutation_required".into());

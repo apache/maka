@@ -961,7 +961,9 @@ pub(crate) fn catalog(
             }
             if contract == &process_contract {
                 let guidance = match selection.method.as_str() {
-                    "execute" => "\n\nFor slow or long-running commands, set run_in_background: true to start a background process and return a snapshot with ref for ProcessRead, ProcessInput, BackgroundTaskHealth or ProcessStop, or set timeout_ms to enforce a deadline.",
+                    "execute" => "\n\nFor slow or long-running commands, set run_in_background: true to start a background process and return a snapshot with ref for ProcessRead, ProcessInput, ProcessHandover, BackgroundTaskHealth or ProcessStop, or set timeout_ms to enforce a deadline.",
+                    "read" => "\n\nIf awaitingInput is present on an active PTY snapshot, call ProcessHandover so the user can enter credentials or confirmations directly in the terminal.",
+                    "handover" => "\n\nRequest human input directly in a background PTY (e.g. sudo password, SSH passphrase, 2FA, or interactive confirmation). Never ask the user to paste passwords into chat.",
                     "stop" => "\n\nPass the ref from a background Shell process snapshot (run_in_background: true).",
                     _ => "",
                 };

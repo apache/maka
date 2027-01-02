@@ -72,7 +72,7 @@ impl ProcessResult {
     pub fn method_is_error(method: &str, value: &Value) -> bool {
         if !matches!(
             method,
-            "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "stop"
+            "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "handover" | "stop"
         ) {
             return false;
         }
@@ -94,6 +94,19 @@ impl ProcessResult {
 pub struct Reference {
     #[serde(rename = "ref")]
     pub reference: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "WorkspaceProcessHandover")]
+pub struct Handover {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub timeout_ms: Option<u64>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +153,11 @@ pub fn contract() -> Contract {
             "writeStdin",
             MethodMode::Mutation,
             maka_host_runtime::shell::stdin::schema(),
+        ),
+        (
+            "handover",
+            MethodMode::Mutation,
+            schemars::schema_for!(Handover).into(),
         ),
         (
             "stop",

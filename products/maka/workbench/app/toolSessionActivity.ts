@@ -269,6 +269,7 @@ const interactionLabels: Record<string, MessageKey> = {
   client_capability: 'Capability approval',
   historical: 'Approval',
   system_permission: 'System permission',
+  human_handover: 'Terminal',
 };
 
 const approvalLabels: Record<string, MessageKey> = {

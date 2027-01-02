@@ -182,6 +182,25 @@ mount(() => {
       if (service === 'terminal' && method === 'list') {
         return completed(filteredPage(input.sessionId, input.humanOnly));
       }
+      if (service === 'terminal' && method === 'control') {
+        const ref = input.controller.target.ref;
+        const humanOnly = Boolean(input.controller.target.humanOnly);
+        if (typeof input.input === 'string' && input.input.length > 0) {
+          const rendered = input.input.replace(/\r/g, '<CR>');
+          controlLog.set(`control:${ref}:human=${humanOnly}:${rendered}`);
+        } else if (Array.isArray(input.actions) && input.actions.length > 0) {
+          const summary = input.actions
+            .map((action: { type: string; key?: string; text?: string }) =>
+              action.type === 'text' ? (action.text ?? '') : (action.key ?? action.type),
+            )
+            .join(',');
+          controlLog.set(`control:${ref}:human=${humanOnly}:${summary}`);
+        }
+        return completed({
+          sequence: input.sequence,
+          controllerId: input.controller.controllerId,
+        });
+      }
       return null;
     },
     async subscribe(service: string, method: string, input: any) {
@@ -284,37 +303,6 @@ mount(() => {
                   outcome: {
                     kind: 'returned',
                     result: { value: completed({ applied: true, resource: shells[idx] }) },
-                  },
-                },
-              },
-            };
-          }
-          if (method === 'control') {
-            const ref = input.controller.target.ref;
-            const humanOnly = Boolean(input.controller.target.humanOnly);
-            if (typeof input.input === 'string' && input.input.length > 0) {
-              const rendered = input.input.replace(/\r/g, '<CR>');
-              controlLog.set(`control:${ref}:human=${humanOnly}:${rendered}`);
-            } else if (Array.isArray(input.actions) && input.actions.length > 0) {
-              const summary = input.actions
-                .map((action: { type: string; key?: string; text?: string }) =>
-                  action.type === 'text' ? (action.text ?? '') : (action.key ?? action.type),
-                )
-                .join(',');
-              controlLog.set(`control:${ref}:human=${humanOnly}:${summary}`);
-            }
-            return {
-              reply: {
-                receipt: {
-                  kind: 'recorded',
-                  outcome: {
-                    kind: 'returned',
-                    result: {
-                      value: completed({
-                        sequence: input.sequence,
-                        controllerId: input.controller.controllerId,
-                      }),
-                    },
                   },
                 },
               },

@@ -22,6 +22,7 @@ mod control;
 mod handle;
 mod output;
 mod pipes;
+mod prompt;
 pub mod request;
 pub mod stdin;
 mod terminal;
@@ -30,6 +31,7 @@ pub use control::Input as ControlInput;
 pub use control::{ControlError, ControlErrorKind, WriteReceipt};
 pub use handle::{ShellHandle, StopReceipt};
 pub use output::{PtyStream, PtyStreamEvent};
+pub use worker::PromptTiming;
 
 use maka_event_log::StoreError;
 use maka_event_log::root_store::RootStore;
@@ -77,6 +79,7 @@ pub struct ShellResources {
     workers: TaskTracker,
     shutdown: CancellationToken,
     cleanup_unconfirmed: Arc<AtomicBool>,
+    prompt_timing: PromptTiming,
 }
 
 impl ShellResources {
@@ -87,7 +90,13 @@ impl ShellResources {
             workers: TaskTracker::new(),
             shutdown,
             cleanup_unconfirmed: Arc::default(),
+            prompt_timing: PromptTiming::default(),
         }
+    }
+
+    pub fn with_prompt_timing(mut self, prompt_timing: PromptTiming) -> Self {
+        self.prompt_timing = prompt_timing;
+        self
     }
 
     /// Acceptance transfers lifetime ownership, not just the caller's future.
@@ -129,6 +138,8 @@ impl ShellResources {
         }
         let (commands, receiver) = mpsc::channel(8);
         let (updates, snapshot) = watch::channel(None);
+        let (handover_tx, handover_rx) = watch::channel(handle::HandoverState::default());
+        let prompt_timing = self.prompt_timing;
         let cancellation = self.shutdown.child_token();
         let stop = Arc::default();
         let handle = ShellHandle {
@@ -139,6 +150,7 @@ impl ShellResources {
             pty: Some(handle::PtyControl {
                 commands,
                 output: output.clone(),
+                handover: handover_tx,
             }),
         };
         let owner = Residency {
@@ -165,11 +177,15 @@ impl ShellResources {
                             record: Arc::new(record),
                             commands: receiver,
                             updates: updates.clone(),
+                            handover: handover_rx,
                             cancellation,
                             stop,
                             cleanup_unconfirmed: cleanup_unconfirmed.clone(),
                             persistence_failed: false,
                             output: output.clone(),
+                            timing: prompt_timing,
+                            secret_input: false,
+                            suspected_prompt: None,
                         }
                         .run(command, size)
                         .await;

@@ -599,6 +599,51 @@ fn a_manual_start_after_a_list_failure_restores_observation_and_keyboard_control
 }
 
 #[test]
+fn agent_pty_accepts_input_only_while_awaiting_handover() {
+    use serde_json::json;
+
+    let mut app = start(1.0);
+    let leases = calls(&mut app, "acquire");
+    let controls = calls(&mut app, "control");
+
+    // 1. Opening a normal running Agent PTY stays read-only with no acquire.
+    app.send_host_event("open-agent-terminal", json!("cargo test"))
+        .unwrap();
+    app.wait_for("id:terminal-canvas").unwrap();
+    assert_eq!(leases.try_iter().count(), 0);
+    absent(&app, "id:terminal-cursor");
+
+    // 2. When live watch reports awaitingInput (e.g., SecretPrompt), the Agent PTY acquires
+    // a controller lease, becomes writable, and forwards user keystrokes.
+    app.send_host_event(
+        "agent-awaiting",
+        json!({ "ref": "cargo test", "awaitingInput": { "kind": "secret_prompt" } }),
+    )
+    .unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    assert_eq!(leases.try_iter().count(), 1);
+    app.type_text("id:terminal-canvas", "s3cr3t").unwrap();
+    app.press_key("enter").unwrap();
+    let mut forwarded = String::new();
+    while let Ok(ctrl) = controls.try_recv() {
+        if let Some(text) = ctrl["input"].as_str() {
+            forwarded.push_str(text);
+        }
+    }
+    assert!(
+        forwarded.contains("s3cr3t"),
+        "expected handover keystrokes to reach terminal control, got {forwarded:?}"
+    );
+    app.wait_for("text:1: Enter reached cargo test").unwrap();
+
+    // 3. Clearing awaitingInput (!ECHO -> ECHO recovery) releases control back to read-only.
+    app.send_host_event("agent-awaiting", json!({ "ref": "cargo test" }))
+        .unwrap();
+    gone(&mut app, "id:terminal-cursor");
+    assert_eq!(leases.try_iter().count(), 0);
+}
+
+#[test]
 fn a_failed_auto_start_waits_for_manual_retry() {
     let mut app = start(1.0);
     app.press("id:fail-start").unwrap();

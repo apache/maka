@@ -31046,6 +31046,33 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
+                  },
                 ],
               },
               PermissionBasis: {
@@ -31770,6 +31797,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -31951,6 +31982,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -44434,6 +44483,7 @@ export const contracts: {
                   'form',
                   'client_capability',
                   'system_permission',
+                  'human_handover',
                 ],
               },
             },
@@ -51497,6 +51547,28 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_confirm',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_cancel',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               Decision: {
@@ -51968,6 +52040,33 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
+                  },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
                   },
                 ],
               },
@@ -52693,6 +52792,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -52874,6 +52977,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -71171,6 +71292,33 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
+                  {
+                    description:
+                      'Interactive PTY waiting for out-of-band human input. Secrets travel only\nover the terminal control channel, never via InteractionAnswer or InteractionOutcome.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover',
+                      },
+                      toolUseId: {
+                        type: 'string',
+                      },
+                      processRef: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      reason: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      promptKind: {
+                        $ref: '#/$defs/HumanHandoverPromptKind',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'toolUseId', 'processRef', 'reason', 'promptKind'],
+                  },
                 ],
               },
               PermissionBasis: {
@@ -71895,6 +72043,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
+              HumanHandoverPromptKind: {
+                type: 'string',
+                enum: ['secret_prompt', 'suspected_prompt', 'explicit_handover'],
+              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -72076,6 +72228,24 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'system_permission_granted',
+                      },
+                      committedAt: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'committedAt'],
+                  },
+                  {
+                    description:
+                      'Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human_handover_completed',
                       },
                       committedAt: {
                         type: 'integer',
@@ -79812,6 +79982,7 @@ export const contracts: {
                   'form',
                   'client_capability',
                   'system_permission',
+                  'human_handover',
                 ],
               },
             },
@@ -90352,6 +90523,63 @@ export const contracts: {
           },
           resources: {},
         },
+        handover: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ref: {
+                type: 'string',
+              },
+              reason: {
+                type: ['string', 'null'],
+                minLength: 1,
+              },
+              timeoutMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+              },
+            },
+            required: ['ref'],
+            title: 'WorkspaceProcessHandover',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'completed',
+                  },
+                  value: true,
+                },
+                required: ['kind', 'value'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  message: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'message'],
+              },
+            ],
+            title: 'WorkspaceProcessResult',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         health: {
           mode: 'mutation',
           input: {
@@ -91899,6 +92127,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -92052,12 +92283,57 @@ export const contracts: {
                 },
                 required: ['x', 'y', 'visible'],
               },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
+              },
             },
           },
           resources: {},
         },
         control: {
-          mode: 'mutation',
+          mode: 'query',
           input: {
             type: 'object',
             additionalProperties: false,
@@ -92563,6 +92839,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -92715,6 +92994,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -92917,6 +93241,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -93069,6 +93396,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -94022,6 +94394,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -94174,6 +94549,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -94389,6 +94809,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -94541,6 +94964,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -94743,6 +95211,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -94895,6 +95366,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
@@ -95127,6 +95643,9 @@ export const contracts: {
                   output: {
                     $ref: '#/$defs/ShellOutput',
                   },
+                  awaitingInput: {
+                    $ref: '#/$defs/AwaitingInput',
+                  },
                 },
                 required: [
                   'kind',
@@ -95279,6 +95798,51 @@ export const contracts: {
                   },
                 },
                 required: ['x', 'y', 'visible'],
+              },
+              AwaitingInput: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'secret_prompt',
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suspected_prompt',
+                      },
+                      prompt: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'explicit_handover',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'reason'],
+                  },
+                ],
+                description:
+                  'Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.',
               },
             },
           },
