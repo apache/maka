@@ -36,7 +36,7 @@ import {
 import { realtime as live, capabilities } from './bakaRealtime';
 import { subscribeStreamFrame } from './streamPacing';
 import { headerHeight } from './floating/FloatingOverlayController';
-import { Popover, Presence } from 'nsh/base';
+import { Presence } from 'nsh/base';
 import { type BakaSessionSnapshot, visualState, workbenchAvatar } from './bakaAvatarState';
 import {
   bakaCapsuleColors,
@@ -60,8 +60,8 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   resolveButtonRecipe,
   resolveFloatingSurfaceStyle,
   resolveHeaderControlStyle,
@@ -944,7 +944,6 @@ export function BakaCapsule(props: {
           align="center"
           offset={6}
           margin={8}
-          {...dropdownMotionConfig(theme(), 'bottom', 'center')}
           style={{
             maxWidth: capsuleWidth(),
           }}

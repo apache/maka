@@ -59,6 +59,7 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
   PILL,
   Tooltip,
   layeredColor,
@@ -425,7 +426,7 @@ export function StagedAttachments(props: {
       class={
         terminal()
           ? undefined
-          : `transition-[opacity,transform] duration-${theme().motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${theme().motion.listEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
       }
       startingClass={
         terminal() || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'
@@ -661,7 +662,7 @@ export function DraftAttachments(props: {
         class={
           theme().terminal
             ? undefined
-            : `transition-[opacity,transform] duration-${theme().motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+            : `transition-[opacity,transform] duration-${theme().motion.listEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
         }
         startingClass={
           theme().terminal || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'

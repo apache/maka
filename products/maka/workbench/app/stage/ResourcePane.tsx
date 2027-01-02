@@ -32,7 +32,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Tab, Tabs } from 'nsh/base';
 import type {
   WorkspaceFileDropTarget,
   WorkspaceViewInput,
@@ -75,6 +74,8 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Tab,
+  Tabs,
   Tooltip,
   layeredColor,
   lookRadius,
@@ -534,6 +535,7 @@ export function ResourcePane(props: {
           style={{ flex: 1, minWidth: 0 }}
         >
           <Tabs
+            variant="strip"
             orientation="horizontal"
             accessibilityLabel={tr('Workspace')}
             style={{
@@ -613,6 +615,7 @@ export function ResourcePane(props: {
                               paddingLeft: 8,
                               paddingRight: 4,
                               borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
+                              backgroundColor: 'transparent',
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -625,6 +628,7 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
+                            hoverStyle={undefined}
                             activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
                             focusVisibleStyle={resolveFocusRingStyle(theme())}
                           >
@@ -786,6 +790,7 @@ export function ResourcePane(props: {
                               paddingLeft: 8,
                               paddingRight: 4,
                               borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 7),
+                              backgroundColor: 'transparent',
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -793,6 +798,7 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
+                            hoverStyle={undefined}
                             activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
                             focusVisibleStyle={resolveFocusRingStyle(theme())}
                           >

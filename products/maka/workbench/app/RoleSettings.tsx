@@ -20,14 +20,13 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { ModelSourceIcon } from './BrandIcon';
 import { platform, Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Popover } from 'nsh/base';
 import type { SkillLibraryEntry } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { ConfigurationScope } from './ConfigurationScope';
 import {
   Button,
-  dropdownMotionConfig,
+  Popover,
   floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
@@ -595,7 +594,6 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
       align="start"
       offset={4}
       margin={8}
-      {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'start')}
       popupStyle={{
         ...roleFloatingStyle(),
         width: Math.min(420, Math.max(0, windowSize().width - 16)),
@@ -746,7 +744,6 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
             popupStyle={{
               ...roleFloatingStyle(),
               width: Math.min(420, Math.max(0, windowSize().width - 16)),

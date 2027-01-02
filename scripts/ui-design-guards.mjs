@@ -124,86 +124,25 @@ export const WORKBENCH_APP_IMPORT_RATCHET = new Set([
  * Per-file symbol ratchet for workbench/app/** importing bare nsh/base controls.
  * plugins/**, products/maka/web-nsh/**, products/maka/mobile-core/app/**, and non-wrapper packages/maka-ui/src/** are zero-baseline hard blocks.
  */
-export const NSH_BASE_CONTROL_RATCHET = {
-  'products/maka/workbench/app/Automations.tsx': ['Popover'],
-  'products/maka/workbench/app/BakaCapsule.tsx': ['Popover'],
-  'products/maka/workbench/app/ChangesStudio.tsx': ['Popover'],
-  'products/maka/workbench/app/ComposerUsageLimits.tsx': ['Popover'],
-  'products/maka/workbench/app/ConnectionForm.tsx': ['Tabs'],
-  'products/maka/workbench/app/ContextGauge.tsx': ['Popover'],
-  'products/maka/workbench/app/CurrentFile.tsx': ['Popover'],
-  'products/maka/workbench/app/DiscoveryPanel.tsx': ['Menu'],
-  'products/maka/workbench/app/Feedback.tsx': ['Popover'],
-  'products/maka/workbench/app/FinalActions.tsx': ['Menu'],
-  'products/maka/workbench/app/GeneralSettings.tsx': ['Menu', 'Select'],
-  'products/maka/workbench/app/ImportSettings.tsx': ['Popover'],
-  'products/maka/workbench/app/MarkdownToc.tsx': ['Popover'],
-  'products/maka/workbench/app/MessageExportMenu.tsx': ['Menu'],
-  'products/maka/workbench/app/ModalDialog.tsx': ['Dialog'],
-  'products/maka/workbench/app/PullRequestTab.tsx': ['Popover', 'Tabs'],
-  'products/maka/workbench/app/QuickLauncher.tsx': ['Menu'],
-  'products/maka/workbench/app/RecallSearch.tsx': ['Select'],
-  'products/maka/workbench/app/RecentWorkspaces.tsx': ['Select'],
-  'products/maka/workbench/app/RoleSelect.tsx': ['Popover'],
-  'products/maka/workbench/app/RoleSettings.tsx': ['Popover'],
-  'products/maka/workbench/app/RoomPanels.tsx': ['Tabs'],
-  'products/maka/workbench/app/RoomPlanChecks.tsx': ['Popover'],
-  'products/maka/workbench/app/SessionFamily.tsx': ['Menu', 'Popover'],
-  'products/maka/workbench/app/SessionPermissionsSelect.tsx': ['Popover'],
-  'products/maka/workbench/app/SessionTree.tsx': ['Menu'],
-  'products/maka/workbench/app/SettingsPage.tsx': ['Select', 'Tabs'],
-  'products/maka/workbench/app/spec/components.tsx': ['Popover', 'Select'],
-  'products/maka/workbench/app/stage/CompactStageHeader.tsx': ['Menu', 'Popover'],
-  'products/maka/workbench/app/stage/ResourcePane.tsx': ['Tabs'],
-  'products/maka/workbench/app/ThemeEditor.tsx': ['Popover'],
-  'products/maka/workbench/app/trajectory/RequestContextView.tsx': ['Menu'],
-  'products/maka/workbench/app/TrajectoryLedger.tsx': ['Tabs'],
-  'products/maka/workbench/app/TurnNavigation.tsx': ['Popover'],
-  'products/maka/workbench/app/ViewSegment.tsx': ['Tabs'],
-  'products/maka/workbench/app/Workbench.tsx': ['Menu', 'Popover'],
-  'products/maka/workbench/app/WorkspaceBrowser.tsx': ['Select'],
-  'products/maka/workbench/app/WorktreePicker.tsx': ['Popover'],
-};
+export const NSH_BASE_CONTROL_RATCHET = {};
 
 /**
  * Per-file count ratchet for hardcoded fontSize < 12 numeric literals.
  * packages/maka-ui/src/**, products/maka/web-nsh/**, and products/maka/mobile-core/app/** are zero-baseline hard blocks.
  */
-export const SMALL_FONT_SIZE_RATCHET = {
-  'products/maka/workbench/app/BakaPanel.tsx': 1,
-  'products/maka/workbench/app/RoomComposer.tsx': 3,
-  'products/maka/workbench/app/RoomWorkspace.tsx': 1,
-  'products/maka/workbench/app/trajectory/RequestContextView.tsx': 1,
-};
+export const SMALL_FONT_SIZE_RATCHET = {};
 
 /**
  * Per-file count ratchet for business-layer withAlpha(*.text, 0.0x) flat grey washes.
  * Prefer semantic Surface tiers / well / tile recipes instead of translucent ink washes.
  */
-export const FLAT_TEXT_ALPHA_RATCHET = {
-  'products/maka/workbench/app/BakaChoiceCard.tsx': 3,
-  'products/maka/workbench/app/MarkdownBody.tsx': 1,
-  'products/maka/workbench/app/viewers/PreviewTable.tsx': 2,
-};
+export const FLAT_TEXT_ALPHA_RATCHET = {};
 
 /**
  * Per-file count ratchet for raw cubic-bezier(...) strings outside motion token files.
  * packages/maka-ui/src/** (outside tokens/theme.ts), plugins/**, web-nsh/**, and mobile-core/app/** are zero-baseline hard blocks.
  */
-export const RAW_CUBIC_BEZIER_RATCHET = {
-  'products/maka/workbench/app/Attachments.tsx': 2,
-  'products/maka/workbench/app/BakaChoiceCard.tsx': 1,
-  'products/maka/workbench/app/BakaReply.tsx': 2,
-  'products/maka/workbench/app/FileDropHint.tsx': 1,
-  'products/maka/workbench/app/MessageRow.tsx': 3,
-  'products/maka/workbench/app/ModalDialog.tsx': 2,
-  'products/maka/workbench/app/RoomComposer.tsx': 1,
-  'products/maka/workbench/app/RoomReactions.tsx': 2,
-  'products/maka/workbench/app/RoomWorkspace.tsx': 1,
-  'products/maka/workbench/app/TurnNavigation.tsx': 2,
-  'products/maka/workbench/app/TurnPanel.tsx': 2,
-  'products/maka/workbench/app/Workbench.tsx': 1,
-};
+export const RAW_CUBIC_BEZIER_RATCHET = {};
 
 function walk(dir, out = []) {
   if (!existsSync(dir)) return out;

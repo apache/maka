@@ -18,7 +18,7 @@
  */
 
 import { cleanup, platform, signal, Text, View } from 'nsh';
-import { Menu, MenuItem, MenuSeparator, Submenu, TextView } from 'nsh/base';
+import { Submenu, TextView } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { appearance } from './appearance';
 import type { BakaTranscriptMessage } from './bakaTranscript';
@@ -50,9 +50,11 @@ import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
   Button,
-  dropdownMotionConfig,
   floatingSurfaceStyle,
   FONT_SIZES,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   resolveControlStyle,
   resolveDisabledStyle,
   resolveMenuRowStyle,
@@ -593,7 +595,6 @@ export function MessageExportButton(props: {
       offset={4}
       margin={8}
       onOpenChange={({ open }) => props.exporter.setMenuOpen(open)}
-      {...dropdownMotionConfig(theme())}
       popupStyle={floatingSurfaceStyle(theme())}
       trigger={
         <Button

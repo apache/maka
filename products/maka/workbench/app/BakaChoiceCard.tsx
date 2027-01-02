@@ -66,6 +66,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MOTION_TOKENS,
+  MOTION_TW,
   layeredColor,
   resolveActionFocusStyle,
   resolveControlFocusStyle,
@@ -142,9 +143,7 @@ export function BakaChoiceCard(props: {
 
   const optionWash = (selected: boolean) => {
     const t = theme();
-    return selected
-      ? withAlpha(t.colors.accent, 0.15)
-      : withAlpha(t.colors.text, t.dark ? 0.075 : 0.05);
+    return selected ? withAlpha(t.colors.accent, 0.15) : t.surfaces.inline.background;
   };
   const confirmFill = () => {
     const t = theme();
@@ -153,7 +152,7 @@ export function BakaChoiceCard(props: {
         ? resolveOnSolidColor(t.colors.action, t).fill
         : t.surfaces.group.background;
     }
-    if (!canConfirm()) return withAlpha(t.colors.text, 0.08);
+    if (!canConfirm()) return t.surfaces.group.background;
     return resolveOnSolidColor(t.colors.accent, t).fill;
   };
   const confirmInk = () => {
@@ -163,11 +162,7 @@ export function BakaChoiceCard(props: {
       return resolveReadableToneForeground(t.colors.muted, t.surfaces.group.background, t);
     }
     if (!canConfirm()) {
-      const disabledBg = resolveOpaqueLayer(
-        withAlpha(t.colors.text, 0.08),
-        t.surfaces.floating.background,
-      );
-      return resolveReadableToneForeground(t.colors.secondary, disabledBg, t);
+      return resolveReadableToneForeground(t.colors.secondary, t.surfaces.group.background, t);
     }
     return resolveOnSolidColor(t.colors.accent, t).foreground;
   };
@@ -346,7 +341,7 @@ export function BakaChoiceCard(props: {
           }}
           class={
             !reduceMotion()
-              ? `transition-colors duration-${MOTION_TOKENS.release} ease-[cubic-bezier(${MOTION_TOKENS.easeCurve.join(',')})]`
+              ? `transition-colors duration-${MOTION_TOKENS.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
               : undefined
           }
           style={{
@@ -638,12 +633,9 @@ export function BakaChoiceCard(props: {
                       : t.surfaces.group.background;
                     const restBg = resolveOpaqueLayer(fillColor(), hostBg);
                     const hoverBg = props.floating
-                      ? resolveOpaqueLayer(
-                          selected()
-                            ? withAlpha(t.colors.accent, 0.19)
-                            : withAlpha(t.colors.text, 0.1),
-                          hostBg,
-                        )
+                      ? selected()
+                        ? resolveOpaqueLayer(withAlpha(t.colors.accent, 0.19), hostBg)
+                        : layeredColor(restBg, t.colors.text, 'hover', t.dark, t.highContrast)
                       : layeredColor(restBg, t.colors.text, 'hover', t.dark, t.highContrast);
                     const pressBg = props.floating
                       ? resolveOpaqueLayer(withAlpha(t.colors.accent, 0.22), hostBg)
@@ -707,7 +699,13 @@ export function BakaChoiceCard(props: {
                             hoverStyle: {
                               backgroundColor: selected()
                                 ? withAlpha(theme().colors.accent, 0.19)
-                                : withAlpha(theme().colors.text, 0.1),
+                                : layeredColor(
+                                    theme().surfaces.inline.background,
+                                    theme().colors.text,
+                                    'hover',
+                                    theme().dark,
+                                    theme().highContrast,
+                                  ),
                             },
                             activeStyle: {
                               backgroundColor: withAlpha(theme().colors.accent, 0.22),

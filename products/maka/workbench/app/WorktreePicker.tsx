@@ -31,7 +31,6 @@ import {
   windowSize,
   type ScrollRef,
 } from 'nsh';
-import { Popover } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -42,9 +41,9 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Popover,
   SearchClearButton,
   Tooltip,
-  dropdownMotionConfig,
   layeredColor,
   lookRadius,
   resolveButtonRecipe,
@@ -142,11 +141,6 @@ export function WorktreePicker(props: {
       align={props.align ?? (props.variant === 'card' ? 'end' : 'start')}
       offset={4}
       margin={8}
-      {...dropdownMotionConfig(
-        theme(),
-        'bottom',
-        props.align ?? (props.variant === 'card' ? 'end' : 'start'),
-      )}
       style={
         props.variant === 'card' ? { width: '100%', minWidth: 0 } : { minWidth: 0, flexShrink: 1 }
       }

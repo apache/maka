@@ -44,11 +44,11 @@ export const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
 
 export const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
 
-/** Acquires a hover-peek sidebar hold imperatively and returns an idempotent disposer. */
-export function acquireSidebarHoverHold(): () => void {
-  if (!sidebarHoverSupported) return () => {};
-  const acquire = sidebarHoverHoldContext()();
-  if (!acquire) return () => {};
+/** Converts a `SidebarHoverAcquireHold` callback into an idempotent imperative disposer. */
+export function createSidebarHoverHoldDisposer(
+  acquire: SidebarHoverAcquireHold | null | undefined,
+): () => void {
+  if (!sidebarHoverSupported || !acquire) return () => {};
   let released = false;
   let releaseImpl: (() => void) | null = null;
   acquire((fn) => {
@@ -59,6 +59,11 @@ export function acquireSidebarHoverHold(): () => void {
     released = true;
     releaseImpl?.();
   };
+}
+
+/** Acquires a hover-peek sidebar hold imperatively and returns an idempotent disposer. */
+export function acquireSidebarHoverHold(): () => void {
+  return createSidebarHoverHoldDisposer(sidebarHoverHoldContext()());
 }
 
 /** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */

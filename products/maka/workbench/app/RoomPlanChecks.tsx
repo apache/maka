@@ -18,11 +18,10 @@
  */
 
 import { cleanup, Scroll, signal, Text, View } from 'nsh';
-import { Popover } from 'nsh/base';
 import {
   Button,
   FONT_SIZES,
-  dropdownMotionConfig,
+  Popover,
   resolveControlStyle,
   resolveFloatingSurfaceStyle,
   resolveFocusRingStyle,
@@ -154,7 +153,6 @@ export function RoomPlanChecks(props: {
       { dark: t.dark, highContrast: t.highContrast },
     );
   };
-  const dropdown = () => dropdownMotionConfig(theme(), 'bottom', 'end');
 
   return (
     <If when={host !== null}>
@@ -169,11 +167,8 @@ export function RoomPlanChecks(props: {
         align="end"
         offset={4}
         margin={8}
-        popupStartingStyle={dropdown().popupStartingStyle}
-        popupEndingStyle={dropdown().popupEndingStyle}
         popupStyle={{
           ...resolveFloatingSurfaceStyle(theme()),
-          ...dropdown().popupTransitionStyle,
           width: 280,
           gap: 4,
         }}

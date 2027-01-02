@@ -32,7 +32,7 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Popover, Select, Slider, TextView } from 'nsh/base';
+import { Slider, TextView } from 'nsh/base';
 import { WorkbenchInput as Input } from '../WorkbenchInput';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
@@ -51,11 +51,12 @@ import {
   ModalHeader,
   PILL,
   Pill,
+  Popover,
+  Select,
   Tooltip,
   actionPressColorOf,
   capsuleRadius,
   concentricRadius,
-  dropdownMotionConfig,
   floatingSurfaceStyle,
   layeredColor,
   proportionalLineHeight,
@@ -2147,11 +2148,8 @@ function renderPopover(ctx: SpecElementRenderContext): JSX.Element {
     <Popover
       offset={6}
       margin={8}
-      popupStartingStyle={dropdownMotionConfig(theme()).popupStartingStyle}
-      popupEndingStyle={dropdownMotionConfig(theme()).popupEndingStyle}
       popupStyle={{
         ...floatingSurfaceStyle(theme()),
-        ...dropdownMotionConfig(theme()).popupTransitionStyle,
         padding: 12,
         maxWidth: 320,
       }}
@@ -2834,9 +2832,9 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
         </Text>
       </If>
       <Select
-        items={options().map((o) => ({
+        options={options().map((o) => ({
           value: o.value,
-          title: o.label,
+          label: o.label,
           disabled: o.disabled,
         }))}
         value={currentVal()}
@@ -2845,9 +2843,7 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
         offset={4}
         margin={8}
         align="start"
-        popupStartingStyle={dropdownMotionConfig(theme(), 'bottom', 'start').popupStartingStyle}
-        popupEndingStyle={dropdownMotionConfig(theme(), 'bottom', 'start').popupEndingStyle}
-        onChange={({ value }) => {
+        onChange={(value) => {
           if (value !== null) {
             own.set(value);
             bound.write(value);
@@ -2856,7 +2852,6 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
         }}
         popupStyle={{
           ...floatingSurfaceStyle(theme()),
-          ...dropdownMotionConfig(theme(), 'bottom', 'start').popupTransitionStyle,
           minWidth: 200,
           maxHeight: Math.min(320, Math.max(0, windowSize().height - 16)),
         }}
@@ -3571,11 +3566,8 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
       offset={4}
       margin={8}
       align="start"
-      popupStartingStyle={dropdownMotionConfig(theme(), 'bottom', 'start').popupStartingStyle}
-      popupEndingStyle={dropdownMotionConfig(theme(), 'bottom', 'start').popupEndingStyle}
       popupStyle={{
         ...floatingSurfaceStyle(theme()),
-        ...dropdownMotionConfig(theme(), 'bottom', 'start').popupTransitionStyle,
         minWidth: 180,
       }}
       trigger={

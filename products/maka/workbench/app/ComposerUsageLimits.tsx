@@ -18,7 +18,6 @@
  */
 
 import { Canvas, platform, Scroll, signal, Text, View } from 'nsh';
-import { Popover } from 'nsh/base';
 import type { ComposerBackend } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar, useToolbarCompact } from './composerToolbar';
 import { summarizeComposerUsage, type ComposerUsageSummary } from './composerUsageSummary';
@@ -28,8 +27,8 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   resolveButtonRecipe,
   resolveComposerToolbarControlStyle,
   resolveFloatingSurfaceStyle,
@@ -149,7 +148,6 @@ function ComposerUsagePopover(props: {
       placement="top"
       align="end"
       offset={8}
-      {...dropdownMotionConfig(theme(), 'top', 'end')}
       margin={8}
       popupStyle={{
         ...resolveFloatingSurfaceStyle(theme()),

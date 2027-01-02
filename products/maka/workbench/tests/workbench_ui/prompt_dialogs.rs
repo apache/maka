@@ -829,3 +829,50 @@ fn recall_search_blocks_keyboard_navigation_and_submit_during_initial_loading_ho
     app.press_key("return").unwrap();
     app.wait_for("Recall opened:sess-alpha").unwrap();
 }
+
+#[test]
+fn dialog_tracks_controlled_and_uncontrolled_native_escape_close() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("Modal gone").unwrap();
+
+    // 1. Controlled WindowDialog registers modal tracking while open AND through its 150ms exit,
+    // then releases cleanly once closed.
+    app.press("role:button[Show modal]").unwrap();
+    app.wait_for("Controlled modal").unwrap();
+    assert!(
+        app.shows("Modal mounted"),
+        "controlled WindowDialog must register hasOpenModalSurface() === true"
+    );
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(75)).unwrap();
+    assert!(
+        app.shows("Modal mounted"),
+        "modal tracking must remain active while exit animation is still running"
+    );
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(!app.shows("Controlled modal"));
+    assert!(
+        app.shows("Modal gone"),
+        "controlled WindowDialog must release hasOpenModalSurface() once exit finishes"
+    );
+
+    // 2. Uncontrolled Layer 3 Dialog (no open prop, no Presence animation) closed natively via
+    // Escape must release modal tracking on native onClose without unmounting its parent <If>.
+    app.press("role:button[Open uncontrolled dialog]").unwrap();
+    app.wait_for("Uncontrolled dialog").unwrap();
+    assert!(
+        app.shows("Modal mounted"),
+        "uncontrolled Dialog must register hasOpenModalSurface() === true"
+    );
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    assert!(!app.shows("Uncontrolled dialog"));
+    assert!(app.shows("Uncontrolled closed:true"));
+    assert!(
+        app.shows("Modal gone"),
+        "uncontrolled Dialog closed natively via Escape must release hasOpenModalSurface()"
+    );
+}

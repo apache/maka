@@ -22,6 +22,7 @@ import { Presence } from 'nsh/base';
 import {
   darkBackground,
   FONT_SIZES,
+  MOTION_TW,
   resolveReadableToneAcross,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -70,7 +71,7 @@ export function FileDropHint(props: { radius: number; visible?: boolean }) {
       class={
         theme().terminal
           ? undefined
-          : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
       }
       startingClass={theme().terminal ? undefined : 'opacity-0 scale-[0.985] translate-y-[4px]'}
       endingClass={

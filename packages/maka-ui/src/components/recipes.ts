@@ -1032,6 +1032,192 @@ export function resolveSegmentedRecipe(
   };
 }
 
+export type TabVariant = 'underline' | 'pill' | 'segmented' | 'strip';
+
+export type TabRecipe = {
+  variant: TabVariant;
+  surface: SurfaceLevel;
+  trackPadding: number;
+  trackGap: number;
+  trackRadius: number;
+  trackBackgroundColor: string;
+  trackBorderColor: string | undefined;
+  trackBorderWidth: number;
+  trackBoxShadow: string | undefined;
+  tabRadius: number;
+  tabMinHeight: number;
+  tabPaddingHorizontal: number;
+  indicatorRadius: number;
+  indicatorBackgroundColor: string;
+  indicatorBoxShadow: string | undefined;
+  indicatorBorderColor: string | undefined;
+  indicatorBorderWidth: number;
+  selectedTextColor: string;
+  unselectedTextColor: string;
+  disabledTextColor: string;
+  hoverBackgroundColor: string;
+  pressBackgroundColor: string;
+};
+
+/**
+ * Resolves composable `Tabs` / `Tab` recipes across all four canonical tab presentations
+ * (`underline`, `pill`, `segmented`, `strip`) with WCAG AA/AAA foreground contrast,
+ * dedicated `selected` surfaces distinct from hover, and sharp 0px corner enforcement on
+ * `bauhaus` / zero-radius / terminal looks.
+ */
+export function resolveTabRecipe(
+  theme: ResolvedTheme,
+  options: {
+    variant?: TabVariant;
+    surface?: SurfaceLevel;
+    size?: 'sm' | 'md';
+  } = {},
+): TabRecipe {
+  const variant = options.variant ?? 'pill';
+  const surface = options.surface ?? 'panel';
+  const size = options.size ?? 'md';
+  const terminal = theme.terminal;
+  const sharp = terminal || isSharpCornerLook(theme.look);
+  const c = theme.colors;
+  const hostTier = theme.surfaces[surface];
+  const hostBg = hostTier.background;
+  const contrastCtx = { dark: darkBackground(hostBg), highContrast: theme.highContrast };
+
+  const tabMinHeight = terminal ? 22 : size === 'sm' ? 26 : 30;
+  const tabPaddingHorizontal = terminal ? 6 : size === 'sm' ? 8 : 10;
+
+  if (variant === 'segmented') {
+    const seg = resolveSegmentedRecipe(theme, { size });
+    const disabledTextColor = resolveReadableToneAcross(
+      c.muted,
+      [seg.wellBackgroundColor],
+      contrastCtx,
+    );
+    return {
+      variant,
+      surface,
+      trackPadding: seg.wellPadding,
+      trackGap: 2,
+      trackRadius: sharp ? 0 : seg.wellRadius,
+      trackBackgroundColor: seg.wellBackgroundColor,
+      trackBorderColor: seg.wellBorderColor,
+      trackBorderWidth: seg.wellBorderWidth,
+      trackBoxShadow: seg.wellBoxShadow,
+      tabRadius: sharp ? 0 : seg.segmentRadius,
+      tabMinHeight: seg.segmentMinHeight,
+      tabPaddingHorizontal,
+      indicatorRadius: sharp ? 0 : seg.segmentRadius,
+      indicatorBackgroundColor: seg.selectedBackgroundColor,
+      indicatorBoxShadow: seg.selectedBoxShadow,
+      indicatorBorderColor: theme.highContrast && !terminal ? c.line : undefined,
+      indicatorBorderWidth: theme.highContrast && !terminal ? theme.geometry.lineWidth : 0,
+      selectedTextColor: seg.selectedForegroundColor,
+      unselectedTextColor: seg.unselectedForegroundColor,
+      disabledTextColor,
+      hoverBackgroundColor: seg.hoverBackgroundColor,
+      pressBackgroundColor: seg.pressBackgroundColor,
+    };
+  }
+
+  const hoverLayer = hostTier.states.hover;
+  const pressLayer = hostTier.states.press;
+  const hoverBg = terminal ? c.raised : resolveOpaqueLayer(hoverLayer, hostBg);
+  const pressBg = terminal ? c.pressed : resolveOpaqueLayer(pressLayer, hostBg);
+
+  if (variant === 'underline') {
+    const indicatorColor = resolveReadableToneAcross(
+      c.accent,
+      [hostBg],
+      contrastCtx,
+      theme.highContrast ? 4.5 : 3.0,
+    );
+    const selectedTextColor = resolveReadableToneAcross(
+      c.accentText,
+      [hostBg, hoverBg, pressBg],
+      contrastCtx,
+    );
+    const unselectedTextColor = resolveReadableToneAcross(
+      hostTier.foregrounds.secondary,
+      [hostBg, hoverBg, pressBg],
+      contrastCtx,
+    );
+    const disabledTextColor = resolveReadableToneAcross(
+      hostTier.foregrounds.muted,
+      [hostBg],
+      contrastCtx,
+    );
+    return {
+      variant,
+      surface,
+      trackPadding: 0,
+      trackGap: 2,
+      trackRadius: 0,
+      trackBackgroundColor: 'transparent',
+      trackBorderColor: c.lineSoft,
+      trackBorderWidth: theme.geometry.lineWidth,
+      trackBoxShadow: undefined,
+      tabRadius: 0,
+      tabMinHeight,
+      tabPaddingHorizontal,
+      indicatorRadius: sharp ? 0 : 1,
+      indicatorBackgroundColor: indicatorColor,
+      indicatorBoxShadow: undefined,
+      indicatorBorderColor: undefined,
+      indicatorBorderWidth: 0,
+      selectedTextColor,
+      unselectedTextColor,
+      disabledTextColor,
+      hoverBackgroundColor: hoverLayer,
+      pressBackgroundColor: pressLayer,
+    };
+  }
+
+  // 'pill' and 'strip' share host-surface selected indicator and concentric control radius.
+  const tabRadius = sharp ? 0 : resolveThemeCornerRadius(theme, { kind: 'control' });
+  const selectedLayer = terminal ? c.raised : hostTier.states.selected;
+  const selectedBg = terminal ? c.raised : resolveOpaqueLayer(selectedLayer, hostBg);
+  const selectedTextColor = resolveReadableToneAcross(
+    hostTier.foregrounds.text,
+    [selectedBg],
+    contrastCtx,
+  );
+  const unselectedTextColor = resolveReadableToneAcross(
+    hostTier.foregrounds.secondary,
+    [hostBg, hoverBg, pressBg],
+    contrastCtx,
+  );
+  const disabledTextColor = resolveReadableToneAcross(
+    hostTier.foregrounds.muted,
+    [hostBg],
+    contrastCtx,
+  );
+
+  return {
+    variant,
+    surface,
+    trackPadding: 0,
+    trackGap: variant === 'strip' ? 2 : 4,
+    trackRadius: 0,
+    trackBackgroundColor: 'transparent',
+    trackBorderColor: undefined,
+    trackBorderWidth: 0,
+    trackBoxShadow: undefined,
+    tabRadius,
+    tabMinHeight,
+    tabPaddingHorizontal,
+    indicatorRadius: tabRadius,
+    indicatorBackgroundColor: selectedLayer,
+    indicatorBoxShadow: undefined,
+    indicatorBorderColor: theme.highContrast && !terminal ? c.line : undefined,
+    indicatorBorderWidth: theme.highContrast && !terminal ? theme.geometry.lineWidth : 0,
+    selectedTextColor,
+    unselectedTextColor,
+    disabledTextColor,
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
+  };
+}
+
 export type SurfaceStyleOptions = {
   level: SurfaceLevel;
   variant?: SurfaceVariant;

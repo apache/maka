@@ -31,7 +31,6 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Select } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -75,7 +74,7 @@ import {
   SearchClearButton,
   useDelayedLoading,
   SegmentedControl,
-  dropdownMotionConfig,
+  Select,
   resolveFloatingSurfaceStyle,
   resolveFocusRingStyle,
   resolveInteractiveSurfaceTextColors,
@@ -579,9 +578,9 @@ export function RecallSearch(props: {
     <Select
       accessibilityLabel={tr('Scope')}
       value={scope()}
-      items={scopes()}
+      options={scopes().map((item) => ({ value: item.value, label: item.title }))}
       offset={6}
-      {...dropdownMotionConfig(theme(), 'bottom', 'start')}
+      align="start"
       popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 184, padding: 4 }}
       trigger={
         <View
@@ -626,7 +625,7 @@ export function RecallSearch(props: {
       onOpenChange={({ open: isOpen, reason }) => {
         if (!isOpen && reason === 'select') input?.focus();
       }}
-      onChange={({ value }) => {
+      onChange={(value) => {
         const option = scopes().find((item) => item.value === value);
         if (option) changeScope(option.value);
       }}
@@ -636,10 +635,10 @@ export function RecallSearch(props: {
     <Select
       accessibilityLabel={tr('Computers')}
       value={rootId()}
-      items={computers()}
+      options={computers().map((item) => ({ value: item.value, label: item.title }))}
       style={{ flexShrink: 0 }}
       offset={6}
-      {...dropdownMotionConfig(theme(), 'bottom', narrowBar() ? 'start' : 'end')}
+      align={narrowBar() ? 'start' : 'end'}
       popupStyle={{
         ...resolveFloatingSurfaceStyle(theme()),
         minWidth: 200,
@@ -695,7 +694,7 @@ export function RecallSearch(props: {
       onOpenChange={({ open: isOpen, reason }) => {
         if (!isOpen && reason === 'select') input?.focus();
       }}
-      onChange={({ value }) => {
+      onChange={(value) => {
         if (value === null || opening()) return;
         if (value === rootId()) {
           input?.focus();

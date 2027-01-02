@@ -30,7 +30,6 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, TextStyle, ViewStyle } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
 import { useHost } from '../host';
 import { Icon, type IconName } from '../Icon';
 import { ImageThumbnail, type ImagePreview } from '../ImageThumbnail';
@@ -43,10 +42,12 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  Menu,
+  MenuItem,
   SegmentedControl,
   Tooltip,
-  dropdownMotionConfig,
   floatingSurfaceStyle,
+  proportionalLineHeight,
   resolveChartSeriesColors,
   resolveFocusRingStyle,
   resolveInteractiveTransition,
@@ -333,8 +334,8 @@ function MediaTile(props: {
     <View
       tooltip={renderTip(metaLine)}
       style={{
-        width: 48,
-        height: 48,
+        minWidth: 48,
+        minHeight: 48,
         borderRadius: resolveThemeNominalRadius(theme(), 6),
         borderWidth: theme().geometry.lineWidth,
         borderColor: theme().colors.lineSoft,
@@ -353,8 +354,8 @@ function MediaTile(props: {
       <Text
         style={{
           ...tabularCode,
-          fontSize: 9,
-          lineHeight: 11,
+          fontSize: theme().typography.fontSizes.small,
+          lineHeight: proportionalLineHeight(theme().typography.fontSizes.small, theme().terminal),
           color: theme().colors.muted,
           ...ellipsis,
         }}
@@ -1794,12 +1795,7 @@ export function RequestContextView(props: {
               <Menu
                 offset={4}
                 margin={8}
-                popupStartingStyle={dropdownMotionConfig(theme()).popupStartingStyle}
-                popupEndingStyle={dropdownMotionConfig(theme()).popupEndingStyle}
-                popupStyle={[
-                  floatingSurfaceStyle(theme()),
-                  dropdownMotionConfig(theme()).popupTransitionStyle,
-                ]}
+                popupStyle={floatingSurfaceStyle(theme())}
                 trigger={
                   <Button
                     emphasis="quiet"

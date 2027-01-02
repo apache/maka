@@ -25,9 +25,9 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MenuItem,
+  Select,
   Tooltip,
   animateDisclosure,
-  dropdownMotionConfig,
   resolveControlFocusStyle,
   resolveControlStyle,
   resolveDisabledStyle,
@@ -68,7 +68,6 @@ import {
   reduceMotion,
 } from 'nsh';
 import type { ListRef, Signal, ViewRef } from 'nsh';
-import { Select } from 'nsh/base';
 import logo from './assets/maka.png';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
@@ -369,11 +368,10 @@ function ConversationSortSelect() {
     <Select
       accessibilityLabel={tr('Conversation grouping')}
       value={sidebarPreferences.sortMode()}
-      items={modes()}
+      options={modes().map((mode) => ({ value: mode.value, label: mode.title }))}
       style={{ flexShrink: 0 }}
       align="end"
       offset={4}
-      {...dropdownMotionConfig(theme(), 'bottom', 'end')}
       popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 148, padding: 4 }}
       trigger={
         <View
@@ -403,7 +401,7 @@ function ConversationSortSelect() {
           </If>
         </View>
       )}
-      onChange={({ value }) => {
+      onChange={(value) => {
         const mode = modes().find((mode) => mode.value === value);
         if (mode) sidebarPreferences.setSortMode(mode.value);
       }}

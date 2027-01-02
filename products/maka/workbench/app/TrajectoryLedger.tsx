@@ -21,7 +21,6 @@ import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
 import { Canvas, computed, effect, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { CanvasRenderingContext2D, JSX } from 'nsh';
-import { Tab, Tabs } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
@@ -63,6 +62,8 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
+  Tab,
+  Tabs,
   Tooltip,
   resolveChartSeriesColors,
   resolveFocusRingStyle,
@@ -1514,22 +1515,13 @@ function Inspector(props: {
       </View>
       <If when={Boolean(props.tabs && props.tabs().length > 0)}>
         <Tabs
+          variant="underline"
+          size="sm"
+          surface="panel"
           orientation="horizontal"
-          indicatorStyle={{
-            bottom: 0,
-            height: 2,
-            marginHorizontal: 8,
-            borderRadius: 1,
-            backgroundColor: theme().colors.accent,
-          }}
           style={{
-            flexDirection: 'row',
-            alignItems: 'stretch',
             height: desktop() ? 32 : 20,
             paddingHorizontal: 8,
-            gap: 2,
-            borderBottomWidth: theme().geometry.lineWidth,
-            borderBottomColor: theme().colors.lineSoft,
           }}
         >
           <Each of={props.tabs!()} key={(tab) => tab.id}>
@@ -1538,31 +1530,14 @@ function Inspector(props: {
               return (
                 <Tab
                   selected={active()}
-                  accessibilityLabel={tab().label}
+                  label={tab().label}
                   onPress={() => props.onSelectTab?.(tab().id)}
                   style={{
+                    height: desktop() ? 32 : 20,
                     paddingHorizontal: 9,
-                    justifyContent: 'center',
-                    alignItems: 'center',
-                    borderRadius: 0,
-                    ...resolveInteractiveTransition(theme()),
-                    backgroundColor: 'transparent',
                   }}
-                  hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
-                  activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
                   focusVisibleStyle={resolveFocusRingStyle(theme())}
-                >
-                  <Text
-                    style={{
-                      fontSize: FONT_SIZES.small,
-                      lineHeight: 16,
-                      fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
-                      color: active() ? theme().colors.accentText : theme().colors.muted,
-                    }}
-                  >
-                    {tab().label}
-                  </Text>
-                </Tab>
+                />
               );
             }}
           </Each>

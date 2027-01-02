@@ -32,7 +32,7 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Popover, Presence } from 'nsh/base';
+import { Presence } from 'nsh/base';
 import { PANEL_INSET, toasterTop } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -51,7 +51,7 @@ import {
   MOTION_TOKENS,
   MOTION_TW,
   PILL,
-  dropdownMotionConfig,
+  Popover,
   resolveControlStyle,
   resolveDisabledStyle,
   resolveFeedbackSurfaceRecipe,
@@ -404,7 +404,6 @@ export function Toaster(props: {
               align="end"
               offset={6}
               margin={8}
-              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
               popupStyle={{
                 ...resolveFloatingSurfaceStyle(theme(), {
                   padding: 12,
@@ -645,7 +644,7 @@ export function Toaster(props: {
                 >
                   <Presence
                     when={present()}
-                    class={`transition-[opacity,transform] duration-${MOTION_TOKENS.toastEnter} ${MOTION_TW.easeOut}`}
+                    class={`transition-[opacity,transform] duration-${MOTION_TOKENS.toastEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`}
                     startingClass={`opacity-0 -translate-y-3 scale-[${MOTION_TOKENS.scaleDropdownIn}]`}
                     endingClass={`opacity-0 -translate-y-2 scale-[${MOTION_TOKENS.scaleDropdownIn}] duration-${MOTION_TOKENS.toastExit}`}
                     onClose={() => finishExit(record().id)}

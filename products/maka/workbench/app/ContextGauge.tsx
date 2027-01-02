@@ -18,15 +18,14 @@
  */
 
 import { Canvas, signal, Text, View } from 'nsh';
-import { Popover } from 'nsh/base';
 import type { ComposerContextUsage } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar } from './composerToolbar';
 import { tr } from './locale';
 import {
   Button,
   FONT_SIZES,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   lookRadius,
   resolveFloatingSurfaceStyle,
   resolveReadableToneForeground,
@@ -88,7 +87,6 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
         placement="top"
         align="end"
         offset={8}
-        {...dropdownMotionConfig(theme(), 'top', 'end')}
         popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), padding: 12 }}
         trigger={
           <Button

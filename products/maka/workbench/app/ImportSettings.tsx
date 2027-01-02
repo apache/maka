@@ -29,7 +29,6 @@ import {
   windowSize,
   type InputRef,
 } from 'nsh';
-import { Popover } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentImportPreviewItem } from '../../../../packages/plugin-sdk/src/index.js';
 import { InlineCallout } from './Feedback';
@@ -61,7 +60,7 @@ import {
   alphaHex,
   Button,
   controlWellRadius,
-  dropdownMotionConfig,
+  Popover,
   floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
@@ -616,7 +615,6 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
         style={{ flexShrink: 0 }}
         popupStyle={{ ...importFloatingStyle(), width: 280, padding: 12, gap: 10 }}
         trigger={

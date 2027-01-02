@@ -31,17 +31,19 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef, ViewRef } from 'nsh';
-import { Presence, Select, Tab, Tabs } from 'nsh/base';
+import { Presence } from 'nsh/base';
 import {
   Button,
   controlWellRadius,
-  dropdownMotionConfig,
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
   lookRadius,
   MOTION_TW,
   PILL,
+  Select,
+  Tab,
+  Tabs,
   Tooltip,
   useResolvedTheme,
   useUiOverlays,
@@ -256,6 +258,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
           style={{ flexShrink: 0 }}
         >
           <Tabs
+            variant={terminal ? 'pill' : 'segmented'}
             orientation="horizontal"
             accessibilityLabel={props.accessibilityLabel}
             style={{
@@ -412,7 +415,13 @@ export function SettingsSelect(props: {
         </If>
       </View>
       <Select
-        items={props.choices}
+        options={props.choices.map((choice) => ({
+          value: choice.value,
+          label: choice.title,
+          detail: choice.detail,
+          disabled: choice.disabled,
+          group: choice.group,
+        }))}
         onOpenChange={({ open }) => {
           if (open) {
             clearDraftFocus();
@@ -420,7 +429,7 @@ export function SettingsSelect(props: {
           }
         }}
         value={props.value}
-        onChange={({ value }) => {
+        onChange={(value) => {
           clearDraftFocus();
           if (value !== null && value !== props.value) props.change(value);
         }}
@@ -430,7 +439,6 @@ export function SettingsSelect(props: {
         offset={4}
         margin={8}
         align="end"
-        {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
         popupStyle={{
           ...themeFloatingStyle(),
           minWidth: props.detailBelowLabel ? Math.min(440, windowSize().width - 16) : 200,
@@ -668,7 +676,7 @@ export function SettingsSearch(props: {
       />
       <Presence
         when={props.value.length > 0}
-        class={`transition-[opacity,transform] duration-${theme().motion.indicatorIn} ${MOTION_TW.easeOut} motion-reduce:transition-none`}
+        class={`transition-[opacity,transform] duration-${theme().motion.indicatorIn} ${MOTION_TW.ease} ${MOTION_TW.reduce}`}
         startingClass="opacity-0 scale-[0.75]"
         endingClass={`opacity-0 scale-[0.75] duration-${theme().motion.indicatorOut}`}
         style={{ flexShrink: 0, pointerEvents: props.value.length > 0 ? 'auto' : 'none' }}

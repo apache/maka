@@ -31,7 +31,9 @@ import type {
   SettingsRoute,
   SettingsViewInput,
 } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
+import { MakaUiProvider, registerHostUiRuntime } from '@maka-agent/ui';
 import { ChannelsSettings, channelsSettingsSearch } from '../../app/ChannelsSettings';
+import { workbenchUiRuntime } from '../../app/uiRuntime';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { ModelSettings } from '../../app/ModelSettings';
 import { SettingsAnchor } from '../../app/SettingsAnchor';
@@ -461,4 +463,11 @@ function ChannelFixture() {
   );
 }
 
-mount(() => <ChannelFixture />);
+mount(() => {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
+  return (
+    <MakaUiProvider runtime={workbenchUiRuntime}>
+      <ChannelFixture />
+    </MakaUiProvider>
+  );
+});

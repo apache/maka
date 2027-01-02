@@ -42,8 +42,6 @@ import {
 } from 'nsh';
 import {
   ContextMenu as BaseContextMenu,
-  Menu as BaseMenu,
-  Popover as BasePopover,
   Presence,
   ResizablePanel,
   ResizablePanelGroup,
@@ -51,11 +49,15 @@ import {
 import { WorkbenchInput as BaseInput } from './WorkbenchInput';
 import brandMark from './assets/tray-bold.svg';
 import {
+  MakaUiProvider,
   MOTION_TOKENS,
+  MOTION_TW,
   dropdownMotionConfig,
   resolveInsetPanelShadow,
   resolveThemeNominalRadius,
   useResolvedTheme,
+  useUiRuntime,
+  type UiRuntimeContract,
 } from '@maka-agent/ui';
 import { SidebarToggle } from './WorkbenchHeader';
 import { tr, isRtlLayout } from './locale';
@@ -105,6 +107,7 @@ import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
 import { createHoldRegistry, createSidebarHoverCore } from './sidebarHoverCore';
 import {
   acquireSidebarHoverHold,
+  createSidebarHoverHoldDisposer,
   holdSidebarHover,
   sidebarHoverHoldContext,
   sidebarHoverSupported,
@@ -176,49 +179,7 @@ export function createPreviewDialog(props: { shown(): boolean; suppressed(): boo
 
 export { acquireSidebarHoverHold, holdSidebarHover };
 
-/** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
-export function Popover(props: Parameters<typeof BasePopover>[0]) {
-  const motion = () =>
-    dropdownMotionConfig(useResolvedTheme(), props.placement ?? 'bottom', props.align ?? 'start');
-  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
-    return <BasePopover {...motion()} {...props} />;
-  }
-  const [own, rest] = split(props, ['onOpenChange']);
-  const open = signal(Boolean(rest.defaultOpen));
-  holdSidebarHover(() => rest.open ?? open());
-  return (
-    <BasePopover
-      {...motion()}
-      {...rest}
-      onOpenChange={(event) => {
-        open.set(event.open);
-        own.onOpenChange?.(event);
-      }}
-    />
-  );
-}
-
-/** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
-export function Menu(props: Parameters<typeof BaseMenu>[0]) {
-  const motion = () =>
-    dropdownMotionConfig(useResolvedTheme(), props.placement ?? 'bottom', props.align ?? 'start');
-  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
-    return <BaseMenu {...motion()} {...props} />;
-  }
-  const [own, rest] = split(props, ['onOpenChange']);
-  const open = signal(Boolean(rest.defaultOpen));
-  holdSidebarHover(() => rest.open ?? open());
-  return (
-    <BaseMenu
-      {...motion()}
-      {...rest}
-      onOpenChange={(event) => {
-        open.set(event.open);
-        own.onOpenChange?.(event);
-      }}
-    />
-  );
-}
+export { Menu, Popover } from '@maka-agent/ui';
 
 /** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
 export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
@@ -520,7 +481,7 @@ export function Workbench(props: {
       class={
         terminal
           ? undefined
-          : `transition-[opacity,transform] duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${MOTION_TOKENS.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
       }
       startingClass={
         terminal
@@ -1146,7 +1107,23 @@ export function Workbench(props: {
           }}
         >
           <SidebarHoverHoldProvider value={props.sidebarHover?.acquireHold ?? null}>
-            {props.navigation(hoverPeekShown)}
+            {(() => {
+              const outerRuntime = useUiRuntime();
+              const sidebarRuntime: UiRuntimeContract<JSX.Element> = {
+                ...outerRuntime,
+                overlays: {
+                  ...outerRuntime.overlays,
+                  toast: outerRuntime.overlays?.toast ?? outerRuntime.toast,
+                  holdHoverSidebar: () =>
+                    createSidebarHoverHoldDisposer(props.sidebarHover?.acquireHold),
+                },
+              };
+              return (
+                <MakaUiProvider runtime={sidebarRuntime}>
+                  {props.navigation(hoverPeekShown)}
+                </MakaUiProvider>
+              );
+            })()}
           </SidebarHoverHoldProvider>
           <If when={floating()}>
             <View

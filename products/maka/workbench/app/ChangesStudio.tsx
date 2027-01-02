@@ -36,7 +36,6 @@ import {
   type DiffFile,
   type DiffLineRange,
   type DiffViewRef,
-  Popover,
 } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
@@ -105,7 +104,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
-  dropdownMotionConfig,
+  Popover,
   resolveButtonRecipe,
   resolveOpaqueLayer,
   resolveControlStyle,
@@ -1563,7 +1562,6 @@ export function ChangesStudio(props: {
               align="start"
               offset={4}
               margin={8}
-              {...dropdownMotionConfig(theme(), 'bottom', 'start')}
               style={{ flexShrink: 0 }}
               popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 168 }}
               trigger={
@@ -1685,7 +1683,6 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
-                {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...resolveFloatingSurfaceStyle(theme()),
@@ -1830,7 +1827,6 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
-                {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...resolveFloatingSurfaceStyle(theme()),
@@ -1976,7 +1972,6 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
             popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 220 }}
             trigger={
               <Button
@@ -2091,7 +2086,6 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
-            {...dropdownMotionConfig(theme(), 'bottom', 'end')}
             popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 208 }}
             trigger={
               <Button

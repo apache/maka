@@ -27,13 +27,11 @@ import {
   List,
   type ListRef,
   platform,
-  reduceMotion,
   signal,
   Text,
   View,
   windowSize,
 } from 'nsh';
-import { Tab, Tabs } from 'nsh/base';
 import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import type { ConnectionEditor, ModelSettingsOwner } from './settings';
@@ -67,17 +65,7 @@ import {
   SettingsTextArea,
   settingsInset,
 } from './SettingsPage';
-import {
-  alphaHex,
-  controlWellRadius,
-  FONT_SIZES,
-  FONT_WEIGHTS,
-  lookRadius,
-  PILL,
-  resolveFocusRingStyle,
-  resolveSegmentedThumbShadow,
-  useResolvedTheme,
-} from '@maka-agent/ui';
+import { FONT_SIZES, FONT_WEIGHTS, SegmentedControl, useResolvedTheme } from '@maka-agent/ui';
 
 const formCaptionStyle = () => ({
   fontSize: FONT_SIZES.secondary,
@@ -123,80 +111,20 @@ function VariantMethodSwitch(p: {
         change={p.onChange}
       />
     );
-  const theme = () => useResolvedTheme();
-  const pill = () => lookRadius(theme().look, PILL);
-  const thumbShadow = () => resolveSegmentedThumbShadow(theme());
-  const tabStyle = () =>
-    ({
-      minHeight: 24,
-      paddingHorizontal: 10,
-      borderRadius: pill(),
-      justifyContent: 'center',
-      transitionProperty: 'background-color',
-    }) as const;
   return (
     <SettingsRow
       label={tr('Connection method')}
       trailing={
-        <Tabs
-          orientation="horizontal"
+        <SegmentedControl
+          size="sm"
           accessibilityLabel={tr('Connection method')}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            padding: 2,
-            gap: 2,
-            borderRadius: controlWellRadius(pill(), 2),
-            backgroundColor: `${theme().colors.text}${alphaHex(0.055)}`,
-            opacity: p.disabled ? 0.5 : 1,
+          options={p.choices.map((c) => ({ value: c.value, label: c.title }))}
+          value={p.value}
+          disabled={p.disabled}
+          onChange={(next) => {
+            if (!p.disabled && next !== p.value) p.onChange(next);
           }}
-          indicatorStyle={{
-            top: 2,
-            bottom: 2,
-            backgroundColor: theme().surfaces.sheet.background,
-            ...(thumbShadow() ? { boxShadow: thumbShadow()! } : {}),
-            ...(theme().highContrast
-              ? { borderWidth: theme().geometry.lineWidth, borderColor: theme().colors.line }
-              : {}),
-            borderRadius: pill(),
-          }}
-        >
-          <Each of={p.choices} key={(c) => c.value}>
-            {(c) => {
-              const sel = () => p.value === c().value;
-              const color = () =>
-                sel()
-                  ? theme().surfaces.sheet.foregrounds.text
-                  : theme().surfaces.group.foregrounds.secondary;
-              const txt = () => ({
-                fontSize: FONT_SIZES.small,
-                lineHeight: theme().terminal ? 16 : 18,
-                fontWeight: FONT_WEIGHTS.medium,
-                color: color(),
-                numberOfLines: 1,
-              });
-              return (
-                <Tab
-                  selected={sel()}
-                  disabled={p.disabled}
-                  onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
-                  style={{
-                    ...tabStyle(),
-                    transitionDuration: reduceMotion() ? 0 : theme().motion.hoverIn,
-                  }}
-                  hoverStyle={{ backgroundColor: sel() ? 'transparent' : theme().states.hover }}
-                  activeStyle={{
-                    backgroundColor: sel() ? 'transparent' : theme().states.press,
-                    opacity: 0.72,
-                  }}
-                  focusVisibleStyle={resolveFocusRingStyle(theme())}
-                >
-                  <Text style={txt()}>{c().title}</Text>
-                </Tab>
-              );
-            }}
-          </Each>
-        </Tabs>
+        />
       }
     />
   );

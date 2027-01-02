@@ -18,14 +18,13 @@
  */
 
 import { inputAction, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Popover } from 'nsh/base';
 import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   lookRadius,
   resolveButtonRecipe,
   resolveComposerToolbarControlStyle,
@@ -307,7 +306,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       align="start"
       offset={8}
       margin={8}
-      {...dropdownMotionConfig(theme(), 'top', 'start')}
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
         ...resolveFloatingSurfaceStyle(theme()),

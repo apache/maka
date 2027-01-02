@@ -71,6 +71,7 @@ import { useLiveMessageStyle } from './roomMotion';
 import {
   FONT_SIZES,
   IconButton,
+  MOTION_TW,
   MenuItem,
   Tooltip,
   animateDisclosure,
@@ -980,7 +981,7 @@ export function MessageRow(props: {
                 <View
                   class={
                     highlighted && !reduceMotion()
-                      ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
+                      ? `transition-colors duration-${useResolvedTheme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                       : undefined
                   }
                   style={{
@@ -1481,7 +1482,7 @@ export function MessageRow(props: {
                           accessibilityElementsHidden
                           class={
                             !reduceMotion()
-                              ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
+                              ? `transition-colors duration-${useResolvedTheme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                               : undefined
                           }
                           style={{
@@ -1520,7 +1521,7 @@ export function MessageRow(props: {
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
+                          ? `transition-colors duration-${useResolvedTheme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                           : undefined
                       }
                       style={{

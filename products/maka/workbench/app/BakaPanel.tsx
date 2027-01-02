@@ -22,12 +22,15 @@ import {
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   Tooltip,
+  proportionalLineHeight,
   layeredColor,
   resolveControlStyle,
   resolveFocusRingStyle,
+  resolveOnSolidColor,
   resolveOpaqueLayer,
   resolveReadableToneAcross,
   resolveSidebarLabelStyle,
+  resolveThemeCornerRadius,
   resolveThemeNominalRadius,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -341,6 +344,7 @@ export function BakaPanel(props: {
                   { dark: t.dark, highContrast: t.highContrast },
                 );
               };
+              const hasTaskCount = () => id() === 'tasks' && count() > 0;
               return (
                 <View
                   role="tab"
@@ -351,7 +355,11 @@ export function BakaPanel(props: {
                   tooltip={
                     <Tooltip
                       content={
-                        id() === 'stage' ? shortcutLabel(item.label(), stageShortcut) : item.label()
+                        id() === 'stage'
+                          ? shortcutLabel(item.label(), stageShortcut)
+                          : hasTaskCount()
+                            ? `${item.label()} (${count()})`
+                            : item.label()
                       }
                       placement="bottom"
                     />
@@ -369,33 +377,49 @@ export function BakaPanel(props: {
                     backgroundColor: selected() ? theme().states.hover : 'transparent',
                   }}
                 >
-                  <Icon name={item.icon} color={tabIconColor()} size={16} />
-                  <If when={id() === 'tasks' && count() > 0}>
-                    <View
-                      style={{
-                        position: 'absolute',
-                        top: -2,
-                        end: -2,
-                        backgroundColor: theme().colors.accent,
-                        borderRadius: 7,
-                        minWidth: 13,
-                        height: 13,
-                        paddingHorizontal: 2,
-                        alignItems: 'center',
-                        pointerEvents: 'none',
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10,
-                          lineHeight: 13,
-                          color: theme().colors.onAccent,
-                          fontVariant: ['tabular-nums'],
-                        }}
-                      >
-                        {count() > 99 ? '99+' : String(count())}
-                      </Text>
-                    </View>
+                  <If
+                    when={hasTaskCount()}
+                    else={<Icon name={item.icon} color={tabIconColor()} size={16} />}
+                  >
+                    {(() => {
+                      const badgeFontSize = () => theme().typography.fontSizes.small;
+                      const badgeLineHeight = () =>
+                        proportionalLineHeight(badgeFontSize(), theme().terminal);
+                      const badgeHeight = () => Math.max(18, badgeLineHeight());
+                      const badgeColors = () => resolveOnSolidColor(theme().colors.accent, theme());
+                      return (
+                        <View
+                          style={{
+                            backgroundColor: badgeColors().fill,
+                            borderRadius: theme().terminal
+                              ? 0
+                              : resolveThemeCornerRadius(theme(), {
+                                  kind: 'capsule',
+                                  height: badgeHeight(),
+                                }),
+                            minWidth: 20,
+                            maxWidth: COMPACT_HEADER_BUTTON_SIZE - 2,
+                            minHeight: badgeHeight(),
+                            paddingHorizontal: 3,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            pointerEvents: 'none',
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: badgeFontSize(),
+                              lineHeight: badgeLineHeight(),
+                              color: badgeColors().foreground,
+                              fontVariant: ['tabular-nums'],
+                              numberOfLines: 1,
+                            }}
+                          >
+                            {count() > 99 ? '99+' : String(count())}
+                          </Text>
+                        </View>
+                      );
+                    })()}
                   </If>
                   <If when={id() === 'discovery' && props.newDiscovery}>
                     <View
