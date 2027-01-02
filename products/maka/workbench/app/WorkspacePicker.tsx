@@ -113,7 +113,12 @@ export function WorkspacePicker(props: {
   const owns = (read: Location) => alive && props.current() && location() === read;
   const matches = computed(() => {
     const needle = query().trim().toLowerCase();
-    return entries().filter((directory) => directory.name.toLowerCase().includes(needle));
+    const includeHidden = needle.startsWith('.');
+    return entries().filter(
+      (directory) =>
+        (includeHidden || !directory.name.startsWith('.')) &&
+        directory.name.toLowerCase().includes(needle),
+    );
   });
   const count = () => Math.max(1, Math.ceil(viewportHeight() / 32));
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
