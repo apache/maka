@@ -21,8 +21,8 @@ use super::{
     Bridge, MessageKind, MutationFailure, Rpc, contains_secret, decode, error, is_chat_mutation,
 };
 use maka_remote_client::{
-    Attachments, OperationState, PendingOperationJournal, ReadResource, RemoteCallHandle,
-    RemoteClientError, RootId,
+    Attachments, JournalPayload, OperationState, PendingOperationJournal, ReadResource,
+    RemoteCallHandle, RemoteClientError, RootId,
 };
 use nsh_engine::{HostCall, HostSender};
 use serde::Deserialize;
@@ -284,14 +284,24 @@ impl Bridge {
         } else {
             ATTACHED_SCOPE
         };
+        let policy = if cfg!(target_os = "ios")
+            && scope == MUTATION_SCOPE
+            && rpc.endpoint == "settings"
+            && rpc.method == "updateAssistantPreferences"
+            && rpc.input["mutation"]["kind"] == "baka_appearance"
+        {
+            JournalPayload::ReceiptOnly
+        } else {
+            JournalPayload::Store
+        };
         let root = &rpc.root_id;
         let observer = progress.as_ref();
         let prepared = AtomicBool::new(false);
         let observed = &prepared;
-        let mutation = self.fleet.call_remote_idempotent(
+        let mutation = self.fleet.call_remote_with_journal(
             &calls,
             op_id,
-            scope,
+            (scope, policy),
             (&rpc.endpoint, &rpc.method, rpc.input),
             attachments,
             (
@@ -416,8 +426,7 @@ impl Bridge {
         calls: &RemoteCallHandle,
     ) -> Result<(), RemoteClientError> {
         let journal = &self.operations.journal;
-        let unresolved = journal.unresolved(root_id).await?;
-        for operation in unresolved {
+        for operation in journal.recoverable(root_id).await? {
             let Some(_claim) = self.operations.claim(operation.op_id) else {
                 continue;
             };
