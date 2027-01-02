@@ -25,6 +25,7 @@ import {
   type InputRef,
   keymap,
   lifecycle,
+  platform,
   signal,
   Text,
   token,
@@ -181,7 +182,11 @@ export function ChatSearchBar(props: {
           >
             <Button
               accessibilityLabel={tr('Clear search')}
-              onPress={() => changeQuery('')}
+              onPress={() => {
+                if (platform.os === 'ios') field?.commitComposition();
+                changeQuery('');
+                if (platform.os === 'ios') field?.focus();
+              }}
               style={button}
             >
               <Icon name="close" size={16} color={token('glass-foreground')} />
@@ -195,6 +200,8 @@ export function ChatSearchBar(props: {
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"
+            submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+            onSubmit={platform.os === 'ios' ? () => move(1) : undefined}
             accessibilityLabel={tr('Search in Chat')}
             placeholder={tr('Search…')}
             value={input()}
