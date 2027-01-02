@@ -271,18 +271,17 @@ function NotesListPage(props: {
         checked: item.checked,
         onSelect: () => selectMenu(item.id),
       }));
+    const refresh = { label: tr('Refresh'), symbol: 'arrow.clockwise' };
+    if (!folderItems.length) return [{ key: 'refresh', ...refresh, onPress: reload }];
     const menu = [
-      ...(folderItems.length
-        ? [
-            { label: tr('All notes'), inline: true, submenu: folderItems },
-            { type: 'separator' as const },
-          ]
-        : []),
       {
-        label: tr('Refresh'),
-        symbol: 'arrow.clockwise',
-        onSelect: reload,
+        label: tr('Filter'),
+        symbol: 'folder',
+        inline: folderItems.length <= 5,
+        submenu: folderItems,
       },
+      { type: 'separator' as const },
+      { ...refresh, onSelect: reload },
     ];
     return [
       {

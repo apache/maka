@@ -22,6 +22,7 @@ import {
   computed,
   createAnimatedValue,
   nativeComponent,
+  platform,
   reduceMotion,
   signal,
   Text,
@@ -126,13 +127,16 @@ function Stage(props: Preview & { space: Size }) {
     const current = live();
     if (!current) return [];
     const { stage, target, mode } = current;
+    const targets = stage.targets.map((t) => ({
+      id: targetKey(t),
+      icon: t.kind === 'browser' ? 'globe' : 'macwindow',
+      label: t.title,
+      checked: t.id === target.id,
+    }));
     return [
-      ...stage.targets.map((t) => ({
-        id: targetKey(t),
-        icon: t.kind === 'browser' ? 'globe' : 'macwindow',
-        label: t.title,
-        checked: t.id === target.id,
-      })),
+      ...(platform.os === 'ios'
+        ? [{ id: 'targets', label: '', inline: true, items: targets }]
+        : targets),
       ...(mode !== 'pinned'
         ? [{ id: 'pin:' + targetKey(target), label: tr('Pin'), icon: 'pin' }]
         : []),

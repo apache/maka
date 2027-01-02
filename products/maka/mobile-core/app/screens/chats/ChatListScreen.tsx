@@ -2268,7 +2268,7 @@ export function ChatListScreen(props: {
       joiningRoom.set(false);
     }
   };
-  const moreItems = () => [
+  const chatItems = () => [
     {
       id: 'select',
       label: tr('Select Chats'),
@@ -2278,27 +2278,35 @@ export function ChatListScreen(props: {
     {
       id: 'archive',
       label: showingArchivedSessions() ? tr('Show active chats') : tr('Show archived chats'),
+      icon: 'archivebox',
     },
-    ...(platform.os === 'ios'
-      ? offlineMirroredHosts().map(({ rootId, hostName }) => ({
-          id: 'offline:' + rootId,
-          label: tr('Offline chats') + ' · ' + hostName,
-          icon: 'laptopcomputer',
-          disabled: joinedServer()?.sync === 'accessDenied',
-        }))
-      : serverConfigured()
-        ? [
-            {
-              id: 'mirror',
-              label: tr('Search across computers'),
-              icon: 'magnifyingglass',
-              disabled: joinedServer()?.sync === 'accessDenied',
-            },
-          ]
-        : []),
-    { id: 'add-computer', label: tr('Add Computer…') },
+  ];
+  const connectionItems = () => [
+    { id: 'add-computer', label: tr('Add Computer…'), icon: 'plus' },
     { id: 'join-room', label: tr('Join Room…'), icon: 'person.2.badge.plus' },
   ];
+  const historyItems = () => {
+    if (platform.os === 'ios') {
+      const hosts = offlineMirroredHosts();
+      return hosts.map(({ rootId, hostName }) => ({
+        id: 'offline:' + rootId,
+        label: hosts.length === 1 ? tr('Offline chats') + ' · ' + hostName : hostName,
+        icon: 'laptopcomputer',
+        disabled: joinedServer()?.sync === 'accessDenied',
+      }));
+    }
+    return serverConfigured()
+      ? [
+          {
+            id: 'mirror',
+            label: tr('Search across computers'),
+            icon: 'magnifyingglass',
+            disabled: joinedServer()?.sync === 'accessDenied',
+          },
+        ]
+      : [];
+  };
+  const moreItems = () => [...chatItems(), ...historyItems(), ...connectionItems()];
   const selectMore = (id: string) => {
     if (id === 'select') beginSelection();
     else if (id === 'archive') setShowingArchivedSessions(!showingArchivedSessions());
@@ -2324,6 +2332,23 @@ export function ChatListScreen(props: {
           onPress: selection.done,
         },
       ];
+    const action = ({
+      id,
+      label,
+      icon,
+      disabled,
+    }: {
+      id: string;
+      label: string;
+      icon: string;
+      disabled?: boolean;
+    }) => ({
+      label,
+      symbol: icon,
+      disabled,
+      onSelect: () => selectMore(id),
+    });
+    const history = historyItems().map(action);
     return [
       {
         key: 'compose',
@@ -2339,12 +2364,15 @@ export function ChatListScreen(props: {
         transitionId: 'chats-overflow',
         symbol: 'ellipsis.circle',
         label: tr('More'),
-        menu: moreItems().map(({ id, label, icon, disabled }) => ({
-          label,
-          symbol: icon,
-          disabled,
-          onSelect: () => selectMore(id),
-        })),
+        menu: [
+          ...chatItems().map(action),
+          ...(history.length ? [{ type: 'separator' as const }] : []),
+          ...(history.length > 1
+            ? [{ label: tr('Offline chats'), symbol: 'laptopcomputer', submenu: history }]
+            : history),
+          { type: 'separator' as const },
+          ...connectionItems().map(action),
+        ],
       },
     ];
   });
