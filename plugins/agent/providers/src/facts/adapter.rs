@@ -103,6 +103,7 @@ pub enum ReasoningField {
 pub enum ResponsesContract {
     Openai {
         reasoning_replay: OpenaiReasoningReplay,
+        freeform_tools: Option<bool>,
     },
     OpenResponses {
         #[serde(flatten)]

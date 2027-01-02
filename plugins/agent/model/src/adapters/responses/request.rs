@@ -64,6 +64,9 @@ fn namespace(plaintext: Option<PlaintextResponses>) -> &'static str {
         "openai"
     }
 }
+pub fn freeform_tools(plaintext: Option<PlaintextResponses>, options: &Value) -> bool {
+    plaintext.is_none() && options["maka"]["freeformTools"] != false
+}
 pub fn wire_name(name: &str) -> &str {
     if name == "tool_search" {
         "maka_tool_search"
@@ -311,6 +314,7 @@ fn project_at(
 ) -> Result<Vec<Input>> {
     let mut input = Vec::new();
     let namespace = namespace(plaintext);
+    let freeform = freeform_tools(plaintext, options);
     match message {
         Message::System {
             content,
@@ -396,9 +400,7 @@ fn project_at(
                                 || field(provider_options, "openResponses", "toolKind").as_deref()
                                     == Some("custom"));
                         let arguments = match arguments {
-                            ToolInput::Json(Value::String(source))
-                                if custom && plaintext.is_none() =>
-                            {
+                            ToolInput::Json(Value::String(source)) if custom && freeform => {
                                 wire::ToolInput::Custom(source.clone())
                             }
                             ToolInput::Json(Value::String(source))
@@ -424,7 +426,7 @@ fn project_at(
                                         encrypted_content: None,
                                     }
                                 })
-                            } else if plaintext.is_none() {
+                            } else if plaintext.is_none() && (freeform || !custom) {
                                 item_metadata(provider_options, namespace)?
                             } else {
                                 None
@@ -471,7 +473,7 @@ fn project_at(
             let message_breakpoint = cache_breakpoint(message_options, namespace)?;
             let total = content.len();
             for (sub_index, result) in content.iter().enumerate() {
-                let custom = result.is_custom();
+                let custom = result.is_custom() && freeform;
                 let is_last = sub_index + 1 == total;
                 if result.is_notification() {
                     for message in crate::prompt::notification_fallback(
@@ -522,7 +524,7 @@ pub(super) fn search_kind(id: &str) -> Option<SearchKind> {
     }
 }
 
-fn tool(tool: &ToolDefinition, plaintext: bool) -> Result<Tool> {
+fn tool(tool: &ToolDefinition, freeform: bool) -> Result<Tool> {
     if let Some(provider) = &tool.provider {
         let kind = search_kind(&provider.id).ok_or_else(|| {
             Error::Invalid(format!(
@@ -534,7 +536,7 @@ fn tool(tool: &ToolDefinition, plaintext: bool) -> Result<Tool> {
             kind,
             args: provider.args.clone(),
         })
-    } else if !plaintext && let Some(format) = &tool.freeform {
+    } else if freeform && let Some(format) = &tool.freeform {
         let format =
             serde_json::to_value(format).map_err(|error| Error::Invalid(error.to_string()))?;
         Ok(Tool::Custom {
@@ -571,10 +573,11 @@ impl Request<'_> {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
+        let freeform = freeform_tools(self.plaintext, self.options);
         let tools = self
             .tools
             .iter()
-            .map(|definition| tool(definition, self.plaintext.is_some()))
+            .map(|definition| tool(definition, freeform))
             .collect::<Result<Vec<_>>>()?;
         let mut body = wire::request::Request {
             model: self.model,
@@ -644,6 +647,9 @@ pub fn wire_codec(
     if media_transport != MediaTransportCapabilities::default() {
         payload["mediaTransport"] = json!(media_transport);
     }
+    if plaintext.is_none() && !freeform_tools(plaintext, options) {
+        payload["freeformTools"] = json!(false);
+    }
     payload.to_string()
 }
 
@@ -654,7 +660,9 @@ mod tests {
         ModelPreparationResources, PreparationPolicy, ProviderAuth, ProviderConfig, ProviderKind,
         WireEncoding,
     };
-    use maka_agent_facts::model::prompt_source::source::generated::GeneratedMessages;
+    use maka_agent_facts::{
+        model::prompt_source::source::generated::GeneratedMessages, tools::FreeformGrammar,
+    };
 
     #[tokio::test]
     async fn static_and_streaming_responses_encoders_match_for_config_update_and_breakpoints() {
@@ -1016,5 +1024,129 @@ mod tests {
         .await
         .expect("streaming openResponses encode");
         assert_eq!(static_open["input"], Value::Array(streamed_open));
+    }
+
+    #[test]
+    fn only_routes_without_freeform_tools_change_the_wire_codec() {
+        let codec = |options: &Value| wire_codec(Language::EN, None, options, Default::default());
+        let native = codec(&json!({ "openai": { "store": false } }));
+        assert!(!native.contains("freeformTools"));
+        assert_ne!(
+            native,
+            codec(&json!({ "openai": { "store": false }, "maka": { "freeformTools": false } })),
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_tools_and_stored_custom_calls_follow_the_route() {
+        let call = |item: &Value, input: Value| {
+            let custom = item["type"] == "custom_tool_call";
+            let replay = item.get("id").map(|_| wire::replay::capture(item).unwrap());
+            AssistantPart::ToolCall {
+                tool_call_id: item["call_id"].as_str().unwrap().into(),
+                tool_name: item["name"].as_str().unwrap().into(),
+                input: ToolInput::Json(input),
+                provider_executed: None,
+                provider_options: Some(match (custom, replay) {
+                    (true, Some(replay)) => {
+                        json!({ "openai": { "toolKind": "custom", "responsesReplay": replay } })
+                    }
+                    (true, None) => json!({ "openai": { "toolKind": "custom" } }),
+                    (false, replay) => json!({ "openai": { "responsesReplay": replay } }),
+                }),
+            }
+        };
+        let result = |id: &str, name: &str, kind: &str| {
+            let mut message = Message::tool(id, name, ToolOutput::Text("done".into()));
+            if let Message::Tool { content, .. } = &mut message {
+                content[0].provider_options = Some(json!({ "openai": { "toolKind": kind } }));
+            }
+            message
+        };
+        let wait = json!({
+            "type": "function_call", "id": "fc_1", "status": "completed",
+            "call_id": "call_3", "name": "wait", "arguments": "{\"cell_id\":\"1\"}"
+        });
+        let wait_output =
+            json!({ "type": "function_call_output", "call_id": "call_3", "output": "done" });
+        let native = [
+            json!({
+                "type": "custom_tool_call", "id": "ctc_1", "status": "completed",
+                "call_id": "call_1", "name": "exec", "input": "text(\"hi\")"
+            }),
+            json!({
+                "type": "custom_tool_call",
+                "call_id": "call_2", "name": "apply_patch", "input": "*** Begin Patch"
+            }),
+            wait.clone(),
+            json!({ "type": "custom_tool_call_output", "call_id": "call_1", "output": "done" }),
+            json!({ "type": "custom_tool_call_output", "call_id": "call_2", "output": "done" }),
+            wait_output.clone(),
+        ];
+        let function = [
+            json!({
+                "type": "function_call", "call_id": "call_1", "name": "exec",
+                "arguments": "{\"code\":\"text(\\\"hi\\\")\"}"
+            }),
+            json!({
+                "type": "function_call", "call_id": "call_2", "name": "apply_patch",
+                "arguments": "\"*** Begin Patch\""
+            }),
+            wait.clone(),
+            json!({ "type": "function_call_output", "call_id": "call_1", "output": "done" }),
+            json!({ "type": "function_call_output", "call_id": "call_2", "output": "done" }),
+            wait_output,
+        ];
+        let messages = [
+            Message::Assistant {
+                content: vec![
+                    call(&native[0], json!("text(\"hi\")")),
+                    call(&native[1], json!("*** Begin Patch")),
+                    call(&wait, json!({ "cell_id": "1" })),
+                ],
+                provider_options: None,
+            },
+            result("call_1", "exec", "custom"),
+            result("call_2", "apply_patch", "custom"),
+            result("call_3", "wait", "function"),
+        ];
+        let schema = json!({ "type": "object", "properties": { "code": { "type": "string" } } });
+        let exec = Arc::new(ToolDefinition {
+            provider: None,
+            name: "exec".into(),
+            description: "Run code".into(),
+            input_schema: schema.clone(),
+            freeform: Some(FreeformGrammar::Lark {
+                definition: "start: /.+/".into(),
+            }),
+            output_schema: None,
+        });
+
+        for (freeform, kind, parameters, input) in [
+            (true, "custom", Value::Null, native),
+            (false, "function", schema, function),
+        ] {
+            let options =
+                json!({ "openai": { "store": false }, "maka": { "freeformTools": freeform } });
+            let body = Request {
+                language: Language::EN,
+                model: "grok-4.5",
+                prompt: &messages,
+                tools: std::slice::from_ref(&exec),
+                tool_choice: ToolChoiceMode::Auto,
+                options: &options,
+                max_output_tokens: None,
+                plaintext: None,
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(body["tools"][0]["type"], kind);
+            assert_eq!(body["tools"][0]["parameters"], parameters);
+            assert_eq!(body["input"], json!(input));
+            let streamed = encode_streamed(ProviderKind::OpenaiResponses, &options, &messages)
+                .await
+                .unwrap();
+            assert_eq!(streamed, input);
+        }
     }
 }

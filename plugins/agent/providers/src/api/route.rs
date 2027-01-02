@@ -36,7 +36,8 @@ fn check_execution(adapter: &RuntimeAdapter) -> Result<(), Error> {
         | RuntimeAdapter::OpenaiCodex { responses } => !matches!(
             responses,
             ResponsesContract::Openai {
-                reasoning_replay: OpenaiReasoningReplay::None
+                reasoning_replay: OpenaiReasoningReplay::None,
+                ..
             }
         ),
         RuntimeAdapter::Anthropic {

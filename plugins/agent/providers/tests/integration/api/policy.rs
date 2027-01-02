@@ -234,12 +234,38 @@ async fn resolved_openai_routes_preserve_explicit_effort_and_parallel_policy() {
         }
         assert_eq!(model.base_url, "https://relay.test/v1");
         assert_eq!(model.info.id, id);
-        assert_eq!(
-            model.provider_options,
-            json!({"openai":{"store":false,"parallelToolCalls":false,"reasoningEffort":"high"}}),
-            "{provider}/{id}"
-        );
+        let mut expected =
+            json!({"openai":{"store":false,"parallelToolCalls":false,"reasoningEffort":"high"}});
+        if provider == "xai" {
+            expected["maka"] = json!({"freeformTools":false});
+        }
+        assert_eq!(model.provider_options, expected, "{provider}/{id}");
         assert_eq!(model.main_output_limit, Some(4000));
+    }
+}
+
+#[tokio::test]
+async fn custom_tools_become_functions_only_on_routes_that_reject_them() {
+    for (provider, expected) in [
+        ("openai", json!(null)),
+        ("opencode", json!(null)),
+        ("xai", json!({"freeformTools":false})),
+        (
+            "openai-responses-compatible",
+            json!({"freeformTools":false}),
+        ),
+    ] {
+        let binding = binding(provider);
+        let input = request(
+            &binding,
+            "custom-model",
+            ModelOverride {
+                api_protocol: Some(ApiProtocol::OpenaiResponses),
+                ..Default::default()
+            },
+        );
+        let model = binding.prepare(input).await.unwrap();
+        assert_eq!(model.provider_options["maka"], expected, "{provider}");
     }
 }
 
