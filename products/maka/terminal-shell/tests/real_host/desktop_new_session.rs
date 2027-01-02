@@ -2393,7 +2393,7 @@ async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
     desktop.control("Baka").await;
     let (reports, rows) = desktop
         .until("expected both conversations after restart", || {
-            let [reports] = desktop.controls("New conversation in Reports")[..] else {
+            let [reports] = desktop.controls("Collapse Reports")[..] else {
                 return None;
             };
             let rows = desktop.controls("Open conversation New conversation");
