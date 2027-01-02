@@ -1026,6 +1026,7 @@ export function Conversation(props: ConversationProps) {
   const error = createText();
   const ready = signal(false);
   const transcriptStatus = signal<TranscriptState<UiText>>({ kind: 'loading' });
+  const connected = () => transcriptStatus().kind === 'live' && !props.connectionLost();
   const showHistoryLoading = delayed(() => !ready() && transcriptStatus().kind !== 'failed');
   const historyWindow = signal<HistoryWindow | null>(null);
   const atHistoryTail = () => historyWindow()?.after === null;
@@ -1228,8 +1229,11 @@ export function Conversation(props: ConversationProps) {
   const canStar = computed(
     () => !props.compact && hasRailRoom() && stableBakaView() === 'ordinary',
   );
-  const importantReplies = useImportantReplies(host, sessionId, canStar, (position, starred) =>
-    props.control('setReplyStarred', { sessionId, position, starred }),
+  const importantReplies = useImportantReplies(
+    host,
+    sessionId,
+    () => canStar() && connected(),
+    (position, starred) => props.control('setReplyStarred', { sessionId, position, starred }),
   );
   const stableBakaTurns = computed(() => baka.turns());
   const bakaMain = () =>
@@ -7821,7 +7825,6 @@ export function Conversation(props: ConversationProps) {
     if (props.compact || (pausedAtUnread && atHistoryTail())) resumeHistoryFollowing();
     return 'sent';
   };
-  const connected = () => transcriptStatus().kind === 'live' && !props.connectionLost();
   const canRetrySpec = () => ready() && connected() && !archived();
   const retrySpecBusy = () => sending() || activeSends().size > 0;
   const sendSpecRetry = (prompt: string, quote?: QuoteRef): boolean => {

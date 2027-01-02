@@ -26,10 +26,12 @@ import type {
 import { historyRowKey, historyTurnKey, type Subscription } from './history';
 import type { Host } from './host';
 import { tr } from './locale';
-import { errorMessage } from './text';
+import { isTransientHistoryReadError } from './sessionScrollPositionCore';
+import { errorMessage, isObservationCancelled } from './text';
 import { toast } from './toastStore';
 
 function report(reason: unknown) {
+  if (isObservationCancelled(reason) || isTransientHistoryReadError(reason)) return;
   toast.show({
     id: 'message.important',
     tone: 'danger',
@@ -64,55 +66,50 @@ export function useImportantReplies(
     }
     let alive = true;
     let stream: Subscription | undefined;
-    let retry: ReturnType<typeof setTimeout> | undefined;
+    const close = () => {
+      const opened = stream;
+      stream = undefined;
+      if (opened)
+        void opened
+          .close()
+          .catch((reason) => console.warn('Starred reply observer cleanup failed:', reason));
+    };
     const watch = async () => {
       const opened = await host.subscribe('agent', 'watchStarredReplies', { sessionId });
-      if (!alive) return opened.close();
       stream = opened;
-      try {
-        while (alive) {
-          const next: AgentStarredReplies | null = await opened.next();
-          if (!alive) return;
-          if (next === null) throw new Error('Starred reply subscription closed');
-          page.set(next);
-        }
-      } finally {
-        if (stream === opened) {
-          stream = undefined;
-          await opened.close();
-        }
+      while (alive) {
+        const next: AgentStarredReplies | null = await opened.next();
+        if (!alive) return;
+        page.set(next);
+        if (next === null) return;
       }
     };
-    const connect = () => {
-      void watch().catch((reason) => {
+    void watch()
+      .catch((reason) => {
         if (!alive) return;
-        report(reason);
-        retry = setTimeout(connect, 2000);
-      });
-    };
-    connect();
+        page.set(null);
+        if (enabled()) report(reason);
+      })
+      .finally(close);
     return () => {
       alive = false;
-      clearTimeout(retry);
-      if (stream) {
-        void stream.close().catch(report);
-        stream = undefined;
-      }
+      close();
     };
   });
+  const ready = () => enabled() && page() !== null && !pending();
   const set = async (position: HistoryRowAddress, starred: boolean) => {
-    if (pending()) return;
+    if (!ready()) return;
     pending.set(true);
     try {
       await write(position, starred);
     } catch (reason) {
-      report(reason);
+      if (enabled()) report(reason);
     } finally {
       pending.set(false);
     }
   };
   return {
-    ready: () => page() !== null && !pending(),
+    ready,
     latestByTurn: () => index().latest,
     latest: (key: string) => index().latest.get(key)?.position,
     has: (position: HistoryRowAddress) => index().rows.has(historyRowKey(position)),
