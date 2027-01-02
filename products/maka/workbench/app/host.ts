@@ -21,7 +21,7 @@ import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
 import { parseSafeRemoteImageUrl } from './remoteImageUrl';
-import { rejectsExcludeScheduled } from './catalogStatus';
+
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -541,25 +541,7 @@ export async function searchSessions(
   ).sessions;
 }
 
-/** Conversations a person can bring into a Room: the checks of a plan are not offered. */
-export async function searchRoomAgents(
-  list: (input: Input<'agent', 'list'>) => Promise<Output<'agent', 'list'>>,
-  query: string,
-) {
-  const input = {
-    kind: 'agent',
-    filter: 'all',
-    scope: { kind: 'all' },
-    position: { kind: 'start' },
-    titleQuery: query,
-  } satisfies Input<'agent', 'list'>;
-  try {
-    return (await list({ ...input, excludeScheduled: true })).sessions;
-  } catch (reason) {
-    if (!rejectsExcludeScheduled(reason)) throw reason;
-    return (await list(input)).sessions;
-  }
-}
+export { searchRoomAgents } from './roomMembership';
 
 // Independent UI bundles share the context key so embedded plugin views (such as
 // composer's attachment thumbnails/viewer) inherit their enclosing HostProvider.

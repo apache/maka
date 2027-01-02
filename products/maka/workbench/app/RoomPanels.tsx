@@ -65,7 +65,10 @@ import type {
   AgentScheduledSummary,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  RoomAgentPicker,
+  RoomDirectory,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
@@ -1552,14 +1555,16 @@ export function RoomMembersModal(props: {
   members(): readonly AgentRoomMember[];
   defaultResponder?(): string | null;
   onSetDefaultResponder?(memberSessionId: string | null): Promise<void>;
-  searchSessions(query: string): Promise<AgentSession[]>;
+  searchSessions(query: string, picker?: RoomAgentPicker): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
   onChanged(): Promise<void>;
   onClose(): void;
 }) {
   const theme = () => useResolvedTheme();
   const query = signal('');
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const candidateRoot = signal<string | null>(null);
+  const candidateLimit = 8;
   const candidates = signal<{ session: AgentSession; rootId?: string }[]>([]);
   const roots = () => props.directory?.roots() ?? [];
   const remoteRoots = () =>
@@ -1629,15 +1634,26 @@ export function RoomMembersModal(props: {
     const rootId = selectedRoot();
     const current = ++gen;
     candidates.set([]);
+    const picker: RoomAgentPicker = {
+      excluded: new Set(
+        activeMembers()
+          .filter((member) => (member.rootId ?? null) === rootId)
+          .map((member) => member.sessionId),
+      ),
+      limit: candidateLimit,
+      current: () => alive && current === gen,
+    };
     const search =
-      rootId && props.directory ? props.directory.searchAgents(rootId, q) : props.searchSessions(q);
+      rootId && props.directory
+        ? props.directory.searchAgents(rootId, q, picker)
+        : props.searchSessions(q, picker);
     void search
       .then((list) => {
-        if (current === gen)
+        if (picker.current())
           candidates.set(list.map((session) => ({ session, rootId: rootId ?? undefined })));
       })
       .catch((reason) => {
-        if (current === gen) error.set(reason instanceof Error ? reason.message : String(reason));
+        if (picker.current()) error.set(reason instanceof Error ? reason.message : String(reason));
       });
   });
 
@@ -1694,7 +1710,6 @@ export function RoomMembersModal(props: {
       });
   });
 
-  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
   const canManageGuestAgent = () =>
     Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
@@ -1963,7 +1978,7 @@ export function RoomMembersModal(props: {
           session.kind !== 'room' &&
           !existing.has(roomSessionId(session.id, rootId)),
       )
-      .slice(0, 8);
+      .slice(0, candidateLimit);
   };
 
   const restoreMember = async (sessionId: string) => {
