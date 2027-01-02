@@ -30,3 +30,6 @@
 "Sessions are waiting" = "有对话等待处理";
 "Sessions are running" = "有对话正在运行";
 "Open Maka" = "打开 Maka";
+"%lld computers" = "%lld 台电脑";
+"Waiting" = "待处理";
+"Running" = "运行中";

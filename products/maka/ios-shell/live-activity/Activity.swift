@@ -22,6 +22,17 @@ import Foundation
 
 @available(iOS 16.1, *)
 struct MakaActivity: ActivityAttributes {
+    struct HostGroup: Codable, Hashable {
+        let count: Int
+        let waiting: Int
+        let presets: [UInt8]
+
+        func resource(at index: Int) -> String {
+            let expression = index < waiting ? "waiting" : "working"
+            return "Baka-\(presets[index])-\(expression)"
+        }
+    }
+
     var startedAt = Date()
     static let freshness: TimeInterval = 300
 
@@ -39,6 +50,7 @@ struct MakaActivity: ActivityAttributes {
             return "Baka-1-\(expression)"
         }
         var avatarPNG: Data?
+        var hostGroup: HostGroup?
         var expiresAt: Date { observedAt.addingTimeInterval(MakaActivity.freshness) }
 
         func isVisible(at now: Date, stale: Bool) -> Bool {
@@ -53,6 +65,8 @@ struct MakaActivity: ActivityAttributes {
 @available(iOS 16.1, *)
 enum MiniValue: Equatable {
     case finished, stale, running(Int), waiting(Int)
+
+    static func digits(_ count: Int) -> String { count > 99 ? "99+" : String(count) }
 
     init(state: MakaActivity.ContentState, fresh: Bool) {
         if state.finished { self = .finished }

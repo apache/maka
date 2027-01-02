@@ -74,6 +74,14 @@ struct ManagerScenario: App {
               MiniValue(state: runningOnly, fresh: true) == .running(3),
               MiniValue(state: mixed, fresh: false) == .stale,
               MiniValue(state: ended, fresh: false) == .finished else { throw Failure.miniValue }
+        let group = MakaActivity.HostGroup(count: 4, waiting: 1, presets: [64, 29, 1])
+        var grouped = mixed
+        grouped.hostGroup = group
+        let encoded = try JSONEncoder().encode(grouped)
+        guard try encoded.count + JSONEncoder().encode(MakaActivity()).count < 4096,
+              try JSONDecoder().decode(MakaActivity.ContentState.self, from: encoded) == grouped,
+              group.resource(at: 0) == "Baka-64-waiting", group.resource(at: 1) == "Baka-29-working",
+              MiniValue.digits(99) == "99", MiniValue.digits(100) == "99+" else { throw Failure.message }
         var maximum = mixed
         maximum.avatarPNG = Data((0..<2304).map { UInt8(truncatingIfNeeded: $0) })
         maximum.offlineWaiting = true
@@ -99,6 +107,12 @@ struct ManagerScenario: App {
         try await eventually(.notUpdated) {
             waiting.contentState.avatarPNG == nil && waiting.contentState.observedAt == mixed.observedAt
         }
+        await manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, hostGroup: group).value
+        try await eventually(.notUpdated) { waiting.contentState.hostGroup == group }
+        await manager.reconcile(hidePortrait: true).value
+        try await eventually(.notUpdated) { waiting.contentState.hostGroup == nil }
+        await manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, partial: true, hostGroup: group).value
+        guard waiting.contentState.hostGroup == nil else { throw Failure.message }
         let freshWork = Date()
         await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true, avatarPreset: 29).value
         try await eventually(.lostWaiting) {

@@ -233,6 +233,7 @@ export type LiveActivityInput =
       avatarSource?: 'device' | 'automatic';
       avatarPreset?: number;
       avatarPng?: number[];
+      hostGroup?: { count: number; waiting: number; presets: number[] };
     }
   | { kind: 'reconcile' | 'clear' | 'hidePortrait' };
 

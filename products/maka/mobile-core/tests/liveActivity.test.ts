@@ -712,3 +712,68 @@ test('an unverified directory cannot vouch for mirrored work or reveal a saved p
   assert.deepEqual(verified.avatarPng, [1]);
   assert.equal(verified.observedAt, 100);
 });
+
+test('automatic groups count active hosts once and send only waiting-first built-ins', () => {
+  const model = liveActivityModel();
+  const all = [a, b, host('third'), host('fourth'), host('hidden')];
+  const { start } = model.reconcile(environment(all, all))!;
+  for (const [index, entry] of start.entries()) {
+    const rows = [row('title', index === 3 ? 'waiting' : 'working', { incognito: index === 4 })];
+    if (!index) rows.push(row('another', 'working'));
+    model.complete(model.receive(entry.host)!, catalogHead(page('1', rows)), 100);
+  }
+  let preset = 64;
+  const resolve = ({ rootId }: { rootId: string }) => (rootId === 'fourth' ? preset : 1);
+  const publish = () =>
+    model.publish(
+      [...all, a],
+      'ready',
+      102,
+      undefined,
+      () => assert.fail('single portrait'),
+      resolve,
+    );
+  assert.deepEqual(publish(), {
+    kind: 'update',
+    running: 4,
+    waiting: 1,
+    observedAt: 100,
+    partial: false,
+    offlineWaiting: false,
+    hostGroup: { count: 4, waiting: 1, presets: [64, 1, 1] },
+  });
+  assert.equal(publish(), undefined);
+  preset = 29;
+  const changed = publish();
+  assert.equal(changed?.kind, 'update');
+  assert.deepEqual(changed.hostGroup?.presets, [29, 1, 1]);
+  assert.equal(changed.observedAt, 100);
+  const fixed = model.publish(
+    all,
+    'ready',
+    103,
+    { kind: 'device', thumbnail: () => [9] },
+    undefined,
+    resolve,
+  );
+  assert.equal(fixed?.kind, 'update');
+  assert.deepEqual(fixed.avatarPng, [9]);
+  assert.equal(fixed.hostGroup, undefined);
+  const partial = model.publish(all, 'loading', 104, undefined, undefined, () =>
+    assert.fail('partial group'),
+  );
+  assert.equal(partial?.kind, 'update');
+  assert.equal(partial.hostGroup, undefined);
+  assert.deepEqual(model.selected(), []);
+  for (const count of [3, 2]) {
+    model.complete(model.receive(start[count].host)!, catalogHead(page('2', [])), 101);
+    const update = publish();
+    assert.equal(update?.kind, 'update');
+    assert.deepEqual(update.hostGroup, { count, waiting: 0, presets: Array(count).fill(1) });
+  }
+  const next = all.map(({ rootId }) => host(rootId, 2));
+  model.reconcile(environment(next, next));
+  assert.deepEqual(model.publish(next, 'ready', 105, undefined, undefined, resolve), {
+    kind: 'hidePortrait',
+  });
+});

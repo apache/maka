@@ -42,13 +42,13 @@ struct MakaLiveWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     if visible {
-                        ActivityAvatar(state: context.state, fresh: !historicalWaiting(context), placement: .large)
-                            .frame(width: 40, height: 40).privacySensitive()
+                        ExpandedPortrait(state: context.state, fresh: !historicalWaiting(context))
+                            .privacySensitive()
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     if visible {
-                        ActivityDetails(state: context.state, historicalWaiting: historicalWaiting(context))
+                        ExpandedDetails(state: context.state, historicalWaiting: historicalWaiting(context))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 10)
                             .padding(.bottom, 6)
@@ -127,6 +127,115 @@ private struct ActivityCard: View {
             MakaGlow(tint: phase.tint(fresh: fresh)).privacySensitive()
         }
         .clipped()
+    }
+}
+
+struct ExpandedPortrait: View {
+    @Environment(\.redactionReasons) private var redaction
+    let state: MakaActivity.ContentState
+    let fresh: Bool
+
+    var body: some View {
+        if fresh, redaction.isEmpty, let group = state.hostGroup {
+            ViewThatFits(in: .horizontal) {
+                if group.count > 3 {
+                    row(group, faces: 3, gap: 3)
+                    row(group, faces: 3, gap: 2)
+                }
+                if group.count == 2 {
+                    row(group, faces: 2, size: 30, gap: 4)
+                } else {
+                    row(group, faces: group.count == 3 ? 3 : 2, gap: 3)
+                }
+                row(group, faces: 1, gap: 3)
+                face(group, 0, size: 28).padding(.leading, 4)
+                Color.clear.frame(width: 0)
+            }
+            .frame(height: 40)
+            .accessibilityHidden(true)
+        } else {
+            ActivityAvatar(state: state, fresh: fresh, placement: .large)
+                .frame(width: 40, height: 40)
+        }
+    }
+
+    private func row(_ group: MakaActivity.HostGroup, faces: Int, size: CGFloat = 28, gap: CGFloat) -> some View {
+        HStack(spacing: gap) {
+            ForEach(0..<faces, id: \.self) { index in
+                face(group, index, size: size)
+            }
+            if group.count > faces {
+                Text(verbatim: "+\(group.count - faces)")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .padding(.horizontal, group.count - faces < 10 ? 4 : 6)
+                    .frame(minWidth: 28, minHeight: 28)
+                    .background(Color(white: 0.16), in: Capsule())
+            }
+        }
+        .fixedSize()
+        .padding(.leading, 4)
+    }
+
+    private func face(_ group: MakaActivity.HostGroup, _ index: Int, size: CGFloat) -> some View {
+        Group {
+            if let image = ActivityAvatar.preset(group.resource(at: index)) {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                MakaMark().padding(2)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct ExpandedDetails: View {
+    @Environment(\.redactionReasons) private var redaction
+    let state: MakaActivity.ContentState
+    let historicalWaiting: Bool
+
+    var body: some View {
+        if !historicalWaiting, redaction.isEmpty, let group = state.hostGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if state.waiting > 0 {
+                        status(state.waiting, phase: .waiting, title: "Waiting")
+                    }
+                    if state.running > 0 {
+                        status(state.running, phase: .running, title: "Running")
+                    }
+                    Spacer(minLength: 0)
+                    Label {
+                        Text(String(format: NSLocalizedString("%lld computers", comment: ""), Int64(group.count)))
+                    } icon: {
+                        Image(systemName: "laptopcomputer")
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.white.opacity(0.12), in: Capsule())
+                }
+                (Text("Observed at") + Text(" ") + Text(state.observedAt, style: .time))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+            .monospacedDigit()
+            .privacySensitive()
+        } else {
+            ActivityDetails(state: state, historicalWaiting: historicalWaiting)
+        }
+    }
+
+    private func status(_ count: Int, phase: ActivityPhase, title: LocalizedStringKey) -> some View {
+        let message: ActivityMessage = phase == .waiting ? .waiting(count) : .running(count)
+        let format = NSLocalizedString(message.localizationKey, comment: "")
+        return HStack(spacing: 4) {
+            Circle().fill(phase.tint(fresh: true)).frame(width: 6, height: 6)
+            Text(title)
+            if count > 1 { Text(verbatim: "×\(count)") }
+        }
+        .font(.subheadline.weight(.semibold))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(String(format: format, Int64(count))))
     }
 }
 
@@ -278,9 +387,7 @@ private func miniFresh(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     return false
 }
 
-private struct MiniCount: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isLuminanceReduced) private var reducedLuminance
+struct MiniCount: View {
     let state: MakaActivity.ContentState
     let fresh: Bool
 
@@ -302,17 +409,13 @@ private struct MiniCount: View {
     @ViewBuilder
     private func number(_ count: Int, key: String) -> some View {
         let label = Text(String(format: NSLocalizedString(key, comment: ""), Int64(count)))
-        let value = Text("\(count)")
-            .font(.system(.caption, design: .rounded).weight(.semibold))
+        Text(verbatim: MiniValue.digits(count))
+            .font(.system(size: count > 99 ? 11 : 12, weight: .semibold, design: .rounded))
             .monospacedDigit()
-            .minimumScaleFactor(0.75)
+            .fixedSize()
+            .frame(minWidth: count > 99 ? 24 : 17)
+            .padding(.trailing, 1)
             .accessibilityLabel(label)
-        if #available(iOS 17.0, *), !reduceMotion, !reducedLuminance {
-            value.contentTransition(.numericText(value: Double(count)))
-                .animation(.easeInOut(duration: 0.25), value: count)
-        } else {
-            value
-        }
     }
 }
 
@@ -329,7 +432,7 @@ private struct ActivityAvatar: View {
     enum Placement { case compact, minimal, large }
     let placement: Placement
 
-    private func preset(_ name: String) -> UIImage? {
+    fileprivate static func preset(_ name: String) -> UIImage? {
         // Loose @3x files in the extension bundle, not an asset catalog.
         guard let path = Bundle.main.path(forResource: name + "@3x", ofType: "png"),
               let image = UIImage(contentsOfFile: path) else {
@@ -342,13 +445,13 @@ private struct ActivityAvatar: View {
     private var portrait: UIImage? {
         guard let publicName = state.publicPresetResource else { return nil }
         if let name = state.presetResource {
-            if name == publicName { return preset(name) }
-            if let image = preset(name) { return image }
+            if name == publicName { return Self.preset(name) }
+            if let image = Self.preset(name) { return image }
         } else if let data = state.avatarPNG {
             if let image = UIImage(data: data, scale: 2) { return image }
             NSLog("Could not decode Live Activity portrait")
         }
-        return preset(publicName)
+        return Self.preset(publicName)
     }
 
     var body: some View {

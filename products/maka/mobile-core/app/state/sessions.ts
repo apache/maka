@@ -140,12 +140,23 @@ const appearanceSignal = () =>
   }>();
 
 const homeAppearance = appearanceSignal();
-const otherAppearance = appearanceSignal();
-export const activityOwner = signal<string>();
+const activitySlots = Array.from({ length: 3 }, () => ({
+  root: signal<string>(),
+  appearance: appearanceSignal(),
+}));
 
-export function activityAppearance() {
+export function selectActivityHosts(hosts: readonly { rootId: string }[]) {
+  activitySlots.forEach(({ root }, index) => root.set(hosts[index]?.rootId));
+}
+
+export function activityAppearances() {
   const home = homeAppearance();
-  return home && home.rootId === activityOwner() ? home : otherAppearance();
+  return activitySlots.map(({ root, appearance }) => {
+    const id = root();
+    if (home && home.rootId === id) return home;
+    const current = appearance();
+    if (current?.rootId === id) return current;
+  });
 }
 
 export function hostBakaAvatar(rootId: string) {
@@ -156,10 +167,12 @@ export function hostBakaAvatar(rootId: string) {
 
 export function watchBakaAppearance(home: () => string | undefined) {
   watchAppearance(home, homeAppearance);
-  watchAppearance(
-    computed(() => (activityOwner() === home() ? undefined : activityOwner())),
-    otherAppearance,
-  );
+  for (const { root, appearance } of activitySlots) {
+    watchAppearance(
+      computed(() => (root() === home() ? undefined : root())),
+      appearance,
+    );
+  }
 }
 
 function watchAppearance(

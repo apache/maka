@@ -74,7 +74,7 @@ mod ios_platform {
     use tokio_util::sync::CancellationToken;
 
     unsafe extern "C" {
-        fn maka_activity_update(
+        fn maka_activity_update_hosts(
             running: i32,
             waiting: i32,
             observed_at: f64,
@@ -82,6 +82,11 @@ mod ios_platform {
             offline_waiting: bool,
             device_portrait: bool,
             preset: u8,
+            hosts: i32,
+            waiting_slots: u8,
+            first: u8,
+            second: u8,
+            third: u8,
             png: *const u8,
             len: usize,
         );
@@ -177,14 +182,23 @@ mod ios_platform {
             offline_waiting: bool,
             portrait: Option<ActivityPortrait<'_>>,
         ) -> Result<(), String> {
+            let mut hosts = 0;
+            let mut waiting_slots = 0;
+            let mut slots = [0; 3];
             let (source, preset, png): (_, u8, &[u8]) = match portrait {
+                Some(ActivityPortrait::Hosts(group)) => {
+                    hosts = group.count;
+                    waiting_slots = group.waiting;
+                    slots[..group.presets.len()].copy_from_slice(&group.presets);
+                    (ActivityPortraitSource::Automatic, 0, &[])
+                }
                 Some(ActivityPortrait::Preset(id, source)) => (source, id, &[]),
                 Some(ActivityPortrait::Photo(bytes, source)) => (source, 0, bytes),
                 None => (ActivityPortraitSource::Automatic, 0, &[]),
             };
             // SAFETY: Native copies the borrowed bytes synchronously before dispatching.
             unsafe {
-                maka_activity_update(
+                maka_activity_update_hosts(
                     running,
                     waiting,
                     observed_at,
@@ -192,6 +206,11 @@ mod ios_platform {
                     offline_waiting,
                     matches!(source, ActivityPortraitSource::Device),
                     preset,
+                    hosts,
+                    waiting_slots,
+                    slots[0],
+                    slots[1],
+                    slots[2],
                     png.as_ptr(),
                     png.len(),
                 );
