@@ -2,6 +2,12 @@
   "name": "Maka",
   "id": "org.apache.maka.web",
   "capabilities": {
+    "network": {
+      "http": [
+        { "host": "api.github.com", "methods": ["GET"], "schemes": ["https"] },
+        { "host": "raw.githubusercontent.com", "methods": ["GET"], "schemes": ["https"] }
+      ]
+    },
     "windows": true,
     "clipboard": true,
     "picker": true,
