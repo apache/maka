@@ -99,3 +99,40 @@ test('unread reaction history survives until a later edit can recover it', async
   await drain();
   assert.deepEqual(JSON.parse(saved), ['👍', '🎉', '🚀']);
 });
+
+test('recent reactions replace invalid values only on a new edit', async () => {
+  for (const raw of ['', '{', '{}', 'null']) {
+    const writes = [];
+    const room = openRoom({
+      async getItem(k) {
+        return k === key ? raw : null;
+      },
+      async setItem(k, value) {
+        writes.push([k, JSON.parse(value)]);
+      },
+    });
+    room.quickReactionChoices();
+    await drain();
+    assert.deepEqual(writes, []);
+    room.recordRecentReaction('🎉');
+    await drain();
+    assert.deepEqual(writes, [[key, ['🎉']]]);
+  }
+});
+
+test('multiple edits waiting for the first read submit one merged history', async () => {
+  const read = Promise.withResolvers();
+  const writes = [];
+  const room = openRoom({
+    getItem: () => read.promise,
+    async setItem(k, value) {
+      writes.push(JSON.parse(value));
+    },
+  });
+  room.recordRecentReaction('👍');
+  room.recordRecentReaction('🎉');
+  room.recordRecentReaction('🔥');
+  read.resolve(JSON.stringify(['🚀', null, '👍']));
+  await drain();
+  assert.deepEqual(writes, [['🔥', '🎉', '👍', '🚀']]);
+});

@@ -86,13 +86,19 @@ const defaultReactionSignal = signal<string>('👍');
 let storageLoaded = false;
 let recentLoading: Promise<boolean> | undefined;
 let recentSaving = Promise.resolve();
+let saveQueued = false;
 
 function loadRecentReactions(): Promise<boolean> {
   recentLoading ??= Storage.getItem(RECENT_KEY)
     .then((raw) => {
       if (raw === null) return true;
-      const saved: unknown = JSON.parse(raw);
-      if (!Array.isArray(saved)) throw new Error('Invalid recent reactions');
+      let saved: unknown;
+      try {
+        saved = JSON.parse(raw);
+      } catch {
+        return true;
+      }
+      if (!Array.isArray(saved)) return true;
       const merged = new Set(recentEmojis());
       for (const emoji of saved) {
         if (merged.size >= MAX_RECENT) break;
@@ -137,10 +143,14 @@ export function recordRecentReaction(emoji: string) {
   if (!clean) return;
   const next = [clean, ...recentEmojis().filter((e) => e !== clean)].slice(0, MAX_RECENT);
   recentEmojis.set(next);
+  if (saveQueued) return;
+  saveQueued = true;
   const ready = loadRecentReactions();
   recentSaving = recentSaving
     .then(async () => {
-      if (await ready) await Storage.setItem(RECENT_KEY, JSON.stringify(recentEmojis()));
+      const loaded = await ready;
+      saveQueued = false;
+      if (loaded) await Storage.setItem(RECENT_KEY, JSON.stringify(recentEmojis()));
     })
     .catch((reason) => console.error('Saving recent reactions', reason));
 }
