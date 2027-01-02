@@ -328,6 +328,7 @@ export function MemoryEditor(props: SettingsPageProps & { target: MemoryTarget }
       <InsetGroup>
         <SettingField
           label={tr('What should Baka remember?')}
+          prose
           value={draft().content}
           edit={(content) => draft.update((prev) => ({ ...prev, content }))}
           disabled={work.busy()}

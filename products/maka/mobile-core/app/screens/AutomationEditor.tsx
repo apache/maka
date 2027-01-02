@@ -78,6 +78,7 @@ import {
   InsetGroup,
 } from '../ui';
 import { confirmDiscard } from '../ui/SheetHeader';
+import { SettingField } from './settings/SettingsForm';
 import type { AutomationScope } from './AutomationsScreen';
 
 function Field(props: {
@@ -86,7 +87,23 @@ function Field(props: {
   onChange: (value: string) => void;
   multiline?: boolean;
   placeholder?: string;
+  prose?: boolean;
+  numeric?: boolean;
 }) {
+  if (platform.os === 'ios') {
+    return (
+      <SettingField
+        label={props.label}
+        placeholder={props.placeholder}
+        value={props.value}
+        edit={props.onChange}
+        multiline={props.multiline}
+        prose={props.prose}
+        inline={props.prose && !props.multiline}
+        keyboard={props.numeric ? 'number-pad' : undefined}
+      />
+    );
+  }
   return (
     <View style={{ paddingHorizontal: 16, paddingVertical: 8, gap: 4 }}>
       <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{props.label}</Text>
@@ -435,6 +452,8 @@ export function AutomationEditor(props: {
     <Field
       label={label}
       value={String(draft()[key])}
+      prose={key === 'title' || key === 'intentBody'}
+      numeric={key === 'intervalAmount' || key === 'scriptIntervalAmount' || key === 'maxFires'}
       multiline={multiline}
       onChange={(value) => patch({ [key]: value })}
     />
@@ -643,6 +662,7 @@ export function AutomationEditor(props: {
                     <GroupDivider inset={16} />
                     <Field
                       label={tr('Day of month')}
+                      numeric
                       value={draft().repeatDayOfMonth ? String(draft().repeatDayOfMonth) : ''}
                       onChange={(value) => {
                         if (/^\d{0,2}$/.test(value)) patch({ repeatDayOfMonth: Number(value) });

@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { effect, platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import {
+  effect,
+  type InputRef,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  type JSX,
+} from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -64,12 +75,14 @@ export function DeviceDetailScreen(props: {
   const insets = safeAreaInsets();
   const showRelayAuth = signal(false);
   const relayToken = signal('');
+  let relayTokenInput: InputRef | undefined;
   const relayUrl = signal('');
   const showDiagnostics = signal(false);
   type Operation = 'check' | 'reconnect' | 'disconnect' | 'unpair' | 'rename';
   const operation = signal<Operation | null>(null);
   const busy = () => operation() !== null;
   const editedName = signal<string | null>(null);
+  const nameComposing = signal(false);
   const savingName = () => operation() === 'rename';
 
   const host = () => hostById(props.rootId);
@@ -143,7 +156,7 @@ export function DeviceDetailScreen(props: {
     });
 
   const handleRename = () => {
-    if (!hasNameEdit()) return;
+    if (nameComposing() || !hasNameEdit()) return;
     return run('rename', async () => {
       if (await renameSavedHost(props.rootId, computerName())) editedName.set(null);
     });
@@ -211,7 +224,7 @@ export function DeviceDetailScreen(props: {
                 key: 'save',
                 systemItem: 'save',
                 label: tr('Save'),
-                disabled: busy(),
+                disabled: busy() || nameComposing(),
                 onPress: () => void handleRename(),
               },
             ]
@@ -302,26 +315,44 @@ export function DeviceDetailScreen(props: {
                         accessibilityLabel={tr('Saved Host relay URL')}
                         value={relayUrl()}
                         disabled={busy()}
+                        autoCorrect={platform.os === 'ios' ? false : undefined}
+                        autoCapitalize={platform.os === 'ios' ? 'none' : undefined}
+                        autoComplete={platform.os === 'ios' ? 'url' : undefined}
+                        returnKeyType={platform.os === 'ios' ? 'next' : undefined}
+                        submitBehavior={platform.os === 'ios' ? 'submit' : undefined}
+                        onSubmit={
+                          platform.os === 'ios' ? () => relayTokenInput?.focus() : undefined
+                        }
+                        keyboardType={platform.os === 'ios' ? 'url' : undefined}
                         placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
                         onChange={({ value }) => relayUrl.set(value)}
                         style={{
                           minHeight: 44,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: token('grouped-bg'),
+                          ...(platform.os === 'ios'
+                            ? { backgroundColor: 'transparent' }
+                            : {
+                                paddingHorizontal: 10,
+                                borderRadius: 8,
+                                backgroundColor: token('grouped-bg'),
+                              }),
                           ...type.body,
                           color: token('foreground'),
                         }}
                       />
                     </View>
+                    <If when={platform.os === 'ios'}>
+                      <GroupDivider inset={0} />
+                    </If>
                     <View style={{ gap: 4 }}>
                       <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                         {tr('Relay Bearer token')}
                       </Text>
                       <Input
                         accessibilityLabel={tr('Saved Host relay Bearer token')}
+                        ref={(ref) => (relayTokenInput = ref)}
                         value={relayToken()}
                         disabled={busy()}
+                        returnKeyType={platform.os === 'ios' ? 'done' : undefined}
                         placeholder={tr('Paste relay token')}
                         masked
                         autoComplete="off"
@@ -330,9 +361,13 @@ export function DeviceDetailScreen(props: {
                         onChange={({ value }) => relayToken.set(value)}
                         style={{
                           minHeight: 44,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: token('grouped-bg'),
+                          ...(platform.os === 'ios'
+                            ? { backgroundColor: 'transparent' }
+                            : {
+                                paddingHorizontal: 10,
+                                borderRadius: 8,
+                                backgroundColor: token('grouped-bg'),
+                              }),
                           ...type.body,
                           color: token('foreground'),
                         }}
@@ -360,6 +395,11 @@ export function DeviceDetailScreen(props: {
                     value={computerName()}
                     disabled={busy()}
                     returnKeyType="done"
+                    onCompositionChange={
+                      platform.os === 'ios'
+                        ? ({ composing }) => nameComposing.set(composing)
+                        : undefined
+                    }
                     onChange={({ value }) => editedName.set(value)}
                     onSubmit={() => void handleRename()}
                     style={{

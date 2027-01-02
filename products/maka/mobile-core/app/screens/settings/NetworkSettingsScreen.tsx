@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal } from 'nsh';
+import { cleanup, effect, platform, signal } from 'nsh';
 import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
@@ -150,6 +150,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
         />
         <SettingField
           label={tr('Host')}
+          keyboard={platform.os === 'ios' ? 'url' : undefined}
           value={proxy().host}
           disabled={work.busy()}
           edit={(host) => edit({ host })}

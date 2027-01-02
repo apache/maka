@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, untracked } from 'nsh';
+import { cleanup, effect, platform, signal, untracked } from 'nsh';
 import type {
   AgentMcpConfigurationList,
   AgentWorkspace,
@@ -385,6 +385,7 @@ export function McpServerEditor(props: SettingsPageProps & { target: McpTarget }
         />
         <SettingField
           label={transport() === 'http' ? 'URL' : tr('Command')}
+          keyboard={platform.os === 'ios' && transport() === 'http' ? 'url' : undefined}
           value={address()}
           edit={address.set}
           disabled={work.busy() || requiresDesktop()}

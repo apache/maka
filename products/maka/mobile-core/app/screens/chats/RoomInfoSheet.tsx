@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, resource, Scroll, signal, Text, token, View } from 'nsh';
+import { computed, platform, resource, Scroll, signal, Text, token, View } from 'nsh';
 import { AlertDialog, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import {
   formatRoomLatency,
@@ -816,12 +816,14 @@ function RoomInvites(props: {
               accessibilityLabel={tr('Custom uses')}
               placeholder={`1–${MAX_ROOM_INVITE_USES}`}
               keyboardType="number-pad"
+              autoCorrect={platform.os === 'ios' ? false : undefined}
               value={customUses()}
               disabled={props.disabled}
               onChange={({ value }) => customUses.set(value)}
               style={{
                 minHeight: spacing.rowMinHeight,
                 ...type.body,
+                fontVariant: platform.os === 'ios' ? ['tabular-nums'] : undefined,
                 color: token('foreground'),
                 placeholderColor: token('muted-foreground'),
                 backgroundColor: 'transparent',

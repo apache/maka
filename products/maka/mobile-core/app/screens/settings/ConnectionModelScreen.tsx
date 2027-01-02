@@ -136,6 +136,8 @@ export function ConnectionModelScreen(
       <InsetGroup header={tr('Model')}>
         <SettingField
           label={tr('Name')}
+          inline
+          prose
           value={draft().displayName ?? ''}
           placeholder={inherited()?.label}
           edit={(displayName) => edit({ displayName: displayName || undefined })}

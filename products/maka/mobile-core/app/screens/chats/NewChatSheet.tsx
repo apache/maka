@@ -481,9 +481,10 @@ export function NewChatSheet(props: {
 
   const titleField = () => (
     <InsetGroup elevated header={props.directTask ? tr('Task name') : tr('Title (optional)')}>
-      <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+      <View style={{ paddingHorizontal: 16, paddingVertical: platform.os === 'ios' ? 0 : 10 }}>
         <Input
           ref={(ref) => (titleInput = ref)}
+          returnKeyType={platform.os === 'ios' ? 'done' : undefined}
           accessibilityLabel={props.directTask ? tr('Task name') : tr('Conversation title')}
           disabled={creating() || !!createdRoom()}
           value={title()}

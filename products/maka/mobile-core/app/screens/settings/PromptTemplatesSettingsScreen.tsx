@@ -264,6 +264,7 @@ export function PromptTemplateEditor(props: SettingsPageProps & { target: Prompt
         />
         <SettingField
           label={tr('Title (optional)')}
+          prose
           value={draft().title}
           disabled={work.busy()}
           edit={(title) => update({ title })}
@@ -272,6 +273,7 @@ export function PromptTemplateEditor(props: SettingsPageProps & { target: Prompt
       <InsetGroup>
         <SettingField
           label={tr('Prompt')}
+          prose
           value={draft().content}
           multiline
           disabled={work.busy()}
