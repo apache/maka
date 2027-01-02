@@ -578,6 +578,10 @@ export function ReplyMarkdown(
     onView?: (view: TextViewRef) => void;
     sessions: ReturnType<typeof createSpecSessions>;
     copyOwner: string;
+    renderPublication?: (
+      body: () => JSX.Element,
+      images: () => readonly ReplyImageSource[],
+    ) => JSX.Element;
     part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
     onLink: (url: string) => void;
@@ -865,11 +869,16 @@ export function ReplyMarkdown(
       />
     );
   };
-  if (typeof props.part === 'string' || !specExtensions)
-    return markdown(
-      () => props.body,
-      () => true,
-    );
+  if (typeof props.part === 'string' || !specExtensions) {
+    const body = () =>
+      markdown(
+        () => props.body,
+        () => true,
+      );
+    return props.renderPublication
+      ? props.renderPublication(body, () => gallery()?.sources ?? [])
+      : body();
+  }
 
   const parts = computed(() => {
     const live = props.part;

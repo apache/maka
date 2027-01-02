@@ -17,6 +17,8 @@
  * under the License.
  */
 
+export const maxPreviewBytes = 32 * 1024 * 1024;
+
 // Raster formats shared by the iOS decoder and agent.attachmentImage.
 const previewImageMimeTypes = new Set([
   'image/png',
@@ -27,6 +29,10 @@ const previewImageMimeTypes = new Set([
 ]);
 
 export const isPreviewableImage = (mimeType: string) => previewImageMimeTypes.has(mimeType);
+
+export function canThumbnail(info: { mimeType: string; bytes: number }) {
+  return isPreviewableImage(info.mimeType) && info.bytes > 0 && info.bytes <= maxPreviewBytes;
+}
 
 export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
 

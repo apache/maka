@@ -29,6 +29,7 @@ import type {
 import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
 import type { ReplyImageSource } from './replyImages';
+import { maxPreviewBytes } from './documentPreview';
 import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
@@ -65,7 +66,6 @@ function isRemote(preview: Preview): preview is Preview & Remote {
   return preview.location.kind === 'remote';
 }
 
-const maxPreviewBytes = 32 * 1024 * 1024;
 function pageLimit(source: PreviewSource, info?: AttachmentInfo) {
   return source.kind === 'workspace' || (info && !isPreviewableImage(info.mimeType))
     ? 256 * 1024

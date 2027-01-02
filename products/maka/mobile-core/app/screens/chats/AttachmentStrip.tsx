@@ -46,6 +46,7 @@ import {
   type DraftAttachment,
   type ReadyAttachment,
 } from '../../state/attachments';
+import { canThumbnail } from '../../state/documentPreview';
 import { showToast } from '../../state/hostPool';
 import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
@@ -567,13 +568,16 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   source: (item: T, index: number) => AgentAttachmentImageSource | undefined;
   onPreview?: OnAttachmentPreview;
   sheet?: boolean;
-  thumbnails?: { visible: boolean; inlineAttachment: AttachmentPreview['inlineAttachment'] };
+  thumbnails?: {
+    side: 'sent' | 'reply';
+    visible: boolean;
+    inlineAttachment: AttachmentPreview['inlineAttachment'];
+  };
 }) {
+  const alignment = () =>
+    props.thumbnails?.side === 'sent' ? ('flex-end' as const) : ('flex-start' as const);
   const isThumbnail = (item: T, index: number) =>
-    !!props.thumbnails &&
-    !!props.onPreview &&
-    !!props.source(item, index) &&
-    isPreviewableImage(item.mimeType);
+    !!props.thumbnails && !!props.onPreview && !!props.source(item, index) && canThumbnail(item);
   const hasImages = computed(() => props.items.some(isThumbnail));
   const multipleImages = computed(() => {
     let count = 0;
@@ -585,7 +589,7 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
         style={{
           maxWidth: props.thumbnails ? '100%' : undefined,
           gap: 4,
-          alignItems: props.thumbnails ? 'flex-end' : 'flex-start',
+          alignItems: alignment(),
         }}
       >
         <If when={hasImages()}>
@@ -595,11 +599,11 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                 ? {
                     flexDirection: 'row',
                     flexWrap: 'wrap',
-                    justifyContent: 'flex-end',
+                    justifyContent: alignment(),
                     maxWidth: 212,
                     gap: 4,
                   }
-                : { alignItems: 'flex-end', gap: 4 }
+                : { alignItems: alignment(), gap: 4 }
             }
           >
             <Each of={props.items}>

@@ -19,9 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { canThumbnail } from '../app/state/documentPreview.ts';
 import {
   bakaBefore,
   bakaRows,
+  publicationAttachments,
   insertWorkerReply,
   missingWorkerSequence,
   pendingWorkerReply,
@@ -286,4 +288,43 @@ test('an isolated first unread worker is a lower bound until the gap is loaded',
   assert.equal(complete.count, 4);
   assert.equal(complete.partial, false);
   assert.equal(complete.workerKey, pending.workerKey);
+});
+
+test('only supported, bounded Baka images not already shown in this reply get thumbnails', () => {
+  const image = {
+    id: 'a',
+    name: 'tool-result-image-0',
+    kind: 'image',
+    mimeType: 'image/png',
+    bytes: 60224,
+  } as const;
+  const pdf = {
+    id: 'b',
+    name: 'picture.png',
+    kind: 'pdf',
+    mimeType: 'application/pdf',
+    bytes: 42,
+  } as const;
+  const items = [image, pdf];
+  const [row] = bakaRows(7, [{ ...messages[0], attachments: items }]).get('turn')!;
+  assert.equal(row.files!.body, 'First');
+  assert.deepEqual(publicationAttachments(row.files!.items, []).filter(canThumbnail), [image]);
+  assert.deepEqual(
+    publicationAttachments(items, [
+      { kind: 'artifact', id: 'a', sessionId: 'other' },
+      { kind: 'workspace', path: 'a' },
+    ]),
+    items,
+  );
+  assert.deepEqual(
+    publicationAttachments(items, [
+      { kind: 'artifact', id: 'a' },
+      { kind: 'artifact', id: 'b' },
+    ]),
+    [pdf],
+  );
+  assert.equal(canThumbnail({ ...image, bytes: 0 }), false);
+  assert.equal(canThumbnail({ ...image, bytes: 32 * 1024 * 1024 }), true);
+  assert.equal(canThumbnail({ ...image, bytes: 32 * 1024 * 1024 + 1 }), false);
+  assert.equal(canThumbnail({ ...image, mimeType: 'image/svg+xml' }), false);
 });

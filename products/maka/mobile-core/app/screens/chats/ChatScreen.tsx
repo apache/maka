@@ -313,6 +313,7 @@ import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../stat
 import {
   bakaBefore,
   bakaRows,
+  publicationAttachments,
   insertWorkerReply,
   missingWorkerSequence,
   pendingWorkerReply,
@@ -3422,8 +3423,68 @@ export function ChatScreen(
     },
   });
   const PublicationBody = (props: { turn: DisplayTurn; publication: BakaPublication }) => {
-    const content = () => (
+    const selectable = (content: () => JSX.Element) => {
+      if (platform.os !== 'ios') return content();
+      const quote = (text: string) => publicationQuote(props.turn, props.publication, text);
+      return (
+        <QuoteSelectionArea
+          row={props.publication}
+          quotable
+          selecting={editingLayout()}
+          canQuote={canQuote()}
+          onQuote={(text) => addQuote(quote(text))}
+          onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
+          onAskSide={
+            canBranch() && publicationAnchor(props.turn)
+              ? (text) => {
+                  const selected = quote(text);
+                  if (!selected.anchor) return false;
+                  return askSide(
+                    { kind: 'row', anchor: selected.anchor, preview: text.slice(0, 80) },
+                    draftQuote(selected.sourceKey, selected.reference, selected.anchor),
+                  );
+                }
+              : undefined
+          }
+        >
+          {content()}
+        </QuoteSelectionArea>
+      );
+    };
+    return (
       <ReplyMarkdown
+        renderPublication={(content, images) => (
+          <>
+            <If when={!props.publication.files || props.publication.files.body.trim()}>
+              {() => selectable(content)}
+            </If>
+            <If when={props.publication.files}>
+              {(files) => (
+                <HistoryAttachments
+                  items={
+                    platform.os === 'ios'
+                      ? publicationAttachments(files().items, images())
+                      : files().items
+                  }
+                  source={(item) => ({ kind: 'artifact', id: item.id })}
+                  onPreview={openRemotePreview}
+                  thumbnails={
+                    platform.os === 'ios'
+                      ? {
+                          side: 'reply',
+                          visible:
+                            bakaConnection() != null &&
+                            baka()?.generation === bakaConnection() &&
+                            visibleRowKeys().has(props.publication.key),
+                          inlineAttachment: attachmentPreview.inlineAttachment,
+                        }
+                      : undefined
+                  }
+                />
+              )}
+            </If>
+          </>
+        )}
         copyOwner={props.publication.part}
         sessions={specSessions}
         part={props.publication.part}
@@ -3442,32 +3503,6 @@ export function ChatScreen(
         media={imagesFor(props.turn.first)}
         onLink={onLink}
       />
-    );
-    if (platform.os !== 'ios') return content();
-    const quote = (text: string) => publicationQuote(props.turn, props.publication, text);
-    return (
-      <QuoteSelectionArea
-        row={props.publication}
-        quotable
-        selecting={editingLayout()}
-        canQuote={canQuote()}
-        onQuote={(text) => addQuote(quote(text))}
-        onComment={canComment() ? (text) => commentQuote(quote(text)) : undefined}
-        onAskSide={
-          canBranch() && publicationAnchor(props.turn)
-            ? (text) => {
-                const selected = quote(text);
-                if (!selected.anchor) return false;
-                return askSide(
-                  { kind: 'row', anchor: selected.anchor, preview: text.slice(0, 80) },
-                  draftQuote(selected.sourceKey, selected.reference, selected.anchor),
-                );
-              }
-            : undefined
-        }
-      >
-        {content()}
-      </QuoteSelectionArea>
     );
   };
 
@@ -3799,6 +3834,7 @@ export function ChatScreen(
                   thumbnails={
                     platform.os === 'ios'
                       ? {
+                          side: 'sent',
                           visible: visibleRowKeys().has(props.turn.key),
                           inlineAttachment: attachmentPreview.inlineAttachment,
                         }
@@ -6366,20 +6402,7 @@ export function ChatScreen(
                                       </If>
                                     )}
                                   </If>
-                                  <If
-                                    when={!publication().files || publication().files?.body.trim()}
-                                  >
-                                    <PublicationBody turn={turn()} publication={publication()} />
-                                  </If>
-                                  <If when={publication().files}>
-                                    {(files) => (
-                                      <HistoryAttachments
-                                        items={files().items}
-                                        source={(item) => ({ kind: 'artifact', id: item.id })}
-                                        onPreview={openRemotePreview}
-                                      />
-                                    )}
-                                  </If>
+                                  <PublicationBody turn={turn()} publication={publication()} />
                                 </SwipeReply>
                               )}
                             </If>
