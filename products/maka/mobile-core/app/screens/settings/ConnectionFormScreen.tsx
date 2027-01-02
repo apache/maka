@@ -29,6 +29,7 @@ import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
 import { GroupRow, InsetGroup } from '../../ui';
+import { classifyModelDiscoveryOutcome } from '../../state/settings/modelDiscovery';
 import {
   connectionBasis,
   type ConnectionCatalog,
@@ -80,6 +81,7 @@ export function ConnectionFormScreen(
   const usageSecret = signal('');
   const team = signal('');
   const progress = signal('');
+  const discoveryNote = signal('');
   const login = signal<SettingsLoginPrompt | null>(null);
   const target = props.target;
   let initial: ReturnType<typeof suggestConnection>;
@@ -132,6 +134,7 @@ export function ConnectionFormScreen(
     enabled.set(facts?.enabled ?? true);
     compaction.set(configuration().serverSideCompaction === true);
     overlay.set(initialOverlay());
+    discoveryNote.set('');
   };
   const reload = () => void work.run(load);
   const dirtyDetails = () =>
@@ -243,9 +246,17 @@ export function ConnectionFormScreen(
   const discover = () =>
     work.run(async () => {
       progress.set(tr('Discovering models…'));
+      discoveryNote.set('');
       try {
         const result = await rpc.mutate('settingsSetup', 'discoverModels', detail()!.target);
-        if (result.kind !== 'ready')
+        const outcome = classifyModelDiscoveryOutcome(result);
+        if (outcome === 'empty') {
+          discoveryNote.set(
+            tr('No models were discovered from this endpoint. You can add a model manually.'),
+          );
+          return;
+        }
+        if (outcome !== 'ready')
           throw new Error(tr('Could not load models.'), { cause: result.kind });
         props.onChanged();
         await load();
@@ -500,7 +511,7 @@ export function ConnectionFormScreen(
         </InsetGroup>
       </If>
       <If when={detail() && (provider()?.descriptor.discovery || models().length)}>
-        <InsetGroup header={tr('Models')}>
+        <InsetGroup header={tr('Models')} footer={discoveryNote() || undefined}>
           <If when={provider()?.descriptor.discovery}>
             <GroupRow
               title={tr('Discover models')}

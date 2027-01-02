@@ -23,6 +23,7 @@ import {
   computeIncomingDiffHighlights,
   joinFrontmatter,
   splitFrontmatter,
+  updateFrontmatterTags,
   type DiffSummary,
   type RichDocNode,
 } from './markdownCodec.ts';
@@ -1262,6 +1263,27 @@ export function createNotesDocSession(options: {
     });
   };
 
+  const applyTags = (tags: readonly string[]) => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return;
+    const markdown = serializeCurrentMarkdown(doc);
+    const next = updateFrontmatterTags(markdown, tags);
+    if (
+      next === markdown &&
+      markdown === doc.diskText &&
+      doc.save.kind === 'clean' &&
+      !doc.inflightSave &&
+      !doc.pendingWatch &&
+      !doc.pendingExternalLoad &&
+      !pendingExternal &&
+      !composing &&
+      !doc.error
+    )
+      return;
+
+    return applyFrontmatterMarkdown(next);
+  };
+
   const replaceMarkdown = async (
     nextMarkdown: string,
     expectedDoc?: LoadedDoc,
@@ -1534,6 +1556,7 @@ export function createNotesDocSession(options: {
     resolveConflict,
     markEditorUpdated,
     applyFrontmatterMarkdown,
+    applyTags,
     replaceMarkdown,
     enterRawMarkdown,
     setRawMarkdown,

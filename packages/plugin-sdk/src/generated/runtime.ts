@@ -312,6 +312,8 @@ export type RuntimeProtocol =
   | AgentHistoryLandmarksRead
   | AgentHistoryLandmarks
   | AgentHistoryLandmark
+  | AgentSetReplyStarred
+  | AgentStarredReplies
   | AgentHistoryPromptRead
   | AgentHistoryPrompt
   | AgentDeliveryPage
@@ -1387,7 +1389,7 @@ export type ComputerElement =
   | {
       id?: string | null;
       role: string;
-      name: string;
+      name?: string;
       /**
        * @minItems 2
        * @maxItems 2
@@ -2562,6 +2564,7 @@ export type SettingsConnectionDetail =
 export type ApiProtocol = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
 export type ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type RelayServiceTier = 'fast';
+export type RealtimeProtocol = 'openai_live' | 'openai_realtime' | 'gemini_live' | 'minicpm';
 export type UsageAuthentication = 'provider' | 'access_key' | 'team_access_key';
 export type SettingsCredentialLoginResult =
   | {
@@ -4117,7 +4120,8 @@ export type AgentInteractionKind =
   | 'permissions'
   | 'form'
   | 'client_capability'
-  | 'system_permission';
+  | 'system_permission'
+  | 'human_handover';
 export type InteractionAnswer =
   | {
       kind: 'session_approval';
@@ -4161,6 +4165,12 @@ export type InteractionAnswer =
     }
   | {
       kind: 'system_permission_cancel';
+    }
+  | {
+      kind: 'human_handover_confirm';
+    }
+  | {
+      kind: 'human_handover_cancel';
     };
 export type Decision = 'allow' | 'deny';
 export type PermissionDecision =
@@ -4253,6 +4263,13 @@ export type InteractionRequest =
        */
       application: string;
       applicationLocation?: SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'human_handover';
+      toolUseId: string;
+      processRef: string;
+      reason: string;
+      promptKind: HumanHandoverPromptKind;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4378,6 +4395,7 @@ export type GrantScope =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type HumanHandoverPromptKind = 'secret_prompt' | 'suspected_prompt' | 'explicit_handover';
 export type InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4432,6 +4450,10 @@ export type InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'human_handover_completed';
       committedAt: number;
     }
   | {
@@ -4658,6 +4680,21 @@ export type ShellOutput =
       redacted: boolean;
     };
 export type PipeStream = 'stdout' | 'stderr';
+/**
+ * Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.
+ */
+export type AwaitingInput =
+  | {
+      kind: 'secret_prompt';
+    }
+  | {
+      kind: 'suspected_prompt';
+      prompt?: string | null;
+    }
+  | {
+      kind: 'explicit_handover';
+      reason: string;
+    };
 export type TerminalOutcome_TerminalPage =
   | {
       kind: 'completed';
@@ -4780,6 +4817,7 @@ export type AgentCompletionRegistration = 'registered';
 export type AgentDeliveryFact =
   | {
       kind: 'opened';
+      backend?: AgentRunBackend | null;
     }
   | {
       kind: 'executor_started';
@@ -4882,15 +4920,15 @@ export type AgentDeliveryFact =
       failed: boolean;
     };
 /**
+ * Execution kind frozen at admission, independent of the next-turn preference.
+ */
+export type AgentRunBackend = 'model' | 'executor';
+/**
  * Recorded Host settlement for presentation; returned is not business success.
  * Foreign/provider results do not establish this Host evidence.
  */
 export type ToolSettlement = 'returned' | 'failed' | 'unknown' | 'rejected';
 export type AgentContentKind = 'text' | 'thinking';
-/**
- * Execution kind frozen at admission, independent of the next-turn preference.
- */
-export type AgentRunBackend = 'model' | 'executor';
 export type AgentRunState = 'admitted' | 'running' | 'waiting_for_user';
 /**
  * Live recovery state while an active run is retrying after an interruption.
@@ -5984,6 +6022,11 @@ export interface QuoteRef {
   text: string;
   label?: string | null;
   sourceTurnId?: string | null;
+  /**
+   * Complete source text for outbox-backed messages whose quoted excerpt may be partial.
+   * The Host fills this from the canonical Baka outbox before persisting the user input.
+   */
+  sourceSnapshot?: string | null;
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;
@@ -7272,6 +7315,7 @@ export interface ComputerReply {
   stop?: ComputerStop | null;
   unknownStep?: number | null;
   elements: ComputerElement[];
+  windows?: ComputerWindowSummary[] | null;
   frame?: ComputerFrame | null;
   results: unknown[];
   error?: string | null;
@@ -7279,6 +7323,11 @@ export interface ComputerReply {
 export interface ComputerStop {
   reason: string;
   nextStep: number;
+}
+export interface ComputerWindowSummary {
+  id: string;
+  app: string;
+  title?: string;
 }
 export interface ComputerFrame {
   width: number;
@@ -7992,6 +8041,7 @@ export interface SettingsConnectionSummary {
   enabled: boolean;
   enabledModelCount: number;
   usageLimits: boolean;
+  discovery: boolean;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can
@@ -8123,6 +8173,7 @@ export interface SettingsProviderSummary {
   identity: Identity;
   label: string;
   authentication: SettingsProviderAuthenticationSummary[];
+  realtime?: RealtimeProtocol[];
 }
 export interface SettingsProviderAuthenticationSummary {
   label: string;
@@ -9722,6 +9773,7 @@ export interface ShellSnapshot {
   failureMessage?: string;
   revision: number;
   output?: ShellOutput;
+  awaitingInput?: AwaitingInput;
 }
 export interface TerminalCursor {
   x: number;
@@ -9925,6 +9977,21 @@ export interface AgentRoomReply {
 export interface HistoryOrder {
   path: number[];
   itemIndex: number;
+}
+export interface AgentSetReplyStarred {
+  sessionId: string;
+  position: HistoryRowAddress;
+  starred: boolean;
+}
+export interface AgentStarredReplies {
+  replies: AgentStarredReply[];
+}
+export interface AgentStarredReply {
+  position: HistoryRowAddress;
+  order: HistoryOrder;
+  turnId?: string | null;
+  importedTurn: number | null;
+  label: string;
 }
 export interface AgentHistoryPromptRead {
   sessionId: string;

@@ -18,7 +18,18 @@
  */
 
 import { MakaUiProvider } from '@maka-agent/ui';
-import { cleanup, computed, effect, host as shell, mount, signal, Text, View, type JSX } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  host as shell,
+  mount,
+  signal,
+  Storage,
+  Text,
+  View,
+  type JSX,
+} from 'nsh';
 import type { SettingsPageInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { realtime } from '../../app/bakaRealtime';
 import { BakaRealtimeSettings } from '../../app/BakaRealtimeSettings';
@@ -94,13 +105,44 @@ function Fixture() {
     }),
   );
 
-  void realtime.initialize(async () => 'baka');
+  void (async () => {
+    const seeded = (shell?.params as { storedPrefs?: string } | undefined)?.storedPrefs;
+    if (typeof seeded === 'string') {
+      await Storage.setItem('maka.baka.realtime', seeded);
+    }
+    await realtime.initialize(async () => 'baka');
+  })();
 
-  const opened = signal(false);
+  const opened = signal<string | null>(null);
+  let pendingSaved: ((id: string) => void) | undefined;
+  cleanup(
+    shell.on('fixture.completeConnection', (payload: unknown) => {
+      const id = (payload as { connectionId?: string })?.connectionId;
+      if (id) pendingSaved?.(id);
+    }),
+  );
+  cleanup(
+    shell.on('fixture.setLocale', (payload: unknown) => {
+      const locale = (payload as { locale?: string })?.locale;
+      if (locale) currentLocale.set(locale);
+    }),
+  );
+  cleanup(
+    shell.on('fixture.startCall', () => {
+      realtime.start(false);
+    }),
+  );
   const input: SettingsPageInput = {
     settings: {
       attach: () => () => {},
-      openConnections: () => opened.set(true),
+      openConnections: (options) => {
+        pendingSaved = options?.onConnectionSaved;
+        opened.set(
+          options
+            ? `connections opened:${options.mode ?? 'list'}:${options.realtimeBackend ?? 'none'}`
+            : 'connections opened',
+        );
+      },
     },
   };
 
@@ -116,8 +158,13 @@ function Fixture() {
             `fired:call=${callTriggers()},launcher=${launcherTriggers()},typing=${typingTriggers()}`
           }
         </Text>
-        <If when={opened()}>
-          <Text>connections opened</Text>
+        <Text>
+          {() =>
+            `mode:${realtime.preferences().callMode}|cascade:${realtime.preferences().cascadeConnectionId ?? 'none'}/${realtime.preferences().cascadeModel ?? 'none'}|voice:${realtime.preferences().cascadeVoice ?? 'default'}`
+          }
+        </Text>
+        <If when={!!opened()}>
+          <Text>{() => opened()!}</Text>
         </If>
         <BakaRealtimeSettings quick={quick} input={input} />
       </View>

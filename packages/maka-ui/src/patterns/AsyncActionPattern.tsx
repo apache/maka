@@ -19,7 +19,7 @@
 
 import { cleanup, signal, Text, View, type JSX, type ViewStyle } from 'nsh';
 import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
-import { useResolvedTheme } from '../runtime/context.tsx';
+import { useResolvedTheme, useUiShared } from '../runtime/context.tsx';
 import { Button } from '../components/Button.tsx';
 import { Callout } from '../components/Feedback.tsx';
 import { PatternActionBar, TaskPatternScope } from './actionScope.tsx';
@@ -80,6 +80,7 @@ export type AsyncActionPatternProps = {
  */
 export function AsyncActionPattern(props: AsyncActionPatternProps): JSX.Element {
   const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const surface = () => props.surface ?? 'panel';
   const smallSize = () => theme().typography.fontSizes.small;
 
@@ -163,11 +164,13 @@ export function AsyncActionPattern(props: AsyncActionPatternProps): JSX.Element 
     return p === null ? null : Math.round(p * 100);
   };
 
+  const progressScale = () => Math.max(0, Math.min(1, progressValue() ?? 0));
+
   const progressTransition = (): ViewStyle =>
     theme().reducedMotion || theme().terminal
       ? {}
       : {
-          transition: `width ${theme().motion.slide}ms ${theme().motion.ease}`,
+          transition: `transform ${theme().motion.slide}ms ${theme().motion.ease}`,
         };
 
   return (
@@ -269,7 +272,9 @@ export function AsyncActionPattern(props: AsyncActionPatternProps): JSX.Element 
                 <View
                   style={{
                     height: '100%',
-                    width: `${progressPercent() ?? 0}%`,
+                    width: '100%',
+                    transformOrigin: shared.isRtl() ? '100% 50%' : '0% 50%',
+                    transform: [{ scaleX: progressScale() }],
                     borderRadius: progressRecipe().trackRadius,
                     backgroundColor: progressRecipe().fillColor,
                     ...progressTransition(),

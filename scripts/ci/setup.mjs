@@ -233,7 +233,6 @@ export async function installForge({
         `FORGE_HOME=${home}`,
         `FORGE_CARGO=${cargo.trim()}`,
         `MAKA_CI_FORGE_VERSION=${version}`,
-        'FORGE_NO_LLVM_FALLBACK=1',
         // Parallel rustc queries overflow monty's strum FromRepr discriminant chain.
         'FORGE_THREADS=1',
         ...(process.platform === 'win32' || (targets ?? '').includes('-windows-')

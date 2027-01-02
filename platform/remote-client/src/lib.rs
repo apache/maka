@@ -35,7 +35,7 @@ pub use client::{
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
-pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
+pub use pairing::{PairingDevice, PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use progress::DialStage;
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{
@@ -48,6 +48,7 @@ pub use maka_remote_pairing::{
     DeviceIdentity, PairingNameError, RelayEndpoint, directory::*, validate_pairing_name,
 };
 pub use maka_remote_transport::{
-    PathSummary, SLEEP_WATCH_TICK, ServerProfile, ServerRelayTarget, StreamBudgetExhausted,
-    TlsTrust, sleep_resume_detected,
+    ConnectionStats, OPEN_BI_TIMEOUT, PathSummary, SLEEP_WATCH_TICK, ServerProfile,
+    ServerRelayTarget, StreamBudgetExhausted, TlsTrust, sleep_resume_detected,
+    transport_diagnostic,
 };

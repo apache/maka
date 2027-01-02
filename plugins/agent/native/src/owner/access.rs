@@ -345,7 +345,7 @@ impl RunAccess {
     pub(crate) fn resources_only(&self) -> bool {
         self.owner
             .upgrade()
-            .is_some_and(|owner| owner.settings.baka && owner.baka.is(&self.execution.session_id))
+            .is_some_and(|owner| owner.is_baka_memory_session(&self.execution.session_id))
     }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
@@ -696,7 +696,9 @@ impl RunAccess {
             }
             backend => is_external_backend_spec(backend),
         };
-        if !external_cli {
+        if external_cli {
+            current.permissions.access = WorkspaceAccess::DangerFullAccess;
+        } else {
             Owner::apply_native_access(&mut current);
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.

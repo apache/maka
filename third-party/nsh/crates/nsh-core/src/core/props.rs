@@ -2857,92 +2857,157 @@ impl<M: TextEngine> Core<M> {
                     return Ok(());
                 };
                 let c = &mut input.config;
-                let remeasure = match prop {
+                let (changed, remeasure) = match prop {
                     Prop::Placeholder(text) => {
-                        c.placeholder = text;
-                        true
+                        let changed = c.placeholder != text;
+                        if changed {
+                            c.placeholder = text;
+                        }
+                        (changed, true)
                     }
                     Prop::Multiline(multiline) => {
-                        c.multiline = multiline;
-                        // Only a multiline input shows a built-in bar.
-                        self.scrollbars_pending.push(key);
-                        true
+                        let changed = c.multiline != multiline;
+                        if changed {
+                            c.multiline = multiline;
+                            // Only a multiline input shows a built-in bar.
+                            self.scrollbars_pending.push(key);
+                        }
+                        (changed, true)
                     }
                     Prop::PlaceholderColor(color) => {
-                        c.placeholder_color = color;
-                        false
+                        let changed = c.placeholder_color != color;
+                        if changed {
+                            c.placeholder_color = color;
+                        }
+                        (changed, false)
                     }
                     Prop::Secure(secure) => {
-                        c.secure = secure;
-                        false
+                        let changed = c.secure != secure;
+                        if changed {
+                            c.secure = secure;
+                        }
+                        (changed, false)
                     }
                     Prop::KeyboardType(keyboard) => {
-                        c.keyboard = keyboard;
-                        false
+                        let changed = c.keyboard != keyboard;
+                        if changed {
+                            c.keyboard = keyboard;
+                        }
+                        (changed, false)
                     }
                     Prop::KeyboardAppearance(appearance) => {
-                        c.keyboard_appearance = appearance;
-                        false
+                        let changed = c.keyboard_appearance != appearance;
+                        if changed {
+                            c.keyboard_appearance = appearance;
+                        }
+                        (changed, false)
                     }
-                    Prop::ReturnKeyType(key) => {
-                        c.return_key = key;
-                        false
+                    Prop::ReturnKeyType(return_key) => {
+                        let changed = c.return_key != return_key;
+                        if changed {
+                            c.return_key = return_key;
+                        }
+                        (changed, false)
                     }
                     Prop::AutoCapitalize(mode) => {
-                        c.auto_capitalize = mode;
-                        false
+                        let changed = c.auto_capitalize != mode;
+                        if changed {
+                            c.auto_capitalize = mode;
+                        }
+                        (changed, false)
                     }
                     Prop::AutoCorrect(on) => {
-                        c.auto_correct = on;
-                        false
+                        let changed = c.auto_correct != on;
+                        if changed {
+                            c.auto_correct = on;
+                        }
+                        (changed, false)
                     }
                     Prop::MaxLength(len) => {
-                        c.max_length = len;
-                        false
+                        let changed = c.max_length != len;
+                        if changed {
+                            c.max_length = len;
+                        }
+                        (changed, false)
                     }
                     Prop::Readonly(on) => {
-                        c.editable = !on;
-                        false
+                        let editable = !on;
+                        let changed = c.editable != editable;
+                        if changed {
+                            c.editable = editable;
+                        }
+                        (changed, false)
                     }
                     Prop::SubmitBehavior(behavior) => {
-                        c.submit_behavior = behavior;
-                        false
+                        let changed = c.submit_behavior != behavior;
+                        if changed {
+                            c.submit_behavior = behavior;
+                        }
+                        (changed, false)
                     }
                     Prop::PasteBehavior(behavior) => {
-                        c.paste_behavior = behavior;
-                        false
+                        let changed = c.paste_behavior != behavior;
+                        if changed {
+                            c.paste_behavior = behavior;
+                        }
+                        (changed, false)
                     }
                     Prop::PasteMaxSize(max) => {
-                        c.paste_max_size = max;
-                        false
+                        let changed = c.paste_max_size != max;
+                        if changed {
+                            c.paste_max_size = max;
+                        }
+                        (changed, false)
                     }
                     Prop::AutoFocus(on) => {
-                        c.auto_focus = on;
-                        false
+                        let changed = c.auto_focus != on;
+                        if changed {
+                            c.auto_focus = on;
+                        }
+                        (changed, false)
                     }
                     Prop::SelectTextOnFocus(on) => {
-                        c.select_text_on_focus = on;
-                        false
+                        let changed = c.select_text_on_focus != on;
+                        if changed {
+                            c.select_text_on_focus = on;
+                        }
+                        (changed, false)
                     }
                     Prop::Caret(on) => {
-                        c.caret_hidden = !on;
-                        false
+                        let caret_hidden = !on;
+                        let changed = c.caret_hidden != caret_hidden;
+                        if changed {
+                            c.caret_hidden = caret_hidden;
+                        }
+                        (changed, false)
                     }
                     Prop::InputAccessoryViewId(name) => {
-                        c.accessory_id = name;
-                        false
+                        let changed = c.accessory_id != name;
+                        if changed {
+                            c.accessory_id = name;
+                        }
+                        (changed, false)
                     }
                     Prop::SelectionColor(color) => {
-                        c.selection_color = color;
-                        false
+                        let changed = c.selection_color != color;
+                        if changed {
+                            c.selection_color = color;
+                        }
+                        (changed, false)
                     }
                     Prop::CaretColor(color) => {
-                        c.caret_color = color;
-                        false
+                        let changed = c.caret_color != color;
+                        if changed {
+                            c.caret_color = color;
+                        }
+                        (changed, false)
                     }
                     Prop::AutoFill(fill) => {
-                        c.auto_fill = fill;
-                        false
+                        let changed = c.auto_fill != fill;
+                        if changed {
+                            c.auto_fill = fill;
+                        }
+                        (changed, false)
                     }
                     Prop::Selection(start, end) => {
                         // Applied after the batch's value.
@@ -2953,9 +3018,11 @@ impl<M: TextEngine> Core<M> {
                     }
                     _ => return Ok(()),
                 };
-                flags |= dirty::INPUT;
-                if remeasure {
-                    self.measure_input(key);
+                if changed {
+                    flags |= dirty::INPUT;
+                    if remeasure {
+                        self.measure_input(key);
+                    }
                 }
             }
         }

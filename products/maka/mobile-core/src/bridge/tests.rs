@@ -22,6 +22,7 @@ use super::{
     *,
 };
 use futures_util::{SinkExt, StreamExt};
+use maka_remote_client::DeviceIdentity;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use uuid::Uuid;
@@ -81,7 +82,9 @@ async fn directory_fixture(
         status,
         directory,
         200,
-        bridge.dispatch(method, input),
+        // Keep the large dispatch future out of nested fixture and join! frames.
+        Box::pin(bridge.dispatch(method, input)),
+        async {},
     )
     .await
     .unwrap()
@@ -93,10 +96,12 @@ async fn with_directory<T>(
     directory: &Value,
     health_status: u16,
     call: impl Future<Output = T>,
+    before_reply: impl Future<Output = ()>,
 ) -> T {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let serve = async {
+        let mut hook = Some(before_reply);
         loop {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -119,7 +124,12 @@ async fn with_directory<T>(
             let (code, body) = match request.split_whitespace().nth(1).unwrap() {
                 "/api/v1/devices/join" => (200, json!({"deviceToken": "device-secret"})),
                 "/api/v1/health" => (health_status, json!({"ok": true, "relayUrls": []})),
-                "/api/v1/directory" => (status, directory.clone()),
+                "/api/v1/directory" => {
+                    if let Some(hook) = hook.take() {
+                        hook.await;
+                    }
+                    (status, directory.clone())
+                }
                 path => panic!("unexpected request: {path}"),
             };
             let body = body.to_string();
@@ -159,7 +169,8 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
     let other_root = "b".repeat(64);
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
     let other_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
-    let directory = roster(bridge, &root, &peer, false);
+    let mut directory = roster(bridge, &root, &peer, false);
+    directory["hosts"][0]["authorizationId"] = json!(Uuid::new_v4());
     let join = json!({"serverUrl": format!("http://{}", listener.local_addr().unwrap()),
         "inviteToken": "one-time", "deviceName": "Phone"});
     let joined =
@@ -191,6 +202,7 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
             "relays": [], "directEndpoints": []
         }))
         .unwrap();
+        let pairing = profile.pairing_id();
         bridge.persist_profile(&profile).await.unwrap();
         bridge
             .state
@@ -205,7 +217,9 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
             .iter()
             .find(|host| host["rootId"].as_str() == Some(root.as_str()))
             .unwrap();
-        assert_eq!(entry["paired"], saved_root == &root && saved_peer == &peer);
+        let same_host = saved_root == &root && saved_peer == &peer;
+        assert_eq!(entry["paired"], same_host);
+        assert_eq!(entry["pairingId"], json!(same_host.then_some(pairing)));
     }
 
     let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -243,6 +257,38 @@ async fn snapshot_reports_pairing_only_for_the_directory_peer() {
         .unwrap();
     assert_eq!(entry["paired"], false);
     assert_eq!(entry["mirrored"], true);
+    assert_eq!(removed["connections"][&root]["status"], "offline");
+
+    let paired: HostProfile = serde_json::from_value(json!({
+        "rootId": root, "hostName": "Paired Host", "hostPeerId": peer,
+        "relays": [], "directEndpoints": ["settings"]
+    }))
+    .unwrap();
+    bridge.persist_profile(&paired).await.unwrap();
+    bridge
+        .state
+        .lock()
+        .await
+        .profiles
+        .insert(root.clone(), paired);
+    let (generation, _, _server) = dictation_anchor(bridge, &root, Authority::Server).await;
+    let removed = bridge
+        .dispatch("ios.removeHost", json!({"rootId": root}))
+        .await
+        .unwrap();
+    assert_eq!(
+        removed["connections"][&root]["connection"]["generation"],
+        generation
+    );
+    assert_eq!(
+        removed["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["rootId"] == root)
+            .count(),
+        1
+    );
     attached.close().await.unwrap();
 }
 
@@ -576,7 +622,13 @@ async fn directory_denial_fences_server_calls_and_mirror_even_across_recovery() 
             admit_anchor(&host, &root, session)
         );
         let connected = bridge
-            .install(generation, connection.unwrap(), "quic", None)
+            .install_observed(
+                bridge.trace("host", ""),
+                generation,
+                connection.unwrap(),
+                "quic",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1368,8 +1420,17 @@ async fn admit_anchor(
     session: Uuid,
 ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     let mut ws = open_anchor(listener).await;
+    send_connected(&mut ws, root, session).await;
+    ws
+}
+
+async fn send_connected(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    root: &str,
+    session: Uuid,
+) {
     send_frame(
-        &mut ws,
+        ws,
         json!({"kind":"connected", "value":{
             "version":1,"epoch":Uuid::new_v4(),"session":session,
             "source":{"stateDomain":root,"deployment":Uuid::new_v4(),"revision":1},
@@ -1378,7 +1439,6 @@ async fn admit_anchor(
         }}),
     )
     .await;
-    ws
 }
 
 async fn open_rpc(
@@ -1429,7 +1489,13 @@ async fn dictation_anchor(
         admit_anchor(&host, root, Uuid::new_v4())
     );
     let snapshot = bridge
-        .install(generation, connection.unwrap(), "quic", None)
+        .install_observed(
+            bridge.trace("host", ""),
+            generation,
+            connection.unwrap(),
+            "quic",
+            None,
+        )
         .await
         .unwrap();
     let choice = snapshot["connections"][root]["connection"]
@@ -1631,6 +1697,7 @@ async fn dictation_checks_live_directory_grants_even_when_health_is_down() {
             directory,
             500,
             bridge.verify_dictation(&root, generation, "deepseek", 7),
+            async {},
         )
         .await
     };
@@ -1844,7 +1911,13 @@ async fn background_refresh_hands_off_one_paired_head_and_respects_disconnect() 
         admit_anchor(&listener, "root", session)
     );
     bridge
-        .install(generation, connection.unwrap(), "quic", None)
+        .install_observed(
+            bridge.trace("host", ""),
+            generation,
+            connection.unwrap(),
+            "quic",
+            None,
+        )
         .await
         .unwrap();
     let page = json!({"revision":"digest","sessions":[{"id":"fresh"}],"after":null});
@@ -1920,7 +1993,13 @@ async fn background_refresh_keeps_fast_host_when_another_stalls_and_foreground_c
             admit_anchor(&listener, root, session)
         );
         bridge
-            .install(generation, connection.unwrap(), "quic", None)
+            .install_observed(
+                bridge.trace("host", ""),
+                generation,
+                connection.unwrap(),
+                "quic",
+                None,
+            )
             .await
             .unwrap();
         fixtures.push((listener, session, anchor));
@@ -2337,6 +2416,24 @@ async fn background_refresh_reports_waiting_for_connected_on_deadline() {
         .unwrap();
     assert_eq!(event["stage"], "waitConnected");
     assert_eq!(event["outcome"], "timedOut");
+    let log = host
+        .bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    let failure = &log[0];
+    assert!(failure["errorChain"].to_string().contains("TimedOut"));
+    assert_eq!(
+        failure["stageMs"],
+        failure["timings"].as_array().unwrap().last().unwrap()[1]
+    );
+    assert!(
+        failure["budgets"]["waitConnected"]["sharedRemainingAtEntryMs"]
+            .as_u64()
+            .unwrap()
+            <= 1000
+    );
+    assert!(failure["budgets"]["waitConnected"]["ownMs"].is_null());
     assert!(event["at"].as_u64().is_some());
 }
 
@@ -2372,4 +2469,565 @@ async fn diagnostics_require_opt_in_and_reject_payloads_before_writing() {
     let data = std::fs::read_to_string(dir.path().join("Diagnostics").join(file)).unwrap();
     assert!(data.contains("ticket"));
     assert!(!data.contains("fixture-secret"));
+}
+
+#[tokio::test]
+async fn diagnostics_keep_connection_identity_through_delivery_loss_and_retry() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let policy = bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (generation, _, anchor) = progress_host(bridge, &listener, "root").await;
+    let delivery = json!({"kind":"record","step":{"epoch":policy["epoch"],"stage":"firstWatchDelivery","outcome":"ok","root":"root","ms":17,"generation":generation}});
+    bridge.diagnostic_request(delivery.clone()).await.unwrap();
+    drop(anchor);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while bridge.state.lock().await.connections.contains_key("root") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, _, _new) = progress_host(bridge, &listener, "root").await;
+    bridge.diagnostic_request(delivery).await.unwrap();
+    let stale_probe = json!({"kind":"record","step":{
+        "epoch":policy["epoch"],"stage":"probe","outcome":"failed",
+        "root":"root","ms":18,"generation":generation
+    }});
+    bridge.diagnostic_request(stale_probe).await.unwrap();
+    let list = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    let log = bridge
+        .diagnostic_request(json!({"kind":"read","id":list["volumes"][0]["id"]}))
+        .await
+        .unwrap();
+    let rows = log.as_array().unwrap();
+    let stages: Vec<_> = rows
+        .iter()
+        .rev()
+        .map(|e| e["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "validate",
+            "install",
+            "firstWatchDelivery",
+            "lost",
+            "validate",
+            "install"
+        ]
+    );
+    let id = rows[2]["attempt"].as_u64().unwrap();
+    assert!(rows[2..].iter().all(|row| row["attempt"] == id));
+    assert_ne!(rows[0]["attempt"], id);
+    assert_eq!(rows[0]["attempt"], rows[1]["attempt"]);
+    assert!(rows.iter().all(|e| e["root"] == "root"
+        && e["address"] == listener.local_addr().unwrap().to_string()
+        && e["launch"].is_string()));
+    assert!(!log.to_string().contains("fixture"));
+}
+
+#[tokio::test]
+async fn diagnostics_separate_health_failure_and_first_directory_recovery_without_admissions() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut directory = roster(
+        bridge,
+        &"a".repeat(64),
+        &DeviceIdentity::generate().unwrap().public_key().to_string(),
+        false,
+    );
+    directory["hosts"] = json!([]);
+    let join = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"one-time","deviceName":"Phone"});
+    let joined =
+        directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    for status in [503, 503, 200, 200] {
+        with_directory(
+            &listener,
+            200,
+            &directory,
+            status,
+            bridge.dispatch(
+                "ios.refreshServer",
+                json!({"generation":joined["server"]["generation"]}),
+            ),
+            async {},
+        )
+        .await
+        .unwrap();
+    }
+    let list = bridge
+        .diagnostic_request(json!({"kind":"list"}))
+        .await
+        .unwrap();
+    let log = bridge
+        .diagnostic_request(json!({"kind":"read","id":list["volumes"][0]["id"]}))
+        .await
+        .unwrap();
+    let rows = log.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["context"]["recovered"], true);
+    for row in &rows[1..] {
+        assert_eq!(row["stage"], "directory");
+        assert!(
+            row["context"]["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |req| req["stage"] == "health" && req["errorChain"].to_string().contains("503")
+                )
+        );
+    }
+    assert!(!log.to_string().contains("device-secret"));
+}
+
+#[tokio::test]
+async fn diagnostics_disable_forgets_live_connections_and_exports_only_history() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let recorder = bridge.logs.as_ref().unwrap();
+    let configure = async |enabled: bool| {
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap()["epoch"]
+            .as_u64()
+            .unwrap()
+    };
+    let export = async || {
+        let dir = recorder.export(None).await.unwrap();
+        std::fs::read_to_string(dir.path().join(crate::attachments::DIAGNOSTICS_FILE)).unwrap()
+    };
+    let first = configure(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (one, _, _anchor) = progress_host(bridge, &listener, "one").await;
+    let (two, _, _other) = progress_host(bridge, &listener, "two").await;
+    let old = recorder.active(one).unwrap().attempt.unwrap();
+    assert!(recorder.active(two).is_some());
+    let history = export().await;
+    assert_eq!(configure(false).await, 0);
+    assert!(recorder.active(one).is_none() && recorder.active(two).is_none());
+    let (hidden, _, _off) = progress_host(bridge, &listener, "not-recorded").await;
+    assert!(recorder.active(hidden).is_none());
+    let disabled = export().await;
+    assert_eq!(
+        disabled.split_once("--- Raw JSONL").unwrap().1,
+        history.split_once("--- Raw JSONL").unwrap().1
+    );
+    assert!(!disabled.contains("not-recorded"));
+    assert!(!disabled.contains("Export environment"));
+    assert_ne!(configure(true).await, first);
+    let (new, _, _new) = progress_host(bridge, &listener, "one").await;
+    assert_ne!(recorder.active(new).unwrap().attempt, Some(old));
+    let resumed = recorder.active(two).unwrap();
+    assert_eq!(resumed.epoch, recorder.epoch());
+    assert_eq!(resumed.context["alreadyConnected"], true);
+    let after = export().await;
+    let raw = after.split_once("--- Raw JSONL").unwrap().1;
+    let fresh = raw
+        .strip_prefix(history.split_once("--- Raw JSONL").unwrap().1)
+        .unwrap();
+    assert!(!fresh.contains(&old.to_string()));
+    assert!(!fresh.contains("not-recorded"));
+    bridge
+        .diagnostic_request(json!({"kind":"clear"}))
+        .await
+        .unwrap();
+    let cleared = recorder.active(new).unwrap();
+    assert_eq!(cleared.epoch, recorder.epoch());
+    assert_ne!(cleared.epoch, resumed.epoch);
+    assert_eq!(cleared.context["alreadyConnected"], true);
+}
+
+#[tokio::test]
+async fn diagnostics_observe_loss_after_enabling_or_clearing_while_connected() {
+    for clear in [false, true] {
+        let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (id, _, anchor) = progress_host(bridge, &listener, "live").await;
+        let logs = bridge.logs.as_ref().unwrap();
+        assert!(logs.active(id).is_none());
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap();
+        let first = logs.active(id).unwrap().attempt.unwrap();
+        if clear {
+            bridge
+                .diagnostic_request(json!({"kind":"clear"}))
+                .await
+                .unwrap();
+        }
+        let observed = logs.active(id).unwrap().attempt.unwrap();
+        assert_eq!(observed != first, clear);
+        drop(anchor);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while bridge.state.lock().await.connections.contains_key("live") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let rows = bridge
+            .diagnostic_request(json!({"kind":"preview"}))
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["stage"], "lost");
+        assert_eq!(rows[0]["root"], "live");
+        assert_eq!(rows[0]["attempt"], observed);
+        assert_eq!(rows[0]["route"], "websocket");
+        assert_eq!(rows[0]["context"]["alreadyConnected"], true);
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_relay_gap_restores_same_address_and_loss_has_only_last_known_rtt() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let relay = |ms| {
+        Some(maka_remote_client::PathSummary {
+            direct: false,
+            rtt: Duration::from_millis(ms),
+            remote_addr: serde_json::from_value(json!({"Relay":"https://relay.example:3340/"}))
+                .unwrap(),
+        })
+    };
+    let mut trace = bridge.trace("server", "root").with_path(relay(12));
+    assert!(trace.update_path(relay(27)).is_none());
+    let gap = json!(trace.update_path(None).unwrap());
+    assert_eq!(gap["pathState"], "unknown");
+    assert!(gap["route"].is_null() && gap["address"].is_null() && gap["rttMs"].is_null());
+    assert_eq!(
+        gap["lastKnownPath"],
+        json!({"route":"relay","address":"relay.example:3340","rttMs":27})
+    );
+    assert!(trace.update_path(None).is_none());
+    let back = json!(trace.update_path(relay(19)).unwrap());
+    assert_eq!(back["context"]["fromRoute"], "unknown");
+    assert_eq!(back["route"], "relay");
+    assert_eq!(back["rttMs"], 19);
+    assert!(back["lastKnownPath"].is_null());
+    trace.update_path(None);
+    bridge.record_step(trace, "lost", Instant::now(), "transport");
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["lastKnownPath"]["rttMs"], 19);
+    assert!(rows[0]["route"].is_null() && rows[0]["address"].is_null());
+}
+
+#[tokio::test]
+async fn diagnostics_keepalive_counts_change_only_when_enabled() {
+    let (dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let recorder = bridge.logs.as_ref().unwrap();
+    let mut stats = ConnectionStats::default();
+    stats.frame_tx.ping = 5;
+    stats.frame_rx.ping = 4;
+    stats.udp_tx.datagrams = 20;
+    stats.udp_rx.datagrams = 19;
+
+    // Default-off: zero in-memory retention, zero stats() calls, zero files written.
+    let mut disabled = bridge.trace("automatic", "root");
+    assert_eq!(disabled.epoch, 0);
+    assert!(
+        disabled
+            .update_keepalive(&stats, Instant::now(), false)
+            .is_none()
+    );
+    assert!(disabled.context["keepalive"].is_null());
+    recorder.track(42, disabled);
+    assert!(recorder.active(42).is_none());
+    assert!(
+        recorder
+            .observe_keepalive(42, &stats, Instant::now(), false)
+            .is_none()
+    );
+    assert!(!dir.path().join("Diagnostics").exists());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_id, _token, _anchor) = progress_host(bridge, &listener, "disabled-keepalive").await;
+    let mut stats_called = false;
+    {
+        let mut state = bridge.state.lock().await;
+        let active = state.connections.get_mut("disabled-keepalive").unwrap();
+        active.info["transport"] = json!("quic");
+        bridge.sample_path(
+            active,
+            None,
+            || {
+                stats_called = true;
+                Some(stats.clone())
+            },
+            false,
+        );
+    }
+    assert!(!stats_called);
+    assert!(!dir.path().join("Diagnostics").exists());
+
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let mut trace = bridge.trace("automatic", "root");
+    let mut zero = ConnectionStats::default();
+    let now = Instant::now();
+    assert!(trace.update_keepalive(&zero, now, false).is_some());
+    assert!(trace.update_keepalive(&zero, now, false).is_none());
+
+    zero.frame_tx.ping = 5;
+    zero.frame_rx.ping = 4;
+    zero.udp_tx.datagrams = 20;
+    zero.udp_rx.datagrams = 19;
+    assert!(trace.update_keepalive(&zero, now, false).is_none());
+    let change = trace
+        .update_keepalive(&zero, now + Duration::from_secs(15), false)
+        .unwrap();
+    assert_eq!(
+        change.context["keepalive"],
+        json!({"pingTx":5,"pingRx":4,"udpTx":20,"udpRx":19})
+    );
+    recorder.track(42, trace);
+    assert!(
+        recorder
+            .observe_keepalive(42, &zero, now + Duration::from_secs(15), false)
+            .is_none()
+    );
+    zero.frame_tx.ping = 6;
+    zero.frame_rx.ping = 5;
+    let change = recorder
+        .observe_keepalive(42, &zero, now + Duration::from_secs(16), true)
+        .unwrap();
+    bridge.record_step(change.trace, "path", change.started, "ok");
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert!(rows.as_array().unwrap().iter().any(|row| {
+        row["context"]["keepalive"] == json!({"pingTx":6,"pingRx":5,"udpTx":20,"udpRx":19})
+    }));
+    // Enabled QUIC sampling calls stats() once.
+    let mut enabled_calls = 0;
+    {
+        let state = bridge.state.lock().await;
+        let active = state.connections.get("disabled-keepalive").unwrap();
+        bridge.sample_path(
+            active,
+            None,
+            || {
+                enabled_calls += 1;
+                Some(zero.clone())
+            },
+            false,
+        );
+    }
+    assert_eq!(enabled_calls, 1);
+}
+
+#[tokio::test]
+async fn diagnostics_record_distinct_targets_and_route_entry_even_without_channel() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    bridge
+        .diagnostic_request(json!({"kind":"configure","policy":{"enabled":true,"hours":24,"mb":5}}))
+        .await
+        .unwrap();
+    let root = "b".repeat(64);
+    let paired = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let server = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile: HostProfile = serde_json::from_value(json!({
+        "rootId":root, "hostPeerId":paired, "hostName":"Paired",
+        "relays":[{"url":format!("https://{}",listener.local_addr().unwrap())}], "directEndpoints":[]
+    })).unwrap();
+    bridge
+        .state
+        .lock()
+        .await
+        .profiles
+        .insert(root.clone(), profile);
+    let attempt = bridge.dispatch("ios.connectHost", json!({"rootId":root,"automatic":true}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), attempt)
+            .await
+            .is_err()
+    );
+    bridge
+        .dispatch("ios.disconnectHost", json!({"rootId":root}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = roster(bridge, &root, &server, true);
+    let input = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"invite","deviceName":"Phone"});
+    let joined = directory_fixture(
+        bridge,
+        &listener,
+        "ios.enrollServer",
+        input,
+        200,
+        &directory,
+    )
+    .await;
+    directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation":joined["server"]["generation"]}),
+        200,
+        &directory,
+    )
+    .await;
+    let dir = bridge.logs.as_ref().unwrap().export(None).await.unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join(crate::attachments::DIAGNOSTICS_FILE)).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let route = rows
+        .iter()
+        .find(|e| e["source"] == "automatic" && e["stage"] == "route")
+        .unwrap();
+    assert_eq!(route["peerId"], paired);
+    assert!(matches!(
+        route["iroh"]["report"].as_str(),
+        Some("available" | "unavailable")
+    ));
+    assert!(route["iroh"]["endpointIps"].is_array());
+    assert!(
+        rows.iter()
+            .any(|e| e["source"] == "server" && e["root"] == root && e["peerId"] == server)
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_switch_during_handshake_drops_only_the_observer() {
+    let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let configure = async |enabled: bool| {
+        bridge
+            .diagnostic_request(
+                json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+            )
+            .await
+            .unwrap();
+    };
+    configure(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dial = bridge.dispatch("ios.connectWebSocket", input(&listener));
+    let during = async {
+        let mut ws = open_anchor(&listener).await;
+        configure(false).await;
+        configure(true).await;
+        send_connected(&mut ws, "root", Uuid::new_v4()).await;
+        ws
+    };
+    let (result, _anchor) =
+        tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(dial, during) })
+            .await
+            .unwrap();
+    let id = result.unwrap()["connections"]["root"]["connection"]["generation"]
+        .as_u64()
+        .unwrap();
+    assert!(bridge.logs.as_ref().unwrap().active(id).is_none());
+    let rows = bridge
+        .diagnostic_request(json!({"kind":"preview"}))
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["stage"], "waitConnected");
+    assert_eq!(rows[0]["outcome"], "observed");
+}
+
+#[tokio::test]
+async fn diagnostics_directory_reset_keeps_request_but_severs_old_dial_parent() {
+    for reset in ["clear", "toggle", "same"] {
+        let (_dir, host, _app, _events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = "b".repeat(64);
+        let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let directory = roster(bridge, &root, &peer, true);
+        let join = json!({"serverUrl":format!("http://{}",listener.local_addr().unwrap()),"inviteToken":"invite","deviceName":"Phone"});
+        let joined =
+            directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+        let configure = async |enabled: bool| {
+            bridge
+                .diagnostic_request(
+                    json!({"kind":"configure","policy":{"enabled":enabled,"hours":24,"mb":5}}),
+                )
+                .await
+                .unwrap();
+        };
+        configure(true).await;
+        let refresh = bridge.dispatch(
+            "ios.refreshServer",
+            json!({"generation":joined["server"]["generation"]}),
+        );
+        let switch = async {
+            let rows = bridge
+                .diagnostic_request(json!({"kind":"preview"}))
+                .await
+                .unwrap();
+            assert_eq!(rows[0]["stage"], "directory");
+            assert_eq!(rows[0]["outcome"], "observed");
+            match reset {
+                "clear" => {
+                    bridge
+                        .diagnostic_request(json!({"kind":"clear"}))
+                        .await
+                        .unwrap();
+                }
+                "toggle" => {
+                    configure(false).await;
+                    configure(true).await;
+                }
+                _ => {}
+            }
+        };
+        let ready = with_directory(&listener, 200, &directory, 200, refresh, switch)
+            .await
+            .unwrap();
+        assert_eq!(ready["server"]["sync"], "ready");
+        let rows = bridge
+            .diagnostic_request(json!({"kind":"preview"}))
+            .await
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        let dial = rows.iter().find(|e| e["peerId"] == peer).unwrap();
+        if reset == "same" {
+            let parent = rows.iter().find(|e| e["stage"] == "directory").unwrap();
+            assert!(parent["attempt"].is_number());
+            assert_eq!(dial["context"]["directoryAttempt"], parent["attempt"]);
+        } else {
+            assert!(dial["context"].get("directoryAttempt").is_none());
+            assert!(
+                !rows
+                    .iter()
+                    .any(|e| e["stage"] == "directory" && e["outcome"] != "observed")
+            );
+        }
+    }
 }

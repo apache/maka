@@ -249,9 +249,9 @@ github:
           type: User
         - id: jackwener
           type: User
-        - id: MicroGery
+        - id: UncertaintyDeterminesYou4ndMe
           type: User
-        - id: YayoiNanoka
+        - id: ARE404
           type: User
       wait_timer: 0
       prevent_self_review: true
@@ -270,9 +270,9 @@ github:
           type: User
         - id: jackwener
           type: User
-        - id: MicroGery
+        - id: UncertaintyDeterminesYou4ndMe
           type: User
-        - id: YayoiNanoka
+        - id: ARE404
           type: User
       wait_timer: 0
       prevent_self_review: true
@@ -291,9 +291,9 @@ github:
           type: User
         - id: jackwener
           type: User
-        - id: MicroGery
+        - id: UncertaintyDeterminesYou4ndMe
           type: User
-        - id: YayoiNanoka
+        - id: ARE404
           type: User
       wait_timer: 0
       prevent_self_review: true
@@ -312,9 +312,9 @@ github:
           type: User
         - id: jackwener
           type: User
-        - id: MicroGery
+        - id: UncertaintyDeterminesYou4ndMe
           type: User
-        - id: YayoiNanoka
+        - id: ARE404
           type: User
       wait_timer: 0
       prevent_self_review: true

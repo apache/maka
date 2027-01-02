@@ -32,7 +32,16 @@ import { messageBytes, type Row } from './history';
 import type { MessageSelection } from './messageSelection';
 import { userMessagePresentation } from './skillMessageCore';
 import { skillTokenGroupVisibleText, splitSkillTokenSegments } from './skillTokenText';
-import { C, isDark, readingTextStyle } from './ui';
+import { appearance } from './appearance';
+import {
+  darkBackground,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 
 export { userMessagePresentation };
 
@@ -88,15 +97,28 @@ export function SkillMessage(props: {
     }
     return { local, current: active.current };
   };
-  const tokenPillStyle = (hitKind: 'none' | 'match' | 'current') => ({
-    color: C.accent,
-    backgroundColor:
+  const theme = () => useResolvedTheme();
+  const readingStyle = () =>
+    resolveReadingTextStyle(theme(), { chatLineSpacing: appearance.chatLineSpacing() });
+  const tokenPillStyle = (hitKind: 'none' | 'match' | 'current') => {
+    const t = theme();
+    const bg =
       hitKind === 'none'
-        ? `${C.accent.slice(0, 7)}24`
-        : searchMatchBackground(isDark(), hitKind === 'current'),
-    borderRadius: 4,
-    fontWeight: '500' as const,
-  });
+        ? withAlpha(t.colors.accent, 0.14)
+        : searchMatchBackground(t.dark, hitKind === 'current');
+    const panelFill = resolveOpaqueLayer(bg, t.surfaces.panel.background);
+    const groupFill = resolveOpaqueLayer(bg, t.surfaces.group.background);
+    const fg = resolveReadableToneAcross(t.colors.accentText, [panelFill, groupFill], {
+      dark: darkBackground(panelFill),
+      highContrast: t.highContrast,
+    });
+    return {
+      color: fg,
+      backgroundColor: bg,
+      borderRadius: t.terminal ? 0 : resolveThemeNominalRadius(t, 4),
+      fontWeight: '500' as const,
+    };
+  };
   return (
     <If
       when={props.presentation().kind === 'markdown'}
@@ -114,7 +136,7 @@ export function SkillMessage(props: {
                 })
               }
             >
-              <Text style={{ ...readingTextStyle(), color: C.text }}>
+              <Text style={{ ...readingStyle(), color: theme().colors.text }}>
                 <SourceText row={props.row} sourceId={props.sourceId} highlight={plainHighlight} />
               </Text>
             </View>,
@@ -159,7 +181,7 @@ export function SkillMessage(props: {
                     };
                     const matchInfo = () => localRangesForGroup(entry().index, entry().groups);
                     return (
-                      <Text style={{ ...readingTextStyle(), color: C.text }}>
+                      <Text style={{ ...readingStyle(), color: theme().colors.text }}>
                         <Each of={segments()} key={(seg) => `${seg.kind}:${seg.start}`}>
                           {(seg) => {
                             const byteOffset = () => seg().byteOffset;
@@ -263,7 +285,7 @@ export function SkillMessage(props: {
                                           ? undefined
                                           : {
                                               backgroundColor: searchMatchBackground(
-                                                isDark(),
+                                                theme().dark,
                                                 slice().kind === 'current',
                                               ),
                                             }

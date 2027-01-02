@@ -26,6 +26,7 @@ import type {
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { formatCount, thinkingLevelLabel, tr } from '../../locale';
 import { GroupRow, InsetGroup, SearchField, BannerNotice } from '../../ui';
+import { connectionModelCountLabel } from '../../state/settings/modelDiscovery';
 import {
   connectionCatalog,
   type ConnectionCatalog,
@@ -334,7 +335,7 @@ export function ModelsSettingsScreen(
             <GroupRow
               title={row().name}
               subtitle={row().provider.name}
-              value={formatCount(row().enabledModelCount)}
+              value={connectionModelCountLabel(row(), formatCount)}
               disabled={work.busy() || !row().editable}
               chevron
               divider

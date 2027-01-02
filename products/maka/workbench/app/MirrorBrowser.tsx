@@ -17,22 +17,17 @@
  * under the License.
  */
 
-import { openUrl, platform, Text, View, type JSX } from 'nsh';
+import { openUrl, Text, View, type JSX } from 'nsh';
+import {
+  DisclosureChevron,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { MirrorBrowser as Browser } from '../../../../plugins/shared/MirrorBrowser';
 import { formatCompactTime, type ServerUiTheme } from '../../../../plugins/shared/makaServer';
-import {
-  C,
-  bodyTextStyle,
-  DisclosureChevron,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  menuDetailTextStyle,
-  prettyTextClass,
-  radius,
-  secondaryTextStyle,
-  titleTextStyle,
-} from './ui';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { MarkdownBody } from './MarkdownBody';
@@ -42,39 +37,60 @@ import type { RootInfo, ScopedSessionRef } from './scopedRoots';
 import { errorText, renderText } from './text';
 
 function desktopServerTheme(): ServerUiTheme<JSX.Element> {
-  const terminal = platform.idiom === 'terminal';
+  const t = useResolvedTheme();
+  const c = t.colors;
+  const fg = t.surfaces.panel.foregrounds;
+  const terminal = t.terminal;
   return {
     colors: {
-      action: C.action,
-      onAction: C.onAction,
-      actionHover: C.actionHover,
-      accent: C.accent,
-      accentText: C.accentText,
-      card: C.card,
-      field: C.background,
-      raised: C.raised,
-      pressed: C.pressed,
-      line: C.line,
-      text: C.text,
-      secondary: C.secondary,
-      muted: C.muted,
-      danger: C.danger,
-      warning: C.warning,
+      action: c.action,
+      onAction: c.onAction,
+      actionHover: c.actionHover,
+      accent: c.accent,
+      accentText: fg.accentText,
+      card: t.surfaces.inline.background,
+      field: t.surfaces.panel.background,
+      raised: c.raised,
+      pressed: c.pressed,
+      line: c.line,
+      text: fg.text,
+      secondary: fg.secondary,
+      muted: fg.muted,
+      danger: resolveSurfaceStatusForeground(t, 'panel', 'danger'),
+      warning: resolveSurfaceStatusForeground(t, 'panel', 'warning'),
     },
-    radius: (n) => (terminal ? 0 : radius(n)),
-    lineWidth: terminal ? 0 : lineWidth(),
+    radius: (n) => (terminal ? 0 : lookRadius(t.look, n)),
+    lineWidth: terminal ? 0 : t.geometry.lineWidth,
     type: {
-      title: titleTextStyle,
-      body: bodyTextStyle,
-      secondary: secondaryTextStyle,
-      caption: menuDetailTextStyle,
+      title: {
+        fontSize: FONT_SIZES.title,
+        lineHeight: terminal ? 16 : 24,
+        fontWeight: FONT_WEIGHTS.medium,
+      },
+      body: {
+        fontSize: FONT_SIZES.body,
+        lineHeight: terminal ? 16 : 24,
+      },
+      secondary: {
+        fontSize: FONT_SIZES.secondary,
+        lineHeight: terminal ? 16 : 20,
+      },
+      caption: {
+        fontSize: FONT_SIZES.small,
+        lineHeight: terminal ? 16 : 16,
+      },
       section: {
-        fontSize: fontSizes.secondary,
+        fontSize: FONT_SIZES.secondary,
         lineHeight: 20,
-        fontWeight: fontWeights.regular,
+        fontWeight: FONT_WEIGHTS.regular,
       },
     },
-    chevron: (open) => <DisclosureChevron open={open} color={C.secondary} />,
+    chevron: (open) => (
+      <DisclosureChevron
+        open={open}
+        color={useResolvedTheme().surfaces.panel.foregrounds.secondary}
+      />
+    ),
   };
 }
 
@@ -106,6 +122,16 @@ export function MirrorBrowser(props: {
   search?: boolean;
   embedded?: boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: theme().terminal ? 16 : 24,
+  });
+  const titleStyle = () => ({
+    fontSize: FONT_SIZES.title,
+    lineHeight: theme().terminal ? 16 : 24,
+    fontWeight: FONT_WEIGHTS.medium,
+  });
   const failure = () => serverConnectionError(props.root?.serverConnectFailure);
   return (
     <If
@@ -121,16 +147,26 @@ export function MirrorBrowser(props: {
             gap: 16,
           }}
         >
-          <Icon name="warning" size={18} color={C.muted} />
+          <Icon name="warning" size={18} color={theme().surfaces.panel.foregrounds.muted} />
           <View style={{ alignItems: 'center', gap: 4, maxWidth: 360 }}>
             <If when={props.root?.name}>
-              <Text style={{ ...titleTextStyle, color: C.text, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...titleStyle(),
+                  color: theme().surfaces.panel.foregrounds.text,
+                  textAlign: 'center',
+                }}
+              >
                 {props.root!.name}
               </Text>
             </If>
             <Text
-              class={prettyTextClass}
-              style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}
+              class={theme().terminal ? undefined : 'text-pretty'}
+              style={{
+                ...bodyStyle(),
+                color: theme().surfaces.panel.foregrounds.secondary,
+                textAlign: 'center',
+              }}
             >
               {failure() ?? tr('The computer is unavailable.')}
             </Text>
@@ -142,7 +178,14 @@ export function MirrorBrowser(props: {
       }
     >
       <If when={!props.search && failure()}>
-        <Text style={{ ...bodyTextStyle, color: C.warning, padding: 8, textAlign: 'center' }}>
+        <Text
+          style={{
+            ...bodyStyle(),
+            color: resolveSurfaceStatusForeground(theme(), 'panel', 'warning'),
+            padding: 8,
+            textAlign: 'center',
+          }}
+        >
           {failure()}
         </Text>
       </If>

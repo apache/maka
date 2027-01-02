@@ -19,11 +19,13 @@
 
 use super::*;
 use catalog::Catalog;
+use maka_agent_api::contract::DataSource;
 use maka_agent_api::executor::{
-    ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime,
+    ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime, NativeRuntimeSwitches,
 };
 use maka_agent_ports::executor::RootSettlementOwner;
 use maka_agent_ports::executor::{Outcome, Request};
+use maka_plugin_core::package::PackageRef;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -211,34 +213,6 @@ pub(crate) struct ExternalMemoryRefresh {
 }
 
 impl ExternalMemoryRefresh {
-    pub(crate) fn from_context(context: &NativeContext) -> Result<Option<Self>, String> {
-        let Some(persistence) = context.persistence() else {
-            return Ok(None);
-        };
-        let prefix = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(
-                &persistence.source().state_domain,
-                persistence.source().deployment,
-                context.activation().instance(),
-            ))
-            .map_err(|error| error.to_string())?,
-        ));
-        let sessions = maka_host_runtime::storage::Storage::new(
-            persistence.store().clone(),
-            format!("{prefix}/"),
-            maka_plugin_core::storage::Namespace::new(
-                "maka.agent.external",
-                maka_plugin_core::scope::Scope::Profile,
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        Ok(Some(Self { sessions }))
-    }
-
-    pub(crate) fn new(sessions: maka_host_runtime::storage::Storage) -> Self {
-        Self { sessions }
-    }
-
     fn memory_refresh_key(conversation_key: &str) -> String {
         format!(
             "memory-refresh/{}",
@@ -348,10 +322,198 @@ impl ExternalMemoryRefresh {
     }
 }
 
-pub(crate) struct External {
+struct ExecutorScope {
+    root_id: String,
+    source: DataSource,
+    package: PackageRef,
+}
+
+impl ExecutorScope {
+    fn basis(
+        &self,
+        commands: &BTreeMap<&ExternalRuntime, &NativeCommand>,
+    ) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&(
+            "maka.native-external-basis.v2",
+            &self.root_id,
+            &self.source.state_domain,
+            self.source.deployment,
+            &self.source.namespace,
+            &self.package,
+            commands,
+        ))
+        .map_err(|error| error.to_string())?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    fn matches_catalog_basis(
+        &self,
+        commands: &BTreeMap<ExternalRuntime, NativeCommand>,
+        selected: &ExternalRuntime,
+        original: &str,
+    ) -> Result<bool, String> {
+        // Older v2 descriptors covered the whole catalog. Only the three built-in
+        // switches could be added in place, never the selected command or ACP entries.
+        let mut catalog = commands.iter().collect::<BTreeMap<_, _>>();
+        let optional = commands
+            .iter()
+            .filter(|(runtime, _)| {
+                **runtime != *selected && matches!(runtime, ExternalRuntime::Native(_))
+            })
+            .collect::<Vec<_>>();
+        for omitted in 0..(1 << optional.len()) {
+            for (bit, &(runtime, command)) in optional.iter().enumerate() {
+                if omitted & (1 << bit) == 0 {
+                    catalog.insert(runtime, command);
+                } else {
+                    catalog.remove(runtime);
+                }
+            }
+            if catalog.len() > 1 && self.basis(&catalog)? == original {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct RuntimeInfo {
+    name: String,
+    basis: String,
+}
+
+pub(crate) struct Runtimes {
+    pub(crate) configuration: Option<ExternalConfiguration>,
     commands: BTreeMap<ExternalRuntime, NativeCommand>,
-    names: BTreeMap<ExternalRuntime, String>,
-    active_acp_protocols: std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>,
+    info: BTreeMap<ExternalRuntime, RuntimeInfo>,
+}
+
+impl Runtimes {
+    fn resolve(
+        configuration: Option<ExternalConfiguration>,
+        scope: &ExecutorScope,
+    ) -> Result<Self, String> {
+        let mut commands = BTreeMap::new();
+        let mut info = BTreeMap::new();
+        let mut add = |runtime: ExternalRuntime, command: NativeCommand, name: String| {
+            let basis = scope.basis(&BTreeMap::from([(&runtime, &command)]))?;
+            commands.insert(runtime.clone(), command);
+            info.insert(runtime, RuntimeInfo { name, basis });
+            Ok::<_, String>(())
+        };
+        if let Some(configuration) = configuration
+            .as_ref()
+            .filter(|config| config.has_enabled_runtime())
+        {
+            for runtime in configuration.enabled_runtimes() {
+                let command =
+                    configuration
+                        .command(runtime)
+                        .cloned()
+                        .unwrap_or_else(|| NativeCommand {
+                            executable: runtime.executable().into(),
+                            args: Vec::new(),
+                            env: BTreeMap::new(),
+                        });
+                runtime::validate_command(runtime, &command)?;
+                add(
+                    ExternalRuntime::Native(runtime),
+                    command,
+                    runtime.name().into(),
+                )?;
+            }
+            for (id, agent) in &configuration.acp_agents {
+                agent.validate(id)?;
+                if agent.enabled {
+                    add(
+                        ExternalRuntime::Acp(id.clone()),
+                        agent.as_command(),
+                        agent.name.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(Self {
+            configuration,
+            commands,
+            info,
+        })
+    }
+
+    pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
+        let runtime =
+            ExternalRuntime::parse(runtime.ok_or_else(|| {
+                Error::Invalid("External agent requires a runtime selection".into())
+            })?)
+            .map_err(Error::Invalid)?;
+        if !self.commands.contains_key(&runtime) {
+            return Err(Error::Invalid(format!(
+                "External agent runtime is not enabled: {}",
+                runtime.as_str()
+            )));
+        }
+        Ok(runtime)
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
+    pub(crate) fn native_switches(&self) -> NativeRuntimeSwitches {
+        self.configuration
+            .as_ref()
+            .map(|configuration| configuration.runtimes.clone())
+            .unwrap_or_default()
+    }
+
+    fn permits_addition(&self, next: &ExternalConfiguration) -> bool {
+        match &self.configuration {
+            Some(current) => {
+                current.commands == next.commands
+                    && current.acp_agents == next.acp_agents
+                    && current.runtimes != next.runtimes
+                    && current
+                        .enabled_runtimes()
+                        .all(|runtime| next.runtimes.enabled(runtime))
+            }
+            None => {
+                next.commands == Default::default()
+                    && next.acp_agents.is_empty()
+                    && next.has_enabled_runtime()
+            }
+        }
+    }
+
+    pub(super) fn basis_for(&self, runtime: &ExternalRuntime) -> &str {
+        &self.info[runtime].basis
+    }
+}
+
+pub(crate) struct CatalogChanges {
+    runtimes: tokio::sync::watch::Receiver<Arc<Runtimes>>,
+    probes: tokio::sync::watch::Receiver<()>,
+}
+
+impl CatalogChanges {
+    pub(crate) async fn changed(
+        &mut self,
+    ) -> Result<CatalogRead, tokio::sync::watch::error::RecvError> {
+        tokio::select! {
+            biased;
+            changed = self.runtimes.changed() => changed.map(|()| CatalogRead::Refresh),
+            changed = self.probes.changed() => changed.map(|()| CatalogRead::Snapshot),
+        }
+    }
+}
+
+pub(crate) type AcpProtocolListener = Box<dyn FnOnce(u8) + Send>;
+
+pub(crate) struct External {
+    runtimes: tokio::sync::watch::Sender<Arc<Runtimes>>,
+    scope: ExecutorScope,
+    active_acp_protocols: Arc<std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>>,
+    acp_protocol_listeners:
+        std::sync::Mutex<BTreeMap<maka_agent_facts::durable::RunId, AcpProtocolListener>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
@@ -366,59 +528,24 @@ pub(crate) struct External {
     codex_maka_section: Arc<tokio::sync::Mutex<Option<String>>>,
     root: Arc<RootStore>,
     sessions: maka_host_runtime::storage::Storage,
-    package: String,
     activation: String,
-    pub basis: String,
 }
 impl External {
-    pub fn capture(
+    pub(super) fn capture(
         context: &NativeContext,
-        configuration: &ExternalConfiguration,
+        root: &maka_event_log::root::RootOwner,
+        source: &DataSource,
+        configuration: Option<ExternalConfiguration>,
     ) -> Result<Arc<Self>, String> {
         let persistence = context
             .persistence()
             .ok_or("External agents require persistence")?;
-        let mut commands = BTreeMap::new();
-        let mut names = BTreeMap::new();
-        for runtime in configuration.enabled_runtimes() {
-            let command =
-                configuration
-                    .command(runtime)
-                    .cloned()
-                    .unwrap_or_else(|| NativeCommand {
-                        executable: runtime.executable().into(),
-                        args: Vec::new(),
-                        env: BTreeMap::new(),
-                    });
-            runtime::validate_command(runtime, &command)?;
-            let key = ExternalRuntime::Native(runtime);
-            commands.insert(key.clone(), command);
-            names.insert(key, runtime.name().into());
-        }
-        for (id, agent) in &configuration.acp_agents {
-            agent.validate(id)?;
-            if agent.enabled {
-                let key = ExternalRuntime::Acp(id.clone());
-                commands.insert(key.clone(), agent.as_command());
-                names.insert(key, agent.name.clone());
-            }
-        }
-        let root = persistence
-            .store()
-            .owned_root()
-            .map_err(|error| error.to_string())?;
-        let basis = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(
-                "maka.native-external-basis.v2",
-                root.root_id(),
-                &persistence.source().state_domain,
-                persistence.source().deployment,
-                context.activation().instance(),
-                context.package(),
-                &commands,
-            ))
-            .map_err(|e| e.to_string())?,
-        ));
+        let scope = ExecutorScope {
+            root_id: root.root_id().to_owned(),
+            source: source.clone(),
+            package: context.package().clone(),
+        };
+        let runtimes = Runtimes::resolve(configuration, &scope)?;
         let prefix = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
                 &persistence.source().state_domain,
@@ -437,9 +564,10 @@ impl External {
             .map_err(|error| error.to_string())?,
         );
         Ok(Arc::new(Self {
-            commands,
-            names,
-            active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+            scope,
+            runtimes: tokio::sync::watch::channel(Arc::new(runtimes)).0,
+            active_acp_protocols: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            acp_protocol_listeners: std::sync::Mutex::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
             catalog: tokio::sync::Mutex::new(Catalog::default()),
@@ -457,26 +585,58 @@ impl External {
             endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
             codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
             root: persistence.store().clone(),
-            package: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
-            basis,
         }))
     }
+
+    pub(super) fn runtimes(&self) -> Arc<Runtimes> {
+        self.runtimes.borrow().clone()
+    }
+
+    pub(super) fn changes(&self) -> CatalogChanges {
+        CatalogChanges {
+            runtimes: self.runtimes.subscribe(),
+            probes: self.catalog_changes(),
+        }
+    }
+
+    pub(super) fn enable(&self, next: ExternalConfiguration) -> Result<bool, String> {
+        if !self.runtimes().permits_addition(&next) {
+            return Ok(false);
+        }
+        let updated = Runtimes::resolve(Some(next), &self.scope)?;
+        self.runtimes.send_replace(Arc::new(updated));
+        Ok(true)
+    }
+
+    pub(super) fn matches_catalog_basis(&self, accepted: &Accepted) -> Result<bool, String> {
+        let runtimes = self.runtimes();
+        let selected = runtimes
+            .require_runtime(accepted.selection.settings.runtime.as_deref())
+            .map_err(|error| error.to_string())?;
+        self.scope
+            .matches_catalog_basis(&runtimes.commands, &selected, &accepted.basis)
+    }
+
     pub(crate) fn source_identity(&self) -> maka_agent_facts::executor::Binding {
         maka_agent_facts::executor::Binding {
             executor_id: "external"
                 .to_owned()
                 .try_into()
                 .expect("external executor identity"),
-            package_id: self.package.clone(),
+            package_id: self.scope.package.id.clone(),
             entry_id: "external".into(),
             activation: self.activation.clone(),
         }
     }
+    pub(super) fn memory_refresh(&self) -> ExternalMemoryRefresh {
+        ExternalMemoryRefresh {
+            sessions: self.sessions.clone(),
+        }
+    }
+
     pub(crate) async fn mark_memory_refresh_needed(&self, conversation_key: &str) {
-        ExternalMemoryRefresh::new(self.sessions.clone())
-            .mark_needed(conversation_key)
-            .await;
+        self.memory_refresh().mark_needed(conversation_key).await;
     }
 
     pub fn admit(
@@ -628,15 +788,22 @@ impl External {
         Ok(NativeTaskObservation::Known { outcome })
     }
     pub(super) fn has_runtime(&self, runtime: &ExternalRuntime) -> bool {
-        self.commands.contains_key(runtime)
+        self.runtimes.borrow().commands.contains_key(runtime)
     }
     pub(super) fn display_name(&self, runtime: &ExternalRuntime) -> String {
-        self.names
+        self.runtimes
+            .borrow()
+            .info
             .get(runtime)
-            .cloned()
+            .map(|info| info.name.clone())
             .unwrap_or_else(|| runtime.as_str().to_owned())
     }
-    pub(super) fn set_active_acp_protocol(
+    pub(crate) fn active_acp_protocols(
+        &self,
+    ) -> Arc<std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>> {
+        self.active_acp_protocols.clone()
+    }
+    pub(crate) fn set_active_acp_protocol(
         &self,
         run_id: maka_agent_facts::durable::RunId,
         version: u8,
@@ -645,16 +812,27 @@ impl External {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(run_id, version);
+        let listener = self
+            .acp_protocol_listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
+        if let Some(listener) = listener {
+            listener(version);
+        }
     }
-    pub(super) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
+    pub(crate) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
         self.active_acp_protocols
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&run_id);
+        self.acp_protocol_listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
     }
     pub(super) fn has_acp_runtime(&self, id: &str) -> bool {
-        self.commands
-            .contains_key(&ExternalRuntime::Acp(id.to_owned()))
+        self.has_runtime(&ExternalRuntime::Acp(id.to_owned()))
     }
     pub(super) fn active_acp_protocol(
         &self,
@@ -667,18 +845,7 @@ impl External {
             .copied()
     }
     pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
-        let runtime =
-            ExternalRuntime::parse(runtime.ok_or_else(|| {
-                Error::Invalid("External agent requires a runtime selection".into())
-            })?)
-            .map_err(Error::Invalid)?;
-        if !self.commands.contains_key(&runtime) {
-            return Err(Error::Invalid(format!(
-                "External agent runtime is not enabled: {}",
-                runtime.as_str()
-            )));
-        }
-        Ok(runtime)
+        self.runtimes.borrow().require_runtime(runtime)
     }
     pub async fn query(
         self: &Arc<Self>,
@@ -732,7 +899,8 @@ impl External {
         runtime: &ExternalRuntime,
         cwd: &str,
     ) -> Option<probe_cache::ProbeFingerprint> {
-        let command = self.commands.get(runtime)?;
+        let runtimes = self.runtimes();
+        let command = runtimes.commands.get(runtime)?;
         let display_name = self.display_name(runtime);
         probe_cache::compute_fingerprint(runtime, &display_name, command, cwd).await
     }
@@ -750,6 +918,7 @@ impl External {
             return Err(Error::Cancelled);
         }
         let runtimes: Vec<ExternalRuntime> = self
+            .runtimes()
             .commands
             .keys()
             .filter(|runtime| {
@@ -934,7 +1103,8 @@ impl External {
                         Vec::new()
                     } else {
                         cache.status_records(
-                            self.commands
+                            self.runtimes()
+                                .commands
                                 .keys()
                                 .filter(|runtime| {
                                     selected_for_extract
@@ -1104,11 +1274,12 @@ impl External {
                 if let Some(hook) = owner.test_probe.clone() {
                     return hook(cwd, work_kind, cancel.clone()).await;
                 }
+                let runtimes = owner.runtimes();
                 match work_kind {
                     DiscoverWork::Runtime(runtime) => {
                         let name = owner.display_name(&runtime);
                         discovery::discover_runtime(
-                            &owner.commands,
+                            &runtimes.commands,
                             &name,
                             &cwd,
                             runtime,
@@ -1117,7 +1288,7 @@ impl External {
                         .await
                     }
                     DiscoverWork::UsageLimits(runtime) => {
-                        discovery::usage_limits(&owner.commands, &cwd, runtime, cancel.clone())
+                        discovery::usage_limits(&runtimes.commands, &cwd, runtime, cancel.clone())
                             .await
                     }
                 }
@@ -1208,11 +1379,13 @@ impl External {
         output: Arc<dyn OutputSink>,
         steering_notify: Arc<tokio::sync::Notify>,
         steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        on_acp_protocol: Option<AcpProtocolListener>,
         isolated: maka_process::isolated::TaskOwner,
         cancellation: CancellationToken,
     ) -> Result<Outcome, Error> {
         let runtime = self.require_runtime(Some(runtime_name))?;
-        let config = &self.commands[&runtime];
+        let runtimes = self.runtimes();
+        let config = &runtimes.commands[&runtime];
         let conversation_key = format!("remote:{source_root}:{session_id}");
         let endpoint = mcp::Endpoint::open(conversation_key.clone()).await?;
         endpoint.local_addr().await?;
@@ -1314,6 +1487,30 @@ impl External {
         if let Some(resume) = journal.native_session() {
             native_request.insert("resume".into(), resume.into());
         }
+        struct AcpProtocolListenerGuard<'a> {
+            external: &'a External,
+            run_id: maka_agent_facts::durable::RunId,
+        }
+        impl Drop for AcpProtocolListenerGuard<'_> {
+            fn drop(&mut self) {
+                self.external
+                    .acp_protocol_listeners
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&self.run_id);
+            }
+        }
+        let _acp_listener_guard = on_acp_protocol.map(|listener| {
+            let run_id = synthetic_request.execution.run_id;
+            self.acp_protocol_listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(run_id, listener);
+            AcpProtocolListenerGuard {
+                external: self,
+                run_id,
+            }
+        });
         let tracker = Arc::new(ContextUsageTracker::new(output));
         let result = runtime::execute(
             runtime,
@@ -1374,7 +1571,8 @@ impl External {
         if self.stop.is_cancelled() {
             return;
         }
-        let Some(config) = self
+        let runtimes = self.runtimes();
+        let Some(config) = runtimes
             .commands
             .get(&ExternalRuntime::Native(NativeRuntime::Antigravity))
         else {
@@ -1693,7 +1891,8 @@ impl Call {
                 .session_for_work(execution.as_ref(), &request.execution.session_id)
                 .map_err(|e| Error::Persistence(e.to_string()))?;
             let runtime = owner.require_runtime(request.settings.runtime.as_deref())?;
-            let config = &owner.commands[&runtime];
+            let runtimes = owner.runtimes();
+            let config = &runtimes.commands[&runtime];
             let host_tools = tools::Tools::bind(
                 host_tools.clone(),
                 &request,
@@ -2232,6 +2431,65 @@ impl UsageLimitsCache {
 }
 
 #[cfg(test)]
+fn test_scope(root_id: &str) -> ExecutorScope {
+    ExecutorScope {
+        root_id: root_id.into(),
+        source: DataSource {
+            state_domain: "test".into(),
+            deployment: Uuid::from_u128(1),
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::from_u128(2)]),
+        },
+        package: PackageRef {
+            id: "test".into(),
+            revision: "1".into(),
+        },
+    }
+}
+
+#[test]
+fn persisted_catalog_basis_requires_the_original_runtime_command_and_scope() {
+    const CODEX_AND_LOCAL_ACP: &str =
+        "8757f67eaa00bf6cb2a8693b58adeab90498e68fb397f90dc383f701f009aad2";
+    let scope = test_scope("root");
+    let configuration = serde_json::from_value(serde_json::json!({
+        "runtimes": { "codex": true, "claude": true, "antigravity": true },
+        "acpAgents": { "local": { "name": "Local", "executable": "example" } }
+    }))
+    .unwrap();
+    let mut current = Runtimes::resolve(Some(configuration), &scope).unwrap();
+    let codex = ExternalRuntime::Native(NativeRuntime::Codex);
+    let local = ExternalRuntime::Acp("local".into());
+    assert_eq!(
+        current.basis_for(&codex),
+        "dae420d21a6f13ddd0c8c5ca6aa22789e35c7ad7469e60f44e456b3e581962bf"
+    );
+    let matches = |scope: &ExecutorScope, commands: &BTreeMap<_, _>, selected: &ExternalRuntime| {
+        scope
+            .matches_catalog_basis(commands, selected, CODEX_AND_LOCAL_ACP)
+            .unwrap()
+    };
+    assert!(matches(&scope, &current.commands, &codex));
+    assert!(matches(&scope, &current.commands, &local));
+    assert!(!matches(
+        &scope,
+        &current.commands,
+        &ExternalRuntime::Native(NativeRuntime::Claude)
+    ));
+    assert!(!matches(
+        &test_scope("another-root"),
+        &current.commands,
+        &codex
+    ));
+    current
+        .commands
+        .get_mut(&codex)
+        .unwrap()
+        .args
+        .push("changed".into());
+    assert!(!matches(&scope, &current.commands, &codex));
+}
+
+#[cfg(test)]
 mod probe_swr_tests {
     use super::*;
     use maka_event_log::{
@@ -2285,18 +2543,13 @@ mod probe_swr_tests {
         }
 
         fn external(&self, probe: TestProbe) -> Arc<External> {
-            let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
-            let mut commands = BTreeMap::new();
-            let mut names = BTreeMap::new();
-            commands.insert(
-                runtime.clone(),
-                NativeCommand {
-                    executable: self.binary.to_string_lossy().into_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                },
-            );
-            names.insert(runtime, "Antigravity".into());
+            let scope = test_scope(&self.root_id);
+            let configuration = serde_json::from_value(serde_json::json!({
+                "runtimes": { "antigravity": true },
+                "commands": { "antigravity": { "executable": self.binary } }
+            }))
+            .unwrap();
+            let runtimes = Runtimes::resolve(Some(configuration), &scope).unwrap();
             let sessions = maka_host_runtime::storage::Storage::new(
                 self.store.clone(),
                 "test/".into(),
@@ -2307,9 +2560,10 @@ mod probe_swr_tests {
                 .unwrap(),
             );
             Arc::new(External {
-                commands,
-                names,
-                active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+                scope,
+                runtimes: tokio::sync::watch::channel(Arc::new(runtimes)).0,
+                active_acp_protocols: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                acp_protocol_listeners: std::sync::Mutex::new(BTreeMap::new()),
                 queries: Arc::default(),
                 catalog: tokio::sync::Mutex::new(Catalog::default()),
                 catalog_changes: tokio::sync::watch::channel(()).0,
@@ -2326,9 +2580,7 @@ mod probe_swr_tests {
                 codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
                 root: self.store.clone(),
                 sessions,
-                package: "test".into(),
                 activation: "1".into(),
-                basis: "test-basis".into(),
             })
         }
     }

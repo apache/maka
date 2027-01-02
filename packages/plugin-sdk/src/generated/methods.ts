@@ -743,6 +743,9 @@ export type AgentDeliverRootOperationInput_Action =
       binding: AgentDeliverRootOperationInput_WorkBinding;
     }
   | {
+      kind: 'work_interaction_support';
+    }
+  | {
       kind: 'work_update';
       update: AgentDeliverRootOperationInput_WorkUpdate;
     }
@@ -895,6 +898,7 @@ export type AgentDeliverRootOperationInput_HistoryRowAddress =
     };
 export type AgentDeliverRootOperationInput_FactId = string;
 export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
+export type AgentDeliverRootOperationInput_WorkInteraction = string | string[];
 export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentDeliverRootOperationInput_AgentSessionNotifyMode =
   | 'notify_caller'
@@ -2172,6 +2176,7 @@ export type AgentReadRemoteImageOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+export type AgentRealtimeCallInput_RealtimeCallMode = 'realtime' | 'cascade';
 export type AgentRealtimeCallInput_RealtimeProtocol =
   | 'openai_live'
   | 'openai_realtime'
@@ -2188,11 +2193,7 @@ export type AgentRealtimeCallOutput_Output =
   | {
       Stream: string;
     };
-export type AgentRealtimeConnectionsInput_RealtimeProtocol =
-  | 'openai_live'
-  | 'openai_realtime'
-  | 'gemini_live'
-  | 'minicpm';
+export type AgentRealtimeCallOutput_FcTurnState = 'speaking' | 'turn_ended' | 'listening';
 export type AgentRealtimePushInput_RealtimeCommand =
   | {
       kind: 'media';
@@ -2207,6 +2208,32 @@ export type AgentRealtimePushInput_RealtimeCommand =
   | {
       kind: 'userEndpoint';
       through_ms: number;
+    }
+  | {
+      kind: 'userSpeechStarted';
+      turnId: number;
+    }
+  | {
+      kind: 'userSpeechAudio';
+      turnId: number;
+      audio: string;
+    }
+  | {
+      kind: 'userSpeechFailed';
+      turnId: number;
+      reason: string;
+    }
+  | {
+      kind: 'userUtterance';
+      text: string;
+      startMs: number;
+    }
+  | {
+      kind: 'cancelSpeech';
+    }
+  | {
+      kind: 'text';
+      text: string;
     }
   | {
       kind: 'interrupt';
@@ -4213,6 +4240,13 @@ export type AgentSessionReadOutput_InteractionRequest =
        */
       application: string;
       applicationLocation?: AgentSessionReadOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'human_handover';
+      toolUseId: string;
+      processRef: string;
+      reason: string;
+      promptKind: AgentSessionReadOutput_HumanHandoverPromptKind;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4358,6 +4392,10 @@ export type AgentSessionReadOutput_GrantScope =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentSessionReadOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentSessionReadOutput_HumanHandoverPromptKind =
+  | 'secret_prompt'
+  | 'suspected_prompt'
+  | 'explicit_handover';
 export type AgentSessionReadOutput_InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4412,6 +4450,10 @@ export type AgentSessionReadOutput_InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'human_handover_completed';
       committedAt: number;
     }
   | {
@@ -7648,9 +7690,13 @@ export interface ServiceMethods {
     realtimeCall: {
       mode: 'subscription';
       input: {
-        backend: AgentRealtimeCallInput_RealtimeProtocol;
+        mode?: AgentRealtimeCallInput_RealtimeCallMode;
+        backend?: AgentRealtimeCallInput_RealtimeProtocol | null;
         connectionId?: string | null;
         model?: string | null;
+        endpoint?: string | null;
+        voice?: string | null;
+        locale?: string | null;
         screen: boolean;
         test: boolean;
       };
@@ -7658,6 +7704,8 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             id: string;
+            sidecarUserTranscript?: boolean;
+            userText?: boolean;
           }
         | {
             kind: 'audio';
@@ -7665,12 +7713,18 @@ export interface ServiceMethods {
             output: AgentRealtimeCallOutput_Output;
           }
         | {
+            kind: 'speakClause';
+            id: string;
+            output: AgentRealtimeCallOutput_Output;
+            text: string;
+          }
+        | {
             kind: 'stopAudio';
           }
         | {
             kind: 'fcDecision';
             unit: number;
-            listen: boolean;
+            state: AgentRealtimeCallOutput_FcTurnState;
           }
         | {
             kind: 'awaitPlayout';
@@ -7689,7 +7743,7 @@ export interface ServiceMethods {
     realtimeConnections: {
       mode: 'query';
       input: {
-        backend: AgentRealtimeConnectionsInput_RealtimeProtocol;
+        backend: Runtime.RealtimeProtocol;
       };
       output: AgentRealtimeConnectionsOutput_RealtimeConnection[];
     };
@@ -8544,6 +8598,11 @@ export interface ServiceMethods {
             kind: 'changed';
           };
     };
+    setReplyStarred: {
+      mode: 'mutation';
+      input: Runtime.AgentSetReplyStarred;
+      output: boolean;
+    };
     setSystemPrompt: {
       mode: 'mutation';
       input: {
@@ -8591,6 +8650,11 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentHistorySourceRead;
       output: Runtime.AgentHistorySourcePage;
+    };
+    starredReplies: {
+      mode: 'query';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     stop: {
       mode: 'mutation';
@@ -8885,6 +8949,11 @@ export interface ServiceMethods {
         sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
         [k: string]: unknown | undefined;
       };
+    };
+    watchStarredReplies: {
+      mode: 'subscription';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     watchWorkerProgress: {
       mode: 'subscription';
@@ -10058,6 +10127,9 @@ export interface ServiceMethods {
             connection: Runtime.ConnectionVersionBasis;
           }
         | {
+            kind: 'empty';
+          }
+        | {
             kind: 'failed';
           }
         | {
@@ -10222,7 +10294,7 @@ export interface ServiceMethods {
       output: Runtime.TerminalOutcome_TerminalLeaseUpdate;
     };
     control: {
-      mode: 'mutation';
+      mode: 'query';
       input: Runtime.TerminalControl;
       output: Runtime.TerminalOutcome_TerminalControlReceipt;
     };
@@ -11627,7 +11699,7 @@ export interface AgentDeliverRootOperationInput_WorkSnapshot {
   run?: AgentDeliverRootOperationInput_RunId | null;
   terminal?: AgentDeliverRootOperationInput_Terminal | null;
   summary?: string | null;
-  interaction?: string | null;
+  interaction?: AgentDeliverRootOperationInput_WorkInteraction | null;
 }
 export interface AgentDeliverRootOperationInput_AgentWorkMember {
   rootId: string;
@@ -12762,6 +12834,7 @@ export interface AgentReadPatchOutput_AgentWorkspacePatch {
 export interface AgentRealtimeConnectionsOutput_RealtimeConnection {
   connectionId: string;
   name: string;
+  baseUrl?: string | null;
   [k: string]: unknown | undefined;
 }
 /**
@@ -12774,6 +12847,7 @@ export interface AgentRealtimePushInput_Playout {
   from_ms: number;
   through_ms: number;
   state: AgentRealtimePushInput_Playback;
+  aligned_prefix?: string | null;
   [k: string]: unknown | undefined;
 }
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {

@@ -73,6 +73,7 @@ const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
   search: '⌕',
   chevronDown: '▾',
   down: '▾',
+  back: '◂',
   right: '▸',
   info: 'ℹ',
   warning: '⚠',

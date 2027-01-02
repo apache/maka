@@ -25,6 +25,7 @@ import { defaultRuntimePalette } from '../../../../packages/maka-ui/src/tokens/l
 import { sameShortcut, typingShortcut } from '../app/quick-commands.ts';
 import { bakaCapsuleColors } from '../app/bakaCapsuleLayout.ts';
 import {
+  applyDesktopOverlayState,
   clearPlacementCooldown,
   desktopMover,
   floatingTargetKey,
@@ -35,6 +36,7 @@ import {
   parsePin,
   pinAt,
   resolveFloatingCapsuleVisibility,
+  settleDesktopOverlayExpansion,
   solveOverlay,
 } from '../app/floating/FloatingOverlayController.ts';
 
@@ -170,15 +172,15 @@ test('all nine positions and normalized points use the foreground work area and 
   let seq = 0;
   for (const [destination, x, y] of [
     ['top_left', 16, 16],
-    ['top_center', 584, 16],
-    ['top_right', 1152, 16],
+    ['top_center', 568, 16],
+    ['top_right', 1120, 16],
     ['left', 16, 422],
-    ['center', 584, 422],
-    ['right', 1152, 422],
+    ['center', 568, 422],
+    ['right', 1120, 422],
     ['bottom_left', 16, 828],
-    ['bottom_center', 584, 828],
-    ['bottom_right', 1152, 828],
-    [{ x: 0.3, y: 0.75 }, 284, 647],
+    ['bottom_center', 568, 828],
+    ['bottom_right', 1120, 828],
+    [{ x: 0.3, y: 0.75 }, 268, 647],
     [{ x: 0, y: 1 }, 16, 828],
   ]) {
     await move({
@@ -491,4 +493,130 @@ test('entering dictation clears stale glance notice without dropping new glance 
   notice = noticeForDictationTransition(notice, wasDictating, false);
   wasDictating = false;
   assert.equal(notice, fresh);
+});
+
+test('passive glance does not collapse the floating panel or steal the target while the user is editing', () => {
+  const expandedMsgA = {
+    kind: 'shown',
+    target: { kind: 'message', sessionId: 's1', sequence: 10 },
+    attention: 'expand',
+    placement: null,
+  };
+  const sameSessionGlance = {
+    kind: 'shown',
+    target: { kind: 'message', sessionId: 's1', sequence: 11 },
+    attention: 'glance',
+    placement: null,
+  };
+  const otherSessionGlance = {
+    kind: 'shown',
+    target: { kind: 'message', sessionId: 's2', sequence: 3 },
+    attention: 'glance',
+    placement: null,
+  };
+  const expandedMsgB = {
+    kind: 'shown',
+    target: { kind: 'message', sessionId: 's1', sequence: 12 },
+    attention: 'expand',
+    placement: null,
+  };
+
+  // Idle (not editing): passive glance collapses as usual.
+  const idle = applyDesktopOverlayState(
+    { request: expandedMsgA, expanded: true, notice: null },
+    sameSessionGlance,
+    null,
+  );
+  assert.equal(idle.expanded, false);
+  assert.equal(idle.request, sameSessionGlance);
+  assert.equal(idle.notice, sameSessionGlance);
+
+  // Typing quick reply: same-session glance keeps panel expanded (RelayBar stays mounted).
+  const quickSame = applyDesktopOverlayState(
+    { request: expandedMsgA, expanded: true, notice: null },
+    sameSessionGlance,
+    { kind: 'quick' },
+  );
+  assert.equal(quickSame.expanded, true);
+  assert.equal(quickSame.request, sameSessionGlance);
+  assert.equal(quickSame.notice, sameSessionGlance);
+
+  // Typing quick reply: cross-session glance keeps current request and panel expanded so input is not unmounted.
+  const quickOther = applyDesktopOverlayState(
+    { request: expandedMsgA, expanded: true, notice: null },
+    otherSessionGlance,
+    { kind: 'quick' },
+  );
+  assert.equal(quickOther.expanded, true);
+  assert.equal(quickOther.request, expandedMsgA);
+  assert.equal(quickOther.notice, otherSessionGlance);
+
+  // Editing choice note: passive glance keeps both panel expanded and the note's owning target mounted.
+  const noteGlance = applyDesktopOverlayState(
+    { request: expandedMsgA, expanded: true, notice: null },
+    sameSessionGlance,
+    { kind: 'note', targetKey: floatingTargetKey(expandedMsgA.target) },
+  );
+  assert.equal(noteGlance.expanded, true);
+  assert.equal(noteGlance.request, expandedMsgA);
+  assert.equal(noteGlance.notice, sameSessionGlance);
+
+  // Call typing with request === null: first passive glance keeps standalone RelayBar mounted (request stays null)
+  // and stores the latest glance in notice without collapsing.
+  const callGlance1 = applyDesktopOverlayState(
+    { request: null, expanded: true, notice: null },
+    sameSessionGlance,
+    { kind: 'call' },
+  );
+  assert.equal(callGlance1.expanded, true);
+  assert.equal(callGlance1.request, null);
+  assert.equal(callGlance1.notice, sameSessionGlance);
+
+  // Subsequent glance during call typing updates notice to the latest target while keeping call input alive.
+  const callGlance2 = applyDesktopOverlayState(callGlance1, otherSessionGlance, { kind: 'call' });
+  assert.equal(callGlance2.expanded, true);
+  assert.equal(callGlance2.request, null);
+  assert.equal(callGlance2.notice, otherSessionGlance);
+
+  // Collapsing keeps the old request during the exit fade-out so no new target flashes mid-animation,
+  // while retaining the deferred glance in notice until the next expand.
+  const afterCallCollapse = settleDesktopOverlayExpansion(callGlance2, false);
+  assert.equal(afterCallCollapse.expanded, false);
+  assert.equal(afterCallCollapse.request, null);
+  assert.equal(afterCallCollapse.notice, otherSessionGlance);
+
+  // Re-expanding promotes the deferred latest glance target and clears notice.
+  const afterCallReexpand = settleDesktopOverlayExpansion(afterCallCollapse, true);
+  assert.equal(afterCallReexpand.expanded, true);
+  assert.equal(afterCallReexpand.request, otherSessionGlance);
+  assert.equal(afterCallReexpand.notice, null);
+
+  // After editing a choice note or cross-session quick reply with a deferred glance, collapsing keeps
+  // the current card for fade-out and the next expand promotes the deferred latest glance.
+  const afterNoteCollapse = settleDesktopOverlayExpansion(noteGlance, false);
+  assert.equal(afterNoteCollapse.expanded, false);
+  assert.equal(afterNoteCollapse.request, expandedMsgA);
+  assert.equal(afterNoteCollapse.notice, sameSessionGlance);
+  const afterNoteReexpand = settleDesktopOverlayExpansion(afterNoteCollapse, true);
+  assert.equal(afterNoteReexpand.expanded, true);
+  assert.equal(afterNoteReexpand.request, sameSessionGlance);
+  assert.equal(afterNoteReexpand.notice, null);
+
+  const afterQuickOtherCollapse = settleDesktopOverlayExpansion(quickOther, false);
+  assert.equal(afterQuickOtherCollapse.expanded, false);
+  assert.equal(afterQuickOtherCollapse.request, expandedMsgA);
+  assert.equal(afterQuickOtherCollapse.notice, otherSessionGlance);
+  const afterQuickOtherReexpand = settleDesktopOverlayExpansion(afterQuickOtherCollapse, true);
+  assert.equal(afterQuickOtherReexpand.expanded, true);
+  assert.equal(afterQuickOtherReexpand.request, otherSessionGlance);
+  assert.equal(afterQuickOtherReexpand.notice, null);
+
+  // Explicit expand switches target normally and clears any deferred notice.
+  const explicit = applyDesktopOverlayState(noteGlance, expandedMsgB, {
+    kind: 'note',
+    targetKey: floatingTargetKey(expandedMsgA.target),
+  });
+  assert.equal(explicit.expanded, true);
+  assert.equal(explicit.request, expandedMsgB);
+  assert.equal(explicit.notice, null);
 });

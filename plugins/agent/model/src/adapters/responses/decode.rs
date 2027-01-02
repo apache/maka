@@ -100,6 +100,10 @@ impl Decoder {
         self.inner.finished()
     }
 
+    pub fn take_stopped(&mut self) -> Option<super::Error> {
+        self.inner.take_stopped().map(Into::into)
+    }
+
     pub fn end(&self) -> Result<()> {
         if self.compaction.is_some() && !self.inner.finished() {
             return Err(super::Error::Truncated {

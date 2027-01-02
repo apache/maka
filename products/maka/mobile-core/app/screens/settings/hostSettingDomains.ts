@@ -17,78 +17,144 @@
  * under the License.
  */
 
-import { tr } from '../../locale';
+import type { MessageKey } from '../../locale';
 import type { IconName } from '../../ui';
 
-export type HostSettingDomain =
-  | 'bakaAppearance'
-  | 'general'
-  | 'models'
-  | 'roles'
-  | 'memory'
-  | 'channels'
-  | 'plugins'
-  | 'mcp'
-  | 'skills'
-  | 'web_search'
-  | 'network';
-
-interface DomainMeta {
-  title: () => string;
+interface Row {
+  domain: string;
+  title: MessageKey;
   icon: IconName;
-  endpoint: string;
+  badge: string;
+  requires: readonly string[];
 }
 
-export const HOST_SETTING_DOMAINS: Record<HostSettingDomain, DomainMeta> = {
-  bakaAppearance: { title: () => tr('Baka appearance'), icon: 'baka', endpoint: 'settings' },
-  general: {
-    title: () => tr('General'),
-    icon: 'sliders',
-    endpoint: 'settings',
+const groups = [
+  {
+    header: 'Assistant & models',
+    rows: [
+      {
+        domain: 'bakaAppearance',
+        title: 'Baka appearance',
+        icon: 'baka',
+        badge: 'primary',
+        requires: ['settings'],
+      },
+      {
+        domain: 'models',
+        title: 'Models & Connections',
+        icon: 'sparkles',
+        badge: 'primary',
+        requires: ['settings'],
+      },
+      {
+        domain: 'general',
+        title: 'General',
+        icon: 'sliders',
+        badge: 'offline',
+        requires: ['settings', 'agent'],
+      },
+      {
+        domain: 'roles',
+        title: 'Roles',
+        icon: 'users',
+        badge: 'indigo',
+        requires: ['agent'],
+      },
+      {
+        domain: 'memory',
+        title: 'Memory',
+        icon: 'pin',
+        badge: 'purple',
+        requires: ['settings', 'agent'],
+      },
+    ],
   },
-  models: {
-    title: () => tr('Models & Connections'),
-    icon: 'sparkles',
-    endpoint: 'settings',
+  {
+    header: 'Extensions & channels',
+    rows: [
+      {
+        domain: 'channels',
+        title: 'Channels',
+        icon: 'chat',
+        badge: 'teal',
+        requires: ['settings', 'management'],
+      },
+      {
+        domain: 'plugins',
+        title: 'Plugins',
+        icon: 'puzzle',
+        badge: 'purple',
+        requires: ['management'],
+      },
+      {
+        domain: 'mcp',
+        title: 'MCP',
+        icon: 'plug',
+        badge: 'teal',
+        requires: ['agent'],
+      },
+      {
+        domain: 'skills',
+        title: 'Skills',
+        icon: 'book',
+        badge: 'success',
+        requires: ['skills'],
+      },
+      {
+        domain: 'web_search',
+        title: 'Web Search',
+        icon: 'globe',
+        badge: 'primary',
+        requires: ['web'],
+      },
+    ],
   },
-  roles: {
-    title: () => tr('Roles'),
-    icon: 'users',
-    endpoint: 'agent',
+  {
+    header: 'Computer content',
+    rows: [
+      { domain: 'notes', title: 'Notes', icon: 'file', badge: 'warning', requires: ['notes'] },
+      {
+        domain: 'automations',
+        title: 'Automations',
+        icon: 'clock',
+        badge: 'indigo',
+        requires: ['agent'],
+      },
+    ],
   },
-  memory: {
-    title: () => tr('Memory'),
-    icon: 'pin',
-    endpoint: 'settings',
+  {
+    header: 'Network',
+    rows: [
+      {
+        domain: 'network',
+        title: 'Network Proxy',
+        icon: 'network',
+        badge: 'warning',
+        requires: ['settings'],
+      },
+    ],
   },
-  channels: {
-    title: () => tr('Channels'),
-    icon: 'chat',
-    endpoint: 'settings',
-  },
-  plugins: {
-    title: () => tr('Plugins'),
-    icon: 'puzzle',
-    endpoint: 'management',
-  },
-  mcp: {
-    title: () => tr('MCP'),
-    icon: 'plug',
-    endpoint: 'agent',
-  },
-  skills: {
-    title: () => tr('Skills'),
-    icon: 'book',
-    endpoint: 'skills',
-  },
-  web_search: {
-    title: () => tr('Web Search'),
-    icon: 'globe',
-    endpoint: 'web',
-  },
-  network: {
-    title: () => tr('Network Proxy'),
-    icon: 'network',
-    endpoint: 'settings',
-  },
-};
+] as const satisfies readonly { header: MessageKey; rows: readonly Row[] }[];
+
+export type HostSettingDomain = Exclude<
+  (typeof groups)[number]['rows'][number]['domain'],
+  'notes' | 'automations'
+>;
+
+export function hostSettingGroups(
+  endpoints: readonly string[],
+  showAutomations: boolean,
+  showBakaAppearance: boolean,
+) {
+  return groups
+    .map(({ header, rows }) => ({
+      header,
+      rows: rows.filter(
+        (row) =>
+          (row.domain !== 'bakaAppearance' || showBakaAppearance) &&
+          (row.domain !== 'automations' || showAutomations) &&
+          row.requires.every((endpoint) => endpoints.includes(endpoint)),
+      ),
+    }))
+    .filter((group) => group.rows.length);
+}

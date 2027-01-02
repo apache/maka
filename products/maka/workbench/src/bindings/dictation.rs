@@ -22,18 +22,21 @@ use recording::Recording;
 
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "macos", windows))]
+use maka_settings_native::dictation::assets::default_voice_assets_dir;
 #[cfg(any(target_os = "macos", windows, test))]
 use maka_settings_native::dictation::{
-    assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
+    assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID},
     local_asr::{
         LocalAsrBackendKind, LocalAsrRegistry, LocalWhisperEngine, WhisperAssetPaths,
-        inspect_local_asr_readiness, resolve_whisper_asset_paths_for_model,
-        resolve_whisper_asset_paths_for_model_checked, whisper_model_display_label,
+        inspect_local_asr_readiness, qwen3_asr_model_display_label,
+        resolve_whisper_asset_paths_for_model, resolve_whisper_asset_paths_for_model_checked,
+        whisper_model_display_label,
     },
     pipeline::StreamingPipelineConfig,
     qwen3_asr::{
-        Qwen3AsrAssetPaths, Qwen3AsrEngine, resolve_qwen3_asset_paths,
-        resolve_qwen3_asset_paths_checked,
+        Qwen3AsrAssetPaths, Qwen3AsrEngine, resolve_qwen3_asset_paths_for_model,
+        resolve_qwen3_asset_paths_for_model_checked,
     },
     silero_vad::VadSelectionPolicy,
     streaming::{
@@ -68,7 +71,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows))]
 const PCM_CHANNEL_CAPACITY: usize = 1024;
 /// Coalesce queued mic chunks up to 10 seconds (AudioChunk ceiling) so backlogs drain in one shot.
 #[cfg(any(target_os = "macos", windows, test))]
@@ -206,6 +209,12 @@ impl CachedVoiceEngine {
             engine.shutdown();
         }
     }
+
+    async fn retire_on_evict_and_wait(&self) {
+        if let Self::CandleQwen3(engine) = self {
+            engine.shutdown_and_wait().await;
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -246,26 +255,41 @@ struct CachedLocalEngine {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+fn take_evicted_cache_if_not(
+    cache: &Mutex<Option<CachedLocalEngine>>,
+    keep_model_id: Option<&str>,
+) -> Option<CachedLocalEngine> {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|cached| keep_model_id != Some(cached.fingerprint.model_id()))
+    {
+        guard.take()
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 fn evict_cache_if_not(cache: &Mutex<Option<CachedLocalEngine>>, keep_model_id: Option<&str>) {
-    let evicted = {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|cached| keep_model_id != Some(cached.fingerprint.model_id()))
-        {
-            guard.take()
-        } else {
-            None
-        }
-    };
-    if let Some(entry) = evicted {
+    if let Some(entry) = take_evicted_cache_if_not(cache, keep_model_id) {
         entry.engine.retire_on_evict();
     }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+async fn evict_cache_if_not_and_wait(
+    cache: &Mutex<Option<CachedLocalEngine>>,
+    keep_model_id: Option<&str>,
+) {
+    if let Some(entry) = take_evicted_cache_if_not(cache, keep_model_id) {
+        entry.engine.retire_on_evict_and_wait().await;
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
     static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
@@ -302,17 +326,44 @@ fn parse_local_native_request(
     Some(LocalNativeRequest { model_id, language })
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(test)]
 fn resolve_cached_local_engine_with_verifiers<VW, VQ>(
+    manager: VoiceAssetManager,
+    model_id: &str,
+    cache: &Mutex<Option<CachedLocalEngine>>,
+    verify_whisper: VW,
+    verify_qwen3: VQ,
+) -> Result<(VoiceAssetManager, CachedVoiceEngine), String>
+where
+    VW: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
+    VQ: FnMut(&VoiceAssetManager, &str) -> Result<Qwen3AsrAssetPaths, String>,
+{
+    let (mgr, engine, displaced) =
+        resolve_cached_local_engine_inner(manager, model_id, cache, verify_whisper, verify_qwen3)?;
+    if let Some(old) = displaced {
+        old.retire_on_evict();
+    }
+    Ok((mgr, engine))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn resolve_cached_local_engine_inner<VW, VQ>(
     manager: VoiceAssetManager,
     model_id: &str,
     cache: &Mutex<Option<CachedLocalEngine>>,
     mut verify_whisper: VW,
     mut verify_qwen3: VQ,
-) -> Result<(VoiceAssetManager, CachedVoiceEngine), String>
+) -> Result<
+    (
+        VoiceAssetManager,
+        CachedVoiceEngine,
+        Option<CachedVoiceEngine>,
+    ),
+    String,
+>
 where
     VW: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
-    VQ: FnMut(&VoiceAssetManager) -> Result<Qwen3AsrAssetPaths, String>,
+    VQ: FnMut(&VoiceAssetManager, &str) -> Result<Qwen3AsrAssetPaths, String>,
 {
     let registry = LocalAsrRegistry::builtin();
     let Some(descriptor) = registry.get(model_id) else {
@@ -320,7 +371,7 @@ where
     };
     let backend = descriptor.backend;
     let model_label = match backend {
-        LocalAsrBackendKind::CandleQwen3 => "Qwen3-ASR 0.6B",
+        LocalAsrBackendKind::CandleQwen3 => qwen3_asr_model_display_label(model_id),
         LocalAsrBackendKind::OnnxWhisper => whisper_model_display_label(model_id),
     };
 
@@ -360,7 +411,7 @@ where
                     && cached.fingerprint == fast_fingerprint
                     && cached.engine.is_healthy()
                 {
-                    return Ok((manager, cached.engine.clone()));
+                    return Ok((manager, cached.engine.clone(), None));
                 }
             }
 
@@ -389,14 +440,11 @@ where
                     engine: engine.clone(),
                 })
             };
-            if let Some(old) = replaced {
-                old.engine.retire_on_evict();
-            }
-            Ok((manager, engine))
+            Ok((manager, engine, replaced.map(|old| old.engine)))
         }
         LocalAsrBackendKind::CandleQwen3 => {
             // Fast path: stat-only metadata check (0 GGUF/tokenizer SHA-256 reads) against resident cache.
-            let fast_paths = resolve_qwen3_asset_paths_checked(&manager, false)
+            let fast_paths = resolve_qwen3_asset_paths_for_model_checked(&manager, model_id, false)
                 .map_err(|err| err.to_string())?;
             let fast_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &fast_paths)?;
             {
@@ -407,12 +455,12 @@ where
                     && cached.fingerprint == fast_fingerprint
                     && cached.engine.is_healthy()
                 {
-                    return Ok((manager, cached.engine.clone()));
+                    return Ok((manager, cached.engine.clone(), None));
                 }
             }
 
             // Cold load or file change: verify SHA-256 digests once outside the cache lock.
-            let verified_paths = match verify_qwen3(&manager) {
+            let verified_paths = match verify_qwen3(&manager, model_id) {
                 Ok(paths) => paths,
                 Err(err) => {
                     evict_cache_if_not(cache, None);
@@ -421,7 +469,10 @@ where
             };
             let verified_fingerprint = LocalEngineFingerprint::of_qwen3(model_id, &verified_paths)?;
 
-            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::from_paths(verified_paths));
+            let engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::from_paths_for_model(
+                model_id,
+                verified_paths,
+            ));
             let replaced = {
                 let mut guard = cache
                     .lock()
@@ -431,10 +482,7 @@ where
                     engine: engine.clone(),
                 })
             };
-            if let Some(old) = replaced {
-                old.engine.retire_on_evict();
-            }
-            Ok((manager, engine))
+            Ok((manager, engine, replaced.map(|old| old.engine)))
         }
     }
 }
@@ -449,32 +497,67 @@ fn resolve_cached_local_engine_with_verifier<V>(
 where
     V: FnMut(&VoiceAssetManager, &str) -> Result<WhisperAssetPaths, String>,
 {
-    resolve_cached_local_engine_with_verifiers(manager, model_id, cache, verify_paths, |mgr| {
-        resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+    resolve_cached_local_engine_with_verifiers(manager, model_id, cache, verify_paths, |mgr, id| {
+        resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
     })
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows))]
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, CachedVoiceEngine), String> {
     if LocalAsrRegistry::builtin().get(&model_id).is_none() {
         return Err(format!("Unsupported local voice model '{model_id}'"));
     }
-    tokio::task::spawn_blocking(move || {
+    // Synchronously release any different cached tier before verifying/loading the new one
+    // so unified memory never hosts two large Qwen3-ASR weights concurrently.
+    evict_cache_if_not_and_wait(local_engine_cache(), Some(&model_id)).await;
+    let (manager, engine, displaced) = tokio::task::spawn_blocking(move || {
         let root_dir = default_voice_assets_dir()
             .ok_or_else(|| "Unable to determine local voice assets directory".to_owned())?;
         let manager = VoiceAssetManager::for_local_reads(root_dir);
-        resolve_cached_local_engine_with_verifiers(
+        resolve_cached_local_engine_inner(
             manager,
             &model_id,
             local_engine_cache(),
             |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
-            |mgr| resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string()),
+            |mgr, id| resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string()),
         )
     })
     .await
-    .map_err(|_| "Local voice engine initialization task panicked".to_owned())?
+    .map_err(|_| "Local voice engine initialization task panicked".to_owned())??;
+    if let Some(old) = displaced {
+        old.retire_on_evict_and_wait().await;
+    }
+    Ok((manager, engine))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+async fn transcribe_local_qwen3_wav_in_process<F, Fut>(
+    local_req: &LocalNativeRequest,
+    wav: Vec<u8>,
+    cancelled: CancellationToken,
+    resolve_engine: F,
+) -> Result<String, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(VoiceAssetManager, CachedVoiceEngine), String>>,
+{
+    let (_, engine) = resolve_engine(local_req.model_id.clone()).await?;
+    match engine {
+        CachedVoiceEngine::CandleQwen3(qwen3) => qwen3
+            .transcribe_wav(wav, local_req.language.clone(), cancelled)
+            .await
+            .map_err(|err| match err {
+                VoiceError::SessionCancelled => "Dictation cancelled".into(),
+                VoiceError::EmptyAudio => "dictation.error.no_audio_recorded".into(),
+                other => other.to_string(),
+            }),
+        CachedVoiceEngine::OnnxWhisper(_) => Err(format!(
+            "Expected CandleQwen3 engine for '{}'",
+            local_req.model_id
+        )),
+    }
 }
 
 struct PcmPumpOutcome {
@@ -866,7 +949,7 @@ impl MessageDictation {
                 }
                 Some(pcm_tx)
             } else {
-                evict_cache_if_not(local_engine_cache(), None);
+                evict_cache_if_not_and_wait(local_engine_cache(), None).await;
                 None
             };
 
@@ -1062,8 +1145,32 @@ impl MessageDictation {
                 return Err("dictation.error.no_audio_recorded".into());
             }
 
+            #[cfg(any(target_os = "macos", windows))]
+            let cancelled_for_batch = cancelled.clone();
             let transcribe_wav = |wav: Vec<u8>| async move {
                 if let Some((client, connection)) = model {
+                    #[cfg(any(target_os = "macos", windows))]
+                    if let Some(local_req) = parse_local_native_request(Some(&connection)) {
+                        let is_qwen3 = LocalAsrRegistry::builtin()
+                            .get(&local_req.model_id)
+                            .is_some_and(|desc| desc.backend == LocalAsrBackendKind::CandleQwen3);
+                        if is_qwen3 {
+                            return transcribe_local_qwen3_wav_in_process(
+                                &local_req,
+                                wav,
+                                cancelled_for_batch,
+                                resolve_cached_local_engine,
+                            )
+                            .await;
+                        }
+                        evict_cache_if_not_and_wait(
+                            local_engine_cache(),
+                            Some(&local_req.model_id),
+                        )
+                        .await;
+                    } else {
+                        evict_cache_if_not_and_wait(local_engine_cache(), None).await;
+                    }
                     let payload = tokio::task::spawn_blocking(move || {
                         let encoded = STANDARD.encode(wav);
                         if connection
@@ -1127,6 +1234,7 @@ impl MessageDictation {
                 if let Some(pump_handle) = pump_handle {
                     if bridge.dropped_pcm.load(Ordering::Acquire) {
                         bridge.cancel_handle.cancel();
+                        let _ = pump_handle.await;
                         return batch().await;
                     }
 
@@ -2268,9 +2376,9 @@ mod tests {
         let qwen_verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let qwen_verifier = |calls: &Arc<std::sync::atomic::AtomicUsize>| {
             let calls = Arc::clone(calls);
-            move |mgr: &VoiceAssetManager| {
+            move |mgr: &VoiceAssetManager, id: &str| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                resolve_qwen3_asset_paths(mgr).map_err(|err| err.to_string())
+                resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
             }
         };
 
@@ -2495,5 +2603,326 @@ mod tests {
                     .any(|ev| ev["type"] == "final" && ev["text"] == "跨平台语音输入")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn qwen3_1_7b_missing_error_and_tier_switch_eviction_work() {
+        use maka_settings_native::dictation::assets::{
+            AssetError, AssetSource, QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+            QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH, QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+            QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH, QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH, QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            QWEN3_ASR_1_7B_VOCAB_ASSET_ID, QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+            QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID, QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+            StagingWriter, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetSpec,
+            qwen3_combined_source_sha256,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NoopSource;
+        impl AssetSource for NoopSource {
+            fn fetch<'a>(
+                &'a self,
+                _: &'a VoiceAssetSpec,
+                _: StagingWriter,
+                _: tokio_util::sync::CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<StagingWriter, AssetError>> + Send + 'a,
+                >,
+            > {
+                Box::pin(async { Err(AssetError::DownloadFailed("unused".into())) })
+            }
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let write_file = |rel: &str, bytes: &[u8]| {
+            let full = root.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+        };
+
+        let empty_json = b"{}";
+        let empty_json_sha = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let newline = b"
+";
+        let newline_sha = "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b";
+        let s1_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let s2_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let combined_sha = qwen3_combined_source_sha256(&[s1_sha, s2_sha]);
+
+        let make_spec = |id: &str, rel: &str, len: u64, sha: &str| VoiceAssetSpec {
+            id: id.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: id.into(),
+            version: "test".into(),
+            license: "Apache-2.0".into(),
+            relative_path: rel.into(),
+            download_url: format!("https://example.invalid/{id}"),
+            sha256: sha.into(),
+            expected_bytes: len,
+            platform: None,
+            archive_extract: None,
+        };
+
+        let catalog = VoiceAssetCatalog::from_specs([
+            make_spec(
+                QWEN3_ASR_1_7B_CONFIG_ASSET_ID,
+                QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH,
+                empty_json.len() as u64,
+                empty_json_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_VOCAB_ASSET_ID,
+                QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH,
+                empty_json.len() as u64,
+                empty_json_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_MERGES_ASSET_ID,
+                QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH,
+                newline.len() as u64,
+                newline_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_1_RELATIVE_PATH,
+                128,
+                s1_sha,
+            ),
+            make_spec(
+                QWEN3_ASR_1_7B_WEIGHTS_2_ASSET_ID,
+                QWEN3_ASR_1_7B_WEIGHTS_2_RELATIVE_PATH,
+                64,
+                s2_sha,
+            ),
+        ])
+        .unwrap();
+
+        let make_manager = || {
+            VoiceAssetManager::new(
+                root.path().to_path_buf(),
+                catalog.clone(),
+                Arc::new(NoopSource),
+            )
+        };
+        let cache = Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier = |c: &Arc<AtomicUsize>| {
+            let c = Arc::clone(c);
+            move |mgr: &VoiceAssetManager, id: &str| {
+                c.fetch_add(1, Ordering::SeqCst);
+                resolve_qwen3_asset_paths_for_model(mgr, id).map_err(|err| err.to_string())
+            }
+        };
+
+        let missing_err = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            verifier(&calls),
+        )
+        .err()
+        .expect("uninstalled 1.7B must fail fast");
+        assert!(
+            missing_err.contains("Qwen3-ASR 1.7B"),
+            "missing error must name 1.7B tier: {missing_err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Build minimal valid GGUF header stamped with combined 1.7B source SHA-256.
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&3u64.to_le_bytes());
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in [
+            ("general.architecture", "qwen3_asr"),
+            ("qwen3_asr.quant_preset", "q8_0"),
+            ("qwen3_asr.source_sha256", combined_sha.as_str()),
+        ] {
+            write_str(&mut gguf, k);
+            gguf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(&mut gguf, v);
+        }
+        write_str(&mut gguf, "thinker.model.embed_tokens.weight");
+        gguf.extend_from_slice(&2u32.to_le_bytes());
+        gguf.extend_from_slice(&2u64.to_le_bytes());
+        gguf.extend_from_slice(&32u64.to_le_bytes());
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        gguf.extend_from_slice(&[0u8; 68]);
+
+        write_file(QWEN3_ASR_1_7B_CONFIG_RELATIVE_PATH, empty_json);
+        write_file(QWEN3_ASR_1_7B_VOCAB_RELATIVE_PATH, empty_json);
+        write_file(QWEN3_ASR_1_7B_MERGES_RELATIVE_PATH, newline);
+        write_file(QWEN3_ASR_1_7B_Q8_GGUF_RELATIVE_PATH, &gguf);
+        let gguf_sha = make_manager()
+            .verify(QWEN3_ASR_1_7B_WEIGHTS_1_ASSET_ID)
+            .unwrap()
+            .sha256;
+        write_file(
+            QWEN3_ASR_1_7B_Q8_GGUF_SHA256_RELATIVE_PATH,
+            format!(
+                "{gguf_sha}
+"
+            )
+            .as_bytes(),
+        );
+
+        let (_, eng1) = resolve_cached_local_engine_with_verifiers(
+            make_manager(),
+            QWEN3_ASR_1_7B_Q8_MODEL_ID,
+            &cache,
+            |mgr, id| resolve_whisper_asset_paths_for_model(mgr, id).map_err(|e| e.to_string()),
+            verifier(&calls),
+        )
+        .expect("1.7B engine resolution must succeed");
+        assert_eq!(eng1.engine_id(), QWEN3_ASR_1_7B_Q8_MODEL_ID);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Switching target back to 0.6B must evict cached 1.7B engine.
+        evict_cache_if_not(&cache, Some(QWEN3_ASR_0_6B_Q8_MODEL_ID));
+        assert!(cache.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_qwen3_batch_fallback_reuses_cached_engine_and_awaits_eviction() {
+        use maka_settings_native::dictation::assets::{
+            QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_1_7B_Q8_MODEL_ID,
+        };
+        use maka_settings_native::dictation::qwen3_asr::{Qwen3AsrWorker, Qwen3InferenceBackend};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let backend_dropped = Arc::new(AtomicBool::new(false));
+        let loader_calls_bg = Arc::clone(&loader_calls);
+        let backend_dropped_bg = Arc::clone(&backend_dropped);
+
+        struct ReuseBackend {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for ReuseBackend {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Qwen3InferenceBackend for ReuseBackend {
+            fn open_session(&mut self, _: u64, _: Option<String>, _: bool) {}
+            fn feed_session(
+                &mut self,
+                _: u64,
+                _: &[i16],
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn flush_session_endpoint(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<Option<String>, VoiceError> {
+                Ok(None)
+            }
+            fn finish_session(
+                &mut self,
+                _: u64,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok("stream-ok".into())
+            }
+            fn close_session(&mut self, _: u64) {}
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                lang: Option<&str>,
+                _: &CancellationToken,
+            ) -> Result<String, VoiceError> {
+                Ok(format!("batch-reused:{}", lang.unwrap_or("auto")))
+            }
+        }
+
+        let worker = Qwen3AsrWorker::spawn_with_loader(move |_| {
+            loader_calls_bg.fetch_add(1, Ordering::SeqCst);
+            Ok(ReuseBackend {
+                dropped: Arc::clone(&backend_dropped_bg),
+            })
+        });
+        let cached_engine = CachedVoiceEngine::CandleQwen3(Qwen3AsrEngine::with_worker(worker));
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let mgr = VoiceAssetManager::for_local_reads(tmp_dir.path().to_path_buf());
+
+        // Minimal 16 kHz mono WAV fixture.
+        let samples = vec![100i16; 320];
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let req = LocalNativeRequest {
+            model_id: QWEN3_ASR_1_7B_Q8_MODEL_ID.to_owned(),
+            language: Some("zh".to_owned()),
+        };
+
+        // Two sequential batch/retry transcriptions reuse the single resident Qwen3 engine
+        // (loader_calls == 1, never double-loading 1.7B weights).
+        for _ in 0..2 {
+            let mgr_c = mgr.clone();
+            let eng_c = cached_engine.clone();
+            let transcript = transcribe_local_qwen3_wav_in_process(
+                &req,
+                wav.clone(),
+                CancellationToken::new(),
+                move |_| async move { Ok((mgr_c, eng_c)) },
+            )
+            .await
+            .expect("in-process batch fallback must succeed");
+            assert_eq!(transcript, "batch-reused:zh");
+        }
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+
+        // Synchronous eviction on tier switch awaits full backend Drop before returning.
+        let dummy_file = tmp_dir.path().join("dummy");
+        std::fs::write(&dummy_file, b"x").unwrap();
+        let stamp = FileStamp::of(&dummy_file).unwrap();
+        let cache = Mutex::new(Some(CachedLocalEngine {
+            fingerprint: LocalEngineFingerprint::Qwen3 {
+                model_id: QWEN3_ASR_1_7B_Q8_MODEL_ID.to_owned(),
+                config: stamp.clone(),
+                vocab: stamp.clone(),
+                merges: stamp.clone(),
+                q8_gguf: stamp,
+            },
+            engine: cached_engine,
+        }));
+        evict_cache_if_not_and_wait(&cache, Some(QWEN3_ASR_0_6B_Q8_MODEL_ID)).await;
+        assert!(cache.lock().unwrap().is_none());
+        assert!(
+            backend_dropped.load(Ordering::SeqCst),
+            "evict_cache_if_not_and_wait must await full backend drop before returning"
+        );
     }
 }

@@ -30,7 +30,6 @@ fn session<'a>(method: &str, input: &'a JsonValue) -> Result<&'a str, String> {
         "start" => input,
         "stop" => input,
         "release" => &input["target"],
-        "control" => &input["controller"]["target"],
         _ => return Err("Unsupported terminal mutation".into()),
     };
     target["sessionId"]

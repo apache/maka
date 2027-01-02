@@ -47,6 +47,8 @@ import {
 import {
   HistoryRows,
   activityMessage,
+  hidesActivityPreview,
+  isInternalControlOrigin,
   senderSession,
   canRegenerateFromText,
   historyFollowPosition,
@@ -757,4 +759,62 @@ test('replyToBakaMessage summarizes code/attachments/choices and setDraftReplyQu
   const excerptWithEmoji = summarizeTextExcerpt(`${'x'.repeat(10)}🙂tail`, 12);
   assert.equal(excerptWithEmoji.isWellFormed(), true);
   assert.equal(excerptWithEmoji, `${'x'.repeat(10)}…`);
+});
+
+test('internal control origins isolate trigger payloads while preserving literal user input, session, and cross_root messages', () => {
+  const triggerText =
+    '[Trigger context]\nSummary: [[9263,"review",["PRR_1:2027-01-01T01:12:13Z"]]]\nData: {"pr":9263}';
+  const automation = row('auto-1', triggerText, 1, {
+    role: 'user',
+    turnId: 'turn-auto',
+    origin: { kind: 'automation', automationId: 'a-1', title: 'PR watch' },
+  });
+  const discovery = row('disc-1', triggerText, 2, {
+    role: 'user',
+    turnId: 'turn-disc',
+    origin: { kind: 'discovery', taskId: 'd-1', title: 'Nightly scan' },
+  });
+  const humanSameText = row('human-1', triggerText, 3, {
+    role: 'user',
+    turnId: 'turn-human',
+  });
+  const crossRoot = { kind: 'cross_root', rootId: 'r-1', sessionId: 's-1', hopCount: 1 };
+  const sessionOrigin = {
+    kind: 'session',
+    execution: { sessionId: 's-1', turnId: 't-1', runId: 'r-1' },
+  };
+  const receiptOrigin = { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' };
+
+  assert.equal(hidesActivityPreview(automation.origin), true);
+  assert.equal(hidesActivityPreview(discovery.origin), true);
+  assert.equal(hidesActivityPreview({ kind: 'work_facts_delta' }), true);
+  assert.equal(hidesActivityPreview(undefined), false);
+  assert.equal(hidesActivityPreview(crossRoot), false);
+  assert.equal(hidesActivityPreview(sessionOrigin), false);
+
+  assert.equal(isInternalControlOrigin(automation.origin), true);
+  assert.equal(isInternalControlOrigin(discovery.origin), true);
+  assert.equal(isInternalControlOrigin({ kind: 'work_facts_delta' }), true);
+  assert.equal(isInternalControlOrigin({ kind: 'baka_worker', sessionId: 'w-1' }), true);
+  assert.equal(isInternalControlOrigin({ kind: 'discovery_report', sessionId: 'w-2' }), true);
+  assert.equal(isInternalControlOrigin({ kind: 'goal', goalId: 'g-1', objective: 'Ship' }), true);
+  assert.equal(isInternalControlOrigin(undefined), false);
+  assert.equal(isInternalControlOrigin(sessionOrigin), false);
+  assert.equal(isInternalControlOrigin(crossRoot), false);
+  assert.equal(isInternalControlOrigin(receiptOrigin), false);
+
+  assert.equal(bakaChatHidesRow(automation), true);
+  assert.equal(bakaChatHidesRow(discovery), true);
+  assert.equal(bakaChatHidesRow(humanSameText), false);
+
+  const projected = projectProcessGroups({
+    rows: [automation, humanSameText],
+    toolActivity: [],
+    activeTurnId: 'turn-human',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['process', 'message'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[1].rowId).text, triggerText);
 });

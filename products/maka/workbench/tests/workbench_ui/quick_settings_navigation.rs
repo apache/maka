@@ -382,6 +382,20 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
 }
 
 #[test]
+fn quick_notes_discards_a_preview_that_arrives_after_an_edit() {
+    let mut app = fixture_app("tests/fixtures/quick-note-preview/index.tsx");
+    app.wait_for("text:waiting:true").unwrap();
+    app.send_host_event("edit-note", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:title:New").unwrap();
+    app.send_host_event("release-old-read", serde_json::Value::Null)
+        .unwrap();
+    assert!(app.settle());
+    assert!(app.screen().shows("title:New"));
+    assert!(!app.screen().shows("preview:stale body"));
+}
+
+#[test]
 fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
     let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
     for own in ["Quick Links", "Text Snippets"] {
@@ -2414,4 +2428,49 @@ fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
         .unwrap();
     app.wait_for("text:workspace:/tmp/project-a").unwrap();
     app.wait_for("text:selected:maka-regular").unwrap();
+}
+
+#[test]
+fn sidebar_saves_a_queued_change_after_the_previous_write_fails() {
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("queue-sidebar-change", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:/saved:/").unwrap();
+    assert!(app.screen().shows("saved:time:true:2"));
+}
+
+#[test]
+fn sidebar_project_folded_from_its_covering_name_keeps_that_name_in_place() {
+    const OPEN: &str = "role:button[Collapse Maka]";
+    const FOLDED: &str = "role:button[Expand Maka]";
+    let top = |app: &nsh_testing::Headless, row: &str| {
+        app.screen().layout(row).unwrap().unwrap().bounds.origin.y
+    };
+
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("long-projects", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:Maka 5").unwrap();
+    app.wheel("text:Maka 5", point(px(0.0), px(500.0))).unwrap();
+    assert!(app.settle());
+    app.wait_for("text:Maka 12").unwrap();
+    let covering = top(&app, OPEN);
+    let scrolled = top(&app, "text:Maka 12");
+    assert!(covering < scrolled && scrolled < covering + px(200.0));
+
+    app.press(OPEN).unwrap();
+    app.wait_for(FOLDED).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, FOLDED), covering);
+    let next = top(&app, "role:button[Collapse Website]");
+    assert!(covering < next && next < covering + px(100.0));
+
+    app.press(FOLDED).unwrap();
+    app.wait_for(OPEN).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, OPEN), covering);
+    let first = top(&app, "text:Maka 0");
+    assert!(covering < first && first < covering + px(100.0));
 }

@@ -189,7 +189,7 @@ impl Owner {
         input: RunInput,
         parent: &Scope,
     ) -> Result<(RunSpec, Vec<ContentBlob>), String> {
-        self.check_pinned_model(basis)?;
+        self.check_pinned_model(&execution.session_id, basis)?;
         let trigger = match &input {
             RunInput::Continuation { claim, .. } => Trigger::Continuation {
                 source: claim.source.execution.run_id,
@@ -245,16 +245,21 @@ impl Owner {
             }),
             _ => false,
         };
-        if recovery {
-            configuration.permissions.access = WorkspaceAccess::ReadOnly;
-            configuration.permissions.request_permissions = false;
-        } else if !basis
+        let external_cli = basis
             .executor
             .as_ref()
-            .is_some_and(|executor| is_external_selection(&executor.selection))
-        {
+            .is_some_and(|executor| is_external_selection(&executor.selection));
+        let sandbox_floor = if recovery {
+            configuration.permissions.access = WorkspaceAccess::ReadOnly;
+            configuration.permissions.request_permissions = false;
+            parent.sandbox_floor()
+        } else if external_cli {
+            configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            &maka_sandbox::Sandbox::Disabled
+        } else {
             Owner::apply_native_access(&mut configuration);
-        }
+            parent.sandbox_floor()
+        };
         let host_capabilities = if configuration.host_capabilities.is_empty()
             || configuration.permissions.access == WorkspaceAccess::ReadOnly
             || self.store.checkpoint_execution().is_some()
@@ -269,9 +274,7 @@ impl Owner {
             configuration.host_capabilities
         };
         let permission_ceiling = maka_sandbox::Permissions {
-            sandbox: self
-                .capture_sandbox(&configuration, parent.sandbox_floor())
-                .await?,
+            sandbox: self.capture_sandbox(&configuration, sandbox_floor).await?,
             approval: if configuration.permissions.request_permissions {
                 maka_sandbox::Approval::OnRequest
             } else {
@@ -279,11 +282,10 @@ impl Owner {
             },
         };
         let inherited_sandbox = match self.store.checkpoint_execution() {
-            Some(execution) => parent
-                .sandbox_floor()
+            Some(execution) => sandbox_floor
                 .intersect(&execution.grant().permissions.sandbox)
                 .map_err(|error| error.to_string())?,
-            None => parent.sandbox_floor().clone(),
+            None => sandbox_floor.clone(),
         };
         let inherited_network = inherited_sandbox.network();
         let network_approval_ceiling = (inherited_network != permission_ceiling.sandbox.network())

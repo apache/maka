@@ -37,6 +37,7 @@ const icons = {
   copy: { material: 'content_copy', glyph: '⧉' },
   archive: { material: 'archive', glyph: '▤' },
   pin: { material: 'keep', glyph: '📌' },
+  star: { material: 'star', glyph: '☆' },
   trash: { material: 'delete', glyph: '⌫' },
   wrap: { material: 'wrap_text', glyph: '↵' },
   nowrap: { material: 'arrow_right_alt', glyph: '→' },
@@ -86,6 +87,7 @@ const icons = {
   calculator: { material: 'calculate', glyph: '=' },
   micOff: { material: 'mic', glyph: 'M' },
   speaker: { material: 'mic', glyph: 'S' },
+  keyboard: { material: 'edit', glyph: '⌨' },
   mic: { material: 'mic', glyph: '🎙' },
   camera: { material: 'photo_camera', glyph: '◉' },
   clipboard: { material: 'assignment', glyph: '▤' },
@@ -233,7 +235,7 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           { userSelect: 'none', pointerEvents: 'none' },
         ]}
       >
-        {icons[props.name].glyph}
+        {props.name === 'star' && props.filled ? '★' : icons[props.name].glyph}
       </Text>
     );
   return (
@@ -273,6 +275,18 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.lineJoin = 'round';
           cx.stroke(path('M18 6 7 17l-5-5'));
           cx.stroke(path('m22 10-7.5 7.5L13 16'));
+          return;
+        }
+        if (props.name === 'keyboard') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(
+            path(
+              'M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M8 14h8',
+            ),
+          );
           return;
         }
         if (props.name === 'micOff' || props.name === 'speaker') {

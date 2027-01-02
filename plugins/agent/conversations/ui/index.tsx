@@ -62,7 +62,8 @@ import type { RoomComposerHandle } from '../../../../products/maka/workbench/app
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { Header, IconButton } from '../../../../products/maka/workbench/app/ui';
+import { IconButton } from '@maka-agent/ui';
+import { Header } from '../../../../products/maka/workbench/app/WorkbenchHeader';
 import { createText, errorText, UiError } from '../../../../products/maka/workbench/app/text';
 
 type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];

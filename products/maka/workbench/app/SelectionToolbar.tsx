@@ -17,23 +17,23 @@
  * under the License.
  */
 
-import { Overlay, platform, Text, type Bounds } from 'nsh';
+import { Overlay, Text, type Bounds } from 'nsh';
 import { Presence } from 'nsh/base';
+import {
+  Button,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  overlayMotionConfig,
+  PILL,
+  resolveButtonRecipe,
+  resolveFocusRingStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  floatingStyle,
-  overlayMotionProps,
-  PILL,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  fontWeights,
-} from './ui';
 
 function ToolbarAction(props: {
   icon: IconName;
@@ -41,6 +41,7 @@ function ToolbarAction(props: {
   selection: MessageSelection;
   onRun(passage: string, pageBounds?: Bounds): boolean | void;
 }) {
+  const theme = () => useResolvedTheme();
   const press = props.selection.bindPress((selected, pageBounds) => {
     const text = selected?.trim();
     if (!text) return;
@@ -49,20 +50,34 @@ function ToolbarAction(props: {
   });
   return (
     <Button
+      emphasis="quiet"
       accessibilityLabel={props.label}
       style={{
         height: 26,
+        minHeight: 26,
         paddingHorizontal: 8,
-        borderRadius: radius(PILL),
+        paddingVertical: 0,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
       }}
-      focusStyle={quietFocusStyle()}
+      focusStyle={resolveFocusRingStyle(theme())}
       {...press}
     >
-      <Icon name={props.icon} size={13} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+      <Icon
+        name={props.icon}
+        size={13}
+        color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+      />
+      <Text
+        style={{
+          fontSize: FONT_SIZES.secondary,
+          lineHeight: theme().terminal ? 16 : 20,
+          color: theme().surfaces.floating.foregrounds.text,
+          fontWeight: FONT_WEIGHTS.medium,
+        }}
+      >
         {props.label}
       </Text>
     </Button>
@@ -76,10 +91,11 @@ export function SelectionToolbar(props: {
   onComment?(passage: string): boolean;
   onAsk?(passage: string, anchorTop?: number): boolean | void;
 }) {
-  if (platform.idiom === 'terminal') return null;
+  const theme = () => useResolvedTheme();
+  if (theme().terminal) return null;
   const hasActions = () => !!(props.onQuote || props.onComment || props.onAsk);
   const target = () => (hasActions() ? props.selection.floating() : null);
-  const anim = () => overlayMotionProps('top', 'center');
+  const anim = () => overlayMotionConfig(theme(), 'top', 'center');
   return (
     <If when={target() !== null}>
       <Overlay
@@ -93,16 +109,16 @@ export function SelectionToolbar(props: {
       >
         <Presence
           when
-          class={anim().class}
-          startingClass={anim().startingClass}
+          startingStyle={anim().startingStyle}
           style={{
-            ...floatingStyle(),
+            ...floatingSurfaceStyle(theme()),
+            ...anim().style,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 2,
             paddingHorizontal: 4,
             paddingVertical: 3,
-            borderRadius: radius(PILL),
+            borderRadius: lookRadius(theme().look, PILL),
           }}
         >
           <If when={props.onQuote !== undefined}>

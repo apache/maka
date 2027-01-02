@@ -29,14 +29,15 @@ import {
   untracked,
   View,
   type JSX,
+  type Signal,
 } from 'nsh';
 import type { FloatingSessionInput } from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createRelayInput, type Editor } from './voiceRelay';
 import { displays, GlobalShortcut, Menu, Window, type MenuItem } from 'nsh/desktop';
-import { realtime } from '../bakaRealtime';
+import { isCallTextActive, realtime } from '../bakaRealtime';
 import { subscribeStreamFrame } from '../streamPacing';
 import { tr } from '../locale';
-import { lineWidth } from '../ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 import { desktopGlass, DesktopCapsule } from '../BakaCapsule';
 import type { BakaWorkbench } from '../bakaWorkbench';
 import { holdDictation, DictationContent } from '../holdDictation';
@@ -45,7 +46,9 @@ import { useHost } from '../host';
 import { FLOATING_CAPSULE_HIDE_SYMBOL } from '../trayMenuCore';
 import type { TrayFloatingCapsuleControl } from '../trayMenuPreferences';
 import { BakaFloatingPanel } from './BakaFloatingPanel';
+import { RelayBar } from './RelayBar';
 import {
+  applyDesktopOverlayState,
   capsuleWindowId,
   clearPlacementCooldown,
   desktopMover,
@@ -59,6 +62,7 @@ import {
   pinAt,
   parsePin,
   resolveFloatingCapsuleVisibility,
+  settleDesktopOverlayExpansion,
   solveOverlay,
   type Layout,
   type Pin,
@@ -79,6 +83,7 @@ export function BakaCapsuleWindow(props: {
   const request = signal<Shown | null>(null);
   const expanded = signal(false);
   const notice = signal<Shown | null>(null);
+  const editor = signal<Editor | null>(null);
   const temporarilyHidden = signal(false);
 
   const pin = signal<Pin | null | undefined>(undefined, { equals: false });
@@ -125,9 +130,18 @@ export function BakaCapsuleWindow(props: {
       }
       batch(() => {
         if (state.kind === 'shown') temporarilyHidden.set(false);
-        request.set(state.kind === 'shown' ? state : null);
-        expanded.set(state.kind === 'shown' && state.attention === 'expand');
-        notice.set(state.kind === 'shown' && state.attention === 'glance' ? state : null);
+        const next = applyDesktopOverlayState(
+          {
+            request: untracked(request),
+            expanded: untracked(expanded),
+            notice: untracked(notice),
+          },
+          state,
+          untracked(editor),
+        );
+        request.set(next.request);
+        expanded.set(next.expanded);
+        notice.set(next.notice);
       });
     },
     () => request.set(null),
@@ -138,7 +152,7 @@ export function BakaCapsuleWindow(props: {
   const visibility = computed(() =>
     resolveFloatingCapsuleVisibility(
       {
-        hasRequest: request() !== null,
+        hasRequest: request() !== null || notice() !== null,
         dictating: dictating(),
         voice: voice(),
       },
@@ -170,7 +184,14 @@ export function BakaCapsuleWindow(props: {
     const current = untracked(notice);
     const next = noticeForDictationTransition(current, wasDictating, recording);
     wasDictating = recording;
-    if (next !== current) notice.set(next);
+    if (next !== current) {
+      batch(() => {
+        if (next === null && current !== null && current !== untracked(request)) {
+          request.set(current);
+        }
+        notice.set(next);
+      });
+    }
   });
   effect(() => {
     const screens = displays();
@@ -181,7 +202,7 @@ export function BakaCapsuleWindow(props: {
       return;
     }
     const locked = lock && screens.some((screen) => screen.id === lock.display);
-    const placement = request()?.placement;
+    const placement = (request() ?? notice())?.placement;
     const recording = dictating();
     const mode = voice();
     let stale = false;
@@ -207,7 +228,7 @@ export function BakaCapsuleWindow(props: {
     void update().catch((reason) => console.warn('Desktop geometry', reason));
   });
   const shown = computed(() => visible() && layout() !== undefined);
-  effect(() => props.visible(shown() && request() !== null));
+  effect(() => props.visible(shown() && (request() !== null || notice() !== null)));
   cleanup(() => props.visible(false));
   return (
     <If when={shown()}>
@@ -218,12 +239,39 @@ export function BakaCapsuleWindow(props: {
         request={request()}
         expanded={expanded()}
         notice={notice()}
+        editor={editor}
         dictating={dictating()}
         hide={visibility().canHide ? hide : undefined}
         conversation={props.conversation}
         toggle={() => {
-          notice.set(null);
-          expanded.set(!expanded());
+          batch(() => {
+            const next = settleDesktopOverlayExpansion(
+              {
+                request: untracked(request),
+                expanded: untracked(expanded),
+                notice: untracked(notice),
+              },
+              !untracked(expanded),
+            );
+            request.set(next.request);
+            expanded.set(next.expanded);
+            notice.set(next.notice);
+          });
+        }}
+        collapse={() => {
+          batch(() => {
+            const next = settleDesktopOverlayExpansion(
+              {
+                request: untracked(request),
+                expanded: untracked(expanded),
+                notice: untracked(notice),
+              },
+              false,
+            );
+            request.set(next.request);
+            expanded.set(next.expanded);
+            notice.set(next.notice);
+          });
         }}
         pin={(point) => setPin(pinAt(point, displays()))}
         autoPosition={pin() ? () => setPin(null) : undefined}
@@ -240,20 +288,53 @@ function CapsuleSurface(props: {
   expanded: boolean;
   dictating: boolean;
   notice: object | null;
+  editor: Signal<Editor | null>;
   hide?: (() => void) | undefined;
   conversation(input: FloatingSessionInput): JSX.Element;
   toggle(): void;
+  collapse(): void;
   pin(point: { x: number; y: number }): void;
   autoPosition: (() => void) | undefined;
 }) {
-  const editor = signal<Editor | null>(null);
+  const editor = props.editor;
   const focused = computed(() => editor() !== null);
   const { edit, editNote, release } = createRelayInput(editor, editor.set);
+  const releaseEditor = (note?: string | null) => {
+    release(note);
+    if (!props.request && props.expanded) props.collapse();
+  };
+  cleanup(() => {
+    untracked(() => release(null));
+  });
+  effect(() => {
+    const activeKey = props.request ? floatingTargetKey(props.request.target) : null;
+    const current = untracked(editor);
+    if (
+      current?.kind === 'note' &&
+      current.targetKey !== undefined &&
+      current.targetKey !== activeKey
+    ) {
+      untracked(() => release(null));
+    }
+  });
+  const callTyping = computed(() => isCallTextActive(realtime.session(), realtime.state()));
+  const canType = computed(() => (!!props.request || callTyping()) && !props.dictating);
   const shortcut = () => {
     if (!props.expanded) props.toggle();
-    edit();
+    edit(callTyping() ? 'call' : 'quick');
   };
-  const canType = computed(() => !!props.request && !props.dictating);
+  const toggleCallType = () => {
+    if (editor()?.kind === 'call') {
+      releaseEditor();
+      return;
+    }
+    if (!callTyping()) return;
+    if (!props.expanded) props.toggle();
+    edit('call');
+  };
+  effect(() => {
+    if (editor()?.kind === 'call' && !callTyping()) untracked(releaseEditor);
+  });
   const typing = computed(() => realtime.preferences().typing);
   effect(() => {
     cleanup(realtime.bindTypingShortcut(GlobalShortcut, canType() ? typing() : null, shortcut));
@@ -279,7 +360,7 @@ function CapsuleSurface(props: {
   });
   const open = () => props.expanded && canType();
   effect(() => {
-    if (!open()) untracked(release);
+    if (!open()) untracked(releaseEditor);
   });
   const target = computed(() => glassFrame(props.layout, open() ? content() : 0));
   let moving = false;
@@ -336,11 +417,17 @@ function CapsuleSurface(props: {
   });
   const progress = () => {
     const { capsule, panel } = props.layout;
-    if (panel.width === capsule.width) return open() ? 1 : 0;
-    return Math.max(
-      0,
-      Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
-    );
+    if (panel.width !== capsule.width) {
+      return Math.max(
+        0,
+        Math.min(1, (frame().width - capsule.width) / (panel.width - capsule.width)),
+      );
+    }
+    const extra = Math.min(panel.height, Math.ceil(content()));
+    if (extra > 0) {
+      return Math.max(0, Math.min(1, (frame().height - capsule.height) / extra));
+    }
+    return open() ? 1 : 0;
   };
   const openBaka = () => {
     Window.get('main')?.focus();
@@ -356,7 +443,7 @@ function CapsuleSurface(props: {
       activate={false}
       focusable={focused()}
       onFocusChange={({ focused }) => {
-        if (!focused) release();
+        if (!focused) releaseEditor();
       }}
       transparent
       shadow={false}
@@ -412,7 +499,8 @@ function CapsuleSurface(props: {
                 expanded={open()}
                 progress={progress()}
                 notice={props.notice}
-                toggle={props.request ? props.toggle : undefined}
+                toggle={props.request || props.notice ? props.toggle : undefined}
+                onType={toggleCallType}
                 hide={props.hide}
                 onContextMenu={() => {
                   const menuItems: MenuItem[] = [];
@@ -446,28 +534,56 @@ function CapsuleSurface(props: {
                 }}
                 open={openBaka}
               />
-              <If when={props.request && (open() || frame().height > headerHeight)}>
+              <If
+                when={(props.request || callTyping()) && (open() || frame().height > headerHeight)}
+              >
                 <View
                   style={{
-                    marginLeft: glassInset - lineWidth(),
+                    marginLeft: glassInset - useResolvedTheme().geometry.lineWidth,
                     opacity: Math.max(0, progress() * 2 - 1),
                     pointerEvents: 'box-none',
                   }}
                 >
-                  <Each of={[props.request!.target]} key={floatingTargetKey}>
-                    {(item) => (
-                      <BakaFloatingPanel
-                        input={{ chrome: 'floating', target: item(), open, engage, editNote }}
-                        editor={editor()}
-                        edit={edit}
-                        release={release}
-                        layout={props.layout}
-                        conversation={props.conversation}
-                        engaged={engaged()}
-                        measure={content.set}
-                      />
-                    )}
-                  </Each>
+                  <If
+                    when={props.request}
+                    else={
+                      <View
+                        style={{
+                          width: props.layout.panel.width - 2 * glassInset,
+                          paddingBottom: glassInset,
+                        }}
+                        onLayout={({ bounds }) => content.set(bounds.size.height)}
+                      >
+                        <RelayBar
+                          sessionId={null}
+                          compact
+                          open={open}
+                          editor={editor()}
+                          edit={edit}
+                          release={releaseEditor}
+                        />
+                      </View>
+                    }
+                  >
+                    <Each of={[props.request!.target.sessionId]} key={(sessionId) => sessionId}>
+                      {(sessionId) => (
+                        <BakaFloatingPanel
+                          sessionId={sessionId()}
+                          target={() => props.request?.target ?? null}
+                          open={open}
+                          engage={engage}
+                          editNote={editNote}
+                          editor={editor()}
+                          edit={edit}
+                          release={releaseEditor}
+                          layout={props.layout}
+                          conversation={props.conversation}
+                          engaged={engaged()}
+                          measure={content.set}
+                        />
+                      )}
+                    </Each>
+                  </If>
                 </View>
               </If>
             </View>

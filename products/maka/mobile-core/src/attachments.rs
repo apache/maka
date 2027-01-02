@@ -44,8 +44,8 @@ use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
     element::{
-        Arg, Callback, Instance, JsError, JsIn, JsKind, Later, NodeRef, PropError, Registry,
-        System, TsTypes, blocking,
+        Arg, CallCx, Callback, Instance, JsError, JsIn, JsKind, Later, NodeRef, PropError,
+        Registry, System, TsTypes, blocking,
     },
 };
 use nsh_extra::share::{self, ShareRequest};
@@ -459,8 +459,8 @@ impl IosAttachments {
         Later::new(attachment_platform().scan_text_available())
     }
 
-    pub fn live_text(&self, image: nsh_core::element::NodeRef) {
-        attachment_platform().live_text(image);
+    pub fn live_text(&self, image: NodeRef, cx: CallCx<'_>) {
+        cx.start(async move { attachment_platform().live_text(image) });
     }
 
     pub fn scan_available(&self, sys: System) -> Later<bool> {

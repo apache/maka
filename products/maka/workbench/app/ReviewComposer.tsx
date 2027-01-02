@@ -49,24 +49,36 @@ import {
 } from './reviewState';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  layered,
-  lineWidth,
-  quietActiveStyle,
-  quietHoverStyle,
-  radius,
-  selectedRowStyle,
-  sheetStyle,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  layeredColor,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveSelectedRowStyle,
+  resolveSheetStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const bodyStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const captionStyleOf = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const codeStyleOf = (t: ResolvedTheme) => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.small,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 
 export function lineRangeText(startLine: number, endLine: number): string {
   return realLineRangeText(startLine + 1, endLine + 1);
@@ -85,22 +97,26 @@ function formatShortTimestamp(iso: string): string {
 }
 
 export function AddLineNoteButton(props: { onPress(): void }) {
+  const theme = () => useResolvedTheme();
   return (
     <Button
       accessibilityLabel={tr('Add review note')}
-      tooltip={textTooltip(() => tr('Add review note'))}
+      tooltip={renderTip(() => tr('Add review note'))}
       onPress={props.onPress}
       style={{
         width: 20,
         height: 20,
-        borderRadius: radius(4),
+        minHeight: 20,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), 4),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: C.action,
+        backgroundColor: theme().colors.action,
       }}
-      surface="action"
+      emphasis="primary"
     >
-      <Icon name="plus" size={12} color={C.onAction} />
+      <Icon name="plus" size={12} color={theme().colors.onAction} />
     </Button>
   );
 }
@@ -120,6 +136,7 @@ export function InlineReviewComposer(props: {
   onSendNow(comment: string): void;
   onCancel(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const draft = signal(props.initialComment ?? '');
   const valid = () => draft().trim().length > 0;
   let focusedOnce = false;
@@ -151,36 +168,37 @@ export function InlineReviewComposer(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 8,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        backgroundColor: C.panel,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="conversation" size={14} color={C.accentText} />
+        <Icon name="conversation" size={14} color={theme().colors.accentText} />
         <Text
           style={{
-            ...captionTextStyle,
+            ...captionStyleOf(theme()),
             flex: 1,
-            color: C.secondary,
-            fontWeight: fontWeights.medium,
+            color: theme().colors.secondary,
+            fontWeight: FONT_WEIGHTS.medium,
           }}
         >
           {displayRange()}
         </Text>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Cancel')}
           onPress={props.onCancel}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             width: 24,
             minHeight: 24,
             paddingHorizontal: 4,
             alignItems: 'center',
           }}
         >
-          <Icon name="close" size={14} color={C.muted} />
+          <Icon name="close" size={14} color={theme().colors.muted} />
         </Button>
       </View>
       <Input
@@ -204,20 +222,26 @@ export function InlineReviewComposer(props: {
         }
         accessibilityLabel={tr('Add review note')}
         style={{
-          ...bodyTextStyle,
+          ...bodyStyleOf(theme()),
           minHeight: 56,
           maxHeight: 140,
           paddingHorizontal: 8,
           paddingVertical: 6,
-          borderRadius: radius(6),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.card,
-          color: C.text,
+          borderRadius: resolveThemeNominalRadius(theme(), 6),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.line,
+          backgroundColor: theme().surfaces.group.background,
+          color: theme().colors.text,
         }}
       />
       <If when={props.prHunkNotice !== undefined}>
-        <Text style={{ ...captionTextStyle, fontSize: fontSizes.caption, color: C.muted }}>
+        <Text
+          style={{
+            ...captionStyleOf(theme()),
+            fontSize: FONT_SIZES.caption,
+            color: theme().colors.muted,
+          }}
+        >
           {props.prHunkNotice}
         </Text>
       </If>
@@ -238,17 +262,19 @@ export function InlineReviewComposer(props: {
               if (valid()) props.onSave(draft());
             }}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
-              backgroundColor: C.card,
+              backgroundColor: theme().surfaces.group.background,
             }}
-            surface="filled"
-            fill={C.card}
-            disabledStyle={controlDisabledStyle}
+            emphasis="default"
+            fill={theme().surfaces.group.background}
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save note')}</Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
+              {tr('Save note')}
+            </Text>
           </Button>
           <If when={props.canPrompt}>
             <Button
@@ -258,17 +284,19 @@ export function InlineReviewComposer(props: {
                 if (valid()) props.onInsertPrompt(draft());
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
-                backgroundColor: C.card,
+                backgroundColor: theme().surfaces.group.background,
               }}
-              surface="filled"
-              fill={C.card}
-              disabledStyle={controlDisabledStyle}
+              emphasis="default"
+              fill={theme().surfaces.group.background}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Add to prompt')}</Text>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
+                {tr('Add to prompt')}
+              </Text>
             </Button>
             <Button
               accessibilityLabel={tr('Send now')}
@@ -277,24 +305,30 @@ export function InlineReviewComposer(props: {
                 if (valid()) props.onSendNow(draft());
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: props.onAddPrComment ? C.cardRaised : C.action,
+                backgroundColor: props.onAddPrComment
+                  ? theme().colors.raised
+                  : theme().colors.action,
               }}
-              surface={props.onAddPrComment ? 'filled' : 'action'}
-              disabledStyle={controlDisabledStyle}
+              emphasis={props.onAddPrComment ? 'default' : 'primary'}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAction} />
+              <Icon
+                name="send"
+                size={12}
+                color={props.onAddPrComment ? theme().colors.text : theme().colors.onAction}
+              />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: props.onAddPrComment ? C.text : C.onAction,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyleOf(theme()),
+                  color: props.onAddPrComment ? theme().colors.text : theme().colors.onAction,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {tr('Send now')}
@@ -310,24 +344,24 @@ export function InlineReviewComposer(props: {
               if (valid() && props.onAddPrComment) props.onAddPrComment(draft());
             }}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 10,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
-              backgroundColor: C.action,
+              backgroundColor: theme().colors.action,
             }}
-            surface="action"
-            disabledStyle={controlDisabledStyle}
+            emphasis="primary"
+            disabledStyle={resolveDisabledStyle(theme())}
           >
-            <Icon name="plus" size={12} color={C.onAction} />
+            <Icon name="plus" size={12} color={theme().colors.onAction} />
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.onAction,
-                fontWeight: fontWeights.medium,
+                ...captionStyleOf(theme()),
+                color: theme().colors.onAction,
+                fontWeight: FONT_WEIGHTS.medium,
               }}
             >
               {props.prCommentMode ? tr('Save PR comment') : tr('Add PR comment')}
@@ -346,6 +380,7 @@ export function InlineReviewNoteCard(props: {
   onRemove(): void;
   onSendNow(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const rangeLabel = () =>
     props.note.realStartLine !== undefined
       ? realLineRangeText(
@@ -361,70 +396,78 @@ export function InlineReviewNoteCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 4,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        backgroundColor: C.panel,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="note" size={14} color={C.accentText} />
+        <Icon name="note" size={14} color={theme().colors.accentText} />
         <Text
           style={{
-            ...captionTextStyle,
+            ...captionStyleOf(theme()),
             flex: 1,
-            color: C.secondary,
-            fontWeight: fontWeights.medium,
+            color: theme().colors.secondary,
+            fontWeight: FONT_WEIGHTS.medium,
           }}
         >
           {rangeLabel()}
         </Text>
         <If when={props.canPrompt}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Send now')}
-            tooltip={textTooltip(() => tr('Send now'))}
+            tooltip={renderTip(() => tr('Send now'))}
             onPress={props.onSendNow}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
           >
-            <Icon name="send" size={12} color={C.accentText} />
+            <Icon name="send" size={12} color={theme().colors.accentText} />
           </Button>
         </If>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Edit note')}
-          tooltip={textTooltip(() => tr('Edit note'))}
+          tooltip={renderTip(() => tr('Edit note'))}
           onPress={props.onEdit}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
         >
-          <Icon name="edit" size={12} color={C.secondary} />
+          <Icon name="edit" size={12} color={theme().colors.secondary} />
         </Button>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Remove note')}
-          tooltip={textTooltip(() => tr('Remove note'))}
+          tooltip={renderTip(() => tr('Remove note'))}
           onPress={props.onRemove}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
         >
-          <Icon name="trash" size={12} color={C.muted} />
+          <Icon name="trash" size={12} color={theme().colors.muted} />
         </Button>
       </View>
-      <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+      <Text
+        style={[{ ...bodyStyleOf(theme()), color: theme().colors.text }, { userSelect: 'text' }]}
+      >
         {props.note.comment}
       </Text>
     </View>
@@ -436,6 +479,7 @@ export function PendingPrCommentCard(props: {
   onEdit(): void;
   onRemove(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const rangeLabel = () =>
     realLineRangeText(props.draft.startLine ?? props.draft.line, props.draft.line);
 
@@ -446,48 +490,62 @@ export function PendingPrCommentCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 4,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.accent,
-        backgroundColor: C.panel,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.accent,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="conversation" size={14} color={C.accentText} />
-        <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}>
+        <Icon name="conversation" size={14} color={theme().colors.accentText} />
+        <Text
+          style={{
+            ...captionStyleOf(theme()),
+            color: theme().colors.accentText,
+            fontWeight: FONT_WEIGHTS.medium,
+          }}
+        >
           {tr('Pending PR comment')}
         </Text>
-        <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>{rangeLabel()}</Text>
+        <Text style={{ ...captionStyleOf(theme()), flex: 1, color: theme().colors.muted }}>
+          {rangeLabel()}
+        </Text>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Edit note')}
-          tooltip={textTooltip(() => tr('Edit note'))}
+          tooltip={renderTip(() => tr('Edit note'))}
           onPress={props.onEdit}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
         >
-          <Icon name="edit" size={12} color={C.secondary} />
+          <Icon name="edit" size={12} color={theme().colors.secondary} />
         </Button>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Remove note')}
-          tooltip={textTooltip(() => tr('Remove note'))}
+          tooltip={renderTip(() => tr('Remove note'))}
           onPress={props.onRemove}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
         >
-          <Icon name="trash" size={12} color={C.muted} />
+          <Icon name="trash" size={12} color={theme().colors.muted} />
         </Button>
       </View>
-      <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+      <Text
+        style={[{ ...bodyStyleOf(theme()), color: theme().colors.text }, { userSelect: 'text' }]}
+      >
         {props.draft.body}
       </Text>
     </View>
@@ -500,6 +558,7 @@ export function GitHubThreadCard(props: {
   onReply(body: string): Promise<string | null>;
   onAskAgent(mode: 'insert' | 'send'): void;
 }) {
+  const theme = () => useResolvedTheme();
   const replying = signal(false);
   const replyText = signal('');
   const submitting = signal(false);
@@ -530,10 +589,10 @@ export function GitHubThreadCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 8,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
-        backgroundColor: C.panel,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <Each of={props.thread.comments} key={(c) => String(c.id)}>
@@ -542,23 +601,23 @@ export function GitHubThreadCard(props: {
             style={{
               gap: 4,
               ...(index() > 0
-                ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: C.lineSoft }
+                ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: theme().colors.lineSoft }
                 : {}),
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Icon name="user" size={12} color={C.secondary} />
+              <Icon name="user" size={12} color={theme().colors.secondary} />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.text,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 @{comment().author}
               </Text>
               <If when={comment().createdAt.length > 0}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
                   {formatShortTimestamp(comment().createdAt)}
                 </Text>
               </If>
@@ -567,17 +626,28 @@ export function GitHubThreadCard(props: {
                   style={{
                     paddingHorizontal: 6,
                     paddingVertical: 2,
-                    borderRadius: radius(4),
-                    backgroundColor: C.card,
+                    borderRadius: resolveThemeNominalRadius(theme(), 4),
+                    backgroundColor: theme().surfaces.group.background,
                   }}
                 >
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.caption,
+                      lineHeight: 16,
+                      color: theme().colors.muted,
+                    }}
+                  >
                     {tr('Outdated')}
                   </Text>
                 </View>
               </If>
             </View>
-            <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                { ...bodyStyleOf(theme()), color: theme().colors.text },
+                { userSelect: 'text' },
+              ]}
+            >
               {comment().body}
             </Text>
           </View>
@@ -599,36 +669,42 @@ export function GitHubThreadCard(props: {
               accessibilityLabel={tr('Reply')}
               onPress={() => replying.set(true)}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 24,
                 height: 24,
                 paddingHorizontal: 8,
-                backgroundColor: C.card,
+                paddingVertical: 0,
+                backgroundColor: theme().surfaces.group.background,
               }}
-              surface="filled"
-              fill={C.card}
+              emphasis="default"
+              fill={theme().surfaces.group.background}
             >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reply')}</Text>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
+                {tr('Reply')}
+              </Text>
             </Button>
             <If when={props.canPrompt}>
               <Button
                 accessibilityLabel={tr('Add to prompt')}
                 onPress={() => props.onAskAgent('insert')}
                 style={{
-                  ...controlStyle(),
+                  ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                   minHeight: 24,
                   height: 24,
                   paddingHorizontal: 8,
+                  paddingVertical: 0,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
-                  backgroundColor: C.card,
+                  backgroundColor: theme().surfaces.group.background,
                 }}
-                surface="filled"
-                fill={C.card}
+                emphasis="default"
+                fill={theme().surfaces.group.background}
               >
-                <Icon name="snippet" size={12} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Ask Agent')}</Text>
+                <Icon name="snippet" size={12} color={theme().colors.secondary} />
+                <Text style={{ ...captionStyleOf(theme()), color: theme().colors.secondary }}>
+                  {tr('Ask Agent')}
+                </Text>
               </Button>
             </If>
           </View>
@@ -643,23 +719,26 @@ export function GitHubThreadCard(props: {
             placeholder={tr('Write a reply on GitHub…')}
             accessibilityLabel={tr('Reply')}
             style={{
-              ...bodyTextStyle,
+              ...bodyStyleOf(theme()),
               minHeight: 48,
               maxHeight: 120,
               paddingHorizontal: 8,
               paddingVertical: 6,
-              borderRadius: radius(6),
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              backgroundColor: C.card,
-              color: C.text,
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+              backgroundColor: theme().surfaces.group.background,
+              color: theme().colors.text,
             }}
           />
           <If when={error().length > 0}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.danger }}>
+              {error()}
+            </Text>
           </If>
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 4 }}>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Cancel')}
               disabled={submitting()}
               onPress={() => {
@@ -667,34 +746,36 @@ export function GitHubThreadCard(props: {
                 error.set('');
               }}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
               }}
-              disabledStyle={controlDisabledStyle}
+              disabledStyle={resolveDisabledStyle(theme())}
             >
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+                {tr('Cancel')}
+              </Text>
             </Button>
             <Button
               accessibilityLabel={tr('Reply')}
               disabled={!replyText().trim() || submitting()}
               onPress={() => void submitReply()}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
-                backgroundColor: C.action,
+                backgroundColor: theme().colors.action,
               }}
-              surface="action"
-              disabledStyle={controlDisabledStyle}
+              emphasis="primary"
+              disabledStyle={resolveDisabledStyle(theme())}
             >
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.onAction,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.onAction,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {submitting() ? tr('Sending…') : tr('Reply')}
@@ -714,6 +795,7 @@ export function ReviewBatchBar(props: {
   onJumpToNote(note: ReviewNote): void;
   onDeliver(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
 }) {
+  const theme = () => useResolvedTheme();
   const expanded = signal(false);
   const notes = () => props.store.notes(props.sessionId);
 
@@ -730,7 +812,7 @@ export function ReviewBatchBar(props: {
     <If when={notes().length > 0}>
       <View
         style={{
-          ...sheetStyle(8),
+          ...resolveSheetStyle(theme(), { radius: 8 }),
           padding: 8,
           gap: 8,
           flexShrink: 0,
@@ -748,20 +830,28 @@ export function ReviewBatchBar(props: {
                       gap: 8,
                       paddingHorizontal: 6,
                       paddingVertical: 4,
-                      borderRadius: radius(6),
-                      backgroundColor: C.panel,
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
+                      backgroundColor: theme().surfaces.panel.background,
                     }}
                   >
                     <Button
+                      emphasis="quiet"
                       onPress={inputAction(props.onJumpToNote, note())}
-                      style={{ flex: 1, minWidth: 0, alignItems: 'flex-start' }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: 'column',
+                        alignItems: 'flex-start',
+                        paddingHorizontal: 0,
+                        paddingVertical: 0,
+                      }}
                     >
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            color: C.secondary,
-                            fontWeight: fontWeights.medium,
+                            ...captionStyleOf(theme()),
+                            color: theme().colors.secondary,
+                            fontWeight: FONT_WEIGHTS.medium,
                           },
                           { numberOfLines: 1 },
                         ]}
@@ -774,22 +864,28 @@ export function ReviewBatchBar(props: {
                             )
                           : lineRangeText(note().startLine, note().endLine)}
                       </Text>
-                      <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                      <Text
+                        style={[
+                          { ...captionStyleOf(theme()), color: theme().colors.text },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
                         {note().comment}
                       </Text>
                     </Button>
                     <Button
+                      emphasis="quiet"
                       accessibilityLabel={tr('Remove note')}
                       onPress={() => props.store.removeNote(props.sessionId, note().id)}
                       style={{
-                        ...controlStyle(),
+                        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                         width: 24,
                         minHeight: 24,
                         paddingHorizontal: 4,
                         alignItems: 'center',
                       }}
                     >
-                      <Icon name="close" size={12} color={C.muted} />
+                      <Icon name="close" size={12} color={theme().colors.muted} />
                     </Button>
                   </View>
                 )}
@@ -806,9 +902,10 @@ export function ReviewBatchBar(props: {
           }}
         >
           <Button
+            emphasis="quiet"
             onPress={() => expanded.set(!expanded())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
@@ -816,66 +913,77 @@ export function ReviewBatchBar(props: {
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
+            hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
           >
-            <Icon name={expanded() ? 'down' : 'up'} size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+            <Icon name={expanded() ? 'down' : 'up'} size={14} color={theme().colors.secondary} />
+            <Text
+              style={{
+                ...captionStyleOf(theme()),
+                color: theme().colors.text,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
               {tr('review.notes_count', { count: notes().length })}
             </Text>
           </Button>
           <View style={{ flex: 1 }} />
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Clear notes')}
             onPress={() => {
               props.store.clearNotes(props.sessionId);
               expanded.set(false);
             }}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Clear notes')}</Text>
+            <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+              {tr('Clear notes')}
+            </Text>
           </Button>
           <If when={props.canPrompt}>
             <Button
               accessibilityLabel={tr('Add to prompt')}
               onPress={() => deliverAll('insert')}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
-                backgroundColor: C.cardRaised,
+                backgroundColor: theme().colors.raised,
               }}
-              surface="filled"
+              emphasis="default"
             >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add to prompt')}</Text>
+              <Text style={{ ...captionStyleOf(theme()), color: theme().colors.text }}>
+                {tr('Add to prompt')}
+              </Text>
             </Button>
             <Button
               accessibilityLabel={tr('Send review')}
               onPress={() => deliverAll('send')}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: C.action,
+                backgroundColor: theme().colors.action,
               }}
-              surface="action"
+              emphasis="primary"
             >
-              <Icon name="send" size={12} color={C.onAction} />
+              <Icon name="send" size={12} color={theme().colors.onAction} />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: C.onAction,
-                  fontWeight: fontWeights.medium,
+                  ...captionStyleOf(theme()),
+                  color: theme().colors.onAction,
+                  fontWeight: FONT_WEIGHTS.medium,
                 }}
               >
                 {tr('Send review')}
@@ -894,6 +1002,7 @@ export function SymbolLocationsDrawer(props: {
   onSelect(loc: CodeLocation, index: number): void;
   onClose(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const title = () =>
     props.batch.kind === 'definitions'
       ? tr('Definitions · {symbol} ({count})', {
@@ -910,42 +1019,52 @@ export function SymbolLocationsDrawer(props: {
   return (
     <View
       style={{
-        height: platform.idiom === 'terminal' ? 10 : 196,
-        minHeight: platform.idiom === 'terminal' ? 6 : 120,
-        ...sheetStyle(8),
+        height: theme().terminal ? 10 : 196,
+        minHeight: theme().terminal ? 6 : 120,
+        ...resolveSheetStyle(theme(), { radius: 8 }),
         padding: 8,
         gap: 6,
         flexShrink: 0,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="symbol" size={14} color={C.accentText} />
+        <Icon name="symbol" size={14} color={theme().colors.accentText} />
         <Text
           style={[
-            { ...captionTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.medium },
+            {
+              ...captionStyleOf(theme()),
+              flex: 1,
+              color: theme().colors.text,
+              fontWeight: FONT_WEIGHTS.medium,
+            },
             { numberOfLines: 1 },
           ]}
         >
           {title()}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{backendLabel()}</Text>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
+          {backendLabel()}
+        </Text>
         <Button
+          emphasis="quiet"
           accessibilityLabel={tr('Close symbol results')}
-          tooltip={textTooltip(() => tr('Close symbol results'))}
+          tooltip={renderTip(() => tr('Close symbol results'))}
           onPress={props.onClose}
           style={{
-            ...controlStyle(),
+            ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
             width: 24,
             minHeight: 24,
+            height: 24,
             paddingHorizontal: 4,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
         >
-          <Icon name="close" size={14} color={C.muted} />
+          <Icon name="close" size={14} color={theme().colors.muted} />
         </Button>
       </View>
       <If when={props.batch.truncated}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionStyleOf(theme()), color: theme().colors.muted }}>
           {tr('Showing first {count} matches', {
             count: props.batch.locations.length,
           })}
@@ -961,15 +1080,18 @@ export function SymbolLocationsDrawer(props: {
       >
         {(loc, index) => (
           <Button
+            emphasis="quiet"
             selected={props.batch.activeIndex === index()}
             onPress={() => props.onSelect(loc(), index())}
             style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(6),
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
               gap: 2,
               ...(props.batch.activeIndex === index()
-                ? selectedRowStyle()
+                ? resolveSelectedRowStyle(theme())
                 : { backgroundColor: 'transparent' }),
             }}
           >
@@ -977,9 +1099,9 @@ export function SymbolLocationsDrawer(props: {
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
-                    color: C.secondary,
-                    fontWeight: fontWeights.medium,
+                    ...captionStyleOf(theme()),
+                    color: theme().colors.secondary,
+                    fontWeight: FONT_WEIGHTS.medium,
                     flexShrink: 1,
                   },
                   { numberOfLines: 1 },
@@ -991,7 +1113,11 @@ export function SymbolLocationsDrawer(props: {
             <If when={loc().preview.length > 0}>
               <Text
                 style={[
-                  { ...codeTextStyle, fontSize: fontSizes.small, color: C.muted },
+                  {
+                    ...codeStyleOf(theme()),
+                    fontSize: FONT_SIZES.small,
+                    color: theme().colors.muted,
+                  },
                   { numberOfLines: 1 },
                 ]}
               >

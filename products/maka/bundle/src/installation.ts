@@ -94,6 +94,12 @@ export function installation(
     'ProcessInput',
     'Send stdin text, keystrokes, mouse events, or terminal resize to a background Shell process using its ref.',
   );
+  add(
+    'processes',
+    'handover',
+    'ProcessHandover',
+    'Request human input directly in an active background PTY (for sudo passwords, SSH passphrases, 2FA, or interactive prompts) with automatic recovery and soft timeout.',
+  );
   add('processes', 'stop', 'ProcessStop', 'Stop a background Shell process.');
   add('web', 'fetch', 'WebFetch', 'Read a web page. Network destinations require permission.');
   add(
@@ -311,8 +317,8 @@ export function installation(
       rules: [],
       denyGlobs: [],
     },
-    // Installation ceilings allow approval requests. The session preset still
-    // limits writes to workspace/temp and denies networking until approved.
+    // Installation ceilings allow approval requests. Session presets still
+    // limit file writes and read-only network access until approved.
     network: 'allowed',
     helper: options.helper,
   };

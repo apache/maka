@@ -21,7 +21,7 @@ import { cleanup, computed, effect, inputAction, platform, signal, Text, View } 
 import type { DataTableRef, DataTableSelection } from 'nsh/base';
 import { tr } from '../locale';
 import { buildTableQuote, workbookRange } from '../stageFileQuote';
-import { ActionButton, C, captionTextStyle, textTooltip } from '../ui';
+import { Button, FONT_SIZES, Tooltip, useResolvedTheme } from '@maka-agent/ui';
 import {
   createSelectionEditor,
   pageLabels,
@@ -171,11 +171,12 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
     return 'floating';
   });
   const button = (floating: boolean) => (
-    <ActionButton
+    <Button
+      emphasis="primary"
+      size="sm"
       label={buttonLabel()}
       accessibilityLabel={label()}
       icon={floating ? 'conversation' : undefined}
-      tone="primary"
       onPress={open}
     />
   );
@@ -242,7 +243,13 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
     status: () => (
       <If when={!snapshot() && !!ask.delivery}>
         <If when={!!error() || (!!tableSelection() && !range())}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: useResolvedTheme().surfaces.panel.foregrounds.secondary,
+            }}
+          >
             {error() || tr('Select cells to ask about their values.')}
           </Text>
         </If>
@@ -253,7 +260,7 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
       <>
         <If when={placement() === 'floating'}>
           <View
-            tooltip={textTooltip(label)}
+            tooltip={<Tooltip content={label()} />}
             onLayout={({ bounds }) => {
               if (bounds.size.width > editor.width() || bounds.size.height > editor.height())
                 dock();

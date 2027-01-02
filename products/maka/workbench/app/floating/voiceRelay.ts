@@ -28,7 +28,8 @@ import type { createRelayJournal, Pending } from './relayJournal';
 
 export type Editor =
   | { kind: 'quick' }
-  | { kind: 'note'; initial: string; resolve(text: string | null): void };
+  | { kind: 'call' }
+  | { kind: 'note'; initial: string; targetKey?: string; resolve(text: string | null): void };
 
 export function createRelayInput(
   current: () => Editor | null,
@@ -40,13 +41,13 @@ export function createRelayInput(
     if (editor?.kind === 'note') editor.resolve(note);
   }
   return {
-    edit() {
-      if (!current()) set({ kind: 'quick' });
+    edit(kind: 'quick' | 'call' = 'quick') {
+      if (!current()) set({ kind });
     },
-    editNote(initial: string) {
+    editNote(initial: string, targetKey?: string) {
       const previous = current();
       return new Promise<string | null>((resolve) => {
-        set({ kind: 'note', initial, resolve });
+        set({ kind: 'note', initial, targetKey, resolve });
         if (previous?.kind === 'note') previous.resolve(null);
       });
     },

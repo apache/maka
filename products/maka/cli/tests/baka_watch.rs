@@ -3071,21 +3071,40 @@ async fn baka_multimodal_ax_foundation_end_to_end() {
                     .with_usage(Usage::new(10, 5));
             }
 
-            // Baka first turn: load SessionCreate/SessionSend/Read via tool_search if deferred,
-            // then record tool definitions, test ResourcesOnly rejections, create worker, and forward Baka attachment.
-            if !request.tools.iter().any(|t| t.name == "SessionCreate")
-                || !request.tools.iter().any(|t| t.name == "SessionSend")
-            {
+            if tool_outputs.is_empty() {
+                assert!(!request.tools.iter().any(|tool| tool.name == "VideoView"));
+                let search = request.raw_body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "tool_search")
+                    .expect("Baka first request must expose tool_search");
+                let description = search["function"]["description"].as_str().unwrap();
+                let (_, inventory) = description.split_once("Inventory: ").unwrap();
+                let (inventory, _) = inventory.split_once(". Connected").unwrap();
+                assert!(inventory.split(", ").any(|name| name == "VideoView"));
                 return TurnPlan::new()
                     .push_tool_call(
                         "b-search",
                         "tool_search",
-                        json!({ "query": "SessionCreate SessionSend Read", "limit": 5 }),
+                        json!({ "query": "SessionCreate SessionSend Read VideoView", "limit": 5 }),
                     )
                     .finish(FinishReason::ToolCalls)
                     .with_usage(Usage::new(10, 5));
             }
             if obt.lock().unwrap().is_none() {
+                let (_, body) = tool_outputs
+                    .iter()
+                    .find(|(id, _)| *id == "b-search")
+                    .expect("Baka second request must contain the search result");
+                let result: Value = serde_json::from_str(body).expect("tool_search JSON");
+                assert!(
+                    result["activated"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("VideoView")),
+                    "{result}"
+                );
                 let defs: Vec<(String, String)> = request
                     .tools
                     .iter()

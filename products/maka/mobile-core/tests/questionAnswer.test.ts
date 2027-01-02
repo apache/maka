@@ -44,3 +44,13 @@ test('an IME draft blocks the entire submission until composition ends', () => {
   assert.equal(questionAnswer(2, values, new Set([1])), null);
   assert.deepEqual(questionAnswer(2, values, idle), { kind: 'question', answers: [null, '输入'] });
 });
+
+test('custom answers submit as text even if they match a preset, but not while composing', () => {
+  const values = { 0: 'Yes', 1: { custom: ' Yes ' }, 2: null };
+  assert.equal(questionAnswer(3, values, new Set([1])), null);
+  assert.deepEqual(questionAnswer(3, values, idle), {
+    kind: 'question',
+    answers: ['Yes', 'Yes', null],
+  });
+  assert.equal(questionAnswer(1, { 0: { custom: '  ' } }, idle), null);
+});

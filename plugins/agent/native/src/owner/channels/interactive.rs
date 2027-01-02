@@ -379,7 +379,8 @@ pub(super) fn prompt_category(request: &InteractionRequest) -> PromptCategory {
         InteractionRequest::Question { .. } => PromptCategory::Question,
         InteractionRequest::Historical { .. }
         | InteractionRequest::Form { .. }
-        | InteractionRequest::SystemPermission { .. } => PromptCategory::Desktop,
+        | InteractionRequest::SystemPermission { .. }
+        | InteractionRequest::HumanHandover { .. } => PromptCategory::Desktop,
         _ => PromptCategory::Approval,
     }
 }
@@ -567,6 +568,7 @@ fn candidate_summary(assigned: &AssignedPrompt) -> CandidateSummary {
         InteractionRequest::SystemPermission { application, .. } => {
             truncate_single_line(application, 80)
         }
+        InteractionRequest::HumanHandover { reason, .. } => truncate_single_line(reason, 80),
     };
     CandidateSummary {
         short_id: assigned.short_id.clone(),
@@ -587,7 +589,8 @@ pub(super) fn format_prompt(
         InteractionRequest::Question { .. } => lines.push(i18n::question_header(language, id)),
         InteractionRequest::Historical { .. }
         | InteractionRequest::Form { .. }
-        | InteractionRequest::SystemPermission { .. } => {
+        | InteractionRequest::SystemPermission { .. }
+        | InteractionRequest::HumanHandover { .. } => {
             lines.push(i18n::desktop_header(language, id));
         }
         _ => lines.push(i18n::approval_header(language, id)),
@@ -712,6 +715,11 @@ pub(super) fn format_prompt(
             lines.push(truncate_single_line(message, SUMMARY_MAX_CHARS));
             lines.push(String::new());
             lines.push(i18n::form_notice(language).to_owned());
+        }
+        InteractionRequest::HumanHandover { reason, .. } => {
+            lines.push(truncate_single_line(reason, SUMMARY_MAX_CHARS));
+            lines.push(String::new());
+            lines.push(i18n::system_permission_footer(language).to_owned());
         }
     }
 
@@ -1113,6 +1121,19 @@ fn parse_for_target(target: &AssignedPrompt, body: &str) -> ReplyDecision {
                 ReplyDecision::DesktopOnly { short_id }
             }
         }
+        InteractionRequest::HumanHandover { .. } => {
+            if parse_cancel_command(body) {
+                ReplyDecision::Respond {
+                    session_id,
+                    request_id,
+                    short_id,
+                    answer: InteractionAnswer::HumanHandoverCancel {},
+                    confirmation: ConfirmationKind::Cancelled,
+                }
+            } else {
+                ReplyDecision::DesktopOnly { short_id }
+            }
+        }
         InteractionRequest::Form { .. } => ReplyDecision::DesktopOnly { short_id },
     }
 }
@@ -1242,7 +1263,8 @@ pub(super) fn parse_inbound_reply(
         .iter()
         .filter(|item| match &item.assigned.prompt.record.request {
             InteractionRequest::Form { .. } => false,
-            InteractionRequest::SystemPermission { .. } => parse_cancel_command(trimmed),
+            InteractionRequest::SystemPermission { .. }
+            | InteractionRequest::HumanHandover { .. } => parse_cancel_command(trimmed),
             InteractionRequest::Question { questions, .. } => {
                 if !item.bare_reply_eligible {
                     false

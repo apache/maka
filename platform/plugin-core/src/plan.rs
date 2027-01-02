@@ -141,6 +141,12 @@ impl Instance {
         }
     }
 
+    pub(crate) fn configuration_only_change(&self, next: &Self) -> bool {
+        let mut basis = self.activation_basis();
+        basis.configuration = &next.configuration;
+        self.configuration != next.configuration && basis == next.activation_basis()
+    }
+
     pub fn dependencies(&self) -> impl Iterator<Item = Dependency<'_>> {
         self.parent.iter().map(Dependency::Local).chain(
             self.entry

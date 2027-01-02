@@ -41,6 +41,7 @@ mod projection;
 mod request_context;
 mod session_source;
 mod source;
+pub(super) mod stars;
 mod stream;
 
 pub(super) use request_context::read as request_context;
@@ -4361,6 +4362,7 @@ mod readable_context_tail_tests {
             text: "quoted snippet".into(),
             label: Some("Baka".into()),
             source_turn_id: None,
+            source_snapshot: None,
             is_reply: false,
             source: None,
             note: None,

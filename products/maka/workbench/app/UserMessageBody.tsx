@@ -24,16 +24,19 @@ import {
   type PreviewSearchHighlighter,
 } from './conversationFindCore';
 import { roomInvitation } from './RoomInviteCard';
+import { appearance } from './appearance';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlStyle,
   DisclosureChevron,
-  isDark,
-  readingTextStyle,
-} from './ui';
+  FONT_SIZES,
+  resolveControlStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadingTextStyle,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 import {
   hasHardLineOverflow,
   isTextLayoutOverflowing,
@@ -64,6 +67,21 @@ export function UserMessageBody(props: {
   onOverflowChange?(overflow: boolean): void;
   highlightPreview?: PreviewSearchHighlighter;
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const readingStyle = () =>
+    resolveReadingTextStyle(theme(), { chatLineSpacing: appearance.chatLineSpacing() });
+  const toggleControlStyle = () => resolveControlStyle(theme(), { touch: shared.isTouchIdiom() });
+  const toggleFg = () => {
+    const t = theme();
+    const bg = t.surfaces.panel.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.panel.states.hover, bg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.panel.states.press, bg);
+    return resolveReadableToneAcross(t.colors.secondary, [bg, hoverBg, pressBg], {
+      dark: t.dark,
+      highContrast: t.highContrast,
+    });
+  };
   const effectiveMaxLines = () => props.maxLines ?? userMessagePreviewLines;
   const useLayoutProbe = () => props.maxLines !== undefined;
   const normalizedText = computed(() =>
@@ -116,8 +134,8 @@ export function UserMessageBody(props: {
   const previewBody = () => (
     <Text
       style={{
-        ...readingTextStyle(),
-        color: C.text,
+        ...readingStyle(),
+        color: theme().colors.text,
         numberOfLines: effectiveMaxLines(),
         textOverflow: 'ellipsis',
       }}
@@ -130,7 +148,10 @@ export function UserMessageBody(props: {
                 run().kind === 'plain'
                   ? undefined
                   : {
-                      backgroundColor: searchMatchBackground(isDark(), run().kind === 'current'),
+                      backgroundColor: searchMatchBackground(
+                        theme().dark,
+                        run().kind === 'current',
+                      ),
                     }
               }
             >
@@ -177,7 +198,7 @@ export function UserMessageBody(props: {
               }
             }}
             style={{
-              ...readingTextStyle(),
+              ...readingStyle(),
               width: probeWidth(),
               flexShrink: 0,
               numberOfLines: effectiveMaxLines() + 1,
@@ -192,6 +213,7 @@ export function UserMessageBody(props: {
       </If>
       <If when={overflows()}>
         <Button
+          emphasis="quiet"
           accessibilityLabel={label()}
           accessibilityState={{ expanded: expanded() }}
           onPress={() => {
@@ -200,8 +222,8 @@ export function UserMessageBody(props: {
             props.expanded.set(open);
           }}
           style={{
-            ...controlStyle(),
-            marginLeft: -controlStyle().paddingHorizontal,
+            ...toggleControlStyle(),
+            marginLeft: -toggleControlStyle().paddingHorizontal,
             alignSelf: 'flex-start',
             flexDirection: 'row',
             alignItems: 'center',
@@ -209,7 +231,13 @@ export function UserMessageBody(props: {
           }}
         >
           <DisclosureChevron open={expanded()} size={14} />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: theme().terminal ? 16 : 20,
+              color: toggleFg(),
+            }}
+          >
             {expanded() ? tr('Show less') : tr('Show more')}
           </Text>
         </Button>

@@ -47,46 +47,42 @@ import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
   Button,
-  actionFocusStyle,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlDisabledStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  layered,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   PILL,
-  interactiveTransition,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  sheetStyle,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  menuDetailTextStyle,
-} from './ui';
+  dropdownMotionConfig,
+  resolveActionFocusStyle,
+  resolveControlStyle,
+  resolveDisabledStyle,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveInteractiveTransition,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveSheetStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
-function reviewStatus(state: string) {
+function reviewStatus(theme: ResolvedTheme, state: string) {
   switch (state.toUpperCase()) {
     case 'APPROVED':
-      return { label: tr('Approved'), color: C.success };
+      return { label: tr('Approved'), color: theme.colors.success };
     case 'CHANGES_REQUESTED':
-      return { label: tr('Changes requested'), color: C.danger };
+      return { label: tr('Changes requested'), color: theme.colors.danger };
     case 'COMMENTED':
-      return { label: tr('Commented'), color: C.secondary };
+      return { label: tr('Commented'), color: theme.colors.secondary };
     case 'DISMISSED':
-      return { label: tr('Review dismissed'), color: C.muted };
+      return { label: tr('Review dismissed'), color: theme.colors.muted };
     default:
-      return { label: state || tr('Review'), color: C.secondary };
+      return { label: state || tr('Review'), color: theme.colors.secondary };
   }
 }
 
@@ -351,11 +347,28 @@ export function PullRequestTab(props: {
     }
   };
 
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const selectedTabBg = () =>
+    resolveOpaqueLayer(theme().surfaces.panel.states.selected, theme().surfaces.panel.background);
+  const groupText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'group', { includeSelected: true });
+  const sheetText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'sheet', { includeSelected: true });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
+  const codeText = () => ({
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   const statusBadge = (d: GitHubPullDetail) => {
-    if (d.merged) return { label: tr('Merged'), color: C.accentText };
-    if (d.state === 'closed') return { label: tr('Closed'), color: C.danger };
-    if (d.draft) return { label: tr('Draft'), color: C.muted };
-    return { label: tr('Open'), color: C.success };
+    if (d.merged) return { label: tr('Merged'), color: theme().colors.accentText };
+    if (d.state === 'closed') return { label: tr('Closed'), color: theme().colors.danger };
+    if (d.draft) return { label: tr('Draft'), color: theme().colors.muted };
+    return { label: tr('Open'), color: theme().colors.success };
   };
 
   const errorDetailText = () => {
@@ -372,7 +385,7 @@ export function PullRequestTab(props: {
   return (
     <View
       onLayout={({ bounds }) => wide.set(bounds.size.width >= 720)}
-      style={{ flex: 1, minHeight: 0, backgroundColor: C.panel }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme().surfaces.panel.background }}
     >
       {/* Top Sub-Header: [Summary | Changes +added -deleted] ... [Submit Review] [Token] [Copy Link] [Open on GitHub] [Refresh] */}
       <View
@@ -381,7 +394,7 @@ export function PullRequestTab(props: {
           paddingHorizontal: 12,
           paddingVertical: 4,
           borderBottomWidth: 1,
-          borderBottomColor: C.lineSoft,
+          borderBottomColor: theme().colors.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -392,8 +405,8 @@ export function PullRequestTab(props: {
           indicatorStyle={{
             top: 0,
             bottom: 0,
-            borderRadius: radius(8),
-            backgroundColor: stateLayer('selected'),
+            borderRadius: resolveThemeNominalRadius(theme(), 8),
+            backgroundColor: theme().surfaces.panel.states.selected,
           }}
           style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flex: 1 }}
         >
@@ -404,20 +417,28 @@ export function PullRequestTab(props: {
             style={{
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
-              ...interactiveTransition(),
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              ...resolveInteractiveTransition(theme()),
               backgroundColor: 'transparent',
               justifyContent: 'center',
             }}
-            hoverStyle={subTab() === 'summary' ? undefined : quietHoverStyle()}
-            activeStyle={subTab() === 'summary' ? undefined : quietActiveStyle()}
-            focusVisibleStyle={quietFocusStyle()}
+            hoverStyle={
+              subTab() === 'summary'
+                ? { backgroundColor: selectedTabBg() }
+                : { backgroundColor: theme().surfaces.panel.states.hover }
+            }
+            activeStyle={
+              subTab() === 'summary'
+                ? { backgroundColor: selectedTabBg() }
+                : { backgroundColor: theme().surfaces.panel.states.press }
+            }
+            focusVisibleStyle={resolveFocusRingStyle(theme())}
           >
             <Text
               style={{
-                ...captionTextStyle,
-                color: subTab() === 'summary' ? C.text : C.secondary,
-                fontWeight: subTab() === 'summary' ? fontWeights.medium : undefined,
+                ...resolveSecondaryTextStyle(theme()),
+                color: subTab() === 'summary' ? panelText().text : panelText().secondary,
+                fontWeight: subTab() === 'summary' ? FONT_WEIGHTS.medium : undefined,
               }}
             >
               {tr('Summary')}
@@ -431,22 +452,30 @@ export function PullRequestTab(props: {
             style={{
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
-              ...interactiveTransition(),
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              ...resolveInteractiveTransition(theme()),
               backgroundColor: 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={subTab() === 'changes' ? undefined : quietHoverStyle()}
-            activeStyle={subTab() === 'changes' ? undefined : quietActiveStyle()}
-            focusVisibleStyle={quietFocusStyle()}
+            hoverStyle={
+              subTab() === 'changes'
+                ? { backgroundColor: selectedTabBg() }
+                : { backgroundColor: theme().surfaces.panel.states.hover }
+            }
+            activeStyle={
+              subTab() === 'changes'
+                ? { backgroundColor: selectedTabBg() }
+                : { backgroundColor: theme().surfaces.panel.states.press }
+            }
+            focusVisibleStyle={resolveFocusRingStyle(theme())}
           >
             <Text
               style={{
-                ...captionTextStyle,
-                color: subTab() === 'changes' ? C.text : C.secondary,
-                fontWeight: subTab() === 'changes' ? fontWeights.medium : undefined,
+                ...resolveSecondaryTextStyle(theme()),
+                color: subTab() === 'changes' ? panelText().text : panelText().secondary,
+                fontWeight: subTab() === 'changes' ? FONT_WEIGHTS.medium : undefined,
               }}
             >
               {tr('Changes')}
@@ -455,9 +484,9 @@ export function PullRequestTab(props: {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.success,
-                    fontWeight: fontWeights.medium,
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: panelText().success,
+                    fontWeight: FONT_WEIGHTS.medium,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
@@ -465,13 +494,13 @@ export function PullRequestTab(props: {
                 </Text>
                 <Text
                   style={{
-                    ...menuDetailTextStyle,
-                    color: C.danger,
-                    fontWeight: fontWeights.medium,
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: panelText().danger,
+                    fontWeight: FONT_WEIGHTS.medium,
                     fontVariant: ['tabular-nums'],
                   }}
                 >
-                  {`-${formatCount(detail()!.deletions)}`}
+                  {`−${formatCount(detail()!.deletions)}`}
                 </Text>
               </View>
             </If>
@@ -488,33 +517,44 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
-              {...dropdownMotionProps('bottom', 'end')}
-              popupStyle={{ ...floatingStyle(), width: 320, padding: 12, gap: 12 }}
+              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+              popupStyle={{
+                ...resolveFloatingSurfaceStyle(theme(), { padding: 12, maxWidth: 320 }),
+                width: 320,
+                gap: 12,
+              }}
               trigger={
                 <Button
+                  emphasis={pendingDrafts().length > 0 ? 'primary' : 'default'}
+                  surface="panel"
+                  fill={pendingDrafts().length > 0 ? undefined : theme().surfaces.group.background}
                   accessibilityLabel={
                     pendingDrafts().length > 0
                       ? tr('Submit review ({count})', { count: pendingDrafts().length })
                       : tr('Submit review')
                   }
                   style={{
+                    minHeight: 28,
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(PILL),
-                    backgroundColor: pendingDrafts().length > 0 ? C.action : C.card,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  surface={pendingDrafts().length > 0 ? 'action' : 'filled'}
-                  fill={C.card}
-                  focusStyle={pendingDrafts().length > 0 ? actionFocusStyle() : quietFocusStyle()}
+                  focusStyle={
+                    pendingDrafts().length > 0
+                      ? resolveActionFocusStyle(theme())
+                      : resolveFocusRingStyle(theme())
+                  }
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: pendingDrafts().length > 0 ? C.onAction : C.text,
-                      fontWeight: fontWeights.medium,
+                      ...resolveSecondaryTextStyle(theme()),
+                      color:
+                        pendingDrafts().length > 0 ? theme().colors.onAction : groupText().text,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {pendingDrafts().length > 0
@@ -524,7 +564,7 @@ export function PullRequestTab(props: {
                   <Icon
                     name="down"
                     size={12}
-                    color={pendingDrafts().length > 0 ? C.onAction : C.muted}
+                    color={pendingDrafts().length > 0 ? theme().colors.onAction : groupText().muted}
                   />
                 </Button>
               }
@@ -537,19 +577,24 @@ export function PullRequestTab(props: {
                   placeholder={tr('Leave a review summary…')}
                   accessibilityLabel={tr('Leave a review summary…')}
                   style={{
-                    ...bodyTextStyle,
+                    ...resolveReadingTextStyle(theme()),
                     minHeight: 72,
                     maxHeight: 140,
                     padding: 8,
-                    borderRadius: radius(8),
-                    backgroundColor: C.background,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    color: C.text,
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    backgroundColor: theme().colors.background,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    color: theme().colors.text,
                   }}
                 />
                 <If when={pendingDrafts().length > 0}>
-                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: theme().colors.muted,
+                    }}
+                  >
                     {tr('pr.pending_inline_comments', { count: pendingDrafts().length })}
                   </Text>
                 </If>
@@ -566,17 +611,29 @@ export function PullRequestTab(props: {
                   >
                     {(ev) => (
                       <Button
+                        emphasis="quiet"
+                        surface="floating"
                         accessibilityLabel={ev().label}
                         onPress={() => reviewEvent.set(ev().id)}
-                        style={menuRowStyle()}
-                        focusStyle={quietFocusStyle()}
+                        style={resolveMenuRowStyle(theme())}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <Icon
                           name={reviewEvent() === ev().id ? 'statusRecorded' : 'statusPending'}
                           size={14}
-                          color={reviewEvent() === ev().id ? C.accentText : C.secondary}
+                          color={
+                            reviewEvent() === ev().id
+                              ? floatingText().accent
+                              : floatingText().secondary
+                          }
                         />
-                        <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                        <Text
+                          style={{
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: floatingText().text,
+                            flex: 1,
+                          }}
+                        >
                           {ev().label}
                         </Text>
                       </Button>
@@ -584,11 +641,18 @@ export function PullRequestTab(props: {
                   </Each>
                 </View>
                 <If when={Boolean(reviewFeedback())}>
-                  <Text style={{ ...menuDetailTextStyle, color: C.danger }}>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: floatingText().danger,
+                    }}
+                  >
                     {reviewFeedback()}
                   </Text>
                 </If>
                 <Button
+                  emphasis="primary"
+                  surface="floating"
                   accessibilityLabel={tr('Submit review')}
                   disabled={
                     reviewSubmitting() ||
@@ -598,21 +662,21 @@ export function PullRequestTab(props: {
                   }
                   onPress={() => void submitReview()}
                   style={{
+                    minHeight: 32,
                     height: 32,
-                    borderRadius: radius(PILL),
-                    backgroundColor: C.action,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  surface="action"
-                  focusStyle={actionFocusStyle()}
-                  disabledStyle={controlDisabledStyle}
+                  focusStyle={resolveActionFocusStyle(theme())}
+                  disabledStyle={resolveDisabledStyle(theme())}
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      color: C.onAction,
-                      fontWeight: fontWeights.medium,
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: theme().colors.onAction,
+                      fontWeight: FONT_WEIGHTS.medium,
                     }}
                   >
                     {reviewSubmitting() ? tr('Submitting…') : tr('Submit review')}
@@ -627,8 +691,8 @@ export function PullRequestTab(props: {
             style={{
               height: 28,
               paddingHorizontal: 2,
-              borderRadius: radius(PILL),
-              backgroundColor: C.card,
+              borderRadius: resolveThemeNominalRadius(theme(), PILL),
+              backgroundColor: theme().surfaces.group.background,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 2,
@@ -641,32 +705,46 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
-              {...dropdownMotionProps('bottom', 'end')}
-              popupStyle={{ ...floatingStyle(), width: 280, padding: 12, gap: 8 }}
+              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+              popupStyle={{
+                ...resolveFloatingSurfaceStyle(theme(), { padding: 12, maxWidth: 280 }),
+                width: 280,
+                gap: 8,
+              }}
               trigger={
                 <Button
+                  emphasis="quiet"
+                  surface="group"
+                  pressScale="icon"
                   accessibilityLabel={tr('Configure GitHub token')}
-                  tooltip={textTooltip(() => tr('Configure GitHub token'))}
+                  tooltip={tr('Configure GitHub token')}
                   style={{
                     width: 24,
+                    minHeight: 24,
                     height: 24,
-                    borderRadius: radius(PILL),
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
                   <Icon
                     name="lock"
                     size={13}
-                    color={authStatus()?.authenticated ? C.success : C.muted}
+                    color={authStatus()?.authenticated ? groupText().success : groupText().muted}
                   />
                 </Button>
               }
             >
               <View style={{ gap: 8 }}>
                 <Text
-                  style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: theme().colors.text,
+                    fontWeight: FONT_WEIGHTS.medium,
+                  }}
                 >
                   {tr('GitHub authentication')}
                 </Text>
@@ -676,60 +754,77 @@ export function PullRequestTab(props: {
                   placeholder={tr('Personal access token')}
                   accessibilityLabel={tr('Personal access token')}
                   style={{
-                    ...captionTextStyle,
+                    ...resolveSecondaryTextStyle(theme()),
                     height: 32,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
-                    backgroundColor: C.background,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    color: C.text,
+                    borderRadius: resolveThemeNominalRadius(theme(), 8),
+                    backgroundColor: theme().colors.background,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.line,
+                    color: theme().colors.text,
                   }}
                 />
                 <If when={Boolean(tokenError())}>
-                  <Text style={{ ...menuDetailTextStyle, color: C.danger }}>{tokenError()}</Text>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: floatingText().danger,
+                    }}
+                  >
+                    {tokenError()}
+                  </Text>
                 </If>
                 <View style={{ flexDirection: 'row', gap: 8, justifyContent: 'flex-end' }}>
                   <If when={authStatus()?.tokenSource === 'manual'}>
                     <Button
+                      emphasis="default"
+                      tone="danger"
+                      surface="floating"
+                      fill={theme().colors.raised}
                       accessibilityLabel={tr('Remove token')}
                       onPress={() => void removeToken()}
                       style={{
+                        minHeight: 28,
                         height: 28,
                         paddingHorizontal: 8,
-                        borderRadius: radius(PILL),
-                        backgroundColor: C.raised,
+                        paddingVertical: 0,
+                        borderRadius: resolveThemeNominalRadius(theme(), PILL),
                         justifyContent: 'center',
                       }}
-                      surface="filled"
-                      fill={C.raised}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.danger }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: floatingText().danger,
+                        }}
+                      >
                         {tr('Remove token')}
-                      </Text>
+                      </Text>{' '}
                     </Button>
                   </If>
                   <Button
+                    emphasis="primary"
+                    surface="floating"
                     accessibilityLabel={tr('Save token')}
                     disabled={!tokenDraft().trim() || tokenSaving()}
                     onPress={() => void saveToken()}
                     style={{
+                      minHeight: 28,
                       height: 28,
                       paddingHorizontal: 12,
-                      borderRadius: radius(PILL),
-                      backgroundColor: C.action,
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
                       justifyContent: 'center',
                     }}
-                    surface="action"
-                    focusStyle={actionFocusStyle()}
-                    disabledStyle={controlDisabledStyle}
+                    focusStyle={resolveActionFocusStyle(theme())}
+                    disabledStyle={resolveDisabledStyle(theme())}
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        color: C.onAction,
-                        fontWeight: fontWeights.medium,
+                        ...resolveSecondaryTextStyle(theme()),
+                        color: theme().colors.onAction,
+                        fontWeight: FONT_WEIGHTS.medium,
                       }}
                     >
                       {tr('Save token')}
@@ -741,28 +836,37 @@ export function PullRequestTab(props: {
 
             <If when={Boolean(detail()?.htmlUrl)}>
               <Button
+                emphasis="quiet"
+                surface="group"
+                pressScale="icon"
                 accessibilityLabel={tr('Copy link')}
-                tooltip={textTooltip(() => (copiedLink() ? tr('Copied') : tr('Copy link')))}
+                tooltip={copiedLink() ? tr('Copied') : tr('Copy link')}
                 onPress={() => void copyPrUrl()}
                 style={{
                   width: 24,
+                  minHeight: 24,
                   height: 24,
-                  borderRadius: radius(PILL),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
                 <Icon
                   name={copiedLink() ? 'check' : 'link'}
                   size={13}
-                  color={copiedLink() ? C.success : C.secondary}
+                  color={copiedLink() ? groupText().success : groupText().secondary}
                 />
               </Button>
 
               <Button
+                emphasis="quiet"
+                surface="group"
+                pressScale="icon"
                 accessibilityLabel={tr('Open on GitHub')}
-                tooltip={textTooltip(() => tr('Open on GitHub'))}
+                tooltip={tr('Open on GitHub')}
                 onPress={() => {
                   const url = detail()?.htmlUrl;
                   if (!url) return;
@@ -778,31 +882,40 @@ export function PullRequestTab(props: {
                 }}
                 style={{
                   width: 24,
+                  minHeight: 24,
                   height: 24,
-                  borderRadius: radius(PILL),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                focusStyle={quietFocusStyle()}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="arrow" size={13} color={C.secondary} />
+                <Icon name="arrow" size={13} color={groupText().secondary} />
               </Button>
             </If>
 
             <Button
+              emphasis="quiet"
+              surface="group"
+              pressScale="icon"
               accessibilityLabel={tr('Refresh')}
-              tooltip={textTooltip(() => tr('Refresh'))}
+              tooltip={tr('Refresh')}
               onPress={() => void loadDetail(true)}
               style={{
                 width: 24,
+                minHeight: 24,
                 height: 24,
-                borderRadius: radius(PILL),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), PILL),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="refresh" size={13} color={C.secondary} />
+              <Icon name="refresh" size={13} color={groupText().secondary} />
             </Button>
           </View>
         </View>
@@ -829,7 +942,13 @@ export function PullRequestTab(props: {
                 gap: 12,
               }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...resolveReadingTextStyle(theme()),
+                  color: theme().colors.secondary,
+                  textAlign: 'center',
+                }}
+              >
                 {errorDetailText()}
               </Text>
             </View>
@@ -875,8 +994,8 @@ export function PullRequestTab(props: {
                         style={{
                           height: 24,
                           paddingHorizontal: 8,
-                          borderRadius: radius(PILL),
-                          backgroundColor: `${statusBadge(detail()!).color}22`,
+                          borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                          backgroundColor: withAlpha(statusBadge(detail()!).color, 0.13),
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 4,
@@ -885,15 +1004,20 @@ export function PullRequestTab(props: {
                         <Icon name="pullRequest" size={12} color={statusBadge(detail()!).color} />
                         <Text
                           style={{
-                            ...menuDetailTextStyle,
-                            fontWeight: fontWeights.medium,
+                            ...resolveMenuDetailTextStyle(theme()),
+                            fontWeight: FONT_WEIGHTS.medium,
                             color: statusBadge(detail()!).color,
                           }}
                         >
                           {statusBadge(detail()!).label}
                         </Text>
                       </View>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.muted,
+                        }}
+                      >
                         {`${detail()!.repo.repo} #${detail()!.number}`}
                       </Text>
                     </View>
@@ -901,10 +1025,10 @@ export function PullRequestTab(props: {
                     <Text
                       style={[
                         {
-                          fontSize: fontSizes.heading,
+                          fontSize: FONT_SIZES.heading,
                           lineHeight: 28,
-                          fontWeight: fontWeights.semibold,
-                          color: C.text,
+                          fontWeight: FONT_WEIGHTS.semibold,
+                          color: theme().colors.text,
                         },
                         { userSelect: 'text' },
                       ]}
@@ -920,12 +1044,30 @@ export function PullRequestTab(props: {
                         gap: 8,
                       }}
                     >
-                      <Icon name="user" size={13} color={C.secondary} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="user" size={13} color={theme().colors.secondary} />
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.secondary,
+                        }}
+                      >
                         {detail()!.author}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>·</Text>
-                      <Text style={{ ...codeTextStyle, fontSize: fontSizes.small, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.muted,
+                        }}
+                      >
+                        ·
+                      </Text>
+                      <Text
+                        style={{
+                          ...codeText(),
+                          fontSize: FONT_SIZES.small,
+                          color: theme().colors.muted,
+                        }}
+                      >
                         {`${detail()!.headRef} → ${detail()!.baseRef}`}
                       </Text>
                     </View>
@@ -940,34 +1082,46 @@ export function PullRequestTab(props: {
                         contextMenu={textViewLinkContextMenu({ canOpen: false })}
                         onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                         styles={{
-                          root: { ...bodyTextStyle, color: C.text },
-                          paragraph: bodyTextStyle,
-                          blockquote: { borderLeftColor: C.line, color: C.secondary },
-                          link: { color: C.accentText },
-                          code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
+                          root: { ...resolveReadingTextStyle(theme()), color: theme().colors.text },
+                          paragraph: resolveReadingTextStyle(theme()),
+                          blockquote: {
+                            borderLeftColor: theme().colors.line,
+                            color: theme().colors.secondary,
+                          },
+                          link: { color: theme().colors.accentText },
+                          code: {
+                            color: theme().colors.text,
+                            backgroundColor: theme().surfaces.group.background,
+                            borderRadius: resolveThemeNominalRadius(theme(), 4),
+                          },
                         }}
                       />
                     </View>
                   </If>
 
-                  <View style={{ height: 1, backgroundColor: C.lineSoft }} />
+                  <View style={{ height: 1, backgroundColor: theme().colors.lineSoft }} />
 
                   {/* Activity Timeline */}
                   <View style={{ gap: 12 }}>
                     <Text
                       style={{
-                        fontSize: fontSizes.body,
+                        fontSize: FONT_SIZES.body,
                         lineHeight: 20,
-                        fontWeight: fontWeights.medium,
-                        color: C.text,
+                        fontWeight: FONT_WEIGHTS.medium,
+                        color: theme().colors.text,
                       }}
                     >
                       {tr('Activity')}
                     </Text>
 
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <Icon name="pullRequest" size={14} color={C.success} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="pullRequest" size={14} color={theme().colors.success} />
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.secondary,
+                        }}
+                      >
                         {`${detail()!.author} ${tr('opened this pull request')}`}
                       </Text>
                     </View>
@@ -995,11 +1149,21 @@ export function PullRequestTab(props: {
                                 gap: 8,
                               }}
                             >
-                              <Icon name="gitCommit" size={14} color={C.accentText} />
-                              <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                              <Icon name="gitCommit" size={14} color={theme().colors.accentText} />
+                              <Text
+                                style={{
+                                  ...resolveMenuDetailTextStyle(theme()),
+                                  color: theme().colors.secondary,
+                                }}
+                              >
                                 {mergeLabel()}
                               </Text>
-                              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                              <Text
+                                style={{
+                                  ...resolveMenuDetailTextStyle(theme()),
+                                  color: theme().colors.muted,
+                                }}
+                              >
                                 {date()}
                               </Text>
                             </View>
@@ -1009,13 +1173,15 @@ export function PullRequestTab(props: {
                           const comment = () => item() as typeof entry;
                           const status = computed(() => {
                             const current = comment();
-                            return current.kind === 'review' ? reviewStatus(current.state) : null;
+                            return current.kind === 'review'
+                              ? reviewStatus(theme(), current.state)
+                              : null;
                           });
                           return (
                             <View
                               style={{
                                 padding: 12,
-                                ...sheetStyle(12),
+                                ...resolveSheetStyle(theme(), { radius: 12 }),
                                 gap: 8,
                               }}
                             >
@@ -1027,22 +1193,32 @@ export function PullRequestTab(props: {
                                   gap: 8,
                                 }}
                               >
-                                <Icon name="user" size={13} color={C.secondary} />
+                                <Icon name="user" size={13} color={theme().colors.secondary} />
                                 <Text
                                   style={{
-                                    ...menuDetailTextStyle,
-                                    fontWeight: fontWeights.medium,
-                                    color: C.text,
+                                    ...resolveMenuDetailTextStyle(theme()),
+                                    fontWeight: FONT_WEIGHTS.medium,
+                                    color: theme().colors.text,
                                   }}
                                 >
                                   {comment().author}
                                 </Text>
                                 <If when={status() !== null}>
-                                  <Text style={{ ...menuDetailTextStyle, color: status()!.color }}>
+                                  <Text
+                                    style={{
+                                      ...resolveMenuDetailTextStyle(theme()),
+                                      color: status()!.color,
+                                    }}
+                                  >
                                     {status()!.label}
                                   </Text>
                                 </If>
-                                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                                <Text
+                                  style={{
+                                    ...resolveMenuDetailTextStyle(theme()),
+                                    color: theme().colors.muted,
+                                  }}
+                                >
                                   {date()}
                                 </Text>
                               </View>
@@ -1055,14 +1231,20 @@ export function PullRequestTab(props: {
                                     handleTextViewLinkContextMenuSelect(event)
                                   }
                                   styles={{
-                                    root: { ...bodyTextStyle, color: C.text },
-                                    paragraph: bodyTextStyle,
-                                    blockquote: { borderLeftColor: C.line, color: C.secondary },
-                                    link: { color: C.accentText },
+                                    root: {
+                                      ...resolveReadingTextStyle(theme()),
+                                      color: theme().colors.text,
+                                    },
+                                    paragraph: resolveReadingTextStyle(theme()),
+                                    blockquote: {
+                                      borderLeftColor: theme().colors.line,
+                                      color: theme().colors.secondary,
+                                    },
+                                    link: { color: theme().colors.accentText },
                                     code: {
-                                      color: C.text,
-                                      backgroundColor: C.card,
-                                      borderRadius: radius(4),
+                                      color: theme().colors.text,
+                                      backgroundColor: theme().surfaces.group.background,
+                                      borderRadius: resolveThemeNominalRadius(theme(), 4),
                                     },
                                   }}
                                 />
@@ -1073,28 +1255,31 @@ export function PullRequestTab(props: {
                         const thread = () => item() as typeof entry;
                         return (
                           <Button
+                            emphasis="default"
+                            surface="panel"
+                            fill={theme().surfaces.sheet.background}
                             accessibilityLabel={thread().path}
                             onPress={() => {
                               focusFilePath.set(thread().path);
                               subTab.set('changes');
                             }}
                             style={{
+                              minHeight: 0,
                               padding: 12,
-                              ...sheetStyle(12),
+                              ...resolveSheetStyle(theme(), { radius: 12 }),
+                              flexDirection: 'column',
                               alignItems: 'stretch',
                               gap: 8,
                             }}
-                            surface="filled"
-                            fill={C.sheet}
-                            focusStyle={quietFocusStyle()}
+                            focusStyle={resolveFocusRingStyle(theme())}
                           >
                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                              <Icon name="conversation" size={13} color={C.accentText} />
+                              <Icon name="conversation" size={13} color={sheetText().accent} />
                               <Text
                                 style={{
-                                  ...menuDetailTextStyle,
-                                  fontWeight: fontWeights.medium,
-                                  color: C.text,
+                                  ...resolveMenuDetailTextStyle(theme()),
+                                  fontWeight: FONT_WEIGHTS.medium,
+                                  color: sheetText().text,
                                 }}
                               >
                                 {thread().author}
@@ -1102,9 +1287,9 @@ export function PullRequestTab(props: {
                               <Text
                                 style={[
                                   {
-                                    ...codeTextStyle,
-                                    fontSize: fontSizes.small,
-                                    color: C.muted,
+                                    ...codeText(),
+                                    fontSize: FONT_SIZES.small,
+                                    color: sheetText().muted,
                                     flex: 1,
                                     minWidth: 0,
                                   },
@@ -1113,11 +1298,14 @@ export function PullRequestTab(props: {
                               >
                                 {`${thread().path}${thread().line ? `:${thread().line}` : ''}`}
                               </Text>
-                              <Icon name="arrow" size={12} color={C.muted} />
+                              <Icon name="arrow" size={12} color={sheetText().muted} />
                             </View>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.secondary },
+                                {
+                                  ...resolveSecondaryTextStyle(theme()),
+                                  color: sheetText().secondary,
+                                },
                                 { numberOfLines: 3 },
                               ]}
                             >
@@ -1132,7 +1320,7 @@ export function PullRequestTab(props: {
                     <View
                       style={{
                         padding: 12,
-                        ...sheetStyle(12),
+                        ...resolveSheetStyle(theme(), { radius: 12 }),
                         gap: 8,
                       }}
                     >
@@ -1146,39 +1334,45 @@ export function PullRequestTab(props: {
                         placeholder={tr('Leave a comment…')}
                         accessibilityLabel={tr('Leave a comment…')}
                         style={{
-                          ...bodyTextStyle,
+                          ...resolveReadingTextStyle(theme()),
                           minHeight: 56,
                           maxHeight: 160,
-                          color: C.text,
+                          color: theme().colors.text,
                         }}
                       />
                       <If when={Boolean(commentError())}>
-                        <Text style={{ ...menuDetailTextStyle, color: C.danger }}>
+                        <Text
+                          style={{
+                            ...resolveMenuDetailTextStyle(theme()),
+                            color: sheetText().danger,
+                          }}
+                        >
                           {commentError()}
                         </Text>
                       </If>
                       <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
                         <Button
+                          emphasis="primary"
+                          surface="sheet"
                           accessibilityLabel={tr('Comment')}
                           disabled={!commentDraft().trim() || commentSubmitting()}
                           onPress={() => void submitGeneralComment()}
                           style={{
-                            ...controlStyle(),
+                            ...resolveControlStyle(theme()),
                             minHeight: 28,
                             height: 28,
                             paddingHorizontal: 12,
-                            borderRadius: radius(PILL),
-                            backgroundColor: C.action,
+                            paddingVertical: 0,
+                            borderRadius: resolveThemeNominalRadius(theme(), PILL),
                           }}
-                          surface="action"
-                          focusStyle={actionFocusStyle()}
-                          disabledStyle={controlDisabledStyle}
+                          focusStyle={resolveActionFocusStyle(theme())}
+                          disabledStyle={resolveDisabledStyle(theme())}
                         >
                           <Text
                             style={{
-                              ...captionTextStyle,
-                              color: C.onAction,
-                              fontWeight: fontWeights.medium,
+                              ...resolveSecondaryTextStyle(theme()),
+                              color: theme().colors.onAction,
+                              fontWeight: FONT_WEIGHTS.medium,
                             }}
                           >
                             {commentSubmitting() ? tr('Submitting…') : tr('Comment')}
@@ -1193,24 +1387,47 @@ export function PullRequestTab(props: {
                 <If when={wide()}>
                   <View style={{ width: 184, flexShrink: 0, gap: 16 }}>
                     <View style={{ gap: 4 }}>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.muted,
+                        }}
+                      >
                         {activity().reviewers.length === 0 ? tr('No reviewers') : tr('Reviewers')}
                       </Text>
                       <Each of={activity().reviewers} key={(login) => login}>
                         {(login) => (
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <Icon name="user" size={12} color={C.secondary} />
-                            <Text style={{ ...menuDetailTextStyle, color: C.text }}>{login()}</Text>
+                            <Icon name="user" size={12} color={theme().colors.secondary} />
+                            <Text
+                              style={{
+                                ...resolveMenuDetailTextStyle(theme()),
+                                color: theme().colors.text,
+                              }}
+                            >
+                              {login()}
+                            </Text>
                           </View>
                         )}
                       </Each>
                     </View>
-                    <View style={{ height: 1, backgroundColor: C.lineSoft }} />
+                    <View style={{ height: 1, backgroundColor: theme().colors.lineSoft }} />
                     <View style={{ gap: 4 }}>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.muted,
+                        }}
+                      >
                         {tr('No checks reported')}
                       </Text>
-                      <Text style={{ ...codeTextStyle, fontSize: fontSizes.small, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...codeText(),
+                          fontSize: FONT_SIZES.small,
+                          color: theme().colors.muted,
+                        }}
+                      >
                         {detail()!.headSha.slice(0, 7)}
                       </Text>
                     </View>

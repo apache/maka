@@ -57,7 +57,13 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { C, fontSizes, IconButton, menuDetailTextStyle, quietFocusStyle, stateLayer } from './ui';
+import {
+  FONT_SIZES,
+  IconButton,
+  resolveFocusRingStyle,
+  resolveMenuDetailTextStyle,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { PluginIcon } from './PluginIcon';
 import type { PluginEntryGroup } from './pluginGrouping';
 import { displayText, localizedPresentation, searchLabels, tr } from './locale';
@@ -946,8 +952,9 @@ export function QuickToolSettings(props: {
   /** Where the plugin's page registers its own navigation. */
   attach(navigation: SettingsPageNavigation): () => void;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const { quick } = props;
-  const terminal = platform.idiom === 'terminal';
+  const terminal = () => theme().terminal;
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
   const sharedSwitchNames = () =>
@@ -965,16 +972,16 @@ export function QuickToolSettings(props: {
         <View
           style={{
             ...settingsColumnStyle(),
-            paddingTop: terminal ? 0 : 12,
-            paddingBottom: terminal ? 0 : 4,
+            paddingTop: terminal() ? 0 : 12,
+            paddingBottom: terminal() ? 0 : 4,
           }}
         >
           <Text
             style={{
-              ...(terminal
-                ? { fontSize: fontSizes.secondary, lineHeight: 16 }
-                : menuDetailTextStyle),
-              color: C.muted,
+              ...(terminal()
+                ? { fontSize: FONT_SIZES.secondary, lineHeight: 16 }
+                : resolveMenuDetailTextStyle(theme())),
+              color: theme().colors.muted,
               paddingHorizontal: settingsHeaderInset,
             }}
           >
@@ -986,8 +993,8 @@ export function QuickToolSettings(props: {
         <Scroll
           style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
           contentStyle={{
-            paddingTop: terminal ? 0 : 12,
-            paddingBottom: terminal ? 0 : page() ? 12 : 40,
+            paddingTop: terminal() ? 0 : 12,
+            paddingBottom: terminal() ? 0 : page() ? 12 : 40,
           }}
         >
           <View style={settingsColumnStyle()}>
@@ -1004,8 +1011,8 @@ export function QuickToolSettings(props: {
         <View
           style={{
             ...settingsColumnStyle(),
-            paddingTop: terminal ? 0 : 12,
-            paddingBottom: terminal ? 0 : 12,
+            paddingTop: terminal() ? 0 : 12,
+            paddingBottom: terminal() ? 0 : 12,
           }}
         >
           <SettingsProblem message={commandProblem()} />
@@ -1025,6 +1032,7 @@ export function QuickToolSettings(props: {
 
 /** A place where a page's own navigation, and a shortcut being recorded, are held. */
 export function createToolNavigation() {
+  const theme = () => useResolvedTheme();
   const inner = signal<SettingsPageNavigation | null>(null);
   const recording = signal<string | null>(null);
   return {
@@ -1060,6 +1068,7 @@ function QuickToolGroupList(props: {
   mark(tool: UiContributionRef): JSX.Element;
   summary(tool: UiContributionRef): string;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const { quick } = props;
   const subList = createSettingsList(
     () => props.plugin()?.tools.map((item) => item.key) ?? [],
@@ -1079,11 +1088,13 @@ function QuickToolGroupList(props: {
                     })
                   }
                   focusable
-                  focusVisibleStyle={quietFocusStyle()}
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                   onFocus={() => subList.onRowFocus(item().key)}
                   style={{
                     backgroundColor:
-                      subList.active() === item().key ? stateLayer('selected') : undefined,
+                      subList.active() === item().key
+                        ? theme().surfaces.panel.states.selected
+                        : undefined,
                   }}
                 >
                   <SettingsRow
@@ -1152,7 +1163,7 @@ function FallbackCommandsSection(props: { quick: QuickTools }): JSX.Element {
                 trailing={
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <IconButton
-                      compact
+                      size="sm"
                       icon="up"
                       label={tr('Move {name} up', { name: entry().fallback.title })}
                       tooltip={tr('Move up')}
@@ -1160,7 +1171,7 @@ function FallbackCommandsSection(props: { quick: QuickTools }): JSX.Element {
                       onPress={() => quick.fallbacks.move(defaultKeys(), entry().prefKey, 'up')}
                     />
                     <IconButton
-                      compact
+                      size="sm"
                       icon="down"
                       label={tr('Move {name} down', { name: entry().fallback.title })}
                       tooltip={tr('Move down')}
@@ -1195,6 +1206,7 @@ export function QuickToolsSettings(props: {
   initialTool?: UiContributionRef | null;
   exitTool?: (() => void) | undefined;
 }): JSX.Element {
+  const theme = () => useResolvedTheme();
   const { quick } = props;
   void quick.refresh();
   const toolIdentity = (item: UiContributionRef) =>
@@ -1519,11 +1531,13 @@ export function QuickToolsSettings(props: {
                         })
                       }
                       focusable
-                      focusVisibleStyle={quietFocusStyle()}
+                      focusVisibleStyle={resolveFocusRingStyle(theme())}
                       onFocus={() => list.onRowFocus(item().key)}
                       style={{
                         backgroundColor:
-                          list.active() === item().key ? stateLayer('selected') : undefined,
+                          list.active() === item().key
+                            ? theme().surfaces.panel.states.selected
+                            : undefined,
                       }}
                     >
                       <If
@@ -1560,7 +1574,7 @@ export function QuickToolsSettings(props: {
                               style={{
                                 width: 1,
                                 height: 18,
-                                backgroundColor: C.line,
+                                backgroundColor: theme().colors.line,
                                 flexShrink: 0,
                                 pointerEvents: 'none',
                               }}

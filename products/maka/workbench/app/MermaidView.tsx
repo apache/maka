@@ -50,16 +50,17 @@ import { ImageViewer, type ViewerImage } from './ImageViewer';
 import { tr } from './locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlHoverStyle,
-  defaultColors,
-  isDark,
+  defaultPaletteColors,
+  FONT_SIZES,
+  lookRadius,
   PILL,
-  quietFocusStyle,
-  radius,
-  textTooltip,
-} from './ui';
+  type ResolvedTheme,
+  resolveButtonRecipe,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 type RenderedDiagram = { uri: string; width: number; height: number };
 type Presentation =
@@ -67,7 +68,7 @@ type Presentation =
   | ({ kind: 'image' } & RenderedDiagram)
   | { kind: 'error'; message: string };
 
-const DARK_COLORS = defaultColors(true);
+const DARK_COLORS = defaultPaletteColors(true);
 const DARK_PALETTE: DiagramPalette = {
   background: DARK_COLORS.background,
   text: DARK_COLORS.text,
@@ -87,17 +88,19 @@ const mermaidCache = new Map<string, RenderedDiagram>();
 const latestMermaidKeyByTheme = new Map<string, string>();
 let mermaidCacheChars = 0;
 
-function currentMermaidPalette(): DiagramPalette {
+function currentMermaidPalette(theme: ResolvedTheme): DiagramPalette {
+  const c = theme.colors;
+  const fg = theme.surfaces.panel.foregrounds;
   return {
-    background: C.panel,
-    text: C.text,
-    muted: C.muted,
-    secondary: C.secondary,
-    surface: C.card,
-    raised: C.cardRaised,
-    line: C.line,
-    accent: C.accent,
-    danger: C.danger,
+    background: theme.surfaces.panel.background,
+    text: fg.text,
+    muted: fg.muted,
+    secondary: fg.secondary,
+    surface: theme.surfaces.inline.background,
+    raised: theme.dark && !theme.terminal ? c.pressed : c.raised,
+    line: c.line,
+    accent: c.accent,
+    danger: resolveSurfaceStatusForeground(theme, 'panel', 'danger'),
   };
 }
 
@@ -171,15 +174,18 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
       selectable
       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
       codeBlockActions={codeBlockActions()}
-      styles={codeBlockStyles(C.text, 12)}
+      styles={codeBlockStyles(useResolvedTheme().surfaces.panel.foregrounds.text, 12)}
     />
   );
-  if (platform.idiom === 'terminal') return code();
+  if (useResolvedTheme().terminal) return code();
 
   const width = signal(0);
   const initialSource = untracked(() => props.source());
   const initialThemeKey = untracked(
-    () => mermaidPaletteKey(currentMermaidPalette()) + MERMAID_KEY_SEP + initialSource,
+    () =>
+      mermaidPaletteKey(currentMermaidPalette(useResolvedTheme())) +
+      MERMAID_KEY_SEP +
+      initialSource,
   );
   const initialCached = cacheGetLatestMermaid(initialThemeKey);
   const state = signal<Presentation>(
@@ -214,7 +220,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     if (!alive) return;
     opener = trigger;
     const title = tr('Mermaid diagram');
-    if (isDark()) {
+    if (useResolvedTheme().dark) {
       viewerGeneration += 1;
       viewerImage.set({ ...selected, title });
       return;
@@ -276,7 +282,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
   effect(() => {
     const source = props.source();
     const maxWidth = Math.floor(width());
-    const palette = currentMermaidPalette();
+    const palette = currentMermaidPalette(useResolvedTheme());
     const paletteKey = mermaidPaletteKey(palette);
     const themeKey = paletteKey + MERMAID_KEY_SEP + source;
     const sourceChanged = lastSource !== undefined && lastSource !== source;
@@ -321,6 +327,11 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
       ? tr('Diagram unavailable: {reason}', { reason: current.message })
       : tr('Rendering diagram…');
   };
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View
       style={{ width: '100%', gap: 8 }}
@@ -330,32 +341,52 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
         >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>Mermaid</Text>
+          <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.muted }}>
+            Mermaid
+          </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
             <If when={state().kind === 'image'}>
               <Button
+                emphasis="quiet"
                 ref={(node) => {
                   expandButton = node;
                 }}
                 accessibilityLabel={tr('Open diagram full screen')}
-                tooltip={textTooltip(() => tr('Open full screen'))}
-                style={{ padding: 4, alignItems: 'center', justifyContent: 'center' }}
-                focusStyle={quietFocusStyle()}
+                tooltip={<Tooltip content={tr('Open full screen')} />}
+                style={{
+                  padding: 4,
+                  minHeight: 24,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                focusStyle={resolveFocusRingStyle(theme())}
                 onPress={() => {
                   const current = state();
                   if (current.kind === 'image') openViewer(current, expandButton);
                 }}
               >
-                <Icon name="expand" color={C.secondary} />
+                <Icon
+                  name="expand"
+                  color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+                />
               </Button>
             </If>
             <Button
+              emphasis="quiet"
               accessibilityLabel={sourceLabel()}
-              style={{ padding: 4, borderRadius: radius(PILL) }}
-              focusStyle={quietFocusStyle()}
+              style={{
+                padding: 4,
+                minHeight: 24,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+              }}
+              focusStyle={resolveFocusRingStyle(theme())}
               onPress={() => sourceShown.set(!sourceShown())}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{sourceLabel()}</Text>
+              <Text
+                style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.secondary }}
+              >
+                {sourceLabel()}
+              </Text>
             </Button>
           </View>
         </View>
@@ -389,16 +420,16 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
               ref={(node) => {
                 diagramButton = node;
               }}
-              surface="bare"
+              emphasis="bare"
               accessibilityLabel={tr('Mermaid diagram')}
-              tooltip={textTooltip(() => tr('Open full screen'))}
+              tooltip={<Tooltip content={tr('Open full screen')} />}
               style={{
                 alignSelf: 'flex-start',
                 maxWidth: '100%',
                 padding: 0,
                 backgroundColor: 'transparent',
               }}
-              focusStyle={quietFocusStyle()}
+              focusStyle={resolveFocusRingStyle(theme())}
               onPress={() => openViewer(selected, diagramButton)}
             >
               {diagram}
@@ -407,7 +438,15 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
         }}
       </Each>
       <If when={state().kind === 'error' || (!props.editable && state().kind === 'loading')}>
-        <Text style={{ ...captionTextStyle, color: state().kind === 'error' ? C.danger : C.muted }}>
+        <Text
+          style={{
+            ...captionStyle(),
+            color:
+              state().kind === 'error'
+                ? resolveSurfaceStatusForeground(theme(), 'panel', 'danger')
+                : theme().surfaces.panel.foregrounds.muted,
+          }}
+        >
           {status()}
         </Text>
       </If>

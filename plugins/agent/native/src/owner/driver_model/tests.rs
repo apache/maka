@@ -1098,6 +1098,151 @@ async fn project_base_plan_matches_production_snapshot_scan() {
 }
 
 #[tokio::test]
+async fn discovered_code_mode_sends_the_budgeted_prefix_and_calls_deferred_goals() {
+    use crate::owner::settings_test_support::{ExtraService, last_tool, mock_ai, reply, tool_call};
+    use maka_agent_facts::{context::measure::json_tokens, durable::BackendSpec};
+    let mock = mock_ai(Arc::new(Script::default()), |_, request, _| async move {
+        if request.tools.iter().any(|tool| tool.name == super::super::baka::SLEEP) {
+            return tool_call("sleep".into(), super::super::baka::SLEEP, json!({}));
+        }
+        if let Some(output) = last_tool(&request) {
+            assert!(output.contains("goal-finished"), "{output}");
+            return reply("Done.");
+        }
+        tool_call("finish-goal".into(), "exec", json!({"code": r#"
+            for (const name of ["CreateGoal", "ProcessStop", "mcp__fixture__list"]) {
+                if (!ALL_TOOLS.some(tool => tool.name === name)) throw Error(name);
+            }
+            const goal = await tools.CreateGoal({objective: "Verify discovery"});
+            if (goal.current?.objective !== "Verify discovery") throw Error(JSON.stringify(goal));
+            const finished = await tools.GoalStatus({status: "achieved", note: "Discovery verified"});
+            if (finished.current?.status !== "achieved") throw Error(JSON.stringify(finished));
+            text("goal-finished");
+        "#}))
+    }).await;
+    let fx = Boundary::open_with_extra_service(mock, ExtraService::skill_declarations()).await;
+    let ordinary = fx
+        .create_session_with_tools(
+            "Discovery",
+            &[
+                "Read",
+                "CreateGoal",
+                "GetGoal",
+                "GoalStatus",
+                "Shell",
+                "ProcessInput",
+                "ProcessStop",
+                "AskUserQuestion",
+                "mcp__fixture__list",
+            ],
+        )
+        .await;
+    let baka = super::super::baka::prompt_tests::open_baka_on(&fx).await;
+    fx.mutate(
+        "changeMemory",
+        json!({"kind": "create", "content": "Keep responses concise", "pinned": true}),
+    )
+    .await;
+    let owner = &fx.owner;
+    for (session, resources_only) in [(ordinary.as_str(), false), (baka.as_str(), true)] {
+        let sent = fx
+            .send(
+                session,
+                json!({"message": "Verify discovery", "backend": fx.backend()}),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), fx.wait_done(session, &sent))
+            .await
+            .unwrap();
+        let view = owner.latest_session_run(session).await.unwrap().unwrap();
+        let BackendSpec::Model { descriptor, .. } = &view.spec.backend else {
+            panic!("expected a model run")
+        };
+        let model: crate::model::AcceptedModel =
+            owner.run_content(view.run, descriptor).await.unwrap();
+        let catalog = owner.select_run_tools(
+            &owner.tools,
+            session,
+            view.spec.allowed_tools.as_deref(),
+            model.editing_tools,
+            true,
+        );
+        let budget = owner.tool_catalog.fixed_schema_tokens(
+            &model,
+            true,
+            resources_only,
+            catalog.as_catalog(),
+        );
+        let requests = owner.durable.step_requests(view.run).await.unwrap();
+        assert_eq!(requests.len(), if resources_only { 1 } else { 2 });
+        let first: RequestSpec = owner.run_content(view.run, &requests[0]).await.unwrap();
+        if !resources_only {
+            let next: RequestSpec = owner.run_content(view.run, &requests[1]).await.unwrap();
+            assert_eq!(first.composition.surface, next.composition.surface);
+        }
+        let surface: CompositionSurface = owner
+            .run_content(view.run, &first.composition.surface)
+            .await
+            .unwrap();
+        let exec = &surface.tools[0].description;
+        if resources_only {
+            assert!(
+                exec.contains("Read a Maka resource by URI") && exec.contains("Skill, SkillSearch")
+            );
+            assert_eq!(budget, json_tokens(&surface.tools));
+            let (mut basis, _) = owner.restored_data(&view).await.unwrap();
+            let memory = basis.memory.as_ref().unwrap();
+            let system = basis.behavior.as_ref().unwrap();
+            let messages = [
+                Message::System {
+                    content: system.text.clone(),
+                    provider_options: None,
+                },
+                Message::user(memory.active_memories_block().unwrap()),
+            ];
+            let limit = maka_agent_facts::context::measure::estimate(&messages) + budget;
+            basis.model.as_mut().unwrap().input_limit = Some(limit);
+            let error = owner.check_pinned_model(session, &basis).unwrap_err();
+            assert!(error.starts_with("active memory exceeds"), "{error}");
+            basis.model.as_mut().unwrap().input_limit = Some(limit + 1);
+            owner.check_pinned_model(session, &basis).unwrap();
+        } else {
+            assert!(exec.contains("Shell(input:") && !exec.contains("mcp__fixture__list"));
+            let deferred = exec
+                .lines()
+                .find(|line| line.starts_with("// Deferred tools"));
+            let (_, deferred) = deferred.unwrap().split_once(": ").unwrap();
+            for name in "CreateGoal GetGoal GoalStatus ProcessInput ProcessStop".split_whitespace()
+            {
+                assert!(!exec.contains(&format!("{name}(input:")), "{name}");
+                assert!(deferred.split(", ").any(|tool| tool == name), "{name}");
+            }
+            let bare = maka_tools::CodeCells::initial_definitions(
+                &Default::default(),
+                Some(model.code_language),
+            );
+            assert!(json_tokens(&bare) < budget && budget < json_tokens(&surface.tools));
+            let direct = maka_tools::CodeCells::initial_definitions(
+                &catalog.as_catalog().clone().with_discovery(),
+                None,
+            );
+            assert!(direct.iter().any(|tool| tool.name == "CreateGoal"));
+            assert!(!direct.iter().any(|tool| tool.name == "ProcessStop"));
+            let search = direct
+                .iter()
+                .find(|tool| tool.name == "tool_search")
+                .unwrap();
+            assert!(search.description.contains("ProcessStop"));
+            assert_eq!(
+                fx.query("goal", json!({"sessionId": session})).await["current"]["status"],
+                "achieved"
+            );
+        }
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
 async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen() {
     let main_step = Arc::new(AtomicUsize::new(0));
     let main_step_c = main_step.clone();
@@ -1432,6 +1577,10 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
         })
         .handler_fn(move |req: &NormalizedRequest, _ctx| {
             let n = sc.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                assert!(req.tools.iter().any(|tool| tool.name == "VideoView"));
+                assert!(!req.tools.iter().any(|tool| tool.name == "tool_search"));
+            }
             if n < 3 {
                 let a = n * 2;
                 let b = a + 1;
@@ -1619,6 +1768,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
                         "usePackage": "host",
                         "configuration": {
                             "values": {
+                                "toolDiscovery": false,
                                 "permissions": {
                                     "access": "read_only",
                                     "requestPermissions": false
@@ -1679,7 +1829,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
             "title": "Parallel Read Images Wire Prefix",
             "automaticTitle": false,
             "labels": [],
-            "tools": ["Read"],
+            "tools": ["Read", "VideoView"],
             "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() },
             "backend": {
                 "kind": "model",
@@ -1713,6 +1863,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
         "parallel tool-image steps must reuse StepPromptPrefix, got {stats:?}"
     );
 
+    mock.assert_no_panics();
     drop(services);
     host.shutdown().await.unwrap();
     drop(host);
@@ -3755,6 +3906,176 @@ async fn imported_results_without_an_open_call_are_context() {
         );
         assert!(body["messages"].to_string().contains("late text"), "{body}");
     }
+}
+
+#[tokio::test]
+async fn responses_flushes_completed_text_during_continuous_tool_input() {
+    use tokio::io::AsyncBufReadExt;
+
+    // Maka only recovers an open attempt once the process that started it is gone,
+    // so the first Host runs in a child process that gets killed.
+    if let Some(dir) = std::env::var_os("MAKA_INTERRUPTED_HOST_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        let ws_path = dir.join("workspace");
+        let (opened, deployment) = open_host(&dir, &ws_path, None).await;
+        let created = mutate(
+            &opened.services,
+            "create",
+            json!({
+                "title": "Recover interrupted text",
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+                "backend": {
+                    "kind": "model",
+                    "connectionId": std::env::var("MAKA_INTERRUPTED_HOST_CONNECTION").unwrap(),
+                    "modelId": "fixture-default"
+                }
+            }),
+        )
+        .await;
+        let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = mutate(
+            &opened.services,
+            "send",
+            json!({"sessionId": session_id, "message": "continue this"}),
+        )
+        .await;
+        let data = opened.store.data_writer().unwrap();
+        let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+        loop {
+            if let Some(run) = state.latest_run(session_id.clone()).await.unwrap()
+                && let Some(view) = state.find_run(run).await.unwrap()
+                && let Some((attempt, _)) = view
+                    .attempts
+                    .iter()
+                    .find(|(_, a)| a.observed == 1 && a.closed.is_none() && !a.has_tools)
+            {
+                println!(
+                    "DURABLE {}",
+                    json!({
+                        "deployment": deployment,
+                        "sessionId": session_id,
+                        "messageId": sent["messageId"],
+                        "run": run,
+                        "attempt": attempt,
+                    })
+                );
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let count = turns.clone();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+    let start_tx = StdMutex::new(Some(start_tx));
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesWs);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                start_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                TurnPlan::new()
+                    .push_text("accepted prefix")
+                    .push_flush()
+                    .push(
+                        maka_mock_ai::ToolCallSpec::new(
+                            "call_1",
+                            "lookup",
+                            json!({"query": "a".repeat(1024)}),
+                        )
+                        .with_chunk_chars(1),
+                    )
+                    .with_chunk_delay_ms(5)
+            } else {
+                TurnPlan::text("continued after restart")
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("workspace");
+    std::fs::create_dir(&ws_path).unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "openai-responses",
+            provider: "openai-responses-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": 128_000,
+                    "codeMode": false,
+                    "apiProtocol": "openai-responses",
+                }),
+            )],
+        }],
+    )
+    .await;
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "owner::driver_model::tests::responses_flushes_completed_text_during_continuous_tool_input",
+            "--nocapture",
+        ])
+        .env("MAKA_INTERRUPTED_HOST_DIR", dir.path())
+        .env("MAKA_INTERRUPTED_HOST_CONNECTION", &conn_ids[0])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(30), start_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Allow scheduler and SQLite overhead around the 25 ms deadline, but not the
+    // five seconds needed to deliver all of the tool input at 5 ms per character.
+    let saved: Value = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let line = output.next_line().await.unwrap().expect("child exited");
+            if let Some((_, saved)) = line.split_once("DURABLE ") {
+                return serde_json::from_str(saved).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("completed text must be durable while tool arguments are still arriving");
+    child.kill().await.unwrap();
+
+    let deployment = serde_json::from_value(saved["deployment"].clone()).unwrap();
+    let run: RunId = serde_json::from_value(saved["run"].clone()).unwrap();
+    let attempt: ModelAttemptId = serde_json::from_value(saved["attempt"].clone()).unwrap();
+    let (reopened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+    wait_run(
+        &reopened.services,
+        saved["sessionId"].as_str().unwrap(),
+        saved["messageId"].as_str().unwrap(),
+    )
+    .await;
+    let data = reopened.store.data_writer().unwrap();
+    let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let facts = state.history(run, 0, 128).await.unwrap();
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::ProjectPrefixSafe { .. },
+        } if *recovered == attempt
+    )));
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    drop(state);
+    close_opened_host(reopened).await;
 }
 
 #[tokio::test]

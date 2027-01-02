@@ -86,7 +86,11 @@ pub(crate) async fn page(
                 enabled: row.enabled,
                 enabled_model_count: row.enabled_model_count,
                 usage_limits: provider
+                    .as_ref()
                     .is_some_and(|provider| provider.descriptor().usage_authentication.is_some()),
+                discovery: provider
+                    .as_ref()
+                    .is_none_or(|provider| provider.descriptor().discovery),
             }
         })
         .collect();
@@ -633,6 +637,7 @@ pub(crate) fn providers(input: Value, snapshot: Arc<Snapshot>) -> Result<Value, 
     for (offset, identity) in identities.into_iter().enumerate().skip(input.offset) {
         let provider = definition(&identity, snapshot.clone())?;
         let descriptor = provider.descriptor();
+        let realtime = maka_providers::realtime_protocols(&identity);
         let summary = ProviderSummary {
             custom_endpoint: descriptor.custom_endpoint,
             identity,
@@ -645,6 +650,7 @@ pub(crate) fn providers(input: Value, snapshot: Arc<Snapshot>) -> Result<Value, 
                     interactive: method.interactive,
                 })
                 .collect(),
+            realtime,
         };
         let row_bytes = serde_json::to_vec(&summary)
             .map_err(|_| "settings_output_invalid")?

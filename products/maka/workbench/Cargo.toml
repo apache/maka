@@ -29,6 +29,11 @@ autotests = false
 name = "workbench_ui"
 path = "tests/workbench_ui.rs"
 
+[[test]]
+name = "cascade_tts_macos"
+path = "tests/cascade_tts_macos.rs"
+harness = false
+
 [features]
 default = ["pdf-viewer-assets"]
 pdf-viewer-assets = []

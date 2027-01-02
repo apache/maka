@@ -688,7 +688,6 @@
   "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "無法匯入 MiniCPM 連接（{reason}）。請在設定中選擇連接。",
   "Live interaction": "實時互動",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · 兼容 OpenAI Realtime 的服務",
-  "For a server without an API key, choose LocalAI or ModelBest and enter its URL.": "自設伺服器毋須 API 密鑰時，選擇 LocalAI 或 ModelBest 並填入網址即可。",
   "Test connection and microphone": "測試連接及咪高峰",
   "Quick typing": "快捷打字",
   "Use F1 to F12 in a text field.": "在輸入框內使用 F1 至 F12，可配合修飾鍵。",
@@ -700,5 +699,15 @@
   "Higher-quality offline polishing and general local chat": "更高質素離線潤飾與日常本地對話",
   "Download local model": "下載本地模型",
   "Offline Q&A, private summarization, and high-accuracy polishing": "離線問答、私密摘要及高精度本地潤飾",
-  "Use {model}": "使用 {model}"
+  "Use {model}": "使用 {model}",
+  "Local speech recognition": "本機語音識別",
+  "Not available on this device.": "此裝置不支援。",
+  "Qwen3-ASR 1.7B (Apple Silicon GPU · Highest accuracy)": "Qwen3-ASR 1.7B（Apple Silicon GPU · 旗艦高精準）",
+  "Qwen3-ASR 1.7B (CPU · Highest accuracy, slower)": "Qwen3-ASR 1.7B（CPU · 旗艦高精準，速度較慢）",
+  "Flagship highest-accuracy offline recognition accelerated by Apple Silicon Metal GPU.": "由 Apple Silicon Metal GPU 加速的旗艦高精準離線語音識別。",
+  "Flagship highest-accuracy cross-platform CPU offline recognition. Much slower on CPU; 16 GB RAM recommended.": "跨平台 CPU 旗艦高精準離線語音識別。CPU 推理較慢，建議配備 16 GB 或以上記憶體。",
+  "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "Apple Silicon Metal GPU（下載約 4.38 GB，量化後佔用磁碟約 2.3 GB）",
+  "Apple Silicon Metal GPU highest-accuracy recognition": "Apple Silicon Metal GPU 旗艦高精準識別",
+  "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "跨平台 CPU（下載約 4.38 GB，量化後佔用磁碟約 2.3 GB · 速度較慢，建議 16 GB 記憶體）",
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "跨平台 CPU 旗艦高精準識別（速度較慢，建議 16 GB 記憶體）"
 }

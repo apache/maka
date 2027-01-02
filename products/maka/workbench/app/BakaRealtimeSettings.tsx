@@ -29,18 +29,34 @@ import {
   View,
   type Signal,
 } from 'nsh';
+import type { SettingsModelChoice } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
   protocols,
   capabilities,
   desktopControl,
+  listSystemTtsVoices,
+  previewRealtimeEndpoint,
   realtime as live,
+  supportsCascade,
   type Backend,
+  type CallMode,
 } from './bakaRealtime';
 import { dictationPreferences } from './dictationPreferences';
+import { formatModelBytes } from './builtinLocalModelsCore';
+import { getSharedVoiceAssetsController } from './DictationSettings';
+import {
+  hasQwen3AsrAssets,
+  QWEN3_ASR_BUNDLE_IDS,
+  QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  summarizeVoiceAssetGroup,
+  type SummarizedAssetGroup,
+} from './dictationSettingsCore';
 import { createHost, uiHost } from './host';
 import { Icon } from './Icon';
 import { createSessionPermissions, type SessionPermissions } from './sessionPermissions';
+import { readSettingsModels, settingsModelKey } from './settingsModels';
+import { createSettingsOperations } from './settingsOperations';
 import { settingsValue } from './settingsReply';
 import { errorText, renderText, UiError } from './text';
 import { tr } from './locale';
@@ -65,10 +81,11 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
-import { capsuleRadius, useResolvedTheme } from '@maka-agent/ui';
+import { capsuleRadius, resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 const prefs = live.preferences;
 const apple = platform.os === 'macos' || platform.os === 'ios';
+const SYSTEM_DEFAULT_VOICE = '__system_default__';
 
 export const realtimeSearch = () => [
   {
@@ -76,8 +93,19 @@ export const realtimeSearch = () => [
     title: tr('Live interaction'),
     keywords: [
       ...Object.values(protocols).map((p) => p.title),
+      ...(supportsCascade()
+        ? [
+            tr('Voice mode'),
+            tr('Realtime voice model'),
+            tr('Local voice pipeline'),
+            tr('Text model'),
+            tr('Local speech recognition'),
+            tr('Voice'),
+          ]
+        : []),
       tr('Protocol'),
       tr('Model ID'),
+      tr('Realtime endpoint'),
       tr('Connection'),
       tr('Test connection and microphone'),
       tr('See screen'),
@@ -236,7 +264,9 @@ function DesktopControl() {
   );
 }
 
-function ConnectionTest(props: { manage: () => void }) {
+function ConnectionTest(props: {
+  openConnections: (mode: 'list' | 'new', backend: Backend) => void;
+}) {
   const theme = () => useResolvedTheme();
   const active = computed(() => live.session() !== null);
   const backend = computed(() => prefs().backend);
@@ -249,6 +279,32 @@ function ConnectionTest(props: { manage: () => void }) {
       : [],
   );
   const selected = () => options().find((o) => o.value === prefs().connectionId)?.value ?? null;
+  const selectedRow = () =>
+    connections.state() === 'ready'
+      ? (connections()!.find((row) => row.connectionId === selected()) ?? null)
+      : null;
+  const endpointPreview = computed(() => {
+    const row = selectedRow();
+    if (!row) return null;
+    const baseUrl = row.baseUrl?.trim() ?? '';
+    const endpoint = prefs().endpoint?.trim() ?? '';
+    if (!baseUrl && !endpoint) return null;
+    return previewRealtimeEndpoint({
+      baseUrl,
+      backend: backend(),
+      model: prefs().model,
+      screen: prefs().screen && caps[backend()].vision,
+      endpoint,
+    });
+  });
+  const endpointUrl = () => {
+    const preview = endpointPreview();
+    return preview?.kind === 'ok' ? preview.url : null;
+  };
+  const endpointError = () => {
+    const preview = endpointPreview();
+    return preview?.kind === 'error' ? preview.message : undefined;
+  };
   const latency = () => (live.error() ? null : live.state().latencyMs);
   const level = () => (active() && !live.muted() ? live.state().level : 0);
   const status = () => {
@@ -283,7 +339,7 @@ function ConnectionTest(props: { manage: () => void }) {
               <SettingsButton
                 label={tr('Manage connections')}
                 tone="quiet"
-                onPress={props.manage}
+                onPress={() => props.openConnections('list', backend())}
               />
             }
           />
@@ -296,11 +352,16 @@ function ConnectionTest(props: { manage: () => void }) {
               ? 'OpenAI · OpenAI Responses'
               : backend() === 'gemini_live'
                 ? 'Google Gemini'
-                : tr(
-                    'For a server without an API key, choose LocalAI or ModelBest and enter its URL.',
-                  )
+                : backend() === 'minicpm'
+                  ? 'ModelBest / MiniCPM-o · Chat Completions'
+                  : 'OpenAI · LocalAI · Chat Completions'
           }
-          trailing={<SettingsButton label={tr('Add a connection')} onPress={props.manage} />}
+          trailing={
+            <SettingsButton
+              label={tr('Add a connection')}
+              onPress={() => props.openConnections('new', backend())}
+            />
+          }
         />
       </If>
       <SettingsRow
@@ -315,6 +376,37 @@ function ConnectionTest(props: { manage: () => void }) {
               disabled={active()}
             />
           </View>
+        }
+      />
+      <SettingsRow
+        label={tr('Realtime endpoint')}
+        description={tr('Optional path or WebSocket URL')}
+        status={endpointError()}
+        trailing={
+          <View style={{ width: 240, flexDirection: 'row' }}>
+            <SettingsInlineInput
+              label={tr('Realtime endpoint')}
+              value={prefs().endpoint ?? ''}
+              placeholder={tr('Auto')}
+              change={(endpoint) => live.change({ endpoint })}
+              disabled={active()}
+            />
+          </View>
+        }
+        below={
+          <If when={!!endpointUrl()}>
+            <Text
+              style={{
+                fontFamily: 'monospace',
+                fontSize: theme().typography.fontSizes.secondary,
+                lineHeight: theme().terminal ? 16 : 18,
+                color: theme().surfaces.group.foregrounds.secondary,
+                marginTop: theme().terminal ? 2 : 6,
+              }}
+            >
+              {endpointUrl()!}
+            </Text>
+          </If>
         }
       />
       <SettingsRow
@@ -335,7 +427,9 @@ function ConnectionTest(props: { manage: () => void }) {
         trailing={
           <SettingsButton
             label={active() ? tr('Stop') : tr('Test connection and microphone')}
-            disabled={live.stopping() || (!active() && !selected())}
+            disabled={
+              live.stopping() || (!active() && (!selected() || endpointPreview()?.kind === 'error'))
+            }
             onPress={() => {
               if (active()) return void live.stop();
               live.start(true);
@@ -380,6 +474,300 @@ function ConnectionTest(props: { manage: () => void }) {
               {`${Math.round(level() * 100)}%`}
             </Text>
           </View>
+        }
+      />
+    </>
+  );
+}
+
+function decodeModelKey(value: string): { connectionId: string; modelId: string } | null {
+  try {
+    const parsed = JSON.parse(value);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      parsed[0].trim() &&
+      parsed[1].trim()
+    ) {
+      return { connectionId: parsed[0], modelId: parsed[1] };
+    }
+  } catch {
+    // Ignore malformed model keys.
+  }
+  return null;
+}
+
+function CascadePipelineSettings(props: { openConnections: (mode: 'list' | 'new') => void }) {
+  const theme = () => useResolvedTheme();
+  const availableModels = signal<SettingsModelChoice[]>([]);
+  const modelsLoaded = signal(false);
+  const modelsError = signal('');
+  let mounted = true;
+  let modelsLoadGeneration = 0;
+
+  const loadAvailableModels = async () => {
+    const generation = ++modelsLoadGeneration;
+    try {
+      const catalog = await readSettingsModels(createHost(uiHost), () => mounted);
+      if (!mounted || !catalog || generation !== modelsLoadGeneration) return;
+      modelsError.set('');
+      availableModels.set(catalog.choices);
+      modelsLoaded.set(true);
+      const preferConnectionId = live.pendingCascadeConnection();
+      if (preferConnectionId) {
+        live.setPendingCascadeConnection(null);
+        const currentConn = prefs().cascadeConnectionId?.trim();
+        const currentModel = prefs().cascadeModel?.trim();
+        const currentStillValid =
+          currentConn === preferConnectionId &&
+          !!currentModel &&
+          catalog.choices.some(
+            (choice) =>
+              choice.selection.connectionId === currentConn &&
+              choice.selection.modelId === currentModel,
+          );
+        if (!currentStillValid) {
+          const match = catalog.choices.find(
+            (choice) => choice.selection.connectionId === preferConnectionId,
+          );
+          if (match) {
+            live.change({
+              cascadeConnectionId: match.selection.connectionId,
+              cascadeModel: match.selection.modelId,
+            });
+          }
+        }
+      }
+    } catch (reason) {
+      if (!mounted || generation !== modelsLoadGeneration) return;
+      modelsLoaded.set(true);
+      modelsError.set(renderText(errorText(reason, 'Could not load text models.')));
+    }
+  };
+
+  let lastTriggerPending = live.pendingCascadeConnection();
+  void loadAvailableModels();
+  effect(() => {
+    const pending = live.pendingCascadeConnection();
+    if (pending && pending !== lastTriggerPending) {
+      lastTriggerPending = pending;
+      void loadAvailableModels();
+    } else if (!pending) {
+      lastTriggerPending = null;
+    }
+  });
+
+  const operations = createSettingsOperations(createHost(uiHost));
+  const assetsController = getSharedVoiceAssetsController();
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+  const detachAssets = assetsController.attach({
+    operations,
+    externalBusy: () => live.stopping(),
+    onDownloadingChange: (downloading) => {
+      if (downloading) {
+        if (pollTimer === null) {
+          pollTimer = setInterval(() => {
+            void assetsController.refresh({ verify: false });
+          }, 1200);
+        }
+      } else {
+        stopPolling();
+      }
+    },
+  });
+  void assetsController.refresh({ verify: false });
+
+  cleanup(() => {
+    mounted = false;
+    stopPolling();
+    detachAssets();
+  });
+
+  const modelChoices = computed(() => {
+    const items = availableModels().map((choice) => ({
+      value: settingsModelKey(choice.selection),
+      title: choice.label,
+      detail: choice.connectionName,
+    }));
+    const savedConn = prefs().cascadeConnectionId?.trim();
+    const savedModel = prefs().cascadeModel?.trim();
+    if (savedConn && savedModel) {
+      const savedKey = settingsModelKey({ connectionId: savedConn, modelId: savedModel });
+      if (!items.some((item) => item.value === savedKey)) {
+        items.push({
+          value: savedKey,
+          title: savedModel,
+          detail: tr('Unavailable'),
+        });
+      }
+    }
+    return items;
+  });
+
+  const selectedModelValue = () => {
+    const conn = prefs().cascadeConnectionId?.trim();
+    const model = prefs().cascadeModel?.trim();
+    if (!conn || !model) return null;
+    return settingsModelKey({ connectionId: conn, modelId: model });
+  };
+
+  const voiceAssets = assetsController.status;
+  const qwen3Supported = () => hasQwen3AsrAssets(voiceAssets());
+  const qwen3Group = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) =>
+      (QWEN3_ASR_BUNDLE_IDS as readonly string[]).includes(item.id),
+    );
+    return summarizeVoiceAssetGroup(items);
+  };
+  const qwen3Downloading = () =>
+    qwen3Group().state === 'downloading' ||
+    assetsController.installingId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID;
+  const asrDescription = () => {
+    if (voiceAssets() === null) return tr('Checking local speech model…');
+    if (!qwen3Supported()) return tr('Not available on this device.');
+    const group = qwen3Group();
+    if (qwen3Downloading()) return tr('Downloading · {percent}%', { percent: group.percent });
+    if (group.state === 'installed') {
+      return group.verified
+        ? tr('Verified · {size}', { size: formatModelBytes(group.installedBytes) })
+        : tr('Installed · {size}', { size: formatModelBytes(group.installedBytes) });
+    }
+    if (group.state === 'partial') {
+      return tr('Partially installed · {size}', { size: formatModelBytes(group.installedBytes) });
+    }
+    return group.expectedBytes > 0
+      ? tr('Download required ({size})', { size: formatModelBytes(group.expectedBytes) })
+      : tr('Not installed');
+  };
+
+  const systemVoices = listSystemTtsVoices();
+  const voiceChoices = computed(() => {
+    const items: Array<{ value: string; title: string; detail?: string }> = [
+      { value: SYSTEM_DEFAULT_VOICE, title: tr('System default') },
+      ...systemVoices.map((voice) => ({
+        value: voice.id,
+        title: voice.name,
+        ...(voice.language ? { detail: voice.language } : {}),
+      })),
+    ];
+    const savedVoice = prefs().cascadeVoice?.trim();
+    if (savedVoice && !items.some((item) => item.value === savedVoice)) {
+      items.push({
+        value: savedVoice,
+        title: savedVoice,
+        detail: tr('Unavailable'),
+      });
+    }
+    return items;
+  });
+
+  const selectedVoiceValue = () => prefs().cascadeVoice?.trim() || SYSTEM_DEFAULT_VOICE;
+
+  return (
+    <>
+      <If when={!!modelsError()}>
+        <SettingsProblem message={modelsError()} surface="group" />
+      </If>
+      <If
+        when={modelsLoaded() && modelChoices().length === 0}
+        else={
+          <SettingsSelect
+            label={tr('Text model')}
+            detailBelowLabel
+            value={selectedModelValue()}
+            choices={modelChoices()}
+            placeholder={tr('Choose a text model')}
+            disabled={live.stopping() || modelChoices().length === 0}
+            change={(value) => {
+              const decoded = decodeModelKey(value);
+              if (!decoded) return;
+              live.change({
+                cascadeConnectionId: decoded.connectionId,
+                cascadeModel: decoded.modelId,
+              });
+            }}
+            trailing={
+              <SettingsButton
+                label={tr('Manage connections')}
+                tone="quiet"
+                onPress={() => props.openConnections('list')}
+              />
+            }
+          />
+        }
+      >
+        <SettingsRow
+          label={tr('No text models available.')}
+          description={tr('Add a connection with an enabled text model.')}
+          trailing={
+            <SettingsButton
+              label={tr('Add a connection')}
+              onPress={() => props.openConnections('new')}
+            />
+          }
+        />
+      </If>
+      <SettingsRow
+        label={tr('Local speech recognition')}
+        description={asrDescription()}
+        trailing={
+          <If
+            when={qwen3Downloading()}
+            else={
+              <If
+                when={qwen3Supported() && qwen3Group().state === 'installed'}
+                else={
+                  <If when={qwen3Supported()}>
+                    <SettingsButton
+                      label={tr('Download')}
+                      disabled={live.stopping() || assetsController.mutating()}
+                      onPress={() => void assetsController.install(QWEN3_ASR_LOCAL_VOICE_MODEL_ID)}
+                    />
+                  </If>
+                }
+              >
+                <Text
+                  style={{
+                    color: resolveSurfaceStatusForeground(theme(), 'group', 'success'),
+                    fontSize: theme().typography.fontSizes.secondary,
+                  }}
+                >
+                  {tr('Ready')}
+                </Text>
+              </If>
+            }
+          >
+            <SettingsButton
+              label={tr('Cancel')}
+              tone="quiet"
+              disabled={
+                !assetsController.canCancel(QWEN3_ASR_LOCAL_VOICE_MODEL_ID) ||
+                assetsController.cancellingId() === QWEN3_ASR_LOCAL_VOICE_MODEL_ID
+              }
+              onPress={() => void assetsController.cancel(QWEN3_ASR_LOCAL_VOICE_MODEL_ID)}
+            />
+          </If>
+        }
+      />
+      <If when={!!assetsController.displayError()}>
+        <SettingsProblem message={assetsController.displayError()!} surface="group" />
+      </If>
+      <SettingsSelect
+        label={tr('Voice')}
+        detailBelowLabel
+        value={selectedVoiceValue()}
+        choices={voiceChoices()}
+        disabled={live.stopping()}
+        change={(value) =>
+          live.change({ cascadeVoice: value === SYSTEM_DEFAULT_VOICE ? null : value })
         }
       />
     </>
@@ -432,16 +820,56 @@ export function BakaRealtimeSettings(props: {
           />
         </SettingsAnchor>
         <If when={prefs().enabled}>
-          <ConnectionTest manage={() => parent?.openConnections?.()} />
-          <If when={caps[prefs().backend].vision}>
-            <SettingsSwitch
-              label={tr('Allow screen access during live calls')}
-              description={tr('The Baka overlay is automatically excluded.')}
-              checked={prefs().screen}
-              disabled={live.stopping() || live.session() === 'test'}
-              onPress={() => live.change({ screen: !prefs().screen })}
+          <If when={supportsCascade()}>
+            <SettingsSegmented
+              label={tr('Voice mode')}
+              value={live.callMode()}
+              choices={[
+                { value: 'realtime', title: tr('Realtime voice model') },
+                { value: 'cascade', title: tr('Local voice pipeline') },
+              ]}
+              disabled={!live.ready() || live.stopping()}
+              change={(value) => {
+                const callMode: CallMode = value === 'cascade' ? 'cascade' : 'realtime';
+                if (prefs().callMode !== callMode) live.change({ callMode });
+              }}
             />
-            <DesktopControl />
+          </If>
+          <If
+            when={live.callMode() === 'cascade'}
+            else={
+              <>
+                <ConnectionTest
+                  openConnections={(mode, backend) =>
+                    parent?.openConnections?.({
+                      mode,
+                      realtimeBackend: backend,
+                      onConnectionSaved: (connectionId) => live.change({ connectionId }),
+                    })
+                  }
+                />
+                <If when={caps[prefs().backend].vision}>
+                  <SettingsSwitch
+                    label={tr('Allow screen access during live calls')}
+                    description={tr('The Baka overlay is automatically excluded.')}
+                    checked={prefs().screen}
+                    disabled={live.stopping() || live.session() === 'test'}
+                    onPress={() => live.change({ screen: !prefs().screen })}
+                  />
+                  <DesktopControl />
+                </If>
+              </>
+            }
+          >
+            <CascadePipelineSettings
+              openConnections={(mode) =>
+                parent?.openConnections?.({
+                  mode,
+                  onConnectionSaved: (connectionId) =>
+                    live.setPendingCascadeConnection(connectionId),
+                })
+              }
+            />
           </If>
         </If>
         <If when={live.ready()}>

@@ -128,6 +128,8 @@ function waitingBody(record: InteractionRecord): string {
         technicalText(grants) ?? technicalText(req.application),
       );
     }
+    case 'human_handover':
+      return previewText(req.reason) ?? sessionStatusCaption.waiting;
     default:
       return sessionStatusCaption.waiting;
   }

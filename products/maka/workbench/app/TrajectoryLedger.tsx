@@ -60,23 +60,32 @@ import {
 } from './trajectory';
 import {
   Button,
-  C,
-  chartColors,
-  codeTextStyle,
-  fontWeights,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  inputTextStyle,
-  isDark,
-  lineWidth,
-  interactiveTransition,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-} from './ui';
+  Tooltip,
+  resolveChartSeriesColors,
+  resolveFocusRingStyle,
+  resolveInteractiveTransition,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+const theme = () => useResolvedTheme();
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+const inputStyleOf = (t: ResolvedTheme) => ({
+  fontSize: isTouchIdiom() ? 16 : FONT_SIZES.body,
+  lineHeight: t.terminal ? 16 : isTouchIdiom() ? 22 : 20,
+});
+const codeStyleOf = (t: ResolvedTheme) => ({
+  fontFamily: 'monospace' as const,
+  fontSize: FONT_SIZES.small,
+  lineHeight: t.terminal ? 16 : 20,
+});
+const renderTip = (get: () => string | undefined) => {
+  const v = get();
+  return v ? <Tooltip content={v} /> : undefined;
+};
 
 type KindVisual = {
   label: string;
@@ -86,7 +95,7 @@ type KindVisual = {
 };
 
 function surfaceTint(base: string, color: string, amount: number): string {
-  return platform.idiom === 'terminal' ? C.surface : mix(base, color, amount);
+  return platform.idiom === 'terminal' ? theme().colors.surface : mix(base, color, amount);
 }
 
 function badgeFg(color: string, bg: string): string {
@@ -94,8 +103,10 @@ function badgeFg(color: string, bg: string): string {
 }
 
 function semanticSeries() {
-  const [, , violet, , , slate] = chartColors();
-  const subtool = platform.idiom === 'terminal' ? C.warning : mix(C.warning, C.muted, 0.25);
+  const [, , violet, , , slate] = resolveChartSeriesColors(theme(), 'panel');
+  const subtool = theme().terminal
+    ? theme().colors.warning
+    : mix(theme().colors.warning, theme().colors.muted, 0.25);
   return { violet: violet!, slate: slate!, subtool };
 }
 
@@ -130,29 +141,29 @@ function kindBarColor(
 ): string {
   switch (kind) {
     case 'user':
-      return C.accent;
+      return theme().colors.accent;
     case 'assistant':
     case 'request':
       return series.violet;
     case 'thinking':
       return series.slate;
     case 'tool':
-      return C.warning;
+      return theme().colors.warning;
     case 'subtool':
       return series.subtool;
     case 'context':
-      return C.success;
+      return theme().colors.success;
     case 'compaction':
     case 'system':
-      return C.secondary;
+      return theme().colors.secondary;
     case 'failure':
-      return C.danger;
+      return theme().colors.danger;
   }
 }
 
 function kindVisual(kind: TrajectoryRecordKind | 'request'): KindVisual {
-  const dark = isDark();
-  const base = C.background;
+  const dark = theme().dark;
+  const base = theme().colors.background;
   const series = semanticSeries();
   const label = kindLabel(kind);
   const bar = kindBarColor(kind, series);
@@ -164,7 +175,7 @@ function kindVisual(kind: TrajectoryRecordKind | 'request'): KindVisual {
 
   switch (kind) {
     case 'user':
-      return make(C.accentText, C.accent, dark ? 0.18 : 0.12);
+      return make(theme().colors.accentText, theme().colors.accent, dark ? 0.18 : 0.12);
     case 'assistant':
       return make(series.violet, series.violet, dark ? 0.18 : 0.12);
     case 'request':
@@ -172,16 +183,21 @@ function kindVisual(kind: TrajectoryRecordKind | 'request'): KindVisual {
     case 'thinking':
       return make(series.slate, series.slate, dark ? 0.18 : 0.12);
     case 'tool':
-      return make(C.warning, C.warning, dark ? 0.18 : 0.13);
+      return make(theme().colors.warning, theme().colors.warning, dark ? 0.18 : 0.13);
     case 'subtool':
-      return make(series.subtool, C.warning, dark ? 0.12 : 0.08);
+      return make(series.subtool, theme().colors.warning, dark ? 0.12 : 0.08);
     case 'context':
-      return make(C.success, C.success, dark ? 0.18 : 0.12);
+      return make(theme().colors.success, theme().colors.success, dark ? 0.18 : 0.12);
     case 'compaction':
     case 'system':
-      return { label, fg: badgeFg(C.secondary, C.surface), bg: C.surface, bar };
+      return {
+        label,
+        fg: badgeFg(theme().colors.secondary, theme().colors.surface),
+        bg: theme().colors.surface,
+        bar,
+      };
     case 'failure':
-      return make(C.danger, C.danger, dark ? 0.2 : 0.13);
+      return make(theme().colors.danger, theme().colors.danger, dark ? 0.2 : 0.13);
   }
 }
 
@@ -194,7 +210,7 @@ export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): s
   return activityTitle(row.tool.call, plugins) || row.tool.call.name || trajectoryRole(row);
 }
 
-const dimmedOpacity = () => (isDark() ? 0.26 : 0.34);
+const dimmedOpacity = () => (theme().dark ? 0.26 : 0.34);
 const badgeColumnWidth = (desktop: boolean) => (desktop ? (isCjkLocale() ? 76 : 104) : 72);
 const foldColumnWidth = (desktop: boolean) => (desktop ? 36 : 32);
 
@@ -219,14 +235,14 @@ const isCjkLocale = () => /^(zh|ja|ko)/i.test(currentLocale());
 
 function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: () => boolean }) {
   const visual = () => kindVisual(props.kind());
-  const terminal = platform.idiom === 'terminal';
-  const fg = () => (terminal && props.dimmed?.() ? C.muted : visual().fg);
+  const isTerminal = () => theme().terminal;
+  const fg = () => (isTerminal() && props.dimmed?.() ? theme().colors.muted : visual().fg);
   return (
     <View
       style={{
-        height: terminal ? 16 : 19,
+        height: isTerminal() ? 16 : 19,
         paddingHorizontal: 5,
-        borderRadius: radius(4),
+        borderRadius: resolveThemeNominalRadius(theme(), 4),
         backgroundColor: visual().bg,
         justifyContent: 'center',
         alignItems: 'center',
@@ -236,9 +252,9 @@ function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: (
     >
       <Text
         style={{
-          fontSize: fontSizes.caption,
+          fontSize: FONT_SIZES.caption,
           lineHeight: 16,
-          fontWeight: fontWeights.semibold,
+          fontWeight: FONT_WEIGHTS.semibold,
           color: fg(),
           ...ellipsis,
         }}
@@ -262,42 +278,50 @@ function ToolbarPill(props: {
   const accent = () => Boolean(props.accent?.());
   const disabled = () => Boolean(props.disabled?.());
   const bg = () => {
-    if (accent()) return surfaceTint(C.panel, C.accent, isDark() ? 0.18 : 0.12);
-    if (pressed()) return stateLayer('selected');
+    if (accent())
+      return surfaceTint(
+        theme().surfaces.panel.background,
+        theme().colors.accent,
+        theme().dark ? 0.18 : 0.12,
+      );
+    if (pressed()) return theme().surfaces.panel.states.selected;
     return 'transparent';
   };
   const fg = () => {
-    if (disabled()) return C.muted;
-    if (accent()) return C.accentText;
-    return pressed() ? C.text : C.secondary;
+    if (disabled()) return theme().colors.muted;
+    if (accent()) return theme().colors.accentText;
+    return pressed() ? theme().colors.text : theme().colors.secondary;
   };
   return (
     <Button
+      emphasis="quiet"
       accessibilityLabel={props.tooltip?.() ?? props.label()}
-      tooltip={textTooltip(() => props.tooltip?.() ?? props.label())}
+      tooltip={renderTip(() => props.tooltip?.() ?? props.label())}
       selected={pressed()}
       disabled={disabled()}
       onPress={props.onPress}
       style={{
-        height: platform.idiom === 'terminal' ? 16 : 22,
+        minHeight: theme().terminal ? 16 : 22,
+        height: theme().terminal ? 16 : 22,
         paddingHorizontal: 7,
-        borderRadius: radius(5),
+        paddingVertical: 0,
+        borderRadius: resolveThemeNominalRadius(theme(), 5),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 4,
         backgroundColor: bg(),
         opacity: disabled() ? 0.45 : 1,
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
+      hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+      activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+      focusStyle={resolveFocusRingStyle(theme())}
     >
       <Icon name={props.icon} size={12} color={fg()} />
       <Text
         style={{
-          fontSize: fontSizes.small,
+          fontSize: FONT_SIZES.small,
           lineHeight: 16,
-          fontWeight: pressed() || accent() ? fontWeights.medium : fontWeights.regular,
+          fontWeight: pressed() || accent() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
           color: fg(),
           ...ellipsis,
         }}
@@ -335,7 +359,7 @@ export function TrajectoryToolbar(props: {
       loading.set(false);
     }
   };
-  const desktop = platform.idiom !== 'terminal';
+  const desktop = () => !theme().terminal;
   return (
     <View
       style={{
@@ -345,10 +369,10 @@ export function TrajectoryToolbar(props: {
         flexWrap: 'wrap',
         gap: 6,
         paddingHorizontal: 10,
-        paddingVertical: desktop ? 5 : 0,
-        backgroundColor: C.panel,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
+        paddingVertical: desktop() ? 5 : 0,
+        backgroundColor: theme().surfaces.panel.background,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
       }}
     >
       <View
@@ -411,17 +435,17 @@ export function TrajectoryToolbar(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 5,
-          height: desktop ? 24 : 16,
-          width: desktop ? 216 : 160,
+          height: desktop() ? 24 : 16,
+          width: desktop() ? 216 : 160,
           maxWidth: '100%',
           paddingHorizontal: 7,
-          borderRadius: radius(6),
-          backgroundColor: C.surface,
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderRadius: resolveThemeNominalRadius(theme(), 6),
+          backgroundColor: theme().colors.surface,
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: theme().colors.lineSoft,
         }}
       >
-        <Icon name="search" size={12} color={C.muted} />
+        <Icon name="search" size={12} color={theme().colors.muted} />
         <Input
           accessibilityLabel={tr('Search execution records')}
           placeholder={tr('Search loaded records…')}
@@ -430,34 +454,38 @@ export function TrajectoryToolbar(props: {
           autoCapitalize="none"
           autoCorrect={false}
           style={{
-            ...inputTextStyle,
-            fontSize: fontSizes.small,
+            ...inputStyleOf(theme()),
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
             flex: 1,
             minWidth: 0,
-            height: desktop ? 22 : 16,
+            height: desktop() ? 22 : 16,
             paddingHorizontal: 0,
-            color: C.text,
-            placeholderColor: C.muted,
+            color: theme().colors.text,
+            placeholderColor: theme().colors.muted,
             backgroundColor: 'transparent',
           }}
         />
         <If when={props.query().length > 0}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={tr('Clear search')}
             onPress={() => props.search('')}
             style={{
               width: 16,
+              minHeight: 16,
               height: 16,
-              borderRadius: radius(4),
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+            activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon name="close" size={11} color={theme().colors.muted} />
           </Button>
         </If>
       </View>
@@ -484,9 +512,9 @@ function spanColor(
   span: TrajectoryTimelineSpan,
   series: ReturnType<typeof semanticSeries>,
 ): string {
-  if (span.outcome === 'error') return C.danger;
-  if (span.outcome === 'aborted') return C.warning;
-  if (span.running) return C.muted;
+  if (span.outcome === 'error') return theme().colors.danger;
+  if (span.outcome === 'aborted') return theme().colors.warning;
+  if (span.running) return theme().colors.muted;
   return kindBarColor(span.kind, series);
 }
 
@@ -528,8 +556,8 @@ export function TrajectoryOverview(props: {
   selectedKey(): string | null;
   searchMatches(): ReadonlySet<string> | null;
 }) {
-  const desktop = platform.idiom !== 'terminal';
-  const trackHeight = desktop ? 52 : 48;
+  const desktop = () => !theme().terminal;
+  const trackHeight = () => (desktop() ? 52 : 48);
   const zoom = signal<TrajectoryZoomAnchor | null>(null);
   const drag = signal<TrajectoryRange | null>(null);
   const focusedKey = signal<string | null>(null);
@@ -599,7 +627,7 @@ export function TrajectoryOverview(props: {
       props.timeline().mode,
       localX,
       localY,
-      trackHeight,
+      trackHeight(),
     );
   };
 
@@ -684,20 +712,20 @@ export function TrajectoryOverview(props: {
 
   const drawTimeline = (cx: CanvasRenderingContext2D) => {
     const w = width();
-    const h = trackHeight;
+    const h = trackHeight();
     const view = window();
     if (w <= 0 || !view) return;
-    const lw = lineWidth();
-    const laneTop = desktop ? LANE_TOP : TERMINAL_LANE_TOP;
-    const bh = desktop ? 8 : 12;
+    const lw = theme().geometry.lineWidth;
+    const laneTop = desktop() ? LANE_TOP : TERMINAL_LANE_TOP;
+    const bh = desktop() ? 8 : 12;
 
     cx.globalAlpha = 0.6;
-    cx.fillStyle = C.lineSoft;
-    cx.fillRect(0, desktop ? 18 : 16, w, lw);
-    cx.fillRect(0, desktop ? 33 : 32, w, lw);
+    cx.fillStyle = theme().colors.lineSoft;
+    cx.fillRect(0, desktop() ? 18 : 16, w, lw);
+    cx.fillRect(0, desktop() ? 33 : 32, w, lw);
 
     cx.globalAlpha = 1;
-    cx.fillStyle = C.line;
+    cx.fillStyle = theme().colors.line;
     for (const boundary of visibleBoundaries()) {
       cx.fillRect(x(boundary.at), 0, lw, h);
     }
@@ -707,7 +735,7 @@ export function TrajectoryOverview(props: {
       const sx = x(range.start);
       const ex = x(range.end);
       const sw = Math.max(2, ex - sx);
-      cx.fillStyle = C.accent;
+      cx.fillStyle = theme().colors.accent;
       cx.globalAlpha = 0.16;
       cx.fillRect(sx, 0, sw, h);
       cx.globalAlpha = 0.8;
@@ -719,7 +747,7 @@ export function TrajectoryOverview(props: {
     const matches = props.searchMatches();
     const selKey = props.selectedKey();
     const focKey = focusedKey();
-    const barRadius = desktop ? radius(2) : 0;
+    const barRadius = desktop() ? resolveThemeNominalRadius(theme(), 2) : 0;
     const series = semanticSeries();
 
     for (const item of visibleSpans()) {
@@ -740,14 +768,14 @@ export function TrajectoryOverview(props: {
         const tw = Math.min(bw, Math.max(0, x(item.firstToken) - bx));
         if (tw > 0.5) {
           cx.globalAlpha = 0.45;
-          cx.fillStyle = C.surface;
+          cx.fillStyle = theme().colors.surface;
           cx.fillRect(bx, by, tw, bh);
         }
       }
 
       if (isSelected || isFocused) {
         cx.globalAlpha = 1;
-        cx.strokeStyle = C.text;
+        cx.strokeStyle = theme().colors.text;
         cx.lineWidth = 1;
         cx.strokeRect(bx + 0.5, by + 0.5, Math.max(1, bw - 1), bh - 1);
       }
@@ -761,20 +789,20 @@ export function TrajectoryOverview(props: {
         style={{
           flexDirection: 'row',
           alignItems: 'stretch',
-          height: desktop ? 52 : 48,
-          backgroundColor: C.surface,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          height: desktop() ? 52 : 48,
+          backgroundColor: theme().colors.surface,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
         }}
       >
         <View
           style={{
-            width: desktop ? 48 : 56,
-            borderRightWidth: lineWidth(),
-            borderRightColor: C.lineSoft,
-            paddingRight: desktop ? 6 : 8,
-            paddingVertical: desktop ? 5 : 0,
-            justifyContent: desktop ? 'space-around' : 'flex-start',
+            width: desktop() ? 48 : 56,
+            borderRightWidth: theme().geometry.lineWidth,
+            borderRightColor: theme().colors.lineSoft,
+            paddingRight: desktop() ? 6 : 8,
+            paddingVertical: desktop() ? 5 : 0,
+            justifyContent: desktop() ? 'space-around' : 'flex-start',
             alignItems: 'flex-end',
           }}
         >
@@ -782,10 +810,10 @@ export function TrajectoryOverview(props: {
             {(label) => (
               <Text
                 style={{
-                  fontSize: desktop ? 10 : 12,
-                  lineHeight: desktop ? 11 : 16,
-                  height: desktop ? undefined : 16,
-                  color: C.muted,
+                  fontSize: desktop() ? 10 : 12,
+                  lineHeight: desktop() ? 11 : 16,
+                  height: desktop() ? undefined : 16,
+                  color: theme().colors.muted,
                   ...ellipsis,
                 }}
               >
@@ -817,14 +845,14 @@ export function TrajectoryOverview(props: {
             flex: 1,
             minWidth: 0,
             overflow: 'hidden',
-            cursor: desktop ? 'crosshair' : 'default',
+            cursor: desktop() ? 'crosshair' : 'default',
           }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
           <Canvas
             accessibilityElementsHidden
             style={[
-              { position: 'absolute', left: 0, top: 0, width: width(), height: trackHeight },
+              { position: 'absolute', left: 0, top: 0, width: width(), height: trackHeight() },
               { pointerEvents: 'none' },
             ]}
             draw={drawTimeline}
@@ -833,9 +861,9 @@ export function TrajectoryOverview(props: {
         <If when={props.timeline().spans.length > 2}>
           <View
             style={{
-              width: desktop ? (isZoomed() ? 64 : 44) : isZoomed() ? 72 : 48,
-              borderLeftWidth: lineWidth(),
-              borderLeftColor: C.lineSoft,
+              width: desktop() ? (isZoomed() ? 64 : 44) : isZoomed() ? 72 : 48,
+              borderLeftWidth: theme().geometry.lineWidth,
+              borderLeftColor: theme().colors.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'center',
@@ -845,60 +873,72 @@ export function TrajectoryOverview(props: {
           >
             <If when={isZoomed()}>
               <Button
+                emphasis="quiet"
                 accessibilityLabel={tr('Reset timeline zoom')}
-                tooltip={textTooltip(() => tr('Reset timeline zoom'))}
+                tooltip={renderTip(() => tr('Reset timeline zoom'))}
                 onPress={() => zoom.set(null)}
                 style={{
                   width: 18,
+                  minHeight: 18,
                   height: 18,
-                  borderRadius: radius(4),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  borderRadius: resolveThemeNominalRadius(theme(), 4),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
+                hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                focusStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="refresh" size={11} color={C.secondary} />
+                <Icon name="refresh" size={11} color={theme().colors.secondary} />
               </Button>
             </If>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Zoom out timeline')}
-              tooltip={textTooltip(() => tr('Zoom out timeline'))}
+              tooltip={renderTip(() => tr('Zoom out timeline'))}
               disabled={!isZoomed()}
               onPress={() => zoomBy(2)}
               style={{
                 width: 18,
+                minHeight: 18,
                 height: 18,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
                 opacity: isZoomed() ? 1 : 0.35,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="minus" size={11} color={C.secondary} />
+              <Icon name="minus" size={11} color={theme().colors.secondary} />
             </Button>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Zoom in timeline')}
-              tooltip={textTooltip(() => tr('Zoom in timeline'))}
+              tooltip={renderTip(() => tr('Zoom in timeline'))}
               disabled={span() <= 2}
               onPress={() => zoomBy(0.5)}
               style={{
                 width: 18,
+                minHeight: 18,
                 height: 18,
-                borderRadius: radius(4),
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 alignItems: 'center',
                 justifyContent: 'center',
                 opacity: span() <= 2 ? 0.35 : 1,
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="plus" size={11} color={C.secondary} />
+              <Icon name="plus" size={11} color={theme().colors.secondary} />
             </Button>
           </View>
         </If>
@@ -926,10 +966,10 @@ export function TrajectoryTurn(props: {
   const outcome = () => turnOutcome(props.turn());
   const statusColor = () => {
     const state = outcome();
-    if (state === 'failed') return C.danger;
-    if (state === 'aborted') return C.warning;
-    if (state === 'completed') return C.success;
-    return props.turn().active ? C.accent : C.muted;
+    if (state === 'failed') return theme().colors.danger;
+    if (state === 'aborted') return theme().colors.warning;
+    if (state === 'completed') return theme().colors.success;
+    return props.turn().active ? theme().colors.accent : theme().colors.muted;
   };
   const statusLabel = () => {
     const state = outcome();
@@ -944,20 +984,20 @@ export function TrajectoryTurn(props: {
   };
   const turnNum = () => props.turnIndex();
   const active = () => props.active();
-  const desktop = platform.idiom !== 'terminal';
-  const dimText = () => !desktop && props.dimmed();
+  const desktop = () => !theme().terminal;
+  const dimText = () => !desktop() && props.dimmed();
 
   return (
     <View
       style={{
         position: 'relative',
-        marginTop: turnNum() > 1 ? (desktop ? 6 : 0) : 0,
-        borderTopWidth: turnNum() > 1 ? (desktop ? 2 : 1) : 0,
-        borderTopColor: C.line,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
-        backgroundColor: C.surface,
-        opacity: desktop && props.dimmed() ? dimmedOpacity() : 1,
+        marginTop: turnNum() > 1 ? (desktop() ? 6 : 0) : 0,
+        borderTopWidth: turnNum() > 1 ? (desktop() ? 2 : 1) : 0,
+        borderTopColor: theme().colors.line,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
+        backgroundColor: theme().colors.surface,
+        opacity: desktop() && props.dimmed() ? dimmedOpacity() : 1,
       }}
     >
       <If when={active()}>
@@ -968,50 +1008,65 @@ export function TrajectoryTurn(props: {
             top: 0,
             bottom: 0,
             width: 2,
-            backgroundColor: C.accent,
+            backgroundColor: theme().colors.accent,
           }}
         />
       </If>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Turn {n}', { n: turnNum() }) + ' · ' + title()}
         disabled={!props.canFold()}
         onPress={props.toggle}
         style={{
-          height: desktop ? 28 : 16,
+          minHeight: desktop() ? 28 : 16,
+          height: desktop() ? 28 : 16,
           paddingLeft: 10,
           paddingRight: 12,
+          paddingVertical: 0,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 7,
           backgroundColor: 'transparent',
           borderRadius: 0,
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
         <If when={props.canFold()}>
-          <Icon name={props.collapsed() ? 'right' : 'down'} size={12} color={C.muted} />
+          <Icon
+            name={props.collapsed() ? 'right' : 'down'}
+            size={12}
+            color={theme().colors.muted}
+          />
         </If>
         <View
           style={{
-            height: desktop ? 18 : 16,
+            height: desktop() ? 18 : 16,
             paddingHorizontal: 5,
-            borderRadius: radius(4),
+            borderRadius: resolveThemeNominalRadius(theme(), 4),
             backgroundColor: active()
-              ? surfaceTint(C.surface, C.accent, isDark() ? 0.22 : 0.14)
-              : C.raised,
+              ? surfaceTint(
+                  theme().colors.surface,
+                  theme().colors.accent,
+                  theme().dark ? 0.22 : 0.14,
+                )
+              : theme().colors.raised,
             justifyContent: 'center',
             flexShrink: 0,
           }}
         >
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.micro,
-              lineHeight: desktop ? 13 : 16,
-              fontWeight: fontWeights.semibold,
-              color: dimText() ? C.muted : active() ? C.accentText : C.secondary,
+              ...codeStyleOf(theme()),
+              fontSize: FONT_SIZES.micro,
+              lineHeight: desktop() ? 13 : 16,
+              fontWeight: FONT_WEIGHTS.semibold,
+              color: dimText()
+                ? theme().colors.muted
+                : active()
+                  ? theme().colors.accentText
+                  : theme().colors.secondary,
             }}
           >
             {tr('Turn {n}', { n: turnNum() })}
@@ -1019,10 +1074,10 @@ export function TrajectoryTurn(props: {
         </View>
         <Text
           style={{
-            fontSize: fontSizes.small,
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            fontWeight: fontWeights.medium,
-            color: dimText() ? C.muted : C.text,
+            fontWeight: FONT_WEIGHTS.medium,
+            color: dimText() ? theme().colors.muted : theme().colors.text,
             flex: 1,
             minWidth: 0,
             ...ellipsis,
@@ -1032,7 +1087,12 @@ export function TrajectoryTurn(props: {
         </Text>
         <If when={props.collapsed() && props.recordCount() > 0}>
           <Text
-            style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+            style={{
+              fontSize: FONT_SIZES.caption,
+              lineHeight: 16,
+              color: theme().colors.muted,
+              flexShrink: 0,
+            }}
           >
             {'… ' + tr('{count} records', { count: props.recordCount() })}
           </Text>
@@ -1045,14 +1105,18 @@ export function TrajectoryTurn(props: {
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: dimText() ? C.muted : statusColor(),
+                  backgroundColor: dimText() ? theme().colors.muted : statusColor(),
                 }}
               />
               <Text
                 style={{
-                  fontSize: fontSizes.caption,
+                  fontSize: FONT_SIZES.caption,
                   lineHeight: 16,
-                  color: dimText() ? C.muted : outcome() === 'failed' ? C.danger : C.muted,
+                  color: dimText()
+                    ? theme().colors.muted
+                    : outcome() === 'failed'
+                      ? theme().colors.danger
+                      : theme().colors.muted,
                 }}
               >
                 {statusLabel()}
@@ -1062,10 +1126,10 @@ export function TrajectoryTurn(props: {
           <If when={durationLabel().length > 0}>
             <Text
               style={{
-                ...codeTextStyle,
-                fontSize: fontSizes.caption,
+                ...codeStyleOf(theme()),
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: C.muted,
+                color: theme().colors.muted,
               }}
             >
               {durationLabel()}
@@ -1110,18 +1174,19 @@ function requestStatus(request: AgentHistoryRequest): string {
 }
 
 function requestDotColor(request: AgentHistoryRequest): string {
-  if (request.retry?.kind === 'scheduled' || request.retry?.kind === 'started') return C.warning;
+  if (request.retry?.kind === 'scheduled' || request.retry?.kind === 'started')
+    return theme().colors.warning;
   switch (request.finished?.outcome) {
     case 'success':
-      return C.success;
+      return theme().colors.success;
     case 'error':
-      return C.danger;
+      return theme().colors.danger;
     case 'aborted':
-      return C.warning;
+      return theme().colors.warning;
     case 'unknown':
-      return C.muted;
+      return theme().colors.muted;
     default:
-      return C.accent;
+      return theme().colors.accent;
   }
 }
 
@@ -1135,11 +1200,11 @@ export function TrajectoryRequest(props: {
   select(): void;
   onDoubleSelect?(): void;
 }) {
-  const desktop = platform.idiom !== 'terminal';
+  const desktop = () => !theme().terminal;
   let lastPressAt = 0;
   const isError = () => props.request().finished?.outcome === 'error';
-  const badgeWidth = () => badgeColumnWidth(desktop);
-  const dimText = () => !desktop && props.dimmed() && !props.selected();
+  const badgeWidth = () => badgeColumnWidth(desktop());
+  const dimText = () => !desktop() && props.dimmed() && !props.selected();
 
   const tokenSummary = () => {
     const usage = props.request().finished?.usage;
@@ -1164,18 +1229,22 @@ export function TrajectoryRequest(props: {
   };
 
   const selectedBg = () =>
-    desktop
-      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
-      : C.raised;
+    desktop()
+      ? surfaceTint(
+          theme().colors.background,
+          isError() ? theme().colors.danger : theme().colors.accent,
+          theme().dark ? 0.14 : 0.08,
+        )
+      : theme().colors.raised;
 
   return (
     <View
       style={{
         position: 'relative',
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
-        backgroundColor: props.selected() ? selectedBg() : C.background,
-        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
+        backgroundColor: props.selected() ? selectedBg() : theme().colors.background,
+        opacity: desktop() && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
     >
       <If when={props.activeTurn() && !props.selected()}>
@@ -1186,9 +1255,13 @@ export function TrajectoryRequest(props: {
             top: 0,
             bottom: 0,
             width: 2,
-            backgroundColor: desktop
-              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
-              : C.accent,
+            backgroundColor: desktop()
+              ? surfaceTint(
+                  theme().colors.background,
+                  theme().colors.accent,
+                  theme().dark ? 0.45 : 0.35,
+                )
+              : theme().colors.accent,
           }}
         />
       </If>
@@ -1200,11 +1273,12 @@ export function TrajectoryRequest(props: {
             top: 0,
             bottom: 0,
             width: 3,
-            backgroundColor: isError() ? C.danger : C.accent,
+            backgroundColor: isError() ? theme().colors.danger : theme().colors.accent,
           }}
         />
       </If>
       <Button
+        emphasis="quiet"
         pressScale="none"
         accessibilityLabel={tr('Inspect model request {model}', { model: props.request().modelId })}
         selected={props.selected()}
@@ -1219,19 +1293,21 @@ export function TrajectoryRequest(props: {
           props.select();
         }}
         style={{
-          height: desktop ? 24 : 16,
+          minHeight: desktop() ? 24 : 16,
+          height: desktop() ? 24 : 16,
           width: '100%',
           borderRadius: 0,
-          paddingLeft: 10 + (props.hasFoldColumn() ? foldColumnWidth(desktop) + 4 : 0),
+          paddingLeft: 10 + (props.hasFoldColumn() ? foldColumnWidth(desktop()) + 4 : 0),
+          paddingVertical: 0,
           paddingRight: 12,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 10,
           backgroundColor: 'transparent',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
         <View
           style={{
@@ -1248,16 +1324,20 @@ export function TrajectoryRequest(props: {
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: dimText() ? C.muted : requestDotColor(props.request()),
+              backgroundColor: dimText() ? theme().colors.muted : requestDotColor(props.request()),
               flexShrink: 0,
             }}
           />
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.micro,
-              lineHeight: desktop ? 13 : 16,
-              color: dimText() ? C.muted : isError() ? C.danger : C.muted,
+              ...codeStyleOf(theme()),
+              fontSize: FONT_SIZES.micro,
+              lineHeight: desktop() ? 13 : 16,
+              color: dimText()
+                ? theme().colors.muted
+                : isError()
+                  ? theme().colors.danger
+                  : theme().colors.muted,
               flexShrink: 1,
               minWidth: 0,
               ...ellipsis,
@@ -1277,10 +1357,10 @@ export function TrajectoryRequest(props: {
         >
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.caption,
+              ...codeStyleOf(theme()),
+              fontSize: FONT_SIZES.caption,
               lineHeight: 16,
-              color: dimText() ? C.muted : C.secondary,
+              color: dimText() ? theme().colors.muted : theme().colors.secondary,
               flexShrink: 1,
               minWidth: 0,
               ...ellipsis,
@@ -1291,9 +1371,13 @@ export function TrajectoryRequest(props: {
           <If when={Boolean(props.request().finished?.diagnostic)}>
             <Text
               style={{
-                fontSize: fontSizes.caption,
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: dimText() ? C.muted : isError() ? C.danger : C.warning,
+                color: dimText()
+                  ? theme().colors.muted
+                  : isError()
+                    ? theme().colors.danger
+                    : theme().colors.warning,
                 flex: 1,
                 minWidth: 0,
                 ...ellipsis,
@@ -1307,10 +1391,10 @@ export function TrajectoryRequest(props: {
           <If when={tokenSummary().length > 0}>
             <Text
               style={{
-                ...codeTextStyle,
-                fontSize: fontSizes.caption,
+                ...codeStyleOf(theme()),
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: C.muted,
+                color: theme().colors.muted,
               }}
             >
               {tokenSummary()}
@@ -1319,10 +1403,14 @@ export function TrajectoryRequest(props: {
           <If when={timingSummary().length > 0}>
             <Text
               style={{
-                ...codeTextStyle,
-                fontSize: fontSizes.caption,
+                ...codeStyleOf(theme()),
+                fontSize: FONT_SIZES.caption,
                 lineHeight: 16,
-                color: dimText() ? C.muted : isError() ? C.danger : C.muted,
+                color: dimText()
+                  ? theme().colors.muted
+                  : isError()
+                    ? theme().colors.danger
+                    : theme().colors.muted,
               }}
             >
               {timingSummary()}
@@ -1351,7 +1439,7 @@ function Inspector(props: {
   close(): void;
   children: JSX.Element;
 }) {
-  const desktop = platform.idiom !== 'terminal';
+  const desktop = () => !theme().terminal;
   return (
     <View
       style={{
@@ -1359,7 +1447,7 @@ function Inspector(props: {
         flexDirection: 'column',
         minHeight: 0,
         minWidth: 0,
-        backgroundColor: C.panel,
+        backgroundColor: theme().surfaces.panel.background,
       }}
     >
       <View
@@ -1367,11 +1455,11 @@ function Inspector(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
-          height: desktop ? 38 : 24,
+          height: desktop() ? 38 : 24,
           paddingLeft: 12,
           paddingRight: 8,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
+          borderBottomWidth: theme().geometry.lineWidth,
+          borderBottomColor: theme().colors.lineSoft,
           flexShrink: 0,
         }}
       >
@@ -1380,11 +1468,11 @@ function Inspector(props: {
         </If>
         <Text
           style={{
-            fontSize: fontSizes.secondary,
+            fontSize: FONT_SIZES.secondary,
             lineHeight: 18,
-            fontWeight: fontWeights.semibold,
+            fontWeight: FONT_WEIGHTS.semibold,
             ...ellipsis,
-            color: C.text,
+            color: theme().colors.text,
             flex: 1,
             minWidth: 0,
           }}
@@ -1395,17 +1483,17 @@ function Inspector(props: {
         <If when={Boolean(props.subtitle?.())}>
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.caption,
+              ...codeStyleOf(theme()),
+              fontSize: FONT_SIZES.caption,
               lineHeight: 16,
-              color: props.subtitleColor?.() ?? C.muted,
+              color: props.subtitleColor?.() ?? theme().colors.muted,
               flexShrink: 0,
             }}
           >
             {props.subtitle?.()}
           </Text>
         </If>
-        <If when={Boolean(props.onToggleExpand && desktop)}>
+        <If when={Boolean(props.onToggleExpand && desktop())}>
           <IconButton
             icon={props.expanded?.() ? 'minimize' : 'expand'}
             label={
@@ -1416,7 +1504,13 @@ function Inspector(props: {
             onPress={() => props.onToggleExpand?.()}
           />
         </If>
-        <IconButton icon="close" label={tr('Close record details')} onPress={props.close} />
+        <IconButton
+          emphasis="quiet"
+          size="sm"
+          icon="close"
+          label={tr('Close record details')}
+          onPress={props.close}
+        />
       </View>
       <If when={Boolean(props.tabs && props.tabs().length > 0)}>
         <Tabs
@@ -1426,16 +1520,16 @@ function Inspector(props: {
             height: 2,
             marginHorizontal: 8,
             borderRadius: 1,
-            backgroundColor: C.accent,
+            backgroundColor: theme().colors.accent,
           }}
           style={{
             flexDirection: 'row',
             alignItems: 'stretch',
-            height: desktop ? 32 : 20,
+            height: desktop() ? 32 : 20,
             paddingHorizontal: 8,
             gap: 2,
-            borderBottomWidth: lineWidth(),
-            borderBottomColor: C.lineSoft,
+            borderBottomWidth: theme().geometry.lineWidth,
+            borderBottomColor: theme().colors.lineSoft,
           }}
         >
           <Each of={props.tabs!()} key={(tab) => tab.id}>
@@ -1451,19 +1545,19 @@ function Inspector(props: {
                     justifyContent: 'center',
                     alignItems: 'center',
                     borderRadius: 0,
-                    ...interactiveTransition(),
+                    ...resolveInteractiveTransition(theme()),
                     backgroundColor: 'transparent',
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusVisibleStyle={quietFocusStyle()}
+                  hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                  activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                 >
                   <Text
                     style={{
-                      fontSize: fontSizes.small,
+                      fontSize: FONT_SIZES.small,
                       lineHeight: 16,
-                      fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                      color: active() ? C.accentText : C.muted,
+                      fontWeight: active() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                      color: active() ? theme().colors.accentText : theme().colors.muted,
                     }}
                   >
                     {tab().label}
@@ -1501,7 +1595,7 @@ function MetricRow(props: { label: string; value: string | number; accent?: stri
         paddingVertical: 3,
       }}
     >
-      <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.muted }}>
+      <Text style={{ fontSize: FONT_SIZES.small, lineHeight: 16, color: theme().colors.muted }}>
         {props.label}
       </Text>
       <If
@@ -1509,10 +1603,10 @@ function MetricRow(props: { label: string; value: string | number; accent?: stri
         else={
           <Text
             style={{
-              ...codeTextStyle,
-              fontSize: fontSizes.small,
+              ...codeStyleOf(theme()),
+              fontSize: FONT_SIZES.small,
               lineHeight: 16,
-              color: props.accent ?? C.text,
+              color: props.accent ?? theme().colors.text,
               userSelect: 'text',
             }}
           >
@@ -1524,10 +1618,10 @@ function MetricRow(props: { label: string; value: string | number; accent?: stri
           label={props.label}
           value={props.value as number}
           style={{
-            ...codeTextStyle,
-            fontSize: fontSizes.small,
+            ...codeStyleOf(theme()),
+            fontSize: FONT_SIZES.small,
             lineHeight: 16,
-            color: props.accent ?? C.text,
+            color: props.accent ?? theme().colors.text,
           }}
         />
       </If>
@@ -1540,19 +1634,19 @@ function InspectorSection(props: { title: string; children: JSX.Element }) {
     <View
       style={{
         padding: 10,
-        borderRadius: radius(8),
-        backgroundColor: C.surface,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        borderRadius: resolveThemeNominalRadius(theme(), 8),
+        backgroundColor: theme().colors.surface,
+        borderWidth: theme().geometry.lineWidth,
+        borderColor: theme().colors.lineSoft,
         gap: 4,
       }}
     >
       <Text
         style={{
-          fontSize: fontSizes.caption,
+          fontSize: FONT_SIZES.caption,
           lineHeight: 16,
-          fontWeight: fontWeights.semibold,
-          color: C.secondary,
+          fontWeight: FONT_WEIGHTS.semibold,
+          color: theme().colors.secondary,
           marginBottom: 2,
         }}
       >
@@ -1644,9 +1738,9 @@ export function TrajectoryRequestInspector(props: {
   const tokenBarSegments = computed(() => {
     const { violet, slate } = semanticSeries();
     const colorOf = {
-      input: C.accent,
-      cacheRead: C.success,
-      cacheWrite: C.warning,
+      input: theme().colors.accent,
+      cacheRead: theme().colors.success,
+      cacheWrite: theme().colors.warning,
       output: violet,
       reasoning: slate,
     } as const;
@@ -1667,7 +1761,7 @@ export function TrajectoryRequestInspector(props: {
       headerExtra={() => (
         <If when={fidelity() === 'reconstructed'}>
           <View
-            tooltip={textTooltip(() =>
+            tooltip={renderTip(() =>
               tr(
                 'Reconstructed from history events; media scaling, reasoning trimming, and ephemeral injections were reclaimed',
               ),
@@ -1675,17 +1769,28 @@ export function TrajectoryRequestInspector(props: {
             style={{
               paddingHorizontal: 6,
               paddingVertical: 2,
-              borderRadius: radius(4),
-              backgroundColor: surfaceTint(C.panel, C.warning, isDark() ? 0.18 : 0.12),
+              borderRadius: resolveThemeNominalRadius(theme(), 4),
+              backgroundColor: surfaceTint(
+                theme().surfaces.panel.background,
+                theme().colors.warning,
+                theme().dark ? 0.18 : 0.12,
+              ),
               flexShrink: 0,
             }}
           >
             <Text
               style={{
-                fontSize: fontSizes.micro,
+                fontSize: FONT_SIZES.micro,
                 lineHeight: 13,
-                fontWeight: fontWeights.medium,
-                color: badgeFg(C.warning, surfaceTint(C.panel, C.warning, isDark() ? 0.18 : 0.12)),
+                fontWeight: FONT_WEIGHTS.medium,
+                color: badgeFg(
+                  theme().colors.warning,
+                  surfaceTint(
+                    theme().surfaces.panel.background,
+                    theme().colors.warning,
+                    theme().dark ? 0.18 : 0.12,
+                  ),
+                ),
               }}
             >
               {tr('Reconstructed')}
@@ -1719,10 +1824,10 @@ export function TrajectoryRequestInspector(props: {
               gap: 8,
               paddingHorizontal: 10,
               paddingVertical: 7,
-              borderRadius: radius(6),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              borderRadius: resolveThemeNominalRadius(theme(), 6),
+              backgroundColor: theme().colors.surface,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.lineSoft,
             }}
           >
             <View
@@ -1735,10 +1840,10 @@ export function TrajectoryRequestInspector(props: {
             />
             <Text
               style={{
-                ...codeTextStyle,
-                fontSize: fontSizes.small,
+                ...codeStyleOf(theme()),
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                color: C.text,
+                color: theme().colors.text,
                 flex: 1,
                 minWidth: 0,
                 userSelect: 'text',
@@ -1753,22 +1858,22 @@ export function TrajectoryRequestInspector(props: {
             <View
               style={{
                 padding: 9,
-                borderRadius: radius(6),
+                borderRadius: resolveThemeNominalRadius(theme(), 6),
                 backgroundColor: surfaceTint(
-                  C.surface,
-                  isError() ? C.danger : C.warning,
-                  isDark() ? 0.16 : 0.1,
+                  theme().colors.surface,
+                  isError() ? theme().colors.danger : theme().colors.warning,
+                  theme().dark ? 0.16 : 0.1,
                 ),
-                borderWidth: lineWidth(),
-                borderColor: isError() ? C.danger : C.warning,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: isError() ? theme().colors.danger : theme().colors.warning,
               }}
             >
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.small,
+                  ...codeStyleOf(theme()),
+                  fontSize: FONT_SIZES.small,
                   lineHeight: 16,
-                  color: isError() ? C.danger : C.warning,
+                  color: isError() ? theme().colors.danger : theme().colors.warning,
                   userSelect: 'text',
                 }}
               >
@@ -1794,7 +1899,7 @@ export function TrajectoryRequestInspector(props: {
                     height: 6,
                     borderRadius: 3,
                     overflow: 'hidden',
-                    backgroundColor: C.raised,
+                    backgroundColor: theme().colors.raised,
                     marginBottom: 6,
                     gap: 1,
                   }}
@@ -1820,12 +1925,12 @@ export function TrajectoryRequestInspector(props: {
                   style={{
                     marginTop: 6,
                     paddingTop: 6,
-                    borderTopWidth: lineWidth(),
-                    borderTopColor: C.lineSoft,
+                    borderTopWidth: theme().geometry.lineWidth,
+                    borderTopColor: theme().colors.lineSoft,
                   }}
                 >
                   <Button
-                    surface="bare"
+                    emphasis="bare"
                     pressScale="none"
                     accessibilityLabel={tr('Open model context')}
                     onPress={() => props.onSelectTab('context')}
@@ -1833,20 +1938,20 @@ export function TrajectoryRequestInspector(props: {
                       width: '100%',
                       paddingVertical: 4,
                       paddingHorizontal: 4,
-                      borderRadius: radius(4),
+                      borderRadius: resolveThemeNominalRadius(theme(), 4),
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 6,
                     }}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusVisibleStyle={quietFocusStyle()}
+                    hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                    activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                    focusVisibleStyle={resolveFocusRingStyle(theme())}
                   >
                     <Text
                       style={{
-                        fontSize: fontSizes.caption,
+                        fontSize: FONT_SIZES.caption,
                         lineHeight: 16,
-                        color: C.accentText,
+                        color: theme().colors.accentText,
                         flex: 1,
                         minWidth: 0,
                         ...ellipsis,
@@ -1869,7 +1974,7 @@ export function TrajectoryRequestInspector(props: {
                         });
                       })()}
                     </Text>
-                    <Icon name="right" size={12} color={C.accentText} />
+                    <Icon name="right" size={12} color={theme().colors.accentText} />
                   </Button>
                 </View>
               </If>
@@ -1879,12 +1984,12 @@ export function TrajectoryRequestInspector(props: {
             <View
               style={{
                 paddingTop: 6,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
+                borderTopWidth: theme().geometry.lineWidth,
+                borderTopColor: theme().colors.lineSoft,
               }}
             >
               <Button
-                surface="bare"
+                emphasis="bare"
                 pressScale="none"
                 accessibilityLabel={tr('Open model context')}
                 onPress={() => props.onSelectTab('context')}
@@ -1892,20 +1997,20 @@ export function TrajectoryRequestInspector(props: {
                   width: '100%',
                   paddingVertical: 4,
                   paddingHorizontal: 4,
-                  borderRadius: radius(4),
+                  borderRadius: resolveThemeNominalRadius(theme(), 4),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusVisibleStyle={quietFocusStyle()}
+                hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+                activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+                focusVisibleStyle={resolveFocusRingStyle(theme())}
               >
                 <Text
                   style={{
-                    fontSize: fontSizes.caption,
+                    fontSize: FONT_SIZES.caption,
                     lineHeight: 16,
-                    color: C.accentText,
+                    color: theme().colors.accentText,
                     flex: 1,
                     minWidth: 0,
                     ...ellipsis,
@@ -1913,7 +2018,7 @@ export function TrajectoryRequestInspector(props: {
                 >
                   {tr('Inspect model context')}
                 </Text>
-                <Icon name="right" size={12} color={C.accentText} />
+                <Icon name="right" size={12} color={theme().colors.accentText} />
               </Button>
             </View>
           </If>
@@ -1984,7 +2089,7 @@ export function TrajectoryRecord(props: {
   toggle?(): void;
 }) {
   const plugins = viewRuntimeContext();
-  const desktop = platform.idiom !== 'terminal';
+  const desktop = () => !theme().terminal;
   const kind = () => trajectoryRecordKind(props.row());
   const isTool = () => kind() === 'tool' || kind() === 'subtool';
   const isError = () =>
@@ -1994,8 +2099,8 @@ export function TrajectoryRecord(props: {
         props.row().role === 'failure',
     );
   const depth = () => Math.min(3, props.row().tool?.call?.ancestorToolUseIds.length ?? 0);
-  const badgeWidth = () => badgeColumnWidth(desktop);
-  const dimText = () => !desktop && props.dimmed() && !props.selected();
+  const badgeWidth = () => badgeColumnWidth(desktop());
+  const dimText = () => !desktop() && props.dimmed() && !props.selected();
 
   const primaryText = () => {
     const row = props.row();
@@ -2017,9 +2122,13 @@ export function TrajectoryRecord(props: {
   const attachmentCount = () => props.row().attachments?.length ?? 0;
 
   const selectedBg = () =>
-    desktop
-      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
-      : C.raised;
+    desktop()
+      ? surfaceTint(
+          theme().colors.background,
+          isError() ? theme().colors.danger : theme().colors.accent,
+          theme().dark ? 0.14 : 0.08,
+        )
+      : theme().colors.raised;
 
   return (
     <View
@@ -2027,11 +2136,11 @@ export function TrajectoryRecord(props: {
         position: 'relative',
         flexDirection: 'row',
         alignItems: 'center',
-        height: desktop ? 30 : 16,
-        borderBottomWidth: lineWidth(),
-        borderBottomColor: C.lineSoft,
-        backgroundColor: props.selected() ? selectedBg() : C.background,
-        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
+        height: desktop() ? 30 : 16,
+        borderBottomWidth: theme().geometry.lineWidth,
+        borderBottomColor: theme().colors.lineSoft,
+        backgroundColor: props.selected() ? selectedBg() : theme().colors.background,
+        opacity: desktop() && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
     >
       <If when={props.activeTurn() && !props.selected()}>
@@ -2042,9 +2151,13 @@ export function TrajectoryRecord(props: {
             top: 0,
             bottom: 0,
             width: 2,
-            backgroundColor: desktop
-              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
-              : C.accent,
+            backgroundColor: desktop()
+              ? surfaceTint(
+                  theme().colors.background,
+                  theme().colors.accent,
+                  theme().dark ? 0.45 : 0.35,
+                )
+              : theme().colors.accent,
           }}
         />
       </If>
@@ -2056,14 +2169,14 @@ export function TrajectoryRecord(props: {
             top: 0,
             bottom: 0,
             width: 3,
-            backgroundColor: isError() ? C.danger : C.accent,
+            backgroundColor: isError() ? theme().colors.danger : theme().colors.accent,
           }}
         />
       </If>
       <If when={props.hasFoldColumn()}>
         <View
           style={{
-            width: foldColumnWidth(desktop),
+            width: foldColumnWidth(desktop()),
             marginLeft: 10,
             flexDirection: 'row',
             alignItems: 'center',
@@ -2073,34 +2186,41 @@ export function TrajectoryRecord(props: {
         >
           <If when={props.canFold()}>
             <Button
+              emphasis="quiet"
               accessibilityLabel={
                 props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls')
               }
-              tooltip={textTooltip(() =>
+              tooltip={renderTip(() =>
                 props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls'),
               )}
               onPress={props.toggle!}
               style={{
-                height: desktop ? 19 : 16,
+                minHeight: desktop() ? 19 : 16,
+                height: desktop() ? 19 : 16,
                 paddingHorizontal: 3,
-                borderRadius: radius(4),
+                paddingVertical: 0,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 2,
-                backgroundColor: props.folded() ? C.surface : 'transparent',
+                backgroundColor: props.folded() ? theme().colors.surface : 'transparent',
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
+              hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+              activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+              focusStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name={props.folded() ? 'right' : 'down'} size={11} color={C.muted} />
+              <Icon
+                name={props.folded() ? 'right' : 'down'}
+                size={11}
+                color={theme().colors.muted}
+              />
               <If when={props.subcallCount() > 0}>
                 <Text
                   style={{
-                    ...codeTextStyle,
-                    fontSize: fontSizes.micro,
-                    lineHeight: desktop ? 13 : 16,
-                    color: C.muted,
+                    ...codeStyleOf(theme()),
+                    fontSize: FONT_SIZES.micro,
+                    lineHeight: desktop() ? 13 : 16,
+                    color: theme().colors.muted,
                   }}
                 >
                   {String(props.subcallCount())}
@@ -2111,10 +2231,11 @@ export function TrajectoryRecord(props: {
         </View>
       </If>
       <Button
+        emphasis="quiet"
         accessibilityLabel={tr('Inspect {record}', {
           record: trajectoryLabel(props.row(), plugins),
         })}
-        tooltip={textTooltip(() => {
+        tooltip={renderTip(() => {
           const secondary = secondaryText();
           return secondary ? primaryText() + ' — ' + secondary : primaryText();
         })}
@@ -2122,19 +2243,21 @@ export function TrajectoryRecord(props: {
         onPress={props.select}
         style={{
           height: '100%',
+          minHeight: 0,
           flex: 1,
           minWidth: 0,
           borderRadius: 0,
           paddingLeft: props.hasFoldColumn() ? 4 : 10,
           paddingRight: 12,
+          paddingVertical: 0,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 10,
           backgroundColor: 'transparent',
         }}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
+        hoverStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
+        activeStyle={{ backgroundColor: theme().surfaces.panel.states.press }}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
         <View
           style={{
@@ -2163,24 +2286,24 @@ export function TrajectoryRecord(props: {
                 width: 2,
                 height: 14,
                 borderRadius: 1,
-                backgroundColor: C.line,
+                backgroundColor: theme().colors.line,
                 flexShrink: 0,
               }}
             />
           </If>
           <Text
             style={{
-              ...(isTool() ? codeTextStyle : {}),
-              fontSize: isTool() ? fontSizes.small : fontSizes.secondary,
+              ...(isTool() ? codeStyleOf(theme()) : {}),
+              fontSize: isTool() ? FONT_SIZES.small : FONT_SIZES.secondary,
               lineHeight: 16,
-              fontWeight: isTool() ? fontWeights.medium : fontWeights.regular,
+              fontWeight: isTool() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
               color: dimText()
-                ? C.muted
+                ? theme().colors.muted
                 : kind() === 'failure'
-                  ? C.danger
+                  ? theme().colors.danger
                   : kind() === 'thinking'
-                    ? C.secondary
-                    : C.text,
+                    ? theme().colors.secondary
+                    : theme().colors.text,
               flexShrink: secondaryText().length > 0 || inlineResult() !== null ? 0 : 1,
               maxWidth: secondaryText().length > 0 ? '48%' : undefined,
               minWidth: 0,
@@ -2192,10 +2315,10 @@ export function TrajectoryRecord(props: {
           <If when={secondaryText().length > 0}>
             <Text
               style={{
-                ...codeTextStyle,
-                fontSize: fontSizes.small,
+                ...codeStyleOf(theme()),
+                fontSize: FONT_SIZES.small,
                 lineHeight: 16,
-                color: dimText() ? C.muted : C.secondary,
+                color: dimText() ? theme().colors.muted : theme().colors.secondary,
                 flex: 1,
                 minWidth: 0,
                 ...ellipsis,
@@ -2214,19 +2337,27 @@ export function TrajectoryRecord(props: {
                 minWidth: 0,
               }}
             >
-              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>→</Text>
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.small,
+                  fontSize: FONT_SIZES.caption,
+                  lineHeight: 16,
+                  color: theme().colors.muted,
+                }}
+              >
+                →
+              </Text>
+              <Text
+                style={{
+                  ...codeStyleOf(theme()),
+                  fontSize: FONT_SIZES.small,
                   lineHeight: 16,
                   color: dimText()
-                    ? C.muted
+                    ? theme().colors.muted
                     : inlineResult()!.tone === 'danger'
-                      ? C.danger
+                      ? theme().colors.danger
                       : inlineResult()!.tone === 'warning'
-                        ? C.warning
-                        : C.secondary,
+                        ? theme().colors.warning
+                        : theme().colors.secondary,
                   ...ellipsis,
                 }}
               >
@@ -2242,18 +2373,18 @@ export function TrajectoryRecord(props: {
                 gap: 2,
                 paddingHorizontal: 5,
                 height: 16,
-                borderRadius: radius(4),
-                backgroundColor: C.surface,
+                borderRadius: resolveThemeNominalRadius(theme(), 4),
+                backgroundColor: theme().colors.surface,
                 flexShrink: 0,
               }}
             >
-              <Icon name="paperclip" size={10} color={C.muted} />
+              <Icon name="paperclip" size={10} color={theme().colors.muted} />
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.micro,
-                  lineHeight: desktop ? 13 : 16,
-                  color: C.muted,
+                  ...codeStyleOf(theme()),
+                  fontSize: FONT_SIZES.micro,
+                  lineHeight: desktop() ? 13 : 16,
+                  color: theme().colors.muted,
                 }}
               >
                 {String(attachmentCount())}
@@ -2263,10 +2394,10 @@ export function TrajectoryRecord(props: {
         </View>
         <Text
           style={{
-            ...codeTextStyle,
-            fontSize: fontSizes.caption,
+            ...codeStyleOf(theme()),
+            fontSize: FONT_SIZES.caption,
             lineHeight: 16,
-            color: C.muted,
+            color: theme().colors.muted,
             flexShrink: 0,
           }}
         >
@@ -2362,24 +2493,30 @@ export function TrajectoryInspector(props: {
                 gap: 8,
                 paddingHorizontal: 10,
                 paddingVertical: 7,
-                borderRadius: radius(6),
-                backgroundColor: C.surface,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderRadius: resolveThemeNominalRadius(theme(), 6),
+                backgroundColor: theme().colors.surface,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
               }}
             >
               <Each of={metaRows()} key={(entry) => entry.label}>
                 {(entry) => (
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                    <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    <Text
+                      style={{
+                        fontSize: FONT_SIZES.caption,
+                        lineHeight: 16,
+                        color: theme().colors.muted,
+                      }}
+                    >
                       {entry().label}
                     </Text>
                     <Text
                       style={{
-                        ...codeTextStyle,
-                        fontSize: fontSizes.caption,
+                        ...codeStyleOf(theme()),
+                        fontSize: FONT_SIZES.caption,
                         lineHeight: 16,
-                        color: C.text,
+                        color: theme().colors.text,
                         userSelect: 'text',
                       }}
                     >
@@ -2428,18 +2565,18 @@ export function TrajectoryInspector(props: {
             <View
               style={{
                 padding: 10,
-                borderRadius: radius(8),
-                backgroundColor: C.surface,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
+                backgroundColor: theme().colors.surface,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.lineSoft,
               }}
             >
               <Text
                 style={{
-                  ...codeTextStyle,
-                  fontSize: fontSizes.small,
+                  ...codeStyleOf(theme()),
+                  fontSize: FONT_SIZES.small,
                   lineHeight: 18,
-                  color: C.text,
+                  color: theme().colors.text,
                   userSelect: 'text',
                 }}
               >

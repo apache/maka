@@ -191,18 +191,49 @@ fn time(value: u64) -> Result<(), &'static str> {
     }
 }
 
+/// Ephemeral live PTY prompt detection; never persisted in `ShellRun` or `event-log`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AwaitingInput {
+    SecretPrompt {},
+    SuspectedPrompt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    ExplicitHandover {
+        reason: String,
+    },
+}
+
+impl AwaitingInput {
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::SecretPrompt {})
+    }
+}
+
 /// One published observation: committed metadata/display plus a bounded live
 /// PTY text projection. The preview is never a persisted display or parser seed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellObservation {
     pub record: Arc<ShellRun>,
     pub preview: Option<Arc<TerminalScreen>>,
+    pub awaiting_input: Option<AwaitingInput>,
+    pub secret_input: bool,
+    pub handover_generation: u64,
 }
 impl From<ShellRun> for ShellObservation {
     fn from(record: ShellRun) -> Self {
         Self {
             record: Arc::new(record),
             preview: None,
+            awaiting_input: None,
+            secret_input: false,
+            handover_generation: 0,
         }
     }
 }

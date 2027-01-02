@@ -26,7 +26,7 @@ use crate::owner::notifications::{
     NotificationAdmission, NotificationBackend, ReturnRoute, WakeSource,
 };
 use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
-use maka_agent_state::queue::{MessageResolution, PreparedEnqueue, RequestId};
+use maka_agent_state::queue::{MessageResolution, PreparedEnqueue, RequestId, WorkerReportStatus};
 use maka_event_log::{
     StoreError as RootError,
     root_store::DataWriter,
@@ -128,13 +128,12 @@ impl Statement for EnqueueWake {
     }
 
     fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<bool>, RootError> {
-        if let Some(record) = self
-            .storage
-            .read_in_transaction(db, &self.key, &self.writer)?
-            && record.revision == self.revision
-            && let Data::Present(value) = record.data
-            && serde_json::from_value::<Watch>(value)?.mode == WorkMode::Delegated
-        {
+        if self.storage.has_live_revision_in_transaction(
+            db,
+            &self.key,
+            self.revision,
+            &self.writer,
+        )? {
             let queued = self.enqueue.execute(db)?;
             return Ok(Prepared {
                 value: true,
@@ -583,30 +582,12 @@ impl Owner {
                 awaiting.push((worker.clone(), run));
             }
         }
-        let (mut consumed, orphaned) = if awaiting.is_empty() {
-            (BTreeSet::new(), BTreeSet::new())
-        } else {
-            let consumed = self
-                .durable
-                .queue()
-                .consumed_worker_reports(baka.clone(), awaiting.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let unconsumed: Vec<_> = awaiting
-                .into_iter()
-                .filter(|(_, run)| !consumed.contains(run))
-                .collect();
-            let orphaned = if unconsumed.is_empty() {
-                BTreeSet::new()
-            } else {
-                self.durable
-                    .queue()
-                    .orphaned_worker_reports(baka.clone(), unconsumed, older_reviews)
-                    .await
-                    .map_err(|e| e.to_string())?
-            };
-            (consumed, orphaned)
-        };
+        let mut reports = self
+            .durable
+            .queue()
+            .worker_reports(baka.clone(), awaiting, older_reviews)
+            .await
+            .map_err(|e| e.to_string())?;
         let worker_ids: Vec<String> = watches
             .iter()
             .filter(|(_, _, watch)| watch.as_ref().is_ok_and(|w| w.remote.is_none()))
@@ -631,16 +612,18 @@ impl Owner {
             // A published answer has a durable receipt but no Baka run to consume a notice.
             if let Some(run) = watch.notified
                 && watch.report == Report::Pending
-                && !consumed.contains(&run)
+                && reports.get(&run) != Some(&WorkerReportStatus::Consumed)
                 && self
                     .baka
                     .has_message(&baka, &delivery::delivery_id(&worker, run))
                     .await?
             {
-                consumed.insert(run);
+                reports.insert(run, WorkerReportStatus::Consumed);
             }
             let previous = watch.reviewing.len();
-            watch.reviewing.retain(|run, _| !consumed.contains(run));
+            watch
+                .reviewing
+                .retain(|run, _| reports.get(run) != Some(&WorkerReportStatus::Consumed));
             let reviewed = previous != watch.reviewing.len();
             if let Some(remote) = &watch.remote {
                 if remote.manager_session_id != baka {
@@ -651,7 +634,7 @@ impl Owner {
                     && watch.reviews.is_empty()
                     && watch.reviewing.is_empty()
                     && watch.notified == Some(run)
-                    && consumed.contains(&run)
+                    && reports.get(&run) == Some(&WorkerReportStatus::Consumed)
                     && watch.report == Report::Pending
                     && !snapshot.member.working
                 {
@@ -673,10 +656,13 @@ impl Owner {
                         .await?;
                     continue;
                 }
+                if watch.mode == WorkMode::Direct || snapshot.member.archived {
+                    continue;
+                }
                 let retry = watch
                     .reviewing
                     .iter()
-                    .find(|(run, _)| orphaned.contains(run));
+                    .find(|(run, _)| reports.get(run) == Some(&WorkerReportStatus::Recoverable));
                 if let Some((run, terminal)) = watch
                     .reviews
                     .last()
@@ -704,11 +690,8 @@ impl Owner {
                     && watch.notified == Some(run)
                     && !snapshot.member.working
                     && snapshot.terminal.is_some()
-                    && orphaned.contains(&run);
-                if watch.mode == WorkMode::Direct
-                    || snapshot.member.archived
-                    || (watch.notified == Some(run) && !recoverable_orphan)
-                {
+                    && reports.get(&run) == Some(&WorkerReportStatus::Recoverable);
+                if watch.notified == Some(run) && !recoverable_orphan {
                     continue;
                 }
                 let source = WakeSource {
@@ -724,8 +707,10 @@ impl Owner {
                         terminal: terminal.clone(),
                         watch,
                     });
-                } else if let Some(request) = &snapshot.interaction {
-                    interaction_candidates.push((source, request.clone()));
+                } else if let Some(interaction) = &snapshot.interaction {
+                    for request in interaction.requests() {
+                        interaction_candidates.push((source.clone(), request.clone()));
+                    }
                 }
                 continue;
             }
@@ -744,7 +729,9 @@ impl Owner {
             }
             if reviewed
                 && (!watch.reviewing.is_empty()
-                    || !watch.notified.is_some_and(|run| consumed.contains(&run)))
+                    || !watch.notified.is_some_and(|run| {
+                        reports.get(&run) == Some(&WorkerReportStatus::Consumed)
+                    }))
             {
                 self.persist_review_progress(&worker, revision, &watch)
                     .await?;
@@ -753,7 +740,7 @@ impl Owner {
             if let Some((&run, terminal)) = watch
                 .reviewing
                 .iter()
-                .find(|(run, _)| orphaned.contains(run))
+                .find(|(run, _)| reports.get(run) == Some(&WorkerReportStatus::Recoverable))
             {
                 terminal_candidates.push(TerminalWake {
                     source: WakeSource {
@@ -814,7 +801,9 @@ impl Owner {
                 continue;
             }
             if watch.notified == Some(latest.run) {
-                if consumed.contains(&latest.run) && watch.reviewing.is_empty() {
+                if reports.get(&latest.run) == Some(&WorkerReportStatus::Consumed)
+                    && watch.reviewing.is_empty()
+                {
                     if !self
                         .store
                         .workers_with_message_completions(&self.prefix, vec![worker.clone()], &baka)
@@ -833,7 +822,9 @@ impl Owner {
                         .await?;
                     continue;
                 }
-                if !orphaned.contains(&latest.run) || latest.terminal.is_none() {
+                if reports.get(&latest.run) != Some(&WorkerReportStatus::Recoverable)
+                    || latest.terminal.is_none()
+                {
                     continue;
                 }
             }
@@ -3613,7 +3604,12 @@ mod tests {
         let mut watch = watch.unwrap();
         let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
         snapshot.run = Some(run);
-        snapshot.interaction = Some("confirm_build".into());
+        snapshot.interaction = Some(
+            maka_agent_api::contract::cross_root::WorkInteraction::Parallel(vec![
+                "confirm_build".into(),
+                "confirm_deploy".into(),
+            ]),
+        );
         snapshot.member.working = true;
         snapshot.member.waiting = true;
         let storage = &fx.owner.baka.storage;
@@ -3676,6 +3672,15 @@ mod tests {
             assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
         };
         assert_wake(attention, "confirm_build").await;
+        assert_wake(
+            RequestId(crate::owner::completions::interaction_attention_identity(
+                &worker,
+                run,
+                "confirm_deploy",
+            )),
+            "confirm_deploy",
+        )
+        .await;
         assert!(
             queue
                 .entry(baka.clone(), finished.clone())
@@ -4769,24 +4774,25 @@ mod tests {
             } else {
                 self.retire_reader(&claim).await;
             }
-            let orphaned = self
+            let reports = self
                 .owner
                 .durable
                 .queue()
-                .orphaned_worker_reports(
+                .worker_reports(
                     baka.into(),
                     vec![(worker.into(), first), (worker.into(), run)],
                     BTreeSet::new(),
                 )
                 .await
                 .unwrap();
+            let expected = if user_stop {
+                WorkerReportStatus::Waiting
+            } else {
+                WorkerReportStatus::Recoverable
+            };
             assert_eq!(
-                orphaned,
-                if user_stop {
-                    BTreeSet::new()
-                } else {
-                    BTreeSet::from([first, run])
-                }
+                reports,
+                BTreeMap::from([(first, expected), (run, expected)])
             );
             run
         }
@@ -5602,7 +5608,6 @@ mod tests {
             );
         }
 
-        // Pending watch exercises OrphanedWorkerReports; unnotified watch exercises has_effective_entry.
         fx.owner
             .baka
             .mark_completion(
@@ -5613,11 +5618,11 @@ mod tests {
             )
             .await
             .expect("mark pending watch");
-        assert!(
+        assert_eq!(
             fx.owner
                 .durable
                 .queue()
-                .orphaned_worker_reports(
+                .worker_reports(
                     baka.clone(),
                     vec![
                         (pending_worker.clone(), pending_run),
@@ -5626,8 +5631,11 @@ mod tests {
                     BTreeSet::new(),
                 )
                 .await
-                .expect("orphaned_worker_reports")
-                .is_empty(),
+                .expect("worker reports"),
+            BTreeMap::from([
+                (pending_run, WorkerReportStatus::Waiting),
+                (unnotified_run, WorkerReportStatus::Waiting)
+            ]),
             "SessionStop cancellations must never qualify as steering_interrupt orphans"
         );
 
@@ -5651,6 +5659,2046 @@ mod tests {
                 "SessionStop cancelled completion must not be resurrected as a baka_worker wake"
             );
         }
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    impl WakeFixture {
+        async fn agent_scope(
+            &self,
+            baka: &str,
+            reader: RunId,
+        ) -> (Box<dyn std::any::Any>, maka_capabilities::call::Scope) {
+            let (lease, _effects) = self
+                .owner
+                .current_work_scope(baka, &self.owner.session(baka).await.unwrap().configuration)
+                .await
+                .unwrap()
+                .accept(CancellationToken::new());
+            let turn_id = self
+                .owner
+                .durable
+                .frontier(reader)
+                .await
+                .unwrap()
+                .spec
+                .turn_id;
+            let scope = maka_capabilities::call::Issuer::default()
+                .issue_with_work(
+                    Identity::Agent {
+                        execution: ExecutionIdentity {
+                            session_id: baka.into(),
+                            turn_id,
+                            run_id: reader,
+                        },
+                        operation_id: None,
+                    },
+                    (),
+                    CancellationToken::new(),
+                    lease.store().work_custody().unwrap(),
+                )
+                .unwrap();
+            (Box::new(lease), scope)
+        }
+
+        async fn finish_and_admit_pending(
+            &self,
+            baka: &str,
+            active: RunId,
+            finish_at: i64,
+            request: RequestId,
+            admit_at: i64,
+        ) -> RunId {
+            let _ordered = self.owner.runs.ordered(baka).await;
+            self.finish_run(active, Terminal::Completed, finish_at)
+                .await;
+            let queue = self.owner.durable.queue();
+            let entry = queue
+                .entry(baka.to_owned(), request.clone())
+                .await
+                .unwrap()
+                .expect("pending queue entry");
+            let revision = queue.revision(baka.to_owned()).await.unwrap();
+            self.owner
+                .durable
+                .admit(
+                    Admission::new(entry.request.spec, UnixMillis(admit_at), vec![]).with_queue(
+                        maka_agent_state::queue::Consume {
+                            session: baka.to_owned(),
+                            requests: vec![request],
+                            expected_revision: revision,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .facts[0]
+                .run
+        }
+
+        async fn setup_failed_completion_reader_with_reader(
+            &self,
+            baka: &str,
+            worker: &str,
+            at: i64,
+        ) -> (RunId, RunId) {
+            let runs = self.owner.runs.state().await;
+            let run = self.admit_run(worker, at).await;
+            self.finish_run(run, Terminal::Completed, at + 1).await;
+            let comp_id = finished_run_identity(worker, run);
+            let reader = self
+                .admit_queued_message(baka, &comp_id, &format!("m_{comp_id}"), at + 2)
+                .await;
+            drop(runs);
+            self.owner
+                .baka
+                .mark_completion(worker, run, true, Some(Terminal::Completed))
+                .await
+                .unwrap();
+            self.finish_run(reader, Terminal::Failed, at + 3).await;
+            (run, reader)
+        }
+
+        async fn setup_failed_completion_reader(&self, baka: &str, worker: &str, at: i64) -> RunId {
+            self.setup_failed_completion_reader_with_reader(baka, worker, at)
+                .await
+                .0
+        }
+
+        async fn admit_realtime_run(&self, session: &str, at: i64) -> RunId {
+            let resolved = self.owner.session(session).await.expect("resolve session");
+            let input = ContentBlob::json(&RunInput::Realtime {
+                provider: "voice".into(),
+                model: "live".into(),
+            })
+            .expect("realtime input blob");
+            let reference = input.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session.into(),
+                owner: self.owner.run_owner(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Realtime,
+                workspace: resolved.configuration.workspace.path.clone(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: resolved.configuration.binding,
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Realtime {
+                    provider: "voice".into(),
+                    model: "live".into(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: reference.clone(),
+                tool_selection: reference.clone(),
+                input: reference,
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+            let run = admission.run();
+            self.owner
+                .durable
+                .admit(admission)
+                .await
+                .expect("admit realtime run");
+            run
+        }
+
+        async fn admit_continuation_run(&self, session: &str, source: RunId, at: i64) -> RunId {
+            use maka_agent_facts::{
+                continuation::{
+                    ContinuationClaim, REPLAY_VERSION, ReplayEvidence, RunBoundary, SessionBase,
+                },
+                durable::ExecutionIdentity,
+            };
+            let original = self
+                .owner
+                .durable
+                .frontier(source)
+                .await
+                .expect("load source run");
+            let history = maka_agent_state::session_history::SessionHistory::new(
+                self.owner.store.data_writer().expect("data writer"),
+                self.owner.run_owner(),
+                session.to_owned(),
+            );
+            let resolved_source = history
+                .continuation_source(source, original.revision)
+                .await
+                .expect("continuation source");
+            let claim = ContinuationClaim {
+                id: format!("cont_{at}_{}", Uuid::new_v4().simple()),
+                source: RunBoundary {
+                    execution: ExecutionIdentity {
+                        session_id: session.to_owned(),
+                        turn_id: original.spec.turn_id.clone(),
+                        run_id: source,
+                    },
+                    high_water: original.revision,
+                    digest: resolved_source.digest,
+                },
+                base: SessionBase {
+                    high_water: resolved_source.base.through_sequence,
+                    digest: resolved_source.base.digest,
+                },
+                replay: ReplayEvidence {
+                    version: REPLAY_VERSION,
+                    digest: format!("sha256:{}", "0".repeat(64)),
+                    route_identity: format!("sha256:{}", "1".repeat(64)),
+                },
+            };
+            let input = ContentBlob::json(&RunInput::Continuation {
+                claim: Box::new(claim),
+                request_fingerprint: format!("cont_fp_{at}"),
+            })
+            .expect("continuation input");
+            let resolved = self.owner.session(session).await.expect("resolve session");
+            let mut spec = original.spec.clone();
+            spec.turn_id = Uuid::new_v4().to_string();
+            spec.trigger = Trigger::Continuation { source };
+            spec.permission_basis = resolved.configuration.permission_basis();
+            spec.input = input.reference().clone();
+            let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+            let run = admission.run();
+            self.owner
+                .durable
+                .admit(admission)
+                .await
+                .expect("admit continuation run");
+            run
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_failed_reader_retries_once_on_spare_identity_and_settles() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_retry");
+        fx.create_worker_from(&baka, &worker, "PR review", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let queue = fx.owner.durable.queue();
+        let wake = wake_request_id(&worker, run);
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "tip failed reader must stay continuable rather than auto-requeueing"
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(
+            queue
+                .entry(baka.clone(), wake.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let later = fx.admit_run(&baka, 106).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "in-flight later turn must not trigger auto-requeue before finishing"
+        );
+        fx.finish_run(later, Terminal::Completed, 107).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
+        );
+        let active = fx.admit_run(&baka, 108).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(
+            queue
+                .entry(baka.clone(), wake.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        let rev_after_first = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), rev_after_first);
+
+        let retry_run = fx
+            .finish_and_admit_pending(&baka, active, 109, wake, 110)
+            .await;
+        fx.finish_run(retry_run, Terminal::Completed, 111).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        let (_, watch) = fx
+            .owner
+            .baka
+            .read::<Watch>(&watch_key(&worker))
+            .await
+            .unwrap();
+        let watch = watch.unwrap();
+        assert!(watch.report == Report::Idle);
+        assert!(watch.reviewing.is_empty());
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn double_failed_reader_stops_retrying_and_allows_session_read_claim() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("double_failed");
+        fx.create_worker_from(&baka, &worker, "Double fail", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let superseding = fx.admit_run(&baka, 106).await;
+        fx.finish_run(superseding, Terminal::Completed, 107).await;
+        let active = fx.admit_run(&baka, 108).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let second_reader = fx
+            .finish_and_admit_pending(&baka, active, 109, wake.clone(), 110)
+            .await;
+        fx.finish_run(second_reader, Terminal::Failed, 111).await;
+
+        let later = fx.admit_run(&baka, 115).await;
+        fx.finish_run(later, Terminal::Completed, 116).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)])
+        );
+        let rev_after_double_fail = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue.revision(baka.clone()).await.unwrap(),
+            rev_after_double_fail
+        );
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        let claim = fx.claimed_run(&baka, 120).await;
+        fx.read_report(&baka, claim.run(), &worker, run).await;
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        let (_, watch) = fx
+            .owner
+            .baka
+            .read::<Watch>(&watch_key(&worker))
+            .await
+            .unwrap();
+        assert!(watch.unwrap().report == Report::Idle);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_reader_is_claimed_by_session_read_and_resource_read() {
+        for requeued in [false, true] {
+            let fx = WakeFixture::open().await;
+            let gate = fx.owner.producer_gate.lock().await;
+            let baka = fx.open_baka().await;
+            let worker = fx.session_id("claim_session_read");
+            fx.create_worker_from(&baka, &worker, "SessionRead claim", Some(&baka))
+                .await;
+            fx.watch_worker(&worker, None).await;
+            let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+            if requeued {
+                let completed = fx.admit_run(&baka, 110).await;
+                fx.finish_run(completed, Terminal::Completed, 111).await;
+            }
+            let claim = fx.claimed_run(&baka, 120).await;
+            if requeued {
+                fx.owner.wake_baka_pass().await.unwrap();
+            }
+            fx.read_report(&baka, claim.run(), &worker, run).await;
+            fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+            fx.owner.wake_baka_pass().await.unwrap();
+
+            assert_eq!(
+                fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+                WorkBucket::Done
+            );
+            assert!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .read(baka)
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            drop(gate);
+            fx.close().await;
+        }
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("claim_resource_read");
+        fx.create_worker_from(&baka, &worker, "Resource read claim", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let claim = fx.claimed_run(&baka, 120).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let rendered = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope)
+            .await
+            .unwrap();
+        assert_eq!(rendered.terminal_run, Some(run));
+        let stale_through = rendered.through.map(|seq| seq.saturating_sub(1));
+        let stale = fx
+            .owner
+            .render_session_resource_snapshot(&worker, stale_through, None, &scope)
+            .await
+            .unwrap();
+        assert_eq!(stale.terminal_run, None);
+
+        fx.owner
+            .claim_completion_on_resource_read(&worker, rendered.terminal_run.unwrap(), &scope)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_reader_race_with_user_turn_without_session_read_settles_on_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("race_user_turn");
+        fx.create_worker_from(&baka, &worker, "User race", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let runs = fx.owner.runs.state().await;
+        let user_turn = fx
+            .admit_queued_message(&baka, "req_user_followup", "m_user_followup", 110)
+            .await;
+        drop(runs);
+
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(baka.clone(), wake.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "in-flight user turn gets first chance to read before retry enqueues"
+        );
+
+        fx.finish_run(user_turn, Terminal::Completed, 111).await;
+        assert_eq!(
+            fx.owner
+                .durable
+                .queue()
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
+        );
+        let active = fx.admit_run(&baka, 112).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(baka.clone(), wake.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        let retry_run = fx
+            .finish_and_admit_pending(&baka, active, 113, wake, 120)
+            .await;
+        fx.finish_run(retry_run, Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .read(baka)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn group_work_member_failed_reader_recovers_and_settles_group() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let ok_worker = fx.session_id("group_ok");
+        let fail_worker = fx.session_id("group_fail");
+        fx.create_worker_from(&baka, &ok_worker, "Member A", Some(&baka))
+            .await;
+        fx.create_worker_from(&baka, &fail_worker, "Member B", Some(&baka))
+            .await;
+        fx.watch_worker(&ok_worker, None).await;
+        fx.watch_worker(&fail_worker, None).await;
+
+        let (group_id, group_write) = fx
+            .owner
+            .group_work(
+                WorkGroup {
+                    id: None,
+                    title: "Combined task".into(),
+                    member_session_ids: vec![ok_worker.clone(), fail_worker.clone()],
+                    choice_ids: vec![],
+                    blocked: false,
+                },
+                &baka,
+            )
+            .await
+            .unwrap();
+        fx.owner
+            .store
+            .data_writer()
+            .unwrap()
+            .write(group_write)
+            .await
+            .unwrap();
+
+        let runs = fx.owner.runs.state().await;
+        let ok_run = fx.admit_run(&ok_worker, 100).await;
+        fx.finish_run(ok_run, Terminal::Completed, 101).await;
+        let ok_comp = finished_run_identity(&ok_worker, ok_run);
+        let ok_reader = fx
+            .admit_queued_message(&baka, &ok_comp, &format!("m_{ok_comp}"), 102)
+            .await;
+        fx.finish_run(ok_reader, Terminal::Completed, 103).await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&ok_worker, ok_run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+
+        let fail_run = fx
+            .setup_failed_completion_reader(&baka, &fail_worker, 110)
+            .await;
+
+        let superseding = fx.admit_run(&baka, 115).await;
+        fx.finish_run(superseding, Terminal::Completed, 116).await;
+        let active = fx.admit_run(&baka, 117).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let items = fx.owner.baka_work_items().await.unwrap().items;
+        let group = items.iter().find(|item| item.id == group_id).unwrap();
+        assert_eq!(group.bucket, WorkBucket::InProgress);
+
+        let retry = fx
+            .finish_and_admit_pending(
+                &baka,
+                active,
+                118,
+                wake_request_id(&fail_worker, fail_run),
+                120,
+            )
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        let items = fx.owner.baka_work_items().await.unwrap().items;
+        let group = items.iter().find(|item| item.id == group_id).unwrap();
+        assert_eq!(group.bucket, WorkBucket::Done);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_failed_reader_retries_once_and_settles() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let member = maka_agent_api::contract::WorkMemberRef {
+            root_id: "b".repeat(64),
+            session_id: fx.session_id("remote_failed"),
+        };
+        let worker = member.qualified_id();
+        let binding = Uuid::new_v4();
+        fx.owner
+            .begin_remote_creation(&baka, &member.root_id, binding, WorkMode::Delegated)
+            .await
+            .unwrap();
+        fx.owner
+            .register_remote_creation(
+                &baka,
+                binding,
+                maka_agent_api::contract::cross_root::WorkSnapshot {
+                    member: WorkMember {
+                        root_id: member.root_id.clone(),
+                        session_id: member.session_id.clone(),
+                        title: "Remote check".into(),
+                        adopted: false,
+                        archived: false,
+                        working: false,
+                        waiting: false,
+                        failed: false,
+                        preview: None,
+                        updated_at: now(),
+                    },
+                    output_sequence: 0,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let latest = RunId::new();
+        let wake = wake_request_id(&worker, latest);
+        let runs = fx.owner.runs.state().await;
+        let reader = fx
+            .admit_queued_message(&baka, &wake.0, &format!("m_{}", wake.0), 100)
+            .await;
+        fx.finish_run(reader, Terminal::Failed, 101).await;
+        drop(runs);
+
+        let key = watch_key(&worker);
+        let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let mut watch = watch.unwrap();
+        let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+        snapshot.run = Some(latest);
+        snapshot.terminal = Some(Terminal::Completed);
+        fx.owner
+            .baka
+            .mark_notified(&worker, rev, watch, latest)
+            .await
+            .unwrap();
+
+        let superseding = fx.admit_run(&baka, 105).await;
+        fx.finish_run(superseding, Terminal::Completed, 106).await;
+        let active = fx.admit_run(&baka, 107).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let comp = RequestId(finished_run_identity(&worker, latest));
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 108, comp, 110)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 111).await;
+
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn user_stopped_reader_is_never_claimed_by_resource_read() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("user_stop_resource_read");
+        let run = fx.interrupted_report(&baka, &worker, true).await;
+
+        let claim = fx.claimed_run(&baka, 130).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let rendered = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope)
+            .await
+            .unwrap();
+        assert_eq!(rendered.terminal_run, Some(run));
+        fx.owner
+            .claim_completion_on_resource_read(&worker, run, &scope)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn realtime_call_does_not_supersede_failed_tip_reader() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("realtime_no_supersede");
+        fx.create_worker_from(&baka, &worker, "Realtime guard", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let call = fx.admit_realtime_run(&baka, 110).await;
+        fx.finish_run(call, Terminal::Completed, 111).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)])
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(
+            queue
+                .entry(baka, wake_request_id(&worker, run))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_superseding_turn_does_not_auto_requeue_over_tip_failure() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_later_tip");
+        fx.create_worker_from(&baka, &worker, "Tip failure guard", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.setup_failed_completion_reader(&baka, &worker, 100).await;
+
+        let later_failed = fx.admit_run(&baka, 110).await;
+        fx.finish_run(later_failed, Terminal::Failed, 111).await;
+
+        let queue = fx.owner.durable.queue();
+        let wake = wake_request_id(&worker, run);
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "auto-requeue must not block continueRun on a failed tip turn"
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(
+            queue
+                .entry(baka.clone(), wake.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let recovered = fx.admit_run(&baka, 120).await;
+        fx.finish_run(recovered, Terminal::Completed, 121).await;
+        let active = fx.admit_run(&baka, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 123, wake, 130)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_continuation_successor_recovers_after_later_completed_turn() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_cont_successor");
+        fx.create_worker_from(&baka, &worker, "Continuation failure", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let (run, reader) = fx
+            .setup_failed_completion_reader_with_reader(&baka, &worker, 100)
+            .await;
+
+        let cont = fx.admit_continuation_run(&baka, reader, 110).await;
+        fx.finish_run(cont, Terminal::Failed, 111).await;
+
+        let queue = fx.owner.durable.queue();
+        let wake = wake_request_id(&worker, run);
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "tip failed continuation stays continuable before a later turn completes"
+        );
+
+        let later = fx.admit_run(&baka, 120).await;
+        fx.finish_run(later, Terminal::Completed, 121).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
+        );
+        let active = fx.admit_run(&baka, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 123, wake, 130)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    async fn steering_handoff_reader(fx: &WakeFixture, baka: &str, worker: &str) -> (RunId, RunId) {
+        use maka_agent_facts::{
+            durable::FactId,
+            input::{DeliveredMessage, MessageInput},
+            message::{MessageDisposition, Placement as MessagePlacement, RootSourceMessage},
+        };
+        use maka_agent_state::queue::{
+            Followup, Placement as QueuePlacement, PreparedEnqueue, PreparedRequest, QueueCommand,
+            QueueEdit,
+        };
+
+        fx.create_worker_from(baka, worker, "Interrupt handoff", Some(baka))
+            .await;
+        fx.watch_worker(worker, None).await;
+
+        let runs = fx.owner.runs.state().await;
+        let run = fx.admit_run(worker, 100).await;
+        fx.finish_run(run, Terminal::Completed, 101).await;
+        let comp_id = finished_run_identity(worker, run);
+        let reader = fx
+            .admit_queued_message(baka, &comp_id, &format!("m_{comp_id}"), 102)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+
+        let reader_view = fx.owner.durable.frontier(reader).await.unwrap();
+        let mut steer_spec = reader_view.spec.clone();
+        steer_spec.turn_id = Uuid::new_v4().to_string();
+        steer_spec.trigger = Trigger::Message {
+            message_id: "m_failed_handoff".into(),
+        };
+        let steer_input = ContentBlob::json(&RunInput::Message {
+            content: "interrupt reader".to_owned().into(),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        let steer_ref = steer_input.reference().clone();
+        steer_spec.input = steer_ref.clone();
+        steer_spec.system_prompt = steer_ref.clone();
+        steer_spec.tool_selection = steer_ref.clone();
+        if let BackendSpec::Model { descriptor, .. } = &mut steer_spec.backend {
+            *descriptor = steer_ref.clone();
+        }
+        let steer_msg: MessageInput = "interrupt reader".to_owned().into();
+        let steer_source = ContentBlob::json(&RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: "m_failed_handoff".into(),
+                origin: None,
+                submitted_content_digest: steer_msg.content_digest().unwrap(),
+                content: steer_msg.clone(),
+            },
+            unprepared_content: steer_msg,
+            submitted_placement: MessagePlacement::NextTurn,
+            disposition: MessageDisposition::Followup,
+            submitted_intent: None,
+            from_channel: false,
+        })
+        .unwrap();
+        let handoff_req = RequestId("req_failed_handoff".into());
+        let rev = fx
+            .owner
+            .durable
+            .queue()
+            .revision(baka.to_owned())
+            .await
+            .unwrap();
+        fx.store
+            .data_writer()
+            .unwrap()
+            .write(PreparedEnqueue {
+                session: baka.to_owned(),
+                command: QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(105),
+                    expected_revision: rev,
+                    edit: QueueEdit::Enqueue {
+                        request: Box::new(PreparedRequest {
+                            id: handoff_req.clone(),
+                            message_id: "m_failed_handoff".into(),
+                            enqueue_memory_epoch: None,
+                            source: steer_source.reference().clone(),
+                            resources: steer_ref,
+                            spec: steer_spec,
+                            required_tools: Default::default(),
+                        }),
+                        placement: QueuePlacement::Followup,
+                    },
+                },
+                contents: vec![steer_input, steer_source],
+                followup: Some(Followup::Interrupt {
+                    run: reader,
+                    stop: FactId::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        fx.finish_run(reader, Terminal::Cancelled, 106).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .worker_reports(
+                    baka.to_owned(),
+                    vec![(worker.to_owned(), run)],
+                    BTreeSet::new()
+                )
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "pending steering handoff keeps report occupied"
+        );
+
+        let handoff_run = {
+            let _ordered = fx.owner.runs.ordered(baka).await;
+            let entry = queue
+                .entry(baka.to_owned(), handoff_req.clone())
+                .await
+                .unwrap()
+                .expect("pending handoff");
+            let revision = queue.revision(baka.to_owned()).await.unwrap();
+            fx.owner
+                .durable
+                .admit(
+                    Admission::new(entry.request.spec, UnixMillis(110), vec![]).with_queue(
+                        maka_agent_state::queue::Consume {
+                            session: baka.to_owned(),
+                            requests: vec![handoff_req],
+                            expected_revision: revision,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .facts[0]
+                .run
+        };
+        (run, handoff_run)
+    }
+
+    #[tokio::test]
+    async fn report_lifecycle_active_retry_owns_a_mixed_handoff_chain_until_completion() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("mixed_handoff");
+        let (run, steering) = steering_handoff_reader(&fx, &baka, &worker).await;
+        fx.finish_run(steering, Terminal::Failed, 111).await;
+        {
+            let _runs = fx.owner.runs.state().await;
+            let successor = fx.admit_continuation_run(&baka, steering, 115).await;
+            let reader = fx.owner.durable.claim(successor).await.unwrap();
+            fx.retire_reader(&reader).await;
+        }
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 140)
+            .await;
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        assert_eq!(
+            queue
+                .claimable_completion(
+                    baka.clone(),
+                    RequestId(finished_run_identity(&worker, run)),
+                    Some(wake),
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert!(queue.read(baka.clone()).await.unwrap().entries.is_empty());
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn report_lifecycle_full_read_claims_an_exhausted_wake_after_a_retired_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("wake_first");
+        fx.create_worker_from(&baka, &worker, "Wake first", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let blocker = fx.claimed_run(&baka, 90).await;
+        let run = fx.complete_run(&worker, 100).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let wake = wake_request_id(&worker, run);
+        let first = fx
+            .consume_report(&baka, blocker.run(), wake.clone(), 105)
+            .await;
+        fx.finish_run(first.run(), Terminal::Failed, 107).await;
+        fx.complete_run(&baka, 108).await;
+        let blocker = fx.claimed_run(&baka, 110).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let completion = RequestId(finished_run_identity(&worker, run));
+        let retry = fx
+            .consume_report(&baka, blocker.run(), completion.clone(), 115)
+            .await;
+        fx.retire_reader(&retry).await;
+
+        let reader = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue
+                .claimable_completion(baka.clone(), completion, Some(wake.clone()))
+                .await
+                .unwrap(),
+            Some((revision, wake))
+        );
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+        fx.finish_run(reader.run(), Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn replaced_steering_successor_allows_session_read_to_settle_the_report() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_steering_successor");
+        let (run, successor) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let later = fx.claimed_run(&baka, 130).await;
+        fx.finish_run(later.run(), Terminal::Completed, 131).await;
+        let reader = fx.claimed_run(&baka, 140).await;
+        fx.read_report(&baka, reader.run(), &worker, run).await;
+        fx.finish_run(reader.run(), Terminal::Completed, 141).await;
+
+        let queue = fx.owner.durable.queue();
+        queue.rebuild(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn replaced_continuation_successor_redelivers_the_report_once() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("replaced_continuation_successor");
+        fx.create_worker_from(&baka, &worker, "Continuation", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let (run, reader) = fx
+            .setup_failed_completion_reader_with_reader(&baka, &worker, 100)
+            .await;
+        let successor = fx.admit_continuation_run(&baka, reader, 110).await;
+        let retired = fx.owner.durable.claim(successor).await.unwrap();
+        fx.retire_reader(&retired).await;
+        drop(retired);
+
+        let blocker = fx.claimed_run(&baka, 130).await;
+        let queue = fx.owner.durable.queue();
+        fx.owner.wake_baka_pass().await.unwrap();
+        let revision = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), revision);
+        let retry = fx
+            .consume_report(&baka, blocker.run(), wake_request_id(&worker, run), 140)
+            .await;
+        fx.finish_run(retry.run(), Terminal::Completed, 142).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+        assert!(queue.read(baka).await.unwrap().entries.is_empty());
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_steering_interrupt_handoff_recovers_after_later_completed_turn() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("failed_interrupt_handoff");
+        let (run, handoff_run) = steering_handoff_reader(&fx, &baka, &worker).await;
+        let queue = fx.owner.durable.queue();
+        fx.finish_run(handoff_run, Terminal::Failed, 111).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "tip failed handoff stays continuable before a later turn completes"
+        );
+
+        let later = fx.admit_run(&baka, 120).await;
+        fx.finish_run(later, Terminal::Completed, 121).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
+        );
+        let active = fx.admit_run(&baka, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 123, wake_request_id(&worker, run), 130)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn archived_group_work_member_with_pending_review_does_not_block_group_done() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let ok_worker = fx.session_id("group_arch_ok");
+        let archived_worker = fx.session_id("group_arch_fail");
+        fx.create_worker_from(&baka, &ok_worker, "Member A", Some(&baka))
+            .await;
+        fx.create_worker_from(&baka, &archived_worker, "Member B", Some(&baka))
+            .await;
+        fx.watch_worker(&ok_worker, None).await;
+        fx.watch_worker(&archived_worker, None).await;
+
+        let (group_id, group_write) = fx
+            .owner
+            .group_work(
+                WorkGroup {
+                    id: None,
+                    title: "Archived member group".into(),
+                    member_session_ids: vec![ok_worker.clone(), archived_worker.clone()],
+                    choice_ids: vec![],
+                    blocked: false,
+                },
+                &baka,
+            )
+            .await
+            .unwrap();
+        fx.owner
+            .store
+            .data_writer()
+            .unwrap()
+            .write(group_write)
+            .await
+            .unwrap();
+
+        let runs = fx.owner.runs.state().await;
+        let ok_run = fx.admit_run(&ok_worker, 100).await;
+        fx.finish_run(ok_run, Terminal::Completed, 101).await;
+        let ok_comp = finished_run_identity(&ok_worker, ok_run);
+        let ok_reader = fx
+            .admit_queued_message(&baka, &ok_comp, &format!("m_{ok_comp}"), 102)
+            .await;
+        fx.finish_run(ok_reader, Terminal::Completed, 103).await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&ok_worker, ok_run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+
+        let _fail_run = fx
+            .setup_failed_completion_reader(&baka, &archived_worker, 110)
+            .await;
+
+        let items = fx.owner.baka_work_items().await.unwrap().items;
+        let group = items.iter().find(|item| item.id == group_id).unwrap();
+        assert_eq!(group.bucket, WorkBucket::InProgress);
+
+        fx.store
+            .set_session_archived::<StoredSessionConfiguration>(&archived_worker, true, 120)
+            .await
+            .unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        let items = fx.owner.baka_work_items().await.unwrap().items;
+        let group = items.iter().find(|item| item.id == group_id).unwrap();
+        assert_eq!(group.bucket, WorkBucket::Done);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn active_observation_does_not_claim_run_that_finishes_before_render() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("active_obs_toctou");
+        fx.create_worker_from(&baka, &worker, "Active TOCTOU", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let run = fx.admit_run(&worker, 100).await;
+
+        let claim = fx.claimed_run(&baka, 105).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let active_observed = crate::service::history_observation_for_tool(
+            &fx.owner,
+            &scope,
+            crate::contract::SessionRead {
+                session_id: worker.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            active_observed.run.as_ref().map(|active| active.run_id),
+            Some(run)
+        );
+        assert_eq!(active_observed.latest_run_id, Some(run));
+
+        // Finish the same worker run and fail its initial Baka reader after the active observation.
+        fx.finish_run(run, Terminal::Completed, 106).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let runs = fx.owner.runs.state().await;
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 107)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+        fx.finish_run(reader, Terminal::Failed, 108).await;
+
+        // Admit a later Baka turn so the failed report is actively claimable, then render
+        // from the pre-completion observation: terminal_run must remain None even though the
+        // same worker run finished before the overview lookup and shares the tail entry turn_id.
+        let claim2 = fx.claimed_run(&baka, 120).await;
+        let (_lease2, scope2) = fx.agent_scope(&baka, claim2.run()).await;
+        let stale = fx
+            .owner
+            .render_session_markdown_for_observation(
+                &worker,
+                active_observed,
+                None,
+                None,
+                None,
+                &scope2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.terminal_run, None);
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .claimable_completion(
+                    baka.clone(),
+                    RequestId(comp_id),
+                    Some(wake_request_id(&worker, run)),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::InProgress
+        );
+
+        // A fresh observation taken after completion yields terminal_run and settles cleanly.
+        let fresh = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope2)
+            .await
+            .unwrap();
+        assert_eq!(fresh.terminal_run, Some(run));
+        fx.owner
+            .claim_completion_on_resource_read(&worker, run, &scope2)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.finish_run(claim2.run(), Terminal::Completed, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_handoff_successor_recovers_after_later_completed_turn() {
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            composition::{CompositionSurface, RequestComposition},
+            context::{
+                CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint,
+                ModelClosureProtocol, ModelPurpose, PreparedContextBreakdown, SummaryResult,
+                TextSummary,
+            },
+            durable::{ModelAttemptId, RequestSpec, StepId},
+            history_snapshot::RequestSource,
+            model::{ModelFinishReason, ModelUsage},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let worker = fx.session_id("checkpoint_handoff_fail");
+        fx.create_worker_from(&baka, &worker, "Checkpoint handoff", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let runs = fx.owner.runs.state().await;
+        let run = fx.admit_run(&worker, 100).await;
+        fx.finish_run(run, Terminal::Completed, 101).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 102)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+
+        // Compact reader into a baseline and complete it before admitting CheckpointHandoff.
+        let claim = fx.owner.durable.claim(reader).await.unwrap();
+        let view = fx.owner.durable.frontier(reader).await.unwrap();
+        let cut = maka_agent_state::session_history::SessionHistory::new(
+            fx.owner.store.data_writer().unwrap(),
+            fx.owner.run_owner(),
+            baka.clone(),
+        )
+        .capture()
+        .await
+        .unwrap();
+        let empty = ContentBlob::json(&serde_json::json!({})).unwrap();
+        let dummy = empty.reference().clone();
+        let source_capture = ContentBlob::json(&RequestSource {
+            cut: cut.clone(),
+            current: cut.clone(),
+            current_revision: view.revision,
+        })
+        .unwrap();
+        let provenance = ContentBlob::json(&serde_json::json!({
+            "resumeModel": null,
+            "compactionRequest": null,
+            "codexPreflight": null,
+            "routeIdentity": null,
+            "requestCompression": null,
+            "estimatedInputTokens": 100,
+            "breakdown": PreparedContextBreakdown::default(),
+            "modelContext": null,
+            "previousCheckpointId": null,
+        }))
+        .unwrap();
+        let summary_step = StepId::new();
+        let summary_attempt = ModelAttemptId::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let summary_req = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step: summary_step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: dummy.digest.clone(),
+                provider_options: None,
+                max_output_tokens: None,
+            },
+            summary_repair_of: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
+            compaction_recovery: None,
+            source_capture: source_capture.reference().clone(),
+            source_digest: dummy.digest.clone(),
+            effective_source_digest: dummy.digest.clone(),
+            provenance: provenance.reference().clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: Vec::new(),
+            request: dummy.clone(),
+            protocol: "maka.agent.native.model/v1".into(),
+            protocol_version: 1,
+            recovery_contract: dummy.clone(),
+            request_contents: vec![dummy.clone()],
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: fx.connection_id.clone(),
+                    connection_slug: "wake-fixture".into(),
+                    model: TEST_MODEL.into(),
+                },
+                model_id: TEST_MODEL.into(),
+                purpose: ModelPurpose::Summary,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let summary_text = "compacted summary body".to_string();
+        let closure = serde_json::to_value(&ModelClosureProtocol {
+            model_time_ms: Some(10),
+            finish_reason: ModelFinishReason::Stop,
+            provider_options: None,
+            cache_read_reported: None,
+            response_id: None,
+            model: Some(TEST_MODEL.into()),
+            timestamp: None,
+            compaction: None,
+            summary: Some(SummaryResult::Text {
+                summary: TextSummary {
+                    text: summary_text.clone(),
+                },
+            }),
+        })
+        .unwrap();
+        let baseline = ContentBlob::json(&CompactedContext {
+            source_capture: source_capture.reference().clone(),
+            checkpoint: ContextCheckpoint {
+                mode: CheckpointMode::Standalone,
+                covered_through: cut.through_sequence,
+                source_digest: dummy.digest.clone(),
+                previous_checkpoint_id: None,
+                summary: CheckpointContent::Text(summary_text),
+                summary_step_id: summary_step,
+            },
+            native: None,
+            summary_origin: None,
+            memory_projection: None,
+            work_facts_delta: None,
+        })
+        .unwrap();
+        fx.owner
+            .durable
+            .append(
+                &claim,
+                (&view).into(),
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: summary_step,
+                            request: summary_req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: summary_attempt,
+                            step: summary_step,
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: summary_attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: summary_attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage {
+                                input_tokens: Some(100),
+                                output_tokens: Some(20),
+                                cache_read_tokens: None,
+                                cache_write_tokens: None,
+                                reasoning_tokens: None,
+                            },
+                            protocol: closure,
+                        },
+                        UnixMillis(106),
+                    ),
+                    Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt: summary_attempt,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(107),
+                    ),
+                    Change::new(
+                        Fact::ContextCompacted {
+                            baseline: baseline.reference().clone(),
+                        },
+                        UnixMillis(108),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(109),
+                    ),
+                ],
+                vec![
+                    empty,
+                    surface,
+                    source_capture,
+                    provenance,
+                    summary_req,
+                    baseline,
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut handoff_spec = view.spec.clone();
+        handoff_spec.trigger = Trigger::CheckpointHandoff { source: reader };
+        let handoff_input =
+            ContentBlob::json(&RunInput::CheckpointHandoff { source: reader }).unwrap();
+        handoff_spec.input = handoff_input.reference().clone();
+        let handoff_admission = Admission::new(handoff_spec, UnixMillis(110), vec![handoff_input]);
+        let handoff = handoff_admission.run();
+        fx.owner.durable.admit(handoff_admission).await.unwrap();
+        fx.finish_run(handoff, Terminal::Failed, 111).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Waiting)]),
+            "completed source with a failed CheckpointHandoff tip must stay continuable"
+        );
+
+        let later = fx.admit_run(&baka, 120).await;
+        fx.finish_run(later, Terminal::Completed, 121).await;
+        assert_eq!(
+            queue
+                .worker_reports(baka.clone(), vec![(worker.clone(), run)], BTreeSet::new())
+                .await
+                .unwrap(),
+            BTreeMap::from([(run, WorkerReportStatus::Recoverable)])
+        );
+        let active = fx.admit_run(&baka, 122).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        let retry = fx
+            .finish_and_admit_pending(&baka, active, 123, wake_request_id(&worker, run), 130)
+            .await;
+        fx.finish_run(retry, Terminal::Completed, 131).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_final_reply_read_claims_failed_reader_and_truncated_oversized_reply_does_not()
+     {
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            composition::{CompositionSurface, RequestComposition},
+            context::{ModelClosureProtocol, ModelPurpose, PreparedContextBreakdown},
+            durable::{ModelAttemptId, RequestSpec, StepId},
+            history_snapshot::RequestSource,
+            model::{ModelFinishReason, ModelPart, ModelUsage, TextKind},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        async fn append_reply(fx: &WakeFixture, session: &str, run: RunId, body: String, at: i64) {
+            let claim = fx.owner.durable.claim(run).await.unwrap();
+            let view = fx.owner.durable.frontier(run).await.unwrap();
+            let cut = maka_agent_state::session_history::SessionHistory::new(
+                fx.owner.store.data_writer().unwrap(),
+                fx.owner.run_owner(),
+                session.to_owned(),
+            )
+            .capture()
+            .await
+            .unwrap();
+            let empty = ContentBlob::json(&serde_json::json!({})).unwrap();
+            let dummy = empty.reference().clone();
+            let source_capture = ContentBlob::json(&RequestSource {
+                cut: cut.clone(),
+                current: cut,
+                current_revision: view.revision,
+            })
+            .unwrap();
+            let provenance = ContentBlob::json(&serde_json::json!({
+                "resumeModel": null,
+                "compactionRequest": null,
+                "codexPreflight": null,
+                "routeIdentity": null,
+                "requestCompression": null,
+                "estimatedInputTokens": 50,
+                "breakdown": PreparedContextBreakdown::default(),
+                "modelContext": null,
+                "previousCheckpointId": null,
+            }))
+            .unwrap();
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let surface = ContentBlob::json(&CompositionSurface {
+                system_prompt: None,
+                tools: Vec::new(),
+                sources: Vec::new(),
+            })
+            .unwrap();
+            let req = ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                required_tool_choice: false,
+                required_tool_fallback_of: None,
+                compaction_recovery: None,
+                source_capture: source_capture.reference().clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: provenance.reference().clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy.clone()],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: fx.connection_id.clone(),
+                        connection_slug: "wake-fixture".into(),
+                        model: TEST_MODEL.into(),
+                    },
+                    model_id: TEST_MODEL.into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap();
+            let closure = serde_json::to_value(&ModelClosureProtocol {
+                model_time_ms: Some(10),
+                finish_reason: ModelFinishReason::Stop,
+                provider_options: None,
+                cache_read_reported: None,
+                response_id: None,
+                model: Some(TEST_MODEL.into()),
+                timestamp: None,
+                compaction: None,
+                summary: None,
+            })
+            .unwrap();
+            fx.owner
+                .durable
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![
+                        Change::new(
+                            Fact::StepPrepared {
+                                step,
+                                request: req.reference().clone(),
+                                adjudications: Vec::new(),
+                            },
+                            UnixMillis(at),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared { attempt, step },
+                            UnixMillis(at + 1),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt,
+                                upstream: serde_json::json!({}),
+                            },
+                            UnixMillis(at + 2),
+                        ),
+                        Change::new(
+                            Fact::ModelObserved {
+                                attempt,
+                                index: 0,
+                                part: ModelPart::Text {
+                                    text_kind: TextKind::Text,
+                                    text: body.into(),
+                                    provider_options: None,
+                                },
+                                continuation: None,
+                            },
+                            UnixMillis(at + 3),
+                        ),
+                        Change::new(
+                            Fact::ModelClosed {
+                                attempt,
+                                outcome: Outcome::Success,
+                                diagnostic: None,
+                                usage: ModelUsage {
+                                    input_tokens: Some(50),
+                                    output_tokens: Some(500),
+                                    cache_read_tokens: None,
+                                    cache_write_tokens: None,
+                                    reasoning_tokens: None,
+                                },
+                                protocol: closure,
+                            },
+                            UnixMillis(at + 4),
+                        ),
+                        Change::new(
+                            Fact::ModelCleanupObserved {
+                                attempt,
+                                cleanup: OperationCleanup::Confirmed,
+                            },
+                            UnixMillis(at + 5),
+                        ),
+                    ],
+                    vec![empty, surface, source_capture, provenance, req],
+                )
+                .await
+                .unwrap();
+        }
+
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+
+        // 1. 48 KiB final reply splits into 2 history chunks (>32 KiB) and is fully covered.
+        let worker = fx.session_id("multi_chunk_reply");
+        fx.create_worker_from(&baka, &worker, "Long reply", Some(&baka))
+            .await;
+        fx.watch_worker(&worker, None).await;
+
+        let runs = fx.owner.runs.state().await;
+        let run = fx.admit_run(&worker, 100).await;
+        let long_reply = format!(
+            "HEAD-MARKER
+{}
+TAIL-MARKER",
+            "a".repeat(48 * 1024)
+        );
+        append_reply(&fx, &worker, run, long_reply, 101).await;
+        fx.finish_run(run, Terminal::Completed, 110).await;
+        let comp_id = finished_run_identity(&worker, run);
+        let reader = fx
+            .admit_queued_message(&baka, &comp_id, &format!("m_{comp_id}"), 112)
+            .await;
+        drop(runs);
+        fx.owner
+            .baka
+            .mark_completion(&worker, run, true, Some(Terminal::Completed))
+            .await
+            .unwrap();
+        fx.finish_run(reader, Terminal::Failed, 113).await;
+
+        let claim = fx.claimed_run(&baka, 120).await;
+        let (_lease, scope) = fx.agent_scope(&baka, claim.run()).await;
+        let rendered = fx
+            .owner
+            .render_session_resource_snapshot(&worker, None, None, &scope)
+            .await
+            .unwrap();
+        assert!(rendered.markdown.contains("HEAD-MARKER"));
+        assert!(rendered.markdown.contains("TAIL-MARKER"));
+        assert_eq!(rendered.terminal_run, Some(run));
+
+        fx.owner
+            .claim_completion_on_resource_read(&worker, run, &scope)
+            .await
+            .unwrap();
+        fx.finish_run(claim.run(), Terminal::Completed, 121).await;
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            fx.owner.baka_work_items().await.unwrap().items[0].bucket,
+            WorkBucket::Done
+        );
+
+        // 2. Oversized (>192 KiB, >6 history pages) final reply is not covered from offset 0 -> no claim.
+        let huge_worker = fx.session_id("oversized_reply");
+        fx.create_worker_from(&baka, &huge_worker, "Huge reply", Some(&baka))
+            .await;
+        fx.watch_worker(&huge_worker, None).await;
+        let huge_run = fx.admit_run(&huge_worker, 200).await;
+        append_reply(&fx, &huge_worker, huge_run, "b".repeat(220 * 1024), 201).await;
+        fx.finish_run(huge_run, Terminal::Completed, 210).await;
+
+        let claim2 = fx.claimed_run(&baka, 220).await;
+        let (_lease2, scope2) = fx.agent_scope(&baka, claim2.run()).await;
+        let huge_rendered = fx
+            .owner
+            .render_session_resource_snapshot(&huge_worker, None, None, &scope2)
+            .await
+            .unwrap();
+        assert_eq!(huge_rendered.terminal_run, None);
+
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn archived_remote_member_with_failed_reviewing_does_not_enqueue_retry() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let baka = fx.open_baka().await;
+        let member = maka_agent_api::contract::WorkMemberRef {
+            root_id: "c".repeat(64),
+            session_id: fx.session_id("remote_archived_reviewing"),
+        };
+        let worker = member.qualified_id();
+        let binding = Uuid::new_v4();
+        fx.owner
+            .begin_remote_creation(&baka, &member.root_id, binding, WorkMode::Delegated)
+            .await
+            .unwrap();
+        fx.owner
+            .register_remote_creation(
+                &baka,
+                binding,
+                maka_agent_api::contract::cross_root::WorkSnapshot {
+                    member: WorkMember {
+                        root_id: member.root_id.clone(),
+                        session_id: member.session_id.clone(),
+                        title: "Archived remote".into(),
+                        adopted: false,
+                        archived: false,
+                        working: false,
+                        waiting: false,
+                        failed: false,
+                        preview: None,
+                        updated_at: now(),
+                    },
+                    output_sequence: 0,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let review_run = RunId::new();
+        let wake = wake_request_id(&worker, review_run);
+        let runs = fx.owner.runs.state().await;
+        let reader = fx
+            .admit_queued_message(&baka, &wake.0, &format!("m_{}", wake.0), 100)
+            .await;
+        fx.finish_run(reader, Terminal::Failed, 101).await;
+        drop(runs);
+
+        let key = watch_key(&worker);
+        let (rev, watch) = fx.owner.baka.read::<Watch>(&key).await.unwrap();
+        let mut watch = watch.unwrap();
+        watch.reviewing.insert(review_run, Terminal::Completed);
+        let snapshot = &mut watch.remote.as_mut().unwrap().snapshot;
+        snapshot.run = Some(review_run);
+        snapshot.terminal = Some(Terminal::Completed);
+        snapshot.member.archived = true;
+        fx.owner
+            .baka
+            .storage
+            .batch(vec![Baka::mutation(key, rev, &watch).unwrap()])
+            .await
+            .unwrap();
+
+        let later = fx.admit_run(&baka, 105).await;
+        fx.finish_run(later, Terminal::Completed, 106).await;
+
+        let queue = fx.owner.durable.queue();
+        assert_eq!(
+            queue
+                .worker_reports(
+                    baka.clone(),
+                    vec![(worker.clone(), review_run)],
+                    BTreeSet::new()
+                )
+                .await
+                .unwrap(),
+            BTreeMap::from([(review_run, WorkerReportStatus::Recoverable)])
+        );
+        let rev_before = queue.revision(baka.clone()).await.unwrap();
+        fx.owner.wake_baka_pass().await.unwrap();
+        assert_eq!(
+            queue.revision(baka.clone()).await.unwrap(),
+            rev_before,
+            "archived remote member must not enqueue a stale retry"
+        );
+        assert!(
+            queue
+                .entry(baka, RequestId(finished_run_identity(&worker, review_run)))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         drop(gate);
         fx.close().await;

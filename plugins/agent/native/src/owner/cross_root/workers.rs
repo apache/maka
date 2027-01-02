@@ -24,7 +24,87 @@ use maka_agent_state::{
     session_catalog::SessionProgress,
 };
 
+pub(super) fn validate_interactions(snapshot: &WorkSnapshot) -> Result<(), String> {
+    let Some(interaction) = &snapshot.interaction else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    if snapshot.run.is_none()
+        || snapshot.terminal.is_some()
+        || !snapshot.member.waiting
+        || matches!(interaction, WorkInteraction::Parallel(ids) if ids.len() < 2)
+        || interaction
+            .requests()
+            .iter()
+            .any(|id| entity_id(id).is_err() || !seen.insert(id))
+    {
+        return Err("cross_root_invalid_work_interactions".into());
+    }
+    Ok(())
+}
+
+// Older Hosts reject this unit action in their JSON Schema validator before dispatch.
+const UNKNOWN_INTERACTION_PROBE: &str = r#"{"kind":"work_interaction_support"} is not valid under any of the schemas listed in the 'oneOf' keyword"#;
+
+fn parallel_interactions_supported(
+    response: Result<bool, RootCallError>,
+) -> Result<bool, RootCallError> {
+    match response {
+        Err(RootCallError::Rejected(reason)) if reason == UNKNOWN_INTERACTION_PROBE => Ok(false),
+        other => other,
+    }
+}
+
 impl Owner {
+    async fn downgrade_interactions_if_needed(
+        &self,
+        root: &str,
+        snapshot: &mut WorkSnapshot,
+    ) -> Result<bool, RootCallError> {
+        let Some(WorkInteraction::Parallel(requests)) = &mut snapshot.interaction else {
+            return Ok(false);
+        };
+        let op_id = Uuid::new_v4();
+        let probe = Operation {
+            op_id,
+            source_root: self.data_source.state_domain.clone(),
+            target_root: root.to_owned(),
+            hop_count: 0,
+            action: Action::WorkInteractionSupport,
+        };
+        if parallel_interactions_supported(self.call_root(op_id, probe).await)? {
+            return Ok(false);
+        }
+        snapshot.interaction = Some(WorkInteraction::One(requests.remove(0)));
+        Ok(true)
+    }
+
+    pub(super) async fn work_update_payload(
+        &self,
+        root: &str,
+        request: Value,
+        mut update: WorkUpdate,
+    ) -> Result<Value, RootCallError> {
+        if !self
+            .downgrade_interactions_if_needed(root, &mut update.snapshot)
+            .await?
+        {
+            return Ok(request);
+        }
+        // A receipt can be lost across a peer upgrade. Different digests must never share an Inbox id.
+        let original = update_id(update.binding_id, root, update.version);
+        payload(Operation {
+            op_id: related_id(original, &["single-interaction"]),
+            source_root: self.data_source.state_domain.clone(),
+            target_root: root.to_owned(),
+            hop_count: 0,
+            action: Action::WorkUpdate {
+                update: Box::new(update),
+            },
+        })
+        .map_err(RootCallError::Rejected)
+    }
+
     fn work_operation(
         &self,
         member: &WorkMemberRef,
@@ -90,6 +170,7 @@ impl Owner {
         {
             return Err("cross_root_wrong_worker".into());
         }
+        validate_interactions(&snapshot)?;
         Ok(snapshot)
     }
 
@@ -164,7 +245,10 @@ impl Owner {
                     return Err("baka_ordinary_session_required".into());
                 }
                 let queue_revision = progress.queue_revision;
-                let snapshot = self.worker_snapshot(progress, true).await?;
+                let mut snapshot = self.worker_snapshot(progress, true).await?;
+                self.downgrade_interactions_if_needed(&target.root, &mut snapshot)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 Some((snapshot, queue_revision))
             }
             WorkBinding::Unbind { binding_id } => {
@@ -416,7 +500,11 @@ impl Owner {
                 .await
                 .map_err(|e| e.to_string())?
                 .remove(&run)
-                .and_then(|ids| ids.into_iter().next())
+                .and_then(|mut requests| match requests.len() {
+                    0 => None,
+                    1 => requests.pop().map(WorkInteraction::One),
+                    _ => Some(WorkInteraction::Parallel(requests)),
+                })
         } else {
             None
         };
@@ -660,6 +748,29 @@ impl Owner {
 enum PublicationEnd {
     Stopped,
     Stale,
+}
+
+#[test]
+fn parallel_questions_preserve_peer_failures_except_the_legacy_probe_rejection() {
+    use RootCallError::{Rejected, Unavailable};
+
+    let support = parallel_interactions_supported;
+    assert!(support(Ok(true)).unwrap());
+    assert!(!support(Ok(false)).unwrap());
+    assert!(!support(Err(Rejected(UNKNOWN_INTERACTION_PROBE.into()))).unwrap());
+    for reason in [
+        "cross_root_wrong_destination",
+        "agent_input_invalid",
+        "request aborted",
+    ] {
+        assert!(
+            matches!(support(Err(Rejected(reason.into()))), Err(Rejected(message)) if message == reason)
+        );
+    }
+    assert!(matches!(
+        support(Err(Unavailable(UNKNOWN_INTERACTION_PROBE.into()))),
+        Err(Unavailable(message)) if message == UNKNOWN_INTERACTION_PROBE
+    ));
 }
 
 #[cfg(test)]

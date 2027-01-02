@@ -50,7 +50,7 @@ mod local;
 
 pub(in crate::owner) use codex_cloud::CodexVideoUploadCache;
 
-pub(in crate::owner) const NAME: &str = "VideoView";
+pub(crate) const NAME: &str = "VideoView";
 const PRESENTATION: &str = "maka.agent.Builtin@1/VideoView";
 
 const DESCRIPTION: &str = "Inspect a local workspace video or session video attachment (attachment:<id> or maka://session/...) by extracting timestamped frames and optional audio. Calling with only `path` returns metadata and an overview window. Specify `start`/`end` (seconds), `fps`, `resolution` (short side px, default 360), `modalities` (`frames`, `audio`, or `[]` for metadata only), or `cursor` (`next_cursor` from a previous call) to zoom into details or paginate.";
@@ -150,7 +150,7 @@ impl PreparedVideoSource {
     }
 }
 
-pub(in crate::owner) fn declaration() -> ToolRegistration {
+pub(crate) fn declaration() -> ToolRegistration {
     ToolRegistration {
         definition: ToolDefinition {
             provider: None,
@@ -188,7 +188,9 @@ struct VideoViewBinding {
     access: Arc<RunAccess>,
 }
 
-fn should_expose_video_view(modalities: maka_agent_facts::configuration::InputModalities) -> bool {
+pub(crate) fn should_expose_video_view(
+    modalities: maka_agent_facts::configuration::InputModalities,
+) -> bool {
     !modalities.video && modalities.image
 }
 

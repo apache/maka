@@ -32,6 +32,7 @@ pub struct WriteReceipt {
     pub accepted_bytes: usize,
     pub resized: bool,
     pub resize_changed: bool,
+    pub secret_input: bool,
     /// The worker's committed parser cut when transport acceptance settles.
     pub record: Arc<ShellObservation>,
 }

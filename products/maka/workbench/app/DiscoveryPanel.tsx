@@ -94,28 +94,32 @@ import { readSettingsModels } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
   Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontSizes,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietFocusStyle,
-  useBakaNavigation,
-  radius,
-  selectedRowStyle,
-  stateLayer,
-  textTooltip,
-  headerControlStyle,
-  fontWeights,
-  ViewSegmentGroup,
-  ViewSegment,
-} from './ui';
+  SegmentedControl,
+  dropdownMotionConfig,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveHeaderControlStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuRowStyle,
+  resolveReadingTextStyle,
+  resolveSecondaryTextStyle,
+  resolveSelectedRowStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
+import { useBakaNavigation } from './bakaNavigation';
+
+function resolveCodeTextStyle(theme: ResolvedTheme) {
+  return {
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
 import { sameValue } from '../../../../plugins/shared/value';
 import { settingsValue } from './settingsOperations';
 
@@ -139,13 +143,19 @@ const formRow = {
   justifyContent: 'space-between',
   gap: 12,
 } as const;
-const formDivider = () => ({
-  borderTopWidth: 1,
-  borderTopColor: C.lineSoft,
-  paddingTop: 14,
-  gap: 8,
-});
-const formLabel = () => ({ ...bodyTextStyle, color: C.text, flexShrink: 1 });
+const formDivider = () => {
+  const theme = useResolvedTheme();
+  return {
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.lineSoft,
+    paddingTop: 14,
+    gap: 8,
+  };
+};
+const formLabel = () => {
+  const theme = useResolvedTheme();
+  return { ...resolveReadingTextStyle(theme), color: theme.colors.text, flexShrink: 1 };
+};
 
 type DiscoveryModelDisplay = Pick<
   SettingsModelChoice,
@@ -164,6 +174,7 @@ function DiscoveryModelField(props: {
   change(choice: SettingsModelChoice): void;
   configure(): void;
 }) {
+  const theme = () => useResolvedTheme();
   const choices = signal<SettingsModelChoice[]>([]);
   const loading = signal(true),
     failure = signal('');
@@ -223,18 +234,26 @@ function DiscoveryModelField(props: {
       />
       <If when={current()}>
         {(choice) => (
-          <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'right' }}>
+          <Text
+            style={{
+              ...resolveSecondaryTextStyle(theme()),
+              color: theme().colors.muted,
+              textAlign: 'right',
+            }}
+          >
             {choice().connectionName}
           </Text>
         )}
       </If>
       <If when={props.nativeFallbackNotice}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
           {tr('Proactive discovery currently runs on native API model connections.')}
         </Text>
       </If>
       <If when={failure()}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{failure()}</Text>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}>
+          {failure()}
+        </Text>
         <SettingsButton label={tr('Retry')} tone="quiet" onPress={() => void load()} />
       </If>
       <If when={!loading() && !failure() && !choices().length}>
@@ -249,19 +268,30 @@ function DiscoveryModelField(props: {
 }
 
 export function DiscoveryPanel(props: Props) {
+  const theme = () => useResolvedTheme();
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), 'panel');
   const navigation = useBakaNavigation();
   const open = signal(false);
   return (
     <If when={!navigation?.ownsDiscovery()}>
       <Button
+        emphasis="quiet"
+        surface="panel"
         accessibilityLabel={tr('Proactive discovery')}
-        tooltip={textTooltip(() => tr('Proactive discovery'))}
-        style={{ ...headerControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
+        tooltip={tr('Proactive discovery')}
+        style={{
+          ...resolveHeaderControlStyle(theme()),
+          flexDirection: 'row',
+          gap: 6,
+          alignItems: 'center',
+        }}
         onPress={inputAction(() => open.set(true), null)}
-        focusStyle={quietFocusStyle()}
+        focusStyle={resolveFocusRingStyle(theme())}
       >
-        <Icon name="activity" color={C.secondary} />
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Proactive discovery')}</Text>
+        <Icon name="activity" color={panelText().secondary} />
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: panelText().secondary }}>
+          {tr('Proactive discovery')}
+        </Text>
       </Button>
       <If when={open()}>
         <DiscoveryDialog {...props} close={() => open.set(false)} />
@@ -271,12 +301,18 @@ export function DiscoveryPanel(props: Props) {
 }
 
 export function DiscoveryWorkspace(props: WorkspaceProps) {
+  const theme = () => useResolvedTheme();
   return <DiscoveryDialog {...props} workspace />;
 }
 
 export function DiscoveryDialog(
   props: (Props & { close(): void; workspace?: false }) | (WorkspaceProps & { workspace: true }),
 ) {
+  const theme = () => useResolvedTheme();
+  const panelText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'panel', { includeSelected: true });
+  const floatingText = () =>
+    resolveInteractiveSurfaceTextColors(theme(), 'floating', { includeSelected: true });
   const narrow = () => props.workspace || windowSize().width < 440;
   const timeFormat = new Intl.DateTimeFormat(currentLocale(), {
     month: '2-digit',
@@ -984,7 +1020,7 @@ export function DiscoveryDialog(
         contentStyle={{ gap: 12, paddingRight: props.workspace ? 0 : 4 }}
       >
         <If when={showLoading()}>
-          <LoadingIndicator label={tr('Loading…')} color={C.muted} />
+          <LoadingIndicator label={tr('Loading…')} color={theme().colors.muted} />
         </If>
         <If when={!editing() && visibleTasks().length > 0}>
           <View style={{ gap: 2 }}>
@@ -1005,37 +1041,41 @@ export function DiscoveryDialog(
                       gap: stackReview() ? 0 : 8,
                       paddingBottom: stackReview() ? 8 : 0,
                       paddingRight: 8,
-                      borderRadius: radius(8),
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
                       ...(current()
-                        ? selectedRowStyle()
+                        ? resolveSelectedRowStyle(theme())
                         : hovered() && !busy()
-                          ? { backgroundColor: stateLayer('hover') }
+                          ? { backgroundColor: theme().surfaces.panel.states.hover }
                           : {}),
                     }}
                   >
                     <Button
+                      emphasis="bare"
+                      surface="panel"
                       accessibilityLabel={plan().title}
-                      tooltip={textTooltip(() => plan().title)}
+                      tooltip={plan().title}
                       selected={current()}
                       disabled={busy()}
                       onPress={() => void select(plan().id)}
-                      surface="bare"
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={resolveFocusRingStyle(theme())}
                       style={{
                         flex: stackReview() ? undefined : 1,
                         minWidth: 0,
+                        minHeight: 0,
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
                         paddingHorizontal: 10,
                         paddingVertical: 8,
-                        borderRadius: radius(8),
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
                         gap: 2,
                       }}
                     >
                       <Text
                         style={[
                           {
-                            ...bodyTextStyle,
-                            color: C.text,
-                            fontWeight: current() ? fontWeights.medium : undefined,
+                            ...resolveReadingTextStyle(theme()),
+                            color: panelText().text,
+                            fontWeight: current() ? FONT_WEIGHTS.medium : undefined,
                           },
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
@@ -1044,9 +1084,11 @@ export function DiscoveryDialog(
                       </Text>
                       <Text
                         style={{
-                          ...captionTextStyle,
+                          ...resolveSecondaryTextStyle(theme()),
                           fontVariant: ['tabular-nums'],
-                          color: awaitingApproval(plan()) ? C.accentText : C.secondary,
+                          color: awaitingApproval(plan())
+                            ? panelText().accent
+                            : panelText().secondary,
                         }}
                       >
                         {planStatus(plan())}
@@ -1097,32 +1139,35 @@ export function DiscoveryDialog(
                 ? formDivider()
                 : {
                     padding: 12,
-                    borderRadius: radius(10),
-                    backgroundColor: C.card,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    borderRadius: resolveThemeNominalRadius(theme(), 10),
+                    backgroundColor: theme().surfaces.group.background,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                     gap: 6,
                   },
               { pointerEvents: stale() ? 'none' : 'auto' },
             ]}
           >
             <View style={formRow}>
-              <Text style={{ ...formLabel(), fontWeight: fontWeights.medium }}>{tr(state())}</Text>
+              <Text style={{ ...formLabel(), fontWeight: FONT_WEIGHTS.medium }}>{tr(state())}</Text>
               <Menu
                 align="end"
                 offset={4}
                 margin={8}
-                {...dropdownMotionProps('bottom', 'end')}
-                popupStyle={{ ...floatingStyle(), minWidth: 144 }}
+                {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+                popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 144 }}
                 trigger={
                   <Button
+                    emphasis="quiet"
+                    surface="panel"
+                    pressScale="icon"
                     accessibilityLabel={tr('More')}
-                    tooltip={textTooltip(() => tr('More'))}
+                    tooltip={tr('More')}
                     disabled={deleteDisabled() || deleting()}
-                    style={headerControlStyle()}
-                    focusStyle={quietFocusStyle()}
+                    style={resolveHeaderControlStyle(theme())}
+                    focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon name="more" color={C.secondary} />
+                    <Icon name="more" color={panelText().secondary} />
                   </Button>
                 }
               >
@@ -1130,22 +1175,37 @@ export function DiscoveryDialog(
                   accessibilityLabel={tr('Delete')}
                   disabled={deleteDisabled() || deleting()}
                   onSelect={() => deleting.set(true)}
-                  style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
-                  focusStyle={menuRowHoverStyle()}
+                  style={resolveMenuRowStyle(theme())}
+                  hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
+                  focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 >
-                  <Icon name="trash" size={14} color={C.danger} />
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete')}</Text>
+                  <Icon name="trash" size={14} color={floatingText().danger} />
+                  <Text
+                    style={{
+                      ...resolveSecondaryTextStyle(theme()),
+                      color: floatingText().danger,
+                    }}
+                  >
+                    {tr('Delete')}
+                  </Text>
                 </MenuItem>
               </Menu>
             </View>
             <Text
-              style={{ ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] }}
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.secondary,
+                fontVariant: ['tabular-nums'],
+              }}
             >
               {tr('Discovery next check')}: {nextCheck()}
             </Text>
             <Text
-              style={{ ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] }}
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.secondary,
+                fontVariant: ['tabular-nums'],
+              }}
             >
               {tr('Discovery last check')}:{' '}
               {last()
@@ -1153,12 +1213,20 @@ export function DiscoveryDialog(
                 : tr('Discovery no history')}
             </Text>
             <If when={narrow()}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.secondary }}
+              >
                 {formatScheduleCaption(detail()!.task.schedule, detail()!.timezone, zone)}
               </Text>
             </If>
             <If when={detail()!.task.lastError && !needsRenewedApproval()}>
-              <Text style={{ ...captionTextStyle, color: C.danger, userSelect: 'text' }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: theme().colors.danger,
+                  userSelect: 'text',
+                }}
+              >
                 {detail()!.task.lastError}
               </Text>
             </If>
@@ -1198,7 +1266,9 @@ export function DiscoveryDialog(
         </If>
         <If when={!editing() && snapshot() !== null}>
           <View style={{ gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text
+              style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.secondary }}
+            >
               {tr('Discovery permissions')}:{' '}
               {resolvedWorkerTools() === 'session'
                 ? tr('Use standard Session tools') +
@@ -1207,12 +1277,20 @@ export function DiscoveryDialog(
                 : tr('Use read-only investigation tools')}
             </Text>
             <If when={planSelection() != null}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.secondary }}
+              >
                 {discoverySelectionLabel(planSelection()!)}
               </Text>
             </If>
             <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              <Text style={{ ...captionTextStyle, color: C.secondary, flexShrink: 1 }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: theme().colors.secondary,
+                  flexShrink: 1,
+                }}
+              >
                 {tr('Discovery model')}: {modelLabel()}
               </Text>
               <If when={editablePlan()}>
@@ -1230,7 +1308,11 @@ export function DiscoveryDialog(
             <View style={{ gap: 6 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text style={formLabel()}>{tr('Discovery direction')}</Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Optional')}</Text>
+                <Text
+                  style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}
+                >
+                  {tr('Optional')}
+                </Text>
               </View>
               <View style={{ height: platform.idiom === 'terminal' ? 40 : 56 }}>
                 <SettingsEditor
@@ -1248,7 +1330,12 @@ export function DiscoveryDialog(
                 <If
                   when={editingPlan()?.task.schedule.kind === 'script'}
                   else={
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                    <Text
+                      style={{
+                        ...resolveSecondaryTextStyle(theme()),
+                        color: theme().colors.secondary,
+                      }}
+                    >
                       {tr('Discovery existing schedule')}
                     </Text>
                   }
@@ -1258,14 +1345,19 @@ export function DiscoveryDialog(
                       <View style={{ gap: 2 }}>
                         <Text
                           style={{
-                            ...bodyTextStyle,
-                            color: C.text,
-                            fontWeight: fontWeights.medium,
+                            ...resolveReadingTextStyle(theme()),
+                            color: theme().colors.text,
+                            fontWeight: FONT_WEIGHTS.medium,
                           }}
                         >
                           {tr('Script condition')}
                         </Text>
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        <Text
+                          style={{
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: theme().colors.secondary,
+                          }}
+                        >
                           {(() => {
                             const plan = editingPlan();
                             if (!plan || plan.task.schedule.kind !== 'script') return '';
@@ -1275,19 +1367,19 @@ export function DiscoveryDialog(
                       </View>
                       <View
                         style={{
-                          borderRadius: radius(8),
-                          backgroundColor: C.surface,
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
+                          borderRadius: resolveThemeNominalRadius(theme(), 8),
+                          backgroundColor: theme().colors.surface,
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: theme().colors.lineSoft,
                           overflow: 'hidden',
                         }}
                       >
                         <Scroll style={{ maxHeight: 200 }} contentStyle={{ padding: 12 }}>
                           <Text
                             style={{
-                              ...codeTextStyle,
-                              fontSize: fontSizes.caption,
-                              color: C.text,
+                              ...resolveCodeTextStyle(theme()),
+                              fontSize: FONT_SIZES.caption,
+                              color: theme().colors.text,
                               userSelect: 'text',
                             }}
                           >
@@ -1317,7 +1409,12 @@ export function DiscoveryDialog(
                   <If when={!narrow()}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       {intervalInput()}
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      <Text
+                        style={{
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: theme().colors.secondary,
+                        }}
+                      >
                         {tr('Discovery minutes')}
                       </Text>
                     </View>
@@ -1332,7 +1429,9 @@ export function DiscoveryDialog(
               </If>
               <If when={intervalError()}>
                 {(reason) => (
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                  <Text
+                    style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}
+                  >
                     {tr(
                       reason() === 'too_long'
                         ? 'Discovery interval too long'
@@ -1362,37 +1461,30 @@ export function DiscoveryDialog(
           <View style={formDivider()}>
             <View style={narrow() ? { gap: 6 } : { ...formRow, flexWrap: 'wrap' }}>
               <Text style={formLabel()}>{tr('Discovery permissions')}</Text>
-              <ViewSegmentGroup
+              <SegmentedControl
+                size="sm"
                 accessibilityLabel={tr('Discovery permissions')}
-                style={narrow() ? { alignItems: 'stretch' } : undefined}
-              >
-                <Each of={['read_only', 'session'] as const} key={(profile) => profile}>
-                  {(profile) => (
-                    <ViewSegment
-                      label={tr(
-                        profile() === 'read_only'
-                          ? 'Use read-only investigation tools'
-                          : 'Use standard Session tools',
-                      )}
-                      style={
-                        narrow()
-                          ? {
-                              flex: 1,
-                              minWidth: 0,
-                              minHeight: 32,
-                              paddingHorizontal: 4,
-                              paddingVertical: 4,
-                            }
-                          : settingsSegmentStyle()
+                fullWidth={narrow()}
+                options={[
+                  { value: 'read_only' as const, label: tr('Use read-only investigation tools') },
+                  { value: 'session' as const, label: tr('Use standard Session tools') },
+                ]}
+                value={workerTools()}
+                disabled={busy() || !basis()}
+                onChange={(profile) => changeWorkerTools(profile)}
+                segmentStyle={
+                  narrow()
+                    ? {
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 32,
+                        paddingHorizontal: 4,
+                        paddingVertical: 4,
                       }
-                      textStyle={{ ...captionTextStyle, textAlign: 'center' }}
-                      selected={workerTools() === profile()}
-                      disabled={busy() || !basis()}
-                      onPress={() => changeWorkerTools(profile())}
-                    />
-                  )}
-                </Each>
-              </ViewSegmentGroup>
+                    : settingsSegmentStyle()
+                }
+                textStyle={{ ...resolveSecondaryTextStyle(theme()), textAlign: 'center' }}
+              />
             </View>
             <If when={toolPreview() !== null}>
               <DiscoveryToolPicker
@@ -1403,7 +1495,7 @@ export function DiscoveryDialog(
               />
             </If>
             <If when={workerTools() === 'session' && formTarget()}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
                 {tr('Discovery workspace scope', {
                   access: accessLabel(formTarget()!.permissions.access),
                 })}
@@ -1411,20 +1503,20 @@ export function DiscoveryDialog(
               </Text>
             </If>
             <If when={toolPreview() && Object.values(selectedTools()).includes('read_files')}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
                 {tr('Discovery Read scope')}
               </Text>
             </If>
           </View>
           <If when={unavailableEditTarget()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>
+            <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}>
               {tr('Discovery plan changed')}
             </Text>
             {action('New discovery plan', () => leave(() => void edit(true)))}
           </If>
         </If>
         <If when={!editing() && detail()?.task.status === 'paused' && !detail()?.approved}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.muted }}>
             {tr(
               resolvedWorkerTools() === 'session'
                 ? 'Discovery permission notice'
@@ -1434,25 +1526,31 @@ export function DiscoveryDialog(
         </If>
       </Scroll>
       <If when={Boolean(error() || (!appUpdater.isInstalling() && watchError()))}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>
+        <Text style={{ ...resolveSecondaryTextStyle(theme()), color: theme().colors.danger }}>
           {renderText(error() || (appUpdater.isInstalling() ? '' : watchError()))}
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>
-        <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
+        <View
+          style={{ height: theme().geometry.lineWidth, backgroundColor: theme().colors.lineSoft }}
+        />
       </If>
       <If when={pendingDiscard()}>
         {(exit) => (
           <DialogFooter>
             <Text
-              style={{ ...captionTextStyle, color: C.text, width: narrow() ? '100%' : undefined }}
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.text,
+                width: narrow() ? '100%' : undefined,
+              }}
             >
               {tr('Discard unsaved changes?')}
             </Text>
             {action('Keep editing', cancel)}
             <SettingsButton
               label={tr('Discard changes')}
-              fill={C.panel}
+              fill={theme().surfaces.panel.background}
               tone="danger"
               onPress={() => {
                 const proceed = exit();
@@ -1469,8 +1567,8 @@ export function DiscoveryDialog(
           <If when={editing() && !deleting()}>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.muted,
                 flexGrow: 1,
                 flexBasis: narrow() ? '100%' : 0,
               }}
@@ -1480,7 +1578,11 @@ export function DiscoveryDialog(
           </If>
           <If when={deleting()}>
             <Text
-              style={{ ...captionTextStyle, color: C.text, width: narrow() ? '100%' : undefined }}
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.text,
+                width: narrow() ? '100%' : undefined,
+              }}
             >
               {tr('Delete discovery plan?')}
             </Text>
@@ -1500,6 +1602,7 @@ export function DiscoveryDialog(
           <If when={!deleting()}>
             <If when={!watching()}>{action('Refresh', () => void watch())}</If>
             <If when={editing()}>
+              {' '}
               <SettingsButton
                 label={tr('Cancel')}
                 tone="quiet"
@@ -1546,21 +1649,27 @@ export function DiscoveryDialog(
         {props.header(
           <If when={!editing() && tasks().length > 0}>
             <Button
+              emphasis="quiet"
+              surface="panel"
               pressScale="icon"
               accessibilityLabel={tr('New discovery plan')}
-              tooltip={textTooltip(() => tr('New discovery plan'), 'bottom')}
+              tooltip={tr('New discovery plan')}
+              tooltipPlacement="bottom"
               disabled={busy() || deleting()}
               onPress={() => void edit(true)}
               style={{
                 width: COMPACT_HEADER_BUTTON_SIZE,
+                minHeight: COMPACT_HEADER_BUTTON_SIZE,
                 height: COMPACT_HEADER_BUTTON_SIZE,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 alignItems: 'center',
                 justifyContent: 'center',
-                borderRadius: radius(COMPACT_HEADER_BUTTON_RADIUS),
+                borderRadius: resolveThemeNominalRadius(theme(), COMPACT_HEADER_BUTTON_RADIUS),
                 flexShrink: 0,
               }}
             >
-              <Icon name="plus" size={16} color={C.secondary} />
+              <Icon name="plus" size={16} color={panelText().secondary} />
             </Button>
           </If>,
         )}

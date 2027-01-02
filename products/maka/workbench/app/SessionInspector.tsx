@@ -30,7 +30,7 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Popover, Tab } from 'nsh/base';
+import { Tab } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 
 import type {
@@ -61,35 +61,36 @@ import {
 } from './reviewState';
 import {
   Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  dropdownMotionProps,
-  floatingElevation,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
+  FONT_SIZES,
+  FONT_WEIGHTS,
   IconButton,
-  ink,
-  isTouchIdiom,
-  layered,
-  lineWidth,
-  menuDetailTextStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
+  Popover,
   SearchClearButton,
-  sectionHeaderTextStyle,
-  sheetStyle,
-  textTooltip,
-  ViewSegmentGroup,
-} from './ui';
+  Tooltip,
+  alphaHex,
+  dropdownMotionConfig,
+  layeredColor,
+  resolveControlStyle,
+  resolveFloatingElevation,
+  resolveFloatingSurfaceStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveMenuRowStyle,
+  resolveSecondaryTextStyle,
+  resolveSectionHeaderStyle,
+  resolveSheetStyle,
+  resolveThemeNominalRadius,
+  resolveViewSegmentRecipe,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { platform } from 'nsh';
+import { ViewSegmentGroup } from './ViewSegment';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
+
+const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
 
 export type InspectorTab = 'assets' | 'workspace';
 
@@ -364,10 +365,14 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const panelColor = () => (props.floating ? C.floating : C.sheet);
-  const sectionTitleStyle = sectionHeaderTextStyle;
+  const theme = () => useResolvedTheme();
+  const panelSurface = () => (props.floating ? 'floating' : 'sheet') as 'floating' | 'sheet';
+  const panelColor = () => theme().surfaces[panelSurface()].background;
+  const panelText = () => resolveInteractiveSurfaceTextColors(theme(), panelSurface());
+  const floatingText = () => resolveInteractiveSurfaceTextColors(theme(), 'floating');
+  const sectionTitleStyle = () => resolveSectionHeaderStyle(theme(), panelSurface());
   const divider = () => (
-    <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: 12 }} />
+    <View style={{ height: 1, backgroundColor: theme().colors.lineSoft, marginHorizontal: 12 }} />
   );
 
   const openAsset = (link: SessionLink, restoreFocus: () => boolean) => {
@@ -380,20 +385,29 @@ export function SessionInspector(props: {
 
   function InspectorTabButton(tabProps: { id: InspectorTab; label: string; count?: () => number }) {
     const selected = () => activeTab() === tabProps.id;
+    const seg = () => resolveViewSegmentRecipe(theme(), panelSurface());
     return (
       <Tab
         accessibilityLabel={tabProps.label}
         selected={selected()}
         onPress={() => selectTab(tabProps.id)}
-        hoverStyle={selected() ? undefined : quietHoverStyle()}
-        activeStyle={selected() ? undefined : quietActiveStyle()}
-        focusVisibleStyle={quietFocusStyle()}
+        hoverStyle={
+          selected()
+            ? { backgroundColor: theme().terminal ? theme().colors.raised : 'transparent' }
+            : { backgroundColor: seg().hoverBackgroundColor }
+        }
+        activeStyle={
+          selected()
+            ? { backgroundColor: theme().terminal ? theme().colors.pressed : 'transparent' }
+            : { backgroundColor: seg().pressBackgroundColor }
+        }
+        focusVisibleStyle={resolveFocusRingStyle(theme())}
         style={{
           flex: 1,
           minWidth: 0,
           height: 26,
           paddingHorizontal: 8,
-          borderRadius: radius(PILL),
+          borderRadius: resolveThemeNominalRadius(theme(), PILL),
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'center',
@@ -404,10 +418,10 @@ export function SessionInspector(props: {
         <Text
           style={[
             {
-              fontSize: fontSizes.secondary,
+              fontSize: FONT_SIZES.secondary,
               lineHeight: 16,
-              color: selected() ? C.text : C.secondary,
-              fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+              color: selected() ? seg().selectedTextColor : seg().unselectedTextColor,
+              fontWeight: selected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
@@ -417,9 +431,10 @@ export function SessionInspector(props: {
         <If when={(tabProps.count?.() ?? 0) > 0}>
           <Text
             style={{
-              fontSize: fontSizes.small,
+              fontSize: FONT_SIZES.small,
               lineHeight: 14,
-              color: C.muted,
+              color: selected() ? seg().selectedTextColor : seg().unselectedTextColor,
+              fontVariant: ['tabular-nums'],
               flexShrink: 0,
             }}
           >
@@ -449,17 +464,17 @@ export function SessionInspector(props: {
           <View
             style={{
               height: 28,
-              borderRadius: radius(8),
-              backgroundColor: ink(0.04),
-              borderWidth: lineWidth(),
-              borderColor: searchFocused() ? C.accent : C.lineSoft,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
+              backgroundColor: `${theme().colors.text}${alphaHex(0.04)}`,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: searchFocused() ? theme().colors.accent : theme().colors.lineSoft,
               paddingHorizontal: 8,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
           >
-            <Icon name="search" size={13} color={C.muted} />
+            <Icon name="search" size={13} color={theme().colors.muted} />
             <Input
               ref={(node) => {
                 searchInput = node;
@@ -471,15 +486,16 @@ export function SessionInspector(props: {
               placeholder={tr('Filter assets…')}
               accessibilityLabel={tr('Filter assets…')}
               style={{
-                ...captionTextStyle,
+                ...resolveSecondaryTextStyle(theme()),
                 flex: 1,
                 minWidth: 0,
-                color: C.text,
-                placeholderColor: C.muted,
+                color: theme().colors.text,
+                placeholderColor: theme().colors.muted,
               }}
             />
             <SearchClearButton
               compact
+              surface={panelSurface()}
               visible={query().length > 0}
               label={tr('Clear search')}
               onPress={() => {
@@ -503,33 +519,43 @@ export function SessionInspector(props: {
               {(item) => {
                 const selected = () => assetFilter() === item().id;
                 const label = () => tr(item().labelKey);
+                const chipColors = () =>
+                  selected()
+                    ? resolveInteractiveSurfaceTextColors(theme(), panelSurface(), {
+                        backdrop: theme().colors.raised,
+                      })
+                    : panelText();
                 return (
                   <Button
+                    emphasis="subtle"
+                    surface={panelSurface()}
+                    backdrop={selected() ? theme().colors.raised : undefined}
                     role="tab"
                     accessibilityLabel={label()}
                     selected={selected()}
                     onPress={() => assetFilter.set(item().id)}
-                    surface={selected() ? 'bare' : 'quiet'}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
+                    hoverStyle={{ backgroundColor: chipColors().hoverBg }}
+                    activeStyle={{ backgroundColor: chipColors().pressBg }}
+                    focusVisibleStyle={resolveFocusRingStyle(theme())}
                     style={{
+                      minHeight: 22,
                       height: 22,
                       paddingHorizontal: 8,
-                      borderRadius: radius(PILL),
-                      borderWidth: lineWidth(),
-                      borderColor: selected() ? C.line : C.lineSoft,
-                      backgroundColor: selected() ? C.raised : 'transparent',
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: selected() ? theme().colors.line : theme().colors.lineSoft,
+                      backgroundColor: selected() ? theme().colors.raised : 'transparent',
                       justifyContent: 'center',
                       alignItems: 'center',
                     }}
                   >
                     <Text
                       style={{
-                        fontSize: fontSizes.small,
+                        fontSize: FONT_SIZES.small,
                         lineHeight: 14,
-                        color: selected() ? C.text : C.secondary,
-                        fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                        color: selected() ? chipColors().text : chipColors().secondary,
+                        fontWeight: selected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                       }}
                     >
                       {label()}
@@ -543,7 +569,14 @@ export function SessionInspector(props: {
 
         <If when={Boolean(props.scanError?.())}>
           <View style={{ paddingHorizontal: 12 }}>
-            <Text style={{ ...menuDetailTextStyle, color: C.danger }}>{props.scanError!()}</Text>
+            <Text
+              style={{
+                ...resolveMenuDetailTextStyle(theme()),
+                color: panelText().danger,
+              }}
+            >
+              {props.scanError!()}
+            </Text>
           </View>
         </If>
 
@@ -558,10 +591,22 @@ export function SessionInspector(props: {
                 alignItems: 'center',
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...resolveSecondaryTextStyle(theme()),
+                  color: theme().colors.secondary,
+                  textAlign: 'center',
+                }}
+              >
                 {tr('No assets in this session yet.')}
               </Text>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted, textAlign: 'center' }}>
+              <Text
+                style={{
+                  ...resolveMenuDetailTextStyle(theme()),
+                  color: theme().colors.muted,
+                  textAlign: 'center',
+                }}
+              >
                 {tr('Links, files, and attachments shared in messages appear here.')}
               </Text>
             </View>
@@ -578,28 +623,36 @@ export function SessionInspector(props: {
                   alignItems: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: theme().colors.secondary,
+                    textAlign: 'center',
+                  }}
+                >
                   {tr('No matching assets.')}
                 </Text>
                 <If when={hasActiveFilter()}>
                   <Button
+                    emphasis="subtle"
+                    surface={panelSurface()}
                     accessibilityLabel={tr('Clear filters')}
                     onPress={() => {
                       query.set('');
                       assetFilter.set('all');
                     }}
                     style={{
-                      ...controlStyle(),
+                      ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                       minHeight: 26,
                       paddingHorizontal: 10,
-                      paddingVertical: 4,
-                      borderRadius: radius(6),
+                      paddingVertical: 0,
+                      borderRadius: resolveThemeNominalRadius(theme(), 6),
                     }}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
+                    focusVisibleStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Text style={{ ...menuDetailTextStyle, color: C.text }}>
+                    <Text
+                      style={{ ...resolveMenuDetailTextStyle(theme()), color: panelText().text }}
+                    >
                       {tr('Clear filters')}
                     </Text>
                   </Button>
@@ -623,8 +676,13 @@ export function SessionInspector(props: {
                   const canCopyLink = () => !link().historyAttachment;
                   const rowHighlighted = () => !isTouchIdiom() && (hovered() || focused());
                   const actionsVisible = () => hovered() || focused() || isTouchIdiom();
-                  const rowSurfaceColor = () =>
-                    rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
+                  const rowSurfaceColor = () => {
+                    const t = theme();
+                    if (!rowHighlighted()) return panelColor();
+                    return t.terminal
+                      ? t.colors.raised
+                      : layeredColor(panelColor(), t.colors.text, 'hover', t.dark, t.highContrast);
+                  };
                   const restoreFocus = () => {
                     if (!ref) return false;
                     ref.focus();
@@ -648,7 +706,7 @@ export function SessionInspector(props: {
                         flexDirection: 'row',
                         alignItems: 'center',
                         minHeight: 40,
-                        borderRadius: radius(8),
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
                         backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
                       }}
                     >
@@ -661,6 +719,8 @@ export function SessionInspector(props: {
                         onJump={props.jumpToAsset ? jump : undefined}
                         trigger={
                           <Button
+                            emphasis="subtle"
+                            surface={panelSurface()}
                             ref={(node) => {
                               ref = node;
                             }}
@@ -671,7 +731,7 @@ export function SessionInspector(props: {
                               tr(kind()) +
                               (actorSummary() ? ', ' + actorSummary() : '')
                             }
-                            tooltip={textTooltip(() => link().copyTarget)}
+                            tooltip={<Tooltip content={link().copyTarget} />}
                             onPress={() => openAsset(link(), restoreFocus)}
                             style={{
                               width: '100%',
@@ -680,16 +740,25 @@ export function SessionInspector(props: {
                               paddingLeft: 8,
                               paddingRight: isTouchIdiom() ? 56 : 8,
                               paddingVertical: 5,
-                              borderRadius: radius(8),
+                              borderRadius: resolveThemeNominalRadius(theme(), 8),
                               flexDirection: 'row',
                               alignItems: 'center',
+                              justifyContent: 'flex-start',
                               gap: 8,
                             }}
-                            hoverStyle={isTouchIdiom() ? quietHoverStyle() : undefined}
-                            activeStyle={quietActiveStyle()}
-                            focusStyle={quietFocusStyle()}
+                            hoverStyle={
+                              isTouchIdiom()
+                                ? { backgroundColor: panelText().hoverBg }
+                                : { backgroundColor: 'transparent' }
+                            }
+                            activeStyle={{ backgroundColor: panelText().pressBg }}
+                            focusVisibleStyle={resolveFocusRingStyle(theme())}
                           >
-                            <Icon name={assetIcon(kind())} size={14} color={C.secondary} />
+                            <Icon
+                              name={assetIcon(kind())}
+                              size={14}
+                              color={panelText().secondary}
+                            />
                             <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                               <View
                                 style={{
@@ -702,11 +771,14 @@ export function SessionInspector(props: {
                                 <Text
                                   style={[
                                     {
-                                      ...captionTextStyle,
+                                      ...resolveSecondaryTextStyle(theme()),
                                       flex: 1,
                                       minWidth: 0,
-                                      color: kind() === 'Web page' ? C.accentText : C.text,
-                                      fontWeight: fontWeights.medium,
+                                      color:
+                                        kind() === 'Web page'
+                                          ? panelText().accent
+                                          : panelText().text,
+                                      fontWeight: FONT_WEIGHTS.medium,
                                     },
                                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                                   ]}
@@ -718,8 +790,8 @@ export function SessionInspector(props: {
                                     style={{
                                       paddingHorizontal: 5,
                                       height: 16,
-                                      borderRadius: radius(PILL),
-                                      backgroundColor: ink(0.06),
+                                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                                      backgroundColor: `${theme().colors.text}${alphaHex(0.06)}`,
                                       justifyContent: 'center',
                                       alignItems: 'center',
                                       flexShrink: 0,
@@ -727,9 +799,10 @@ export function SessionInspector(props: {
                                   >
                                     <Text
                                       style={{
-                                        fontSize: fontSizes.small,
+                                        fontSize: FONT_SIZES.small,
                                         lineHeight: 14,
-                                        color: C.secondary,
+                                        color: panelText().secondary,
+                                        fontVariant: ['tabular-nums'],
                                       }}
                                     >
                                       {`×${formatCount(link().occurrenceCount)}`}
@@ -740,8 +813,8 @@ export function SessionInspector(props: {
                               <Text
                                 style={[
                                   {
-                                    ...menuDetailTextStyle,
-                                    color: C.muted,
+                                    ...resolveMenuDetailTextStyle(theme()),
+                                    color: panelText().muted,
                                     minWidth: 0,
                                   },
                                   { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -764,7 +837,7 @@ export function SessionInspector(props: {
                             alignItems: 'center',
                             gap: 2,
                             paddingLeft: 8,
-                            borderRadius: radius(6),
+                            borderRadius: resolveThemeNominalRadius(theme(), 6),
                             backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
                             opacity: actionsVisible() ? 1 : 0,
                           },
@@ -773,7 +846,8 @@ export function SessionInspector(props: {
                       >
                         <If when={canCopyLink()}>
                           <IconButton
-                            compact
+                            size="sm"
+                            surface={panelSurface()}
                             label={tr('Copy link') + ' · ' + accessibleName()}
                             tooltip={tr('Copy link')}
                             icon="copy"
@@ -782,7 +856,8 @@ export function SessionInspector(props: {
                         </If>
                         <If when={props.jumpToAsset !== undefined}>
                           <IconButton
-                            compact
+                            size="sm"
+                            surface={panelSurface()}
                             label={tr('Jump to message') + ' · ' + accessibleName()}
                             tooltip={tr('Jump to message')}
                             icon="arrow"
@@ -796,22 +871,30 @@ export function SessionInspector(props: {
               </Each>
               <If when={filteredLinks().length > visibleLimit()}>
                 <Button
+                  emphasis="subtle"
+                  surface={panelSurface()}
                   onPress={() => visibleLimit.set(visibleLimit() + ASSET_PAGE_SIZE)}
                   style={{
                     marginTop: 6,
+                    minHeight: 28,
                     height: 28,
-                    borderRadius: radius(6),
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
                     alignItems: 'center',
                     justifyContent: 'center',
                     paddingHorizontal: 10,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    paddingVertical: 0,
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: panelText().secondary,
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
                     {`${tr('Show more')} (${formatCount(filteredLinks().length - visibleLimit())})`}
                   </Text>
                 </Button>
@@ -830,7 +913,13 @@ export function SessionInspector(props: {
         when={hasWorkspaceContent() || props.openFiles !== undefined}
         else={
           <View style={{ paddingHorizontal: 16, paddingVertical: 20, alignItems: 'center' }}>
-            <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+            <Text
+              style={{
+                ...resolveSecondaryTextStyle(theme()),
+                color: theme().colors.muted,
+                textAlign: 'center',
+              }}
+            >
               {tr('No workspace connected to this session.')}
             </Text>
           </View>
@@ -842,11 +931,13 @@ export function SessionInspector(props: {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Worktree reference')}</Text>
                 <Button
+                  emphasis="subtle"
+                  surface={panelSurface()}
                   accessibilityLabel={tr('Refresh')}
-                  tooltip={textTooltip(() => tr('Refresh'))}
+                  tooltip={<Tooltip content={tr('Refresh')} />}
                   onPress={() => void refreshGit()}
                   style={{
-                    ...controlStyle(),
+                    ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                     width: 24,
                     minHeight: 24,
                     height: 24,
@@ -854,22 +945,33 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="refresh" size={12} color={C.muted} />
+                  <Icon name="refresh" size={12} color={panelText().muted} />
                 </Button>
               </View>
               <If when={Boolean(repositoryError())}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{repositoryError()}</Text>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: panelText().danger,
+                  }}
+                >
+                  {repositoryError()}
+                </Text>
               </If>
               <If
                 when={worktrees().length > 1 && props.selectWorktree !== undefined}
                 else={
                   <View style={{ gap: 4, minWidth: 0 }}>
                     <Text
-                      tooltip={textTooltip(() => effectivePath())}
+                      tooltip={<Tooltip content={effectivePath()} />}
                       style={[
-                        { ...menuDetailTextStyle, color: C.text, minWidth: 0 },
+                        {
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.text,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1, userSelect: 'text' },
                       ]}
                     >
@@ -877,7 +979,11 @@ export function SessionInspector(props: {
                     </Text>
                     <Text
                       style={[
-                        { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
+                        {
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: theme().colors.muted,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -898,9 +1004,13 @@ export function SessionInspector(props: {
                   onSelect={(path) => props.selectWorktree?.(path)}
                 />
                 <Text
-                  tooltip={textTooltip(() => effectivePath())}
+                  tooltip={<Tooltip content={effectivePath()} />}
                   style={[
-                    { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
+                    {
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: theme().colors.muted,
+                      minWidth: 0,
+                    },
                     { numberOfLines: 1, userSelect: 'text' },
                   ]}
                 >
@@ -929,13 +1039,15 @@ export function SessionInspector(props: {
                   align="end"
                   offset={4}
                   margin={8}
-                  {...dropdownMotionProps('bottom', 'end')}
-                  popupStyle={{ ...floatingStyle(), width: 184 }}
+                  {...dropdownMotionConfig(theme(), 'bottom', 'end')}
+                  popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 184 }}
                   trigger={
                     <Button
+                      emphasis="subtle"
+                      surface={panelSurface()}
                       accessibilityLabel={tr('More')}
                       style={{
-                        ...controlStyle(),
+                        ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                         width: 24,
                         minHeight: 24,
                         height: 24,
@@ -943,39 +1055,63 @@ export function SessionInspector(props: {
                         paddingVertical: 0,
                         alignItems: 'center',
                       }}
-                      focusStyle={quietFocusStyle()}
+                      focusVisibleStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name="more" size={14} color={C.muted} />
+                      <Icon name="more" size={14} color={panelText().muted} />
                     </Button>
                   }
                 >
                   <View style={{ gap: 2 }}>
                     <If when={props.openFiles !== undefined}>
                       <Button
+                        emphasis="subtle"
+                        surface="floating"
                         accessibilityLabel={tr('Browse files')}
                         onPress={() => {
                           repoMenuOpen.set(false);
                           props.openFiles?.();
                         }}
-                        style={menuRowStyle()}
-                        focusStyle={quietFocusStyle()}
+                        style={{
+                          ...resolveMenuRowStyle(theme()),
+                          justifyContent: 'flex-start',
+                        }}
+                        focusVisibleStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="folder" size={14} color={C.secondary} />
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Files')}</Text>
+                        <Icon name="folder" size={14} color={floatingText().secondary} />
+                        <Text
+                          style={{
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: floatingText().text,
+                          }}
+                        >
+                          {tr('Files')}
+                        </Text>
                       </Button>
                     </If>
                     <If when={props.openLaunchpad !== undefined}>
                       <Button
+                        emphasis="subtle"
+                        surface="floating"
                         accessibilityLabel={tr('New tab')}
                         onPress={() => {
                           repoMenuOpen.set(false);
                           props.openLaunchpad?.();
                         }}
-                        style={menuRowStyle()}
-                        focusStyle={quietFocusStyle()}
+                        style={{
+                          ...resolveMenuRowStyle(theme()),
+                          justifyContent: 'flex-start',
+                        }}
+                        focusVisibleStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="globe" size={14} color={C.secondary} />
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('New tab')}</Text>
+                        <Icon name="globe" size={14} color={floatingText().secondary} />
+                        <Text
+                          style={{
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: floatingText().text,
+                          }}
+                        >
+                          {tr('New tab')}
+                        </Text>
                       </Button>
                     </If>
                   </View>
@@ -983,6 +1119,8 @@ export function SessionInspector(props: {
               </View>
 
               <Button
+                emphasis="subtle"
+                surface={panelSurface()}
                 accessibilityLabel={tr('Review workspace changes')}
                 onPress={() => props.openChanges?.(selectedWorktree())}
                 style={{
@@ -990,17 +1128,24 @@ export function SessionInspector(props: {
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   marginHorizontal: -8,
-                  borderRadius: radius(8),
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 8,
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
+                focusVisibleStyle={resolveFocusRingStyle(theme())}
               >
-                <Icon name="diff" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Changes')}</Text>
+                <Icon name="diff" size={14} color={panelText().secondary} />
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: panelText().text,
+                    flex: 1,
+                  }}
+                >
+                  {tr('Changes')}
+                </Text>
                 <If
                   when={
                     diffStats() !== null && (diffStats()!.added > 0 || diffStats()!.deleted > 0)
@@ -1009,9 +1154,9 @@ export function SessionInspector(props: {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <Text
                       style={{
-                        ...menuDetailTextStyle,
-                        color: C.success,
-                        fontWeight: fontWeights.medium,
+                        ...resolveMenuDetailTextStyle(theme()),
+                        color: panelText().success,
+                        fontWeight: FONT_WEIGHTS.medium,
                         fontVariant: ['tabular-nums'],
                       }}
                     >
@@ -1019,9 +1164,9 @@ export function SessionInspector(props: {
                     </Text>
                     <Text
                       style={{
-                        ...menuDetailTextStyle,
-                        color: C.danger,
-                        fontWeight: fontWeights.medium,
+                        ...resolveMenuDetailTextStyle(theme()),
+                        color: panelText().danger,
+                        fontWeight: FONT_WEIGHTS.medium,
                         fontVariant: ['tabular-nums'],
                       }}
                     >
@@ -1037,13 +1182,26 @@ export function SessionInspector(props: {
                     diffStats()!.files > 0
                   }
                 >
-                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: panelText().muted,
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
                     {tr('{count} files', { count: diffStats()!.files })}
                   </Text>
                 </If>
               </Button>
               <If when={Boolean(changesError())}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{changesError()}</Text>
+                <Text
+                  style={{
+                    ...resolveSecondaryTextStyle(theme()),
+                    color: panelText().danger,
+                  }}
+                >
+                  {changesError()}
+                </Text>
               </If>
             </View>
             {divider()}
@@ -1055,7 +1213,12 @@ export function SessionInspector(props: {
               <If
                 when={pulls().length > 0}
                 else={
-                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  <Text
+                    style={{
+                      ...resolveMenuDetailTextStyle(theme()),
+                      color: theme().colors.muted,
+                    }}
+                  >
                     {tr('No open pull requests.')}
                   </Text>
                 }
@@ -1063,8 +1226,10 @@ export function SessionInspector(props: {
                 <Each of={pulls()} key={(pr) => pr.number}>
                   {(pr) => (
                     <Button
+                      emphasis="subtle"
+                      surface={panelSurface()}
                       accessibilityLabel={`${pr().title} #${pr().number}`}
-                      tooltip={textTooltip(() => `#${pr().number} · ${pr().title}`)}
+                      tooltip={<Tooltip content={`#${pr().number} · ${pr().title}`} />}
                       onPress={() =>
                         props.openPullRequest?.({
                           ...(githubRepo() ? { repo: githubRepo()! } : {}),
@@ -1077,31 +1242,45 @@ export function SessionInspector(props: {
                         paddingHorizontal: 8,
                         paddingVertical: 4,
                         marginHorizontal: -8,
-                        borderRadius: radius(8),
+                        borderRadius: resolveThemeNominalRadius(theme(), 8),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 8,
                       }}
-                      hoverStyle={quietHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={quietFocusStyle()}
+                      focusVisibleStyle={resolveFocusRingStyle(theme())}
                     >
                       <Icon
                         name="pullRequest"
                         size={14}
                         color={
-                          pr().draft ? C.muted : pr().state === 'closed' ? C.accentText : C.success
+                          pr().draft
+                            ? panelText().muted
+                            : pr().state === 'closed'
+                              ? panelText().accent
+                              : panelText().success
                         }
                       />
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                          {
+                            ...resolveSecondaryTextStyle(theme()),
+                            color: panelText().text,
+                            flex: 1,
+                            minWidth: 0,
+                          },
                           { numberOfLines: 1 },
                         ]}
                       >
                         {pr().title}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(theme()),
+                          color: panelText().muted,
+                          fontVariant: ['tabular-nums'],
+                        }}
+                      >
                         {`#${pr().number}`}
                       </Text>
                     </Button>
@@ -1124,11 +1303,13 @@ export function SessionInspector(props: {
               <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Open tabs')}</Text>
               <If when={props.openFiles !== undefined}>
                 <Button
+                  emphasis="subtle"
+                  surface={panelSurface()}
                   accessibilityLabel={tr('Browse files')}
-                  tooltip={textTooltip(() => tr('Browse files'))}
+                  tooltip={<Tooltip content={tr('Browse files')} />}
                   onPress={() => props.openFiles?.()}
                   style={{
-                    ...controlStyle(),
+                    ...resolveControlStyle(theme(), { touch: isTouchIdiom() }),
                     width: 24,
                     minHeight: 24,
                     height: 24,
@@ -1136,16 +1317,21 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusVisibleStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="plus" size={14} color={C.muted} />
+                  <Icon name="plus" size={14} color={panelText().muted} />
                 </Button>
               </If>
             </View>
             <If
               when={openSources().length > 0}
               else={
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                <Text
+                  style={{
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: theme().colors.muted,
+                  }}
+                >
                   {tr('No open files')}
                 </Text>
               }
@@ -1160,22 +1346,23 @@ export function SessionInspector(props: {
               >
                 {(item) => (
                   <Button
+                    emphasis="subtle"
+                    surface={panelSurface()}
                     accessibilityLabel={item().title}
-                    tooltip={textTooltip(() => item().detail || item().title)}
+                    tooltip={<Tooltip content={item().detail || item().title} />}
                     onPress={() => item().select()}
                     style={{
                       minHeight: 32,
                       paddingHorizontal: 8,
                       paddingVertical: 4,
                       marginHorizontal: -8,
-                      borderRadius: radius(8),
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'flex-start',
                       gap: 8,
                     }}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
+                    focusVisibleStyle={resolveFocusRingStyle(theme())}
                   >
                     <Icon
                       name={
@@ -1188,11 +1375,16 @@ export function SessionInspector(props: {
                               : 'file'
                       }
                       size={14}
-                      color={C.secondary}
+                      color={panelText().secondary}
                     />
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                        {
+                          ...resolveSecondaryTextStyle(theme()),
+                          color: panelText().text,
+                          flex: 1,
+                          minWidth: 0,
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -1204,6 +1396,8 @@ export function SessionInspector(props: {
             </If>
             <If when={openSources().length > OPEN_TABS_PREVIEW_LIMIT}>
               <Button
+                emphasis="subtle"
+                surface={panelSurface()}
                 accessibilityLabel={openTabsExpanded() ? tr('Show less') : tr('View all')}
                 onPress={() => openTabsExpanded.set(!openTabsExpanded())}
                 style={{
@@ -1211,15 +1405,19 @@ export function SessionInspector(props: {
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   marginHorizontal: -8,
-                  borderRadius: radius(8),
+                  borderRadius: resolveThemeNominalRadius(theme(), 8),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
+                focusVisibleStyle={resolveFocusRingStyle(theme())}
               >
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                <Text
+                  style={{
+                    ...resolveMenuDetailTextStyle(theme()),
+                    color: panelText().muted,
+                  }}
+                >
                   {openTabsExpanded() ? tr('Show less') : tr('View all')}
                 </Text>
               </Button>
@@ -1245,22 +1443,22 @@ export function SessionInspector(props: {
               marginTop: props.floating ? 4 : 8,
               marginBottom: 12,
               marginRight: 12,
-              borderRadius: radius(12),
+              borderRadius: resolveThemeNominalRadius(theme(), 12),
               backgroundColor: panelColor(),
               ...(props.floating
                 ? {
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
-                    boxShadow: floatingElevation(),
+                    borderWidth: theme().geometry.lineWidth,
+                    borderColor: theme().colors.lineSoft,
+                    boxShadow: resolveFloatingElevation(theme()),
                   }
-                : sheetStyle(12)),
+                : resolveSheetStyle(theme(), { radius: 12 })),
               overflow: 'hidden',
             }),
       }}
     >
       <If when={!props.embedded}>
         <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
-          <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
+          <ViewSegmentGroup surface={panelSurface()} accessibilityLabel={tr('Inspector sections')}>
             <InspectorTabButton
               id="assets"
               label={tr('Assets')}
@@ -1271,7 +1469,7 @@ export function SessionInspector(props: {
             </If>
           </ViewSegmentGroup>
         </View>
-        <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
+        <View style={{ height: 1, backgroundColor: theme().colors.lineSoft, flexShrink: 0 }} />
       </If>
       <View
         onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
@@ -1303,7 +1501,7 @@ export function SessionInspector(props: {
                 width: 3,
                 height: thumbMetrics().height,
                 borderRadius: 2,
-                backgroundColor: `${C.muted}75`,
+                backgroundColor: `${theme().colors.muted}75`,
               },
               { pointerEvents: 'none' },
             ]}

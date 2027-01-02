@@ -26,7 +26,111 @@ use std::{
     path::Path,
     sync::mpsc::{self, RecvTimeoutError, SyncSender},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+fn utc(at: u64) -> io::Result<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000)
+        .map_err(io::Error::other)?
+        .format(&Rfc3339)
+        .map_err(io::Error::other)
+}
+
+fn timeline(
+    out: &mut impl Write,
+    row: &Value,
+    failures: &mut BTreeMap<String, usize>,
+) -> io::Result<()> {
+    let field = |key: &str| row[key].as_str().unwrap_or("-");
+    let (stage, source, outcome) = (field("stage"), field("source"), field("outcome"));
+    let at = utc(row["at"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Missing diagnostic time"))?)?;
+    write!(out, "--- {at}")?;
+    if let Some(id) = row["attempt"].as_u64() {
+        write!(out, " #{id}")?;
+    }
+    write!(out, " {source}")?;
+    if let Some(name) = row["name"].as_str() {
+        write!(out, " {name:?}")?;
+    }
+    for key in ["root", "route", "address"] {
+        if let Some(value) = row[key].as_str() {
+            write!(out, " {value}")?;
+        }
+    }
+    write!(out, " | {stage} {outcome}")?;
+    if let Some(ms) = row["ms"].as_u64() {
+        write!(out, " {ms}ms")?;
+    }
+    let ctx = &row["context"];
+    if let Some(timings) = row["timings"].as_array() {
+        write!(out, " |")?;
+        for pair in timings {
+            write!(out, " {}={}ms", pair[0].as_str().unwrap_or("-"), pair[1])?;
+        }
+    }
+    if let Some(budget) = ctx["serverDialTotalMs"].as_u64() {
+        write!(out, " server dial total budget={budget}ms")?;
+    }
+    if let Some(budget) = ctx["quicOpenBiMs"].as_u64()
+        && row["timings"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|pair| pair[0] == "channel"))
+    {
+        write!(out, " QUIC channel only={budget}ms")?;
+    }
+    if row["dial"] == true
+        && row["route"].is_null()
+        && row["outcome"] != "observed"
+        && let Some(candidates) = ctx["relayCandidates"].as_array()
+    {
+        for candidate in candidates {
+            write!(out, " candidate={}", candidate["address"])?;
+        }
+    }
+    if let Some(id) = ctx["directoryAttempt"].as_u64() {
+        write!(out, " directory=#{id}")?;
+    }
+    if ctx["recovered"] == true {
+        write!(out, " recovered")?;
+    }
+    for (key, value) in [
+        ("peerId", &row["peerId"]),
+        ("pathState", &row["pathState"]),
+        ("rttMs", &row["rttMs"]),
+        ("lastKnownPath", &row["lastKnownPath"]),
+        ("connectionSource", &ctx["connectionSource"]),
+        ("fromRoute", &ctx["fromRoute"]),
+        ("from", &ctx["fromAddress"]),
+        ("iroh", &row["iroh"]),
+        ("requests", &ctx["requests"]),
+        ("keepalive", &ctx["keepalive"]),
+        ("path", &row["systemPath"]),
+        ("causes", &row["errorChain"]),
+    ] {
+        if !value.is_null() {
+            write!(out, " {key}={value}")?;
+        }
+    }
+    writeln!(out)?;
+    if !matches!(outcome, "observed" | "ok" | "closed" | "-") {
+        let reason = match (stage, outcome) {
+            ("directory", _) => "Server directory/health; not a Host handshake",
+            ("waitConnected", "timedOut" | "io") => {
+                "Connect written locally; no Connected response read"
+            }
+            ("route", _) => "route not established",
+            ("channel", _) => "channel not opened",
+            ("lost", _) => "installed connection lost",
+            _ => "see timeline",
+        };
+        *failures
+            .entry(format!("{source} {stage} {outcome}: {reason}"))
+            .or_default() += 1;
+    }
+    Ok(())
+}
 
 // Each volume is independently viewable and exportable below the 1 MiB
 // text-sharing limit. A launch always starts a new volume on its first write.
@@ -306,12 +410,52 @@ impl Store {
         }
         // Inherit iOS protection and backup exclusion from the log directory.
         let dir = crate::attachments::export_directory(&self.dir, SHARE_PREFIX)?;
-        let mut out = fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?;
+        let mut out = io::BufWriter::new(fs::File::create(dir.path().join(DIAGNOSTICS_FILE))?);
         if let Some(text) = filtered {
             out.write_all(text.as_bytes())?;
-            out.sync_data()?;
+            out.flush()?;
+            out.get_ref().sync_data()?;
             return Ok(dir);
         }
+        writeln!(
+            out,
+            "--- Maka Diagnostics | exported {} | at=Unix ms; timeline=UTC; dial timings=monotonic ms",
+            utc(now())?
+        )?;
+        writeln!(
+            out,
+            "--- Dial ms = elapsed since attempt start. Phase values are durations. Null budget = no explicit limit recorded at that scope."
+        )?;
+        writeln!(
+            out,
+            "--- Facts | observed = checkpoint, not completion. Dial path is a snapshot. System path is not a per-socket route."
+        )?;
+        writeln!(
+            out,
+            "--- Inference limits | A missing reply does not prove Host receipt, relay registration, or packet loss."
+        )?;
+        let mut failures = BTreeMap::new();
+        let mut launch = Value::Null;
+        for v in &self.volumes {
+            let text = fs::read_to_string(self.dir.join(&v.id))?;
+            for line in text.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if launch != row["launch"] {
+                    launch = row["launch"].clone();
+                    writeln!(out, "--- Launch {launch} | {}", row["environment"])?;
+                }
+                timeline(&mut out, &row, &mut failures)?;
+            }
+        }
+        writeln!(
+            out,
+            "--- Failures by source and stage | {} groups",
+            failures.len()
+        )?;
+        for (reason, count) in failures {
+            writeln!(out, "--- {count} × {reason}")?;
+        }
+        writeln!(out, "--- Raw JSONL")?;
         for (index, v) in self.volumes.iter().enumerate() {
             writeln!(out, "--- Volume {} | {} ---", index + 1, v.first)?;
             let mut source = fs::File::open(self.dir.join(&v.id))?;
@@ -319,7 +463,8 @@ impl Store {
                 return Err(io::Error::other("Incomplete diagnostic volume"));
             }
         }
-        out.sync_data()?;
+        out.flush()?;
+        out.get_ref().sync_data()?;
         Ok(dir)
     }
 
@@ -333,6 +478,10 @@ impl Store {
         for line in text.lines().rev() {
             let row: Value = serde_json::from_str(line)?;
             if let Some(id) = row["attempt"].as_u64()
+                && (row["dial"] == true
+                    || row["launch"].is_null()
+                    || row["stage"] == "directory"
+                    || row["stage"] == "enroll")
                 && !seen.insert(id)
             {
                 continue;
@@ -362,16 +511,99 @@ enum Message {
     Request(Request, oneshot::Sender<Result<Value, String>>),
 }
 
+#[derive(Default)]
+struct Active {
+    hosts: BTreeMap<u64, TimedTrace>,
+    directories: BTreeMap<u64, DirectoryRequest>,
+}
+
+struct DirectoryRequest {
+    live: TimedTrace,
+    part_started: Instant,
+    parts: Vec<Value>,
+}
+
+pub(super) struct TimedTrace {
+    pub trace: Trace,
+    pub started: Instant,
+}
+
+struct Recording {
+    epoch: tokio::sync::watch::Sender<u64>,
+    active: SyncMutex<Active>,
+}
+
+impl Recording {
+    fn epoch(&self) -> u64 {
+        *self.epoch.borrow()
+    }
+
+    fn reset(&self, epoch: u64) {
+        let mut active = self.active.lock().unwrap();
+        self.epoch.send_replace(epoch);
+        *active = Active::default();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Recorder {
-    tx: SyncSender<Message>,
-    epoch: Arc<AtomicU64>,
+    tx: Arc<SyncSender<Message>>,
+    recording: Arc<Recording>,
+}
+
+// Refreshes from different memberships can overlap or be cancelled independently.
+pub(super) struct DirectoryTrace<'a> {
+    recorder: &'a Recorder,
+    id: u64,
+}
+
+impl DirectoryTrace<'_> {
+    pub(super) fn begin(&self) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.part_started = Instant::now();
+        }
+    }
+
+    pub(super) fn part(&self, make: impl FnOnce(Duration) -> Value) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.parts.push(make(request.part_started.elapsed()));
+        }
+    }
+
+    pub(super) fn complete(&self) {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        if let Some(request) = active.directories.get_mut(&self.id) {
+            request.live.trace.context["requestElapsedMs"] =
+                json!(request.live.started.elapsed().as_millis());
+        }
+    }
+
+    pub(super) fn finish(self) -> Option<TimedTrace> {
+        let mut active = self.recorder.recording.active.lock().unwrap();
+        let mut request = active.directories.remove(&self.id)?;
+        request.live.trace.context["requests"] = Value::Array(request.parts);
+        Some(request.live)
+    }
+}
+
+impl Drop for DirectoryTrace<'_> {
+    fn drop(&mut self) {
+        self.recorder
+            .recording
+            .active
+            .lock()
+            .unwrap()
+            .directories
+            .remove(&self.id);
+    }
 }
 
 struct Worker {
     store: Store,
     channel: HostChannel,
-    epoch: Arc<AtomicU64>,
+    recording: Arc<Recording>,
     generation: u64,
     fault: bool,
 }
@@ -424,15 +656,40 @@ impl Worker {
             } else {
                 0
             };
-            self.epoch.store(epoch, Ordering::Release);
+            self.recording.reset(epoch);
         }
         Ok(
-            json!({"policy":self.store.policy,"epoch":self.epoch.load(Ordering::Acquire),
+            json!({"policy":self.store.policy,"epoch":self.recording.epoch(),
             "volumes":self.store.volumes,"fault":self.fault}),
         )
     }
 
-    fn run(mut self, rx: mpsc::Receiver<Message>) {
+    fn monitor(
+        &self,
+        sender: std::sync::Weak<SyncSender<Message>>,
+    ) -> Option<(Value, Box<dyn std::any::Any>)> {
+        let recording = self.recording.clone();
+        let ticket = recording.epoch();
+        if ticket == 0 {
+            return None;
+        }
+        let platform = crate::platform::platform();
+        let environment = platform.diagnostic_environment();
+        let handle = platform.monitor_network(Box::new(move |snapshot| {
+            if recording.epoch() != ticket {return;}
+            if let Some(tx) = sender.upgrade() {
+                let row = json!({"at":now(),"source":"host","stage":"path","outcome":"observed","ms":0,"systemPath":snapshot});
+                if tx.try_send(Message::Record(ticket,row)).is_err() {
+                    log::warn!("Network path diagnostic queue unavailable");
+                }
+            }
+        }));
+        Some((environment, handle))
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Message>, tx: std::sync::Weak<SyncSender<Message>>) {
+        let launch = Uuid::new_v4().to_string();
+        let mut monitor = self.monitor(tx.clone());
         loop {
             let command = if self.store.volumes.is_empty() {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -449,10 +706,12 @@ impl Worker {
                         }
                     })
                 }
-                Ok(Message::Record(ticket, event)) => {
-                    if ticket == 0 || ticket != self.epoch.load(Ordering::Acquire) {
+                Ok(Message::Record(ticket, mut event)) => {
+                    if ticket == 0 || ticket != self.recording.epoch() {
                         continue;
                     }
+                    event["launch"] = json!(launch);
+                    event["environment"] = monitor.as_ref().expect("enabled recorder").0.clone();
                     let at = event["at"].as_u64().expect("record time");
                     self.store.append(&event, at).map(|_| {
                         // No identifying fields in the HostChannel inbox. Details
@@ -465,7 +724,12 @@ impl Worker {
                     continue;
                 }
                 Ok(Message::Request(request, reply)) => {
+                    let before = self.recording.epoch();
                     let result = self.request(request, now());
+                    if before != self.recording.epoch() {
+                        monitor.take();
+                        monitor = self.monitor(tx.clone());
+                    }
                     // The caller can detach while this command is in the queue.
                     let _ = reply.send(result.map_err(error));
                     continue;
@@ -474,7 +738,8 @@ impl Worker {
             if let Err(err) = result {
                 log::error!("Connection log write failed: {}", err.kind());
                 self.fault = true;
-                self.epoch.store(0, Ordering::Release);
+                self.recording.reset(0);
+                monitor.take();
                 self.notify(json!({"fault":true}));
             }
         }
@@ -485,27 +750,111 @@ impl Recorder {
     pub(super) fn open(dir: PathBuf, channel: HostChannel) -> io::Result<Self> {
         let mut store = Store::open(dir)?;
         store.prune(now(), 0)?;
-        let epoch = Arc::new(AtomicU64::new(u64::from(store.policy.enabled)));
+        let recording = Arc::new(Recording {
+            epoch: tokio::sync::watch::Sender::new(u64::from(store.policy.enabled)),
+            active: SyncMutex::default(),
+        });
         let (tx, rx) = mpsc::sync_channel(256);
         let recorder = Self {
-            tx,
-            epoch: epoch.clone(),
+            tx: Arc::new(tx),
+            recording: recording.clone(),
         };
         let worker = Worker {
             store,
             channel,
-            epoch,
+            recording,
             generation: 1,
             fault: false,
         };
+        let sender = Arc::downgrade(&recorder.tx);
         std::thread::Builder::new()
             .name("connection-log".into())
-            .spawn(move || worker.run(rx))?;
+            .spawn(move || worker.run(rx, sender))?;
         Ok(recorder)
     }
 
+    pub(super) fn watch_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.recording.epoch.subscribe()
+    }
+
     pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+        self.recording.epoch()
+    }
+
+    pub(super) fn track(&self, id: u64, trace: Trace) {
+        let mut active = self.recording.active.lock().unwrap();
+        if trace.epoch != 0 && self.epoch() == trace.epoch {
+            active.hosts.insert(
+                id,
+                TimedTrace {
+                    trace,
+                    started: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn active(&self, id: u64) -> Option<Trace> {
+        self.recording
+            .active
+            .lock()
+            .unwrap()
+            .hosts
+            .get(&id)
+            .map(|live| live.trace.clone())
+    }
+
+    pub(super) fn finish(&self, id: u64) -> Option<TimedTrace> {
+        self.recording.active.lock().unwrap().hosts.remove(&id)
+    }
+
+    pub(super) fn observe_path(
+        &self,
+        id: u64,
+        path: Option<maka_remote_client::PathSummary>,
+    ) -> Option<TimedTrace> {
+        let mut active = self.recording.active.lock().unwrap();
+        let live = active.hosts.get_mut(&id)?;
+        Some(TimedTrace {
+            trace: live.trace.update_path(path)?,
+            started: live.started,
+        })
+    }
+
+    pub(super) fn observe_keepalive(
+        &self,
+        id: u64,
+        stats: &maka_remote_client::ConnectionStats,
+        now: Instant,
+        force: bool,
+    ) -> Option<TimedTrace> {
+        let mut active = self.recording.active.lock().unwrap();
+        let live = active.hosts.get_mut(&id)?;
+        Some(TimedTrace {
+            trace: live.trace.update_keepalive(stats, now, force)?,
+            started: live.started,
+        })
+    }
+
+    pub(super) fn directory(&self, trace: Trace, checkpoint: bool) -> Option<DirectoryTrace<'_>> {
+        let id = trace.attempt?;
+        let mut active = self.recording.active.lock().unwrap();
+        if self.epoch() != trace.epoch {
+            return None;
+        }
+        let started = Instant::now();
+        if checkpoint {
+            self.push(trace.epoch, trace.event("directory", started, "observed"));
+        }
+        active.directories.insert(
+            id,
+            DirectoryRequest {
+                live: TimedTrace { trace, started },
+                part_started: started,
+                parts: Vec::new(),
+            },
+        );
+        Some(DirectoryTrace { recorder: self, id })
     }
 
     pub(super) fn push(&self, ticket: u64, mut event: Value) {
@@ -605,6 +954,78 @@ mod tests {
     }
 
     #[test]
+    fn export_distinguishes_slow_success_from_route_and_handshake_deadlines() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().join("logs")).unwrap();
+        let at = now();
+        store
+            .configure(
+                Policy {
+                    enabled: true,
+                    ..Policy::default()
+                },
+                at,
+            )
+            .unwrap();
+        let cases = [
+            ("Mac", "automatic", 8457, 92, 267, 8096, 1),
+            ("Mac", "automatic", 8511, 35, 52, 8423, 0),
+            ("EQ12", "automatic", 8342, 42, 55, 8244, 0),
+            ("Mac", "server", 5000, 24, 66, 4910, 0),
+            ("Mac", "server", 5001, 27, 4974, 0, 0),
+        ];
+        for (id, (name, source, ms, endpoint, route, wait, validate)) in
+            cases.into_iter().enumerate()
+        {
+            let automatic = source == "automatic";
+            let mut timings = vec![("endpoint", endpoint), ("route", route)];
+            if wait != 0 {
+                timings.extend([("channel", 0), ("sendConnect", 0), ("waitConnected", wait)]);
+            }
+            if automatic {
+                timings.push(("validate", validate));
+            }
+            let mut row = json!({"attempt":id+1,"source":source,"name":name,"root":format!("test-{name}"),"stage":timings.last().unwrap().0,"timings":timings,"ms":ms,"outcome":if automatic{"ok"}else{"timedOut"},"context":{"quicOpenBiMs":15000}});
+            if !automatic {
+                row["context"]["serverDialTotalMs"] = json!(5000);
+            }
+            if wait != 0 {
+                row["route"] = json!("relay");
+                row["address"] = json!(if automatic {
+                    "192.0.2.1:19443"
+                } else {
+                    "192.0.2.2:3340"
+                });
+            }
+            append(&mut store, row, at + id as u64).unwrap();
+        }
+        append(
+            &mut store,
+            json!({"source":"server","stage":"directory","outcome":"timedOut","ms":15001}),
+            at + 5,
+        )
+        .unwrap();
+        append(&mut store, json!({"source":"saved","stage":"waitConnected","outcome":"observed","attempt":7,"ms":44}), at + 6).unwrap();
+        let dir = store.export(None).unwrap();
+        let text = fs::read_to_string(dir.path().join(DIAGNOSTICS_FILE)).unwrap();
+        let (timeline, raw) = text.split_once("--- Raw JSONL").unwrap();
+        let (facts, summary) = timeline.split_once("--- Failures").unwrap();
+        for wait in [8096, 8423, 8244] {
+            assert!(facts.lines().any(|line| line.contains("validate ok")
+                && line.contains(&format!("waitConnected={wait}ms"))
+                && !line.contains("server dial")));
+        }
+        assert!(facts.contains("route=4974ms server dial total budget=5000ms"));
+        assert!(facts.contains("waitConnected=4910ms server dial total budget=5000ms"));
+        assert!(summary.contains("server route timedOut: route not established"));
+        assert!(summary.contains("server waitConnected timedOut: Connect written locally"));
+        assert!(summary.contains("server directory timedOut: Server directory/health"));
+        assert!(!summary.contains("automatic") && !summary.contains("observed"));
+        assert_eq!(raw.lines().filter(|line| line.starts_with('{')).count(), 7);
+        println!("{timeline}");
+    }
+
+    #[test]
     fn export_preserves_every_volume_above_one_mib_and_rejects_short_reads() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().join("logs")).unwrap();
@@ -666,7 +1087,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let exported = s.export(None).unwrap();
         let text = fs::read_to_string(exported.path().join(DIAGNOSTICS_FILE)).unwrap();
-        assert_eq!(text, format!("--- Volume 1 | {at} ---\n{}\n", rows[0]));
+        assert_eq!(
+            text.split_once("--- Raw JSONL\n").unwrap().1,
+            format!("--- Volume 1 | {at} ---\n{}\n", rows[0])
+        );
     }
 
     #[tokio::test]

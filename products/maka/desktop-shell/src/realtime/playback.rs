@@ -20,7 +20,7 @@
 use super::{fc::Duplex, send};
 use maka_audio_duplex::{OutputStreamId, Playout as Speaker, PlayoutCompletion};
 use maka_model::duplex::{
-    ActivityHint, Audio, ContextSupport, Event, Input, Output, Playback, Playout,
+    ActivityHint, Audio, Event, FcTurnState, Input, Output, Playback, Playout,
     RealtimeCapabilities, Vision,
 };
 use std::time::{Duration, Instant};
@@ -36,19 +36,20 @@ struct Segment {
 }
 
 impl Segment {
-    fn sealed(&self, context: ContextSupport) -> bool {
+    fn sealed(&self, caps: &RealtimeCapabilities) -> bool {
         if self.start == self.end {
             return false;
         }
         if self.transcript.is_some() {
             return true;
         }
-        // FC can deliver an audio-only tail after commit with no AwaitPlayout.
-        // OpenAI Live has no output stop event.
-        match context {
-            ContextSupport::StandaloneEvent => self.last_audio.elapsed() >= Duration::from_secs(1),
-            ContextSupport::Delegation => self.last_audio.elapsed() >= Duration::from_millis(250),
-            ContextSupport::ToolResultOnly => false,
+        // Session-relative streams have no output stop event; framed unit streams may deliver an audio-only tail.
+        if caps.session_relative_clock {
+            self.last_audio.elapsed() >= Duration::from_millis(250)
+        } else if caps.unit_samples.is_some() {
+            self.last_audio.elapsed() >= Duration::from_secs(1)
+        } else {
+            false
         }
     }
 
@@ -60,6 +61,7 @@ impl Segment {
             from_ms: self.from_ms,
             through_ms: self.from_ms + samples * 1000 / u64::from(rate),
             state,
+            aligned_prefix: None,
         })
     }
 }
@@ -121,7 +123,7 @@ impl PlaybackQueue {
             transcript: None,
             start: self.submitted,
             end: self.submitted,
-            from_ms: if self.caps.context == ContextSupport::Delegation {
+            from_ms: if self.caps.session_relative_clock {
                 self.session_ms
             } else {
                 0
@@ -133,6 +135,10 @@ impl PlaybackQueue {
 
     pub(super) fn queued_ms(&self) -> u64 {
         ((self.submitted - self.played) * 1000).div_ceil(u64::from(self.caps.output_hz))
+    }
+
+    pub(super) fn played_samples(&self) -> u64 {
+        self.played
     }
 
     fn append(&mut self, i: usize, pcm: &[i16]) -> Result<(), String> {
@@ -163,10 +169,21 @@ impl PlaybackQueue {
         mut fc: Option<&mut Duplex>,
     ) -> Result<(), String> {
         match event {
-            Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
-                fc.unwrap().decision(unit, listen);
-                if listen {
+            Event::ActivityHint(ActivityHint::FcDecision { unit, state }) => {
+                fc.unwrap().decision(unit, state);
+                if state != FcTurnState::Speaking {
                     self.release_held()?;
+                }
+            }
+            Event::ActivityHint(ActivityHint::Ready) => {
+                // New epoch session started: reset session-relative clock and per-epoch output fences.
+                self.interrupt(input)?;
+                self.session_ms = 0;
+                self.closed = None;
+                self.last_fc = None;
+                self.held = None;
+                if let Some(d) = fc.as_deref_mut() {
+                    d.reset_session();
                 }
             }
             Event::StopAudio => {
@@ -246,11 +263,12 @@ impl PlaybackQueue {
         let played = self.speaker.played_samples();
         let audible = played > self.played;
         self.played = played;
+        let caps = self.caps;
         for segment in self
             .segments
-            .extract_if(.., |s| s.end <= played && s.sealed(self.caps.context))
+            .extract_if(.., |s| s.end <= played && s.sealed(&caps))
         {
-            if self.caps.context != ContextSupport::ToolResultOnly {
+            if caps.session_relative_clock || caps.unit_samples.is_some() {
                 self.closed = Some(segment.output.clone());
             }
             send(
@@ -290,7 +308,7 @@ impl PlaybackQueue {
         let played = cut.range.end_sample;
         for segment in self.segments.drain(..) {
             self.closed = Some(segment.output.clone());
-            let state = if segment.end <= played && segment.sealed(self.caps.context) {
+            let state = if segment.end <= played && segment.sealed(&self.caps) {
                 Playback::Complete
             } else {
                 Playback::Interrupted
@@ -357,6 +375,7 @@ fn only_discard_tail_reports_when_both_session_and_input_are_closed() {
             from_ms: 0,
             through_ms: 50,
             state: Playback::Interrupted,
+            aligned_prefix: None,
         })
     };
     drop(rx);

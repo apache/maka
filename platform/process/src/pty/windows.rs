@@ -176,6 +176,10 @@ impl PtyChild {
         self.pid
     }
 
+    pub fn input_mode(&self) -> Option<super::PtyInputMode> {
+        None
+    }
+
     pub async fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
         match &self.console {
             ConsoleState::Open(

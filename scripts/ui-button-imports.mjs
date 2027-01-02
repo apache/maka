@@ -51,60 +51,73 @@ const ALLOWED = new Set([
  * Wave 3 (PR 7) converged shared focus/floating/menu-row/disclosure primitives in `@maka-agent/ui`,
  * migrated 23 Workbench Dialog/Prompt/Theme/Account/Update/Usage modules plus `stage-browser`,
  * and locked 30 Workbench modules and 5 complete plugin UI packages onto `@maka-agent/ui`.
+ * Wave 4 (PR 8) converged shared control/selected-row/overlay-motion recipes in `@maka-agent/ui`,
+ * migrated 31 Workbench files across complete `viewers/**` (9), complete `floating/**` (3),
+ * Media/Image preview (7), Terminals & Find Bars (6), and Startup/Leaf primitives (6), locking
+ * 2 complete Workbench subdirectories + 49 Workbench modules + 5 complete plugin UI packages.
+ * Wave 5 (PR 9) converged `resolveSheetStyle` in `@maka-agent/ui`, migrated 26 production files
+ * across complete `plugins/application/notes/**` (17), complete `products/maka/web-nsh/**` (4),
+ * and 5 Workbench leaf primitives (BrandIcon, PluginIcon, ProfileAvatar, SourceText, codeBlockLook),
+ * locking 6 complete plugin UI packages + complete `web-nsh/**` + 2 Workbench subdirectories
+ * + 54 Workbench modules onto `@maka-agent/ui`.
+ * Wave 6 (PR 10) converged `resolveMenuSeparatorStyle`, `resolveFieldBoxStyle`,
+ * `resolveReadingTextStyle`, and `resolveComposerFieldStyle` in `@maka-agent/ui`, migrated 27
+ * production files across Message Display/Reply Actions/Quotes/Selection (15), Tool Cards/
+ * Indicators/Turn Usage (9), and Markdown Reading/Conversation Forwarding (3), locking 6 complete
+ * plugin UI packages + 1 plugin dialog + complete `web-nsh/**` + 2 Workbench subdirectories
+ * + 80 Workbench modules onto `@maka-agent/ui`.
+ * Wave 7 (PR 11) converged `sidebarSelectedUsesSheet`, `resolveSidebarSelectedRowStyle`,
+ * `resolveComposerToolbarControlStyle`, `resolveHeaderControlStyle`, `resolveMenuLabelStyle`,
+ * `resolveSectionHeaderStyle`, `resolveMenuDetailTextStyle`, `resolveFloatingElevation`,
+ * `SearchClearButton`, and `animateDisclosure` in `@maka-agent/ui`, migrated 25 production files
+ * across Baka Agent Companion Surfaces (7), Session/Workspace/Composer Controls (14), and complete
+ * `stage/**` + Stage Overlays (4), locking 6 complete plugin UI packages + 1 plugin dialog
+ * + complete `web-nsh/**` + 3 Workbench subdirectories + 104 Workbench modules onto `@maka-agent/ui`.
+ * Wave 8 (PR 12) converged `resolveActionFocusStyle`, `resolveSidebarLabelStyle`,
+ * `resolveInputBorderRadius`, `resolveTitleTextStyle`, `resolveSecondaryTextStyle`,
+ * `resolveComposerIconSlotStyle`, and `resolveComposerToolbarMetrics` in `@maka-agent/ui`,
+ * migrated 28 production files across remaining Baka Companion Surfaces (5), Computer Surfaces +
+ * File/Workspace/Session Leaf Menus (11), Room Onboarding/Invites/Plans/Plugins/Schedules (9),
+ * and Command Palette/Quick Surfaces (3), locking 6 complete plugin UI packages + 2 plugin
+ * conversation UI files + complete `web-nsh/**` + 3 Workbench subdirectories + 131 Workbench
+ * modules onto `@maka-agent/ui`.
+ * Wave 9 (PR 13) converged composer tray, raised control, control shadow, display text, rich
+ * tooltip, chart series, sidebar selected-row interactive, hover reveal, and inspector motion
+ * recipes plus `AnimatedOverlay` in `@maka-agent/ui`, extracted `WorkbenchHeader.tsx`, migrated
+ * 27 production files across all remaining `Room*.tsx` (6), complete `plugins/agent/composer/**`
+ * + Composer companions (8), complete `spec/**` + `SpecView` (3), complete `trajectory/**` +
+ * `TrajectoryLedger` (2), and Workbench leaf modules (8) (reducing remaining legacy `ui.tsx`
+ * production consumers from 50 to 23), locking 7 complete plugin UI packages + 4 plugin
+ * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 151 Workbench
+ * modules onto `@maka-agent/ui`.
+ * Wave 10 (PR 14) converged `resolveTopHighlightStyle`, `resolveFeedbackSurfaceRecipe`
+ * (with Paper Light dark-sidebar isolation), and `resolveInteractiveSurfaceTextColors` in
+ * `@maka-agent/ui`, migrated 13 production files across Code/Diff/PR (4: ChangesStudio,
+ * CurrentDiff, CurrentFile, PullRequestTab), Quick/Discovery/Automations/Search (5: Automations,
+ * DiscoveryPanel, QuickLauncher, QuickTools, RecallSearch), and Dictation/Feedback/Share (4:
+ * InlineDictation, holdDictation, Feedback, ModelShareViews) (reducing remaining legacy `ui.tsx`
+ * production consumers from 23 to 10), locking 7 complete plugin UI packages + 4 plugin
+ * conversation UI files + complete `web-nsh/**` + 5 Workbench subdirectories + 164 Workbench
+ * modules onto `@maka-agent/ui`.
+ * Wave 11 (PR 15) completed the 100% repository-wide production zero-legacy-ui migration by
+ * migrating the final 10 core Workbench shell and chat engine files (Conversation, SessionSurface,
+ * App, Workbench, WorkspaceBrowser, MessageRow, ToolCard, TurnPanel, SessionInspector,
+ * InteractionComposer) onto `@maka-agent/ui` (reducing remaining non-test production `ui.tsx`
+ * consumers from 10 to 0), pruning 51 dead exports from `ui.tsx`, and locking 100% of all
+ * non-test production directories onto `@maka-agent/ui`.
  */
 export const LEGACY_SETTINGS_UI_ALLOWED = new Set([]);
 
 const LEGACY_UI_CANONICAL_PATH = 'products/maka/workbench/app/ui';
-const PLUGIN_SETTINGS_RE =
-  /^plugins\/(?:(?:.+\/)?(?:[^/]*[Ss]ettings[^/]*\.tsx?|ChannelSettingsKit\.tsx)|(?:.+\/)?settings\/.+\.tsx?)$/u;
-const WORKBENCH_SETTINGS_RE = /^products\/maka\/workbench\/app\/[^/]*Settings[^/]*\.tsx$/u;
-const MIGRATED_PLUGIN_PACKAGES_RE =
-  /^plugins\/(?:workspace\/workspace-files|application\/(?:quick-qa|quick-notes|screenshot|stage-browser))\/.+\.tsx?$/u;
-const MIGRATED_PLUGIN_UI_FILES = new Set([]);
-const MIGRATED_WORKBENCH_UI_FILES = new Set([
-  'products/maka/workbench/app/AppliedRoleDetails.tsx',
-  'products/maka/workbench/app/BuiltinLocalModelsSection.tsx',
-  'products/maka/workbench/app/CapabilityRequest.tsx',
-  'products/maka/workbench/app/CatalogModelAssociation.tsx',
-  'products/maka/workbench/app/CommunityPlugins.tsx',
-  'products/maka/workbench/app/CompactDialog.tsx',
-  'products/maka/workbench/app/ComputerPermissionSetupEntry.tsx',
-  'products/maka/workbench/app/ConnectionForm.tsx',
-  'products/maka/workbench/app/ConnectionLogin.tsx',
-  'products/maka/workbench/app/ConnectionModel.tsx',
-  'products/maka/workbench/app/DesktopLeaseDialog.tsx',
-  'products/maka/workbench/app/FormRequest.tsx',
-  'products/maka/workbench/app/GoalDialog.tsx',
-  'products/maka/workbench/app/HostUpdates.tsx',
-  'products/maka/workbench/app/ModalDialog.tsx',
-  'products/maka/workbench/app/PairingCode.tsx',
-  'products/maka/workbench/app/ProjectMcpConsent.tsx',
-  'products/maka/workbench/app/ProjectRestoreDialog.tsx',
-  'products/maka/workbench/app/ProviderPicker.tsx',
-  'products/maka/workbench/app/RoomRemovalDialog.tsx',
-  'products/maka/workbench/app/SessionApprovalRequest.tsx',
-  'products/maka/workbench/app/SessionCompactionPrompt.tsx',
-  'products/maka/workbench/app/SidebarUpdateButton.tsx',
-  'products/maka/workbench/app/SystemPermissionRequest.tsx',
-  'products/maka/workbench/app/ThemeCard.tsx',
-  'products/maka/workbench/app/ThemeEditor.tsx',
-  'products/maka/workbench/app/ThemeSpecimen.tsx',
-  'products/maka/workbench/app/UpdateCountdownBanner.tsx',
-  'products/maka/workbench/app/UsageLimits.tsx',
-  'products/maka/workbench/app/WhatsNew.tsx',
-]);
-
-/** Returns true if `relPath` is inside a migrated/ratcheted domain forbidden from importing legacy `ui.tsx`. */
+const GUARDED_PRODUCTION_ROOT_RE =
+  /^(?:packages\/maka-ui\/src|products\/maka\/workbench\/app|products\/maka\/web-nsh|products\/maka\/mobile-core\/app|plugins)\/.+\.tsx?$/u;
+/** Returns true if relPath is any non-test production source file forbidden from importing legacy ui.tsx. */
 export function isLegacyUiGuardedFile(relPath) {
-  return (
-    PLUGIN_SETTINGS_RE.test(relPath) ||
-    WORKBENCH_SETTINGS_RE.test(relPath) ||
-    MIGRATED_PLUGIN_PACKAGES_RE.test(relPath) ||
-    MIGRATED_PLUGIN_UI_FILES.has(relPath) ||
-    MIGRATED_WORKBENCH_UI_FILES.has(relPath)
-  );
+  const normalized = relPath.replace(/\\/gu, '/');
+  if (normalized === LEGACY_UI_CANONICAL_PATH + '.tsx') return false;
+  if (/(?:^|\/)(?:tests|fixtures)\//u.test(normalized)) return false;
+  return GUARDED_PRODUCTION_ROOT_RE.test(normalized);
 }
-
 function walk(dir, files = []) {
   if (!existsSync(dir)) return files;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -348,7 +361,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (legacyViolations.length > 0) {
     console.error(
       [
-        'Legacy `products/maka/workbench/app/ui.tsx` imports are forbidden in migrated Settings and plugin settings files:',
+        'Legacy `products/maka/workbench/app/ui.tsx` imports are forbidden in all non-test production files:',
         ...legacyViolations.map((file) => `  - ${file}`),
         'Import primitives, patterns, and theme hooks (`useResolvedTheme`, `Button`, `IconButton`, `Menu`, `Popover`, `Pill`, etc.) from `@maka-agent/ui` (see `skills/maka-design/SKILL.md`).',
       ].join('\n'),

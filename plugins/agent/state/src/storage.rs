@@ -1115,6 +1115,7 @@ impl Query for InspectAgentStorageFull {
 
         for sql in [
             "SELECT session, body_content_id FROM agent_queue_events",
+            "SELECT a.session,p.content_id FROM agent_archive_content_pins p JOIN agent_session_archives a USING(namespace_id)",
             "SELECT session, content_id FROM agent_queue_content_pins",
             "SELECT session, content_id FROM agent_cell_notifications",
             "SELECT session, spec_content_id FROM agent_usage_aux_specs",
@@ -1282,6 +1283,9 @@ fn resolve_inserted_ref_cids(
         }
         StorageRefTable::AgentQueueEvents => {
             single_cid("SELECT body_content_id FROM agent_queue_events WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentArchiveContentPins => {
+            single_cid("SELECT content_id FROM agent_archive_content_pins WHERE rowid = ?1", affected_cids);
         }
         StorageRefTable::AgentQueueContentPins => {
             single_cid("SELECT content_id FROM agent_queue_content_pins WHERE rowid = ?1", affected_cids);
@@ -1483,6 +1487,7 @@ fn recompute_single_cid(
     // 3. Session-scoped tables (all indexed on content_id).
     for sql in [
         "SELECT session FROM agent_queue_events WHERE body_content_id = ?1",
+        "SELECT a.session FROM agent_archive_content_pins p JOIN agent_session_archives a USING(namespace_id) WHERE p.content_id=?1",
         "SELECT session FROM agent_queue_content_pins WHERE content_id = ?1",
         "SELECT session FROM agent_standalone_cell_events WHERE body_content_id = ?1",
         "SELECT session FROM agent_session_values WHERE value_content_id = ?1",

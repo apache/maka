@@ -24,7 +24,12 @@ use maka_plugin_core::shell_run::ShellObservation;
 use maka_plugin_core::terminal::TerminalSize;
 use maka_plugin_core::terminal::input::InputAction;
 use maka_plugin_core::terminal::input::encode_actions;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_HANDOVER_TOKEN: AtomicU64 = AtomicU64::new(1);
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -50,10 +55,17 @@ impl Default for StopState {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct HandoverState {
+    pub(super) generation: u64,
+    pub(super) active: Option<(u64, String)>,
+}
+
 #[derive(Clone)]
 pub(super) struct PtyControl {
     pub(super) commands: mpsc::Sender<Control>,
     pub(super) output: Output,
+    pub(super) handover: watch::Sender<HandoverState>,
 }
 
 #[derive(Clone)]
@@ -83,6 +95,51 @@ impl ShellHandle {
 
     pub fn latest(&self) -> Update {
         self.snapshot.borrow().clone()
+    }
+
+    pub fn set_explicit_handover(&self, reason: String) -> Option<u64> {
+        let pty = self.pty.as_ref()?;
+        let token = NEXT_HANDOVER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        pty.handover.send_modify(|state| {
+            state.generation += 1;
+            state.active = Some((token, reason));
+        });
+        Some(token)
+    }
+
+    pub fn clear_explicit_handover(&self, token: u64) -> u64 {
+        let Some(pty) = &self.pty else {
+            return 0;
+        };
+        let mut target_generation = 0;
+        pty.handover.send_if_modified(|state| {
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|(active, _)| *active == token)
+            {
+                state.generation += 1;
+                state.active = None;
+                target_generation = state.generation;
+                true
+            } else {
+                target_generation = state.generation;
+                false
+            }
+        });
+        target_generation
+    }
+
+    pub async fn clear_explicit_handover_and_sync(&mut self, token: u64) {
+        let target_generation = self.clear_explicit_handover(token);
+        while let Some(Ok(obs)) = self.latest() {
+            if !obs.state.active() || obs.handover_generation >= target_generation {
+                break;
+            }
+            if self.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     pub async fn changed(&mut self) -> Result<Arc<ShellObservation>, Arc<ShellError>> {

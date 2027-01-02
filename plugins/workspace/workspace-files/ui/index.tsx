@@ -104,6 +104,9 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     openImage: resources.openImage,
     openAttachment: resources.openAttachment,
     openAgentTerminal: resources.openAgentTerminal,
+    openFile: resources.openFileSourceRef,
+    openDiff: resources.openDiffSourceRef,
+    openOverlay: resources.openOverlay as WorkspaceViewHandle['openOverlay'],
     openLink: resources.openLink,
     attachOpener: resources.attachOpener,
   };

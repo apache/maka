@@ -32,6 +32,7 @@ import {
   computed,
   createMotion,
   effect,
+  fontScale,
   keyboardFrame,
   lifecycle,
   nativeComponent,
@@ -62,7 +63,8 @@ import {
   type TabBarItem,
   type TabAccessoryPlacement,
 } from 'nsh/mobile';
-import { formatCount, tr } from './locale';
+import { tr } from './locale';
+import { pendingBadge, pendingStatus } from './screens/inbox/pendingLabel';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
 import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/ChatListScreen';
@@ -176,7 +178,7 @@ import {
   type SessionLink,
 } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
-import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
+import { startInboxStore, pendingSummary, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
   activeHostBakaSessionId,
@@ -191,7 +193,7 @@ import {
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
 import { replaceMemberRoutes } from './state/bakaWorkItems';
-import { ActionButton, BannerNotice, ScreenHeader } from './ui';
+import { ActionButton, BannerNotice, Button, ScreenHeader } from './ui';
 
 type OnboardingRoute =
   | { name: 'networkLog'; volume?: string }
@@ -211,6 +213,7 @@ type ChatsRoute =
   | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
+  | ({ name: 'notes'; backLabel?: string } & NotesTarget)
   | {
       name: 'chat';
       item: ScopedSession;
@@ -491,12 +494,17 @@ function MainTabShell() {
 
   const insets = safeAreaInsets();
 
-  // Large-title scroll views already adjust for the bar and its accessory.
+  const tabHeight = () =>
+    Math.max(spacing.tabBarHeight, type.footnote.lineHeight * fontScale() + 16);
   const rootBottomPadding = () =>
-    nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
+    nativeTabs
+      ? 16
+      : insets().bottom +
+        (selectingChats() || keyboardFrame().height ? 0 : tabHeight()) +
+        spacing.pageX;
 
-  const tabItems = (): TabBarItem[] => {
-    const pending = nativeTabs ? 0 : totalPendingCount();
+  const tabItems = (): (TabBarItem & { badgeLabel?: string })[] => {
+    const pending = nativeTabs ? 0 : pendingSummary().count;
     const chats = {
       title: tr('Chats'),
       icon: 'bubble.left.and.bubble.right',
@@ -518,13 +526,14 @@ function MainTabShell() {
               title: tr('Pending'),
               icon: pending > 0 ? 'tray.full' : 'tray',
               selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-              badge: pending > 0 ? formatCount(pending) : undefined,
+              badge: pendingBadge(),
+              badgeLabel: pendingStatus(),
             },
           ]),
       {
-        title: nativeTabs ? tr('Me') : tr('Settings'),
-        icon: nativeTabs ? 'person.crop.circle' : 'gearshape',
-        selectedIcon: nativeTabs ? 'person.crop.circle.fill' : 'gearshape.fill',
+        title: tr('Settings'),
+        icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };
@@ -1078,6 +1087,14 @@ function MainTabShell() {
           item={request.main}
           active={() => nav.routes().at(-1) === route}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: request.main.rootId,
+              noteId,
+              backLabel: tr('Side Question'),
+            })
+          }
           pendingSide={{
             request,
             onConnectionChanged: () => nav.remove(route),
@@ -1116,6 +1133,19 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'notes')
+      return (
+        <NotesScreen
+          target={route}
+          backLabel={route.backLabel}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          onOpen={(noteId) => nav.push({ name: 'notes', rootId: route.rootId, noteId })}
+          onOpenAllNotes={
+            route.noteId ? () => nav.push({ name: 'notes', rootId: route.rootId }) : undefined
+          }
+          onBack={() => nav.pop()}
+        />
+      );
     if (route.name === 'chat') {
       return (
         <ChatScreen
@@ -1153,6 +1183,14 @@ function MainTabShell() {
           mainChat={route.main}
           zoomSource={route.zoomSource}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: route.item.rootId,
+              noteId,
+              backLabel: tr('Chat'),
+            })
+          }
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
@@ -1387,6 +1425,7 @@ function MainTabShell() {
       return (
         <NotesScreen
           target={route}
+          active={() => activeTab() === 2 && settingsNav.routes().at(-1) === route}
           onOpen={(noteId) => settingsNav.push({ ...route, noteId })}
           onBack={() => settingsNav.pop()}
         />
@@ -1394,11 +1433,12 @@ function MainTabShell() {
     if (route.name === 'computer') {
       return (
         <ComputerSettingsScreen
-          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           rootId={route.rootId}
           onOpenNotes={openNotes}
-          onOpenAutomations={(rootId) =>
-            settingsNav.push({ name: 'automations', scope: { rootId } })
+          onOpenAutomations={
+            nativeTabs
+              ? undefined
+              : (rootId) => settingsNav.push({ name: 'automations', scope: { rootId } })
           }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
@@ -1663,7 +1703,6 @@ function MainTabShell() {
             name: 'hostSetting',
             domain: 'bakaAppearance',
             rootId,
-            backLabel: tr('Me'),
           })
         }
         bottomPadding={rootBottomPadding()}
@@ -1778,7 +1817,11 @@ function MainTabShell() {
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
       </NavStack>
-      <If when={!selectingChats() && stacks[activeTab()].routes().length === 1}>
+      <If
+        when={
+          !selectingChats() && !keyboardFrame().height && stacks[activeTab()].routes().length === 1
+        }
+      >
         <View
           testID="main-tab-bar"
           style={{
@@ -1786,7 +1829,10 @@ function MainTabShell() {
             left: 0,
             right: 0,
             bottom: 0,
-            height: 54,
+            height: tabHeight() + insets().bottom,
+            paddingBottom: insets().bottom,
+            paddingLeft: insets().left,
+            paddingRight: insets().right,
             backgroundColor: token('surface'),
             borderTopWidth: 0.5,
             borderTopColor: token('separator'),
@@ -1797,13 +1843,15 @@ function MainTabShell() {
         >
           <Each of={tabItems()} key={(item) => item.title}>
             {(item, index) => (
-              <View
-                role="button"
-                accessibilityLabel={item().title}
+              <Button
+                accessibilityState={{ selected: activeTab() === index() }}
+                accessibilityLabel={[item().title, item().badgeLabel ?? item().badge]
+                  .filter(Boolean)
+                  .join(', ')}
                 onPress={() => handleTabChange(index())}
                 style={{
                   flex: 1,
-                  minHeight: 44,
+                  height: tabHeight(),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexDirection: 'row',
@@ -1814,7 +1862,8 @@ function MainTabShell() {
                   style={{
                     ...type.footnote,
                     fontWeight: activeTab() === index() ? '600' : '400',
-                    color: activeTab() === index() ? token('primary') : token('muted-foreground'),
+                    color:
+                      activeTab() === index() ? token('glass-accent') : token('muted-foreground'),
                   }}
                 >
                   {item().title}
@@ -1824,13 +1873,13 @@ function MainTabShell() {
                     style={{
                       ...type.caption,
                       fontWeight: '700',
-                      color: token('primary'),
+                      color: token('glass-accent'),
                     }}
                   >
                     {item().badge}
                   </Text>
                 </If>
-              </View>
+              </Button>
             )}
           </Each>
         </View>
@@ -2000,10 +2049,12 @@ function ToastOverlay() {
         top: 0,
         alignItems: 'center',
         paddingTop: insets().top + 8,
+        paddingLeft: Math.max(insets().left, spacing.pageX),
+        paddingRight: Math.max(insets().right, spacing.pageX),
         pointerEvents: 'box-none',
       }}
     >
-      <ToastStack placement="topCenter" style={{ width: 320 }}>
+      <ToastStack placement="topCenter" style={{ width: 320, maxWidth: '100%' }}>
         <If when={currentToastMessage()}>
           <Toast
             onDismissRequest={dismissToast}

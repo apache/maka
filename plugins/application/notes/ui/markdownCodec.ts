@@ -677,7 +677,7 @@ function serializeTable(node: RichDocNode): string {
   const matrix = rows.map((row) =>
     (row.content ?? []).map((cell) =>
       (cell.content ?? [])
-        .map((p) => serializeInline(p.content))
+        .map((block) => serializeInline(block.type === 'image' ? [block] : block.content))
         .join(' ')
         .replace(/\\?\|/g, '\\|')
         .trim(),
@@ -796,6 +796,8 @@ export function serializeDocToMarkdown(doc: RichDocNode): string {
   const blocks = (dehydrated.content ?? [])
     .map((child) => serializeBlock(child))
     .filter((block, idx, arr) => block.length > 0 || (idx > 0 && idx < arr.length - 1));
+  // At the start of a note, --- can open YAML frontmatter on readback.
+  if (blocks[0] === '---') blocks[0] = '***';
   return blocks.join('\n\n') + (blocks.length > 0 ? '\n' : '');
 }
 
@@ -835,58 +837,58 @@ export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchR
   if (!trimmed) return [];
   // Fold query and document runs identically, normalizing Greek final sigma (ς -> σ)
   // so mixed-case searches (e.g. "ΚΌΣΜΟΣ" vs "κόσμος") match while preserving offsets.
-  const foldChar = (ch: string): string => ch.toLowerCase().replace(/ς/g, 'σ');
-  let needle = '';
-  for (const ch of trimmed) needle += foldChar(ch);
+  const fold = (text: string): string => text.toLowerCase().replace(/ς/g, 'σ');
+  const needle = fold(trimmed);
+  const splitsPair = /^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(needle);
   const matches: TextMatchRange[] = [];
 
-  const flushRun = (folded: string, starts: number[], ends: number[]) => {
-    if (folded.length < needle.length) return;
-    let idx = 0;
-    while (idx <= folded.length - needle.length) {
-      const hit = folded.indexOf(needle, idx);
-      if (hit < 0) break;
-      const from = starts[hit]!;
-      const to = ends[hit + needle.length - 1]!;
-      if (to > from) matches.push({ from, to });
-      idx = hit + Math.max(1, needle.length);
+  const flushRun = (text: string, start: number) => {
+    const folded = fold(text);
+    let hit = folded.indexOf(needle);
+    if (hit < 0) return;
+
+    // Unchanged UTF-16 lengths let us use the match positions directly. Map only
+    // matching runs with expanding lowercase or a query that splits a surrogate pair.
+    let starts: number[] | undefined;
+    let ends: number[] | undefined;
+    if (folded.length !== text.length || splitsPair) {
+      starts = [];
+      ends = [];
+      let offset = start;
+      for (const ch of text) {
+        const length = ch.toLowerCase().length;
+        for (let k = 0; k < length; k += 1) {
+          starts.push(offset);
+          ends.push(offset + ch.length);
+        }
+        offset += ch.length;
+      }
+    }
+    while (hit >= 0) {
+      const end = hit + needle.length;
+      matches.push({
+        from: starts ? starts[hit]! : start + hit,
+        to: ends ? ends[end - 1]! : start + end,
+      });
+      hit = folded.indexOf(needle, end);
     }
   };
 
   const walk = (node: RichDocNode, pos: number) => {
     if (!Array.isArray(node.content)) return;
     let cursor = node.type === 'doc' ? pos : pos + 1;
-    let folded = '';
-    const starts: number[] = [];
-    const ends: number[] = [];
+    let run = '';
     for (const child of node.content) {
       if (child.type === 'text') {
-        const text = child.text ?? '';
-        let offset = cursor;
-        for (const ch of text) {
-          const origLen = ch.length;
-          const lower = foldChar(ch);
-          folded += lower;
-          for (let k = 0; k < lower.length; k += 1) {
-            starts.push(offset);
-            ends.push(offset + origLen);
-          }
-          offset += origLen;
-        }
+        run += child.text ?? '';
       } else {
-        if (folded.length > 0) {
-          flushRun(folded, starts, ends);
-          folded = '';
-          starts.length = 0;
-          ends.length = 0;
-        }
+        if (run) flushRun(run, cursor - run.length);
+        run = '';
         walk(child, cursor);
       }
       cursor += nodeSize(child);
     }
-    if (folded.length > 0) {
-      flushRun(folded, starts, ends);
-    }
+    if (run) flushRun(run, cursor - run.length);
   };
 
   walk(doc, 0);
@@ -1045,4 +1047,45 @@ export function normalizeVideoSrcInput(raw: string): string {
     return `file://${encodeLocalFileUrlSegments(unwrapped, false)}`;
   }
   return trimmed;
+}
+
+/** Map runtime image and playback URLs back to their canonical note-asset URIs. */
+export function restoreNoteAssetUris(
+  markdown: string,
+  assets: ReadonlyMap<string, string>,
+): string {
+  const images: string[] = [];
+  for (const [url, uri] of assets) {
+    if (url.startsWith('data:')) images.push(url);
+    else if (markdown.includes(url)) markdown = markdown.split(url).join(uri);
+  }
+  if (!images.length) return markdown;
+
+  // Base64 never contains "data:". Check only URL starts, not the whole document per image.
+  const continues = (char?: string) => /[a-zA-Z0-9+/=]/.test(char ?? '');
+  if (images.length === 1) {
+    const image = images[0]!;
+    const chunks = markdown.split(image);
+    if (chunks.every((chunk, i) => i === 0 || !continues(chunk[0]))) {
+      return chunks.join(assets.get(image)!);
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let at = markdown.indexOf('data:');
+  while (at >= 0) {
+    const url = images.find(
+      (candidate) =>
+        markdown.startsWith(candidate, at) && !continues(markdown[at + candidate.length]),
+    );
+    if (url) {
+      parts.push(markdown.slice(cursor, at), assets.get(url)!);
+      cursor = at + url.length;
+    }
+    at = markdown.indexOf('data:', url ? cursor : at + 5);
+  }
+  if (!cursor) return markdown;
+  parts.push(markdown.slice(cursor));
+  return parts.join('');
 }

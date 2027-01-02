@@ -24,15 +24,17 @@ struct Transcript {
     stopped: bool,
     output: Output,
 }
+
 #[derive(Default)]
 pub struct GeminiLive {
     interrupt: tokio::sync::watch::Sender<u64>,
     ready: bool,
+    draining: bool,
+    disconnect_sent: bool,
     interaction: Option<String>,
     calls: BTreeMap<String, String>,
     transcripts: BTreeMap<String, Transcript>,
     stream: String,
-    generation: u64,
 }
 
 impl RealtimeModelAdapter for GeminiLive {
@@ -45,17 +47,31 @@ impl RealtimeModelAdapter for GeminiLive {
             vision: Vision::OptionalJpeg,
             context: ContextSupport::ToolResultOnly,
             user_endpoint: false,
+            emits_user_transcript: RealtimeProtocol::GeminiLive.emits_user_transcript(),
+            user_text: false,
             silence_interval: Some(Duration::from_millis(100)),
+            window: WindowSpec {
+                policy: WindowPolicy::ServerManaged,
+                max_session_age: None,
+            },
+            session_relative_clock: false,
         }
     }
+
     fn open(&mut self, setup: Setup) -> Result<Value, String> {
         *self = Self {
             interrupt: setup.interrupt.clone(),
             ..Self::default()
         };
-        let tools=setup.tools.iter().map(|t|json!({
-           "type":"function","name":t.name,"description":t.description,"parameters":t.input_schema
-        })).collect::<Vec<_>>();
+        let tools = setup
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type":"function","name":t.name,"description":t.description,"parameters":t.input_schema
+                })
+            })
+            .collect::<Vec<_>>();
         let mut create = json!({"event_type":"interaction.create","model":setup.model,"store":false,"system_instruction":setup.system,"tools":tools});
         let context = setup.context();
         if !context.is_empty() {
@@ -64,14 +80,46 @@ impl RealtimeModelAdapter for GeminiLive {
         }
         Ok(create)
     }
+
     fn ready(&self) -> bool {
         self.ready
     }
+
     fn close(&self) -> Option<Value> {
-        Some(json!({"event_type":"interaction.complete"}))
+        (!self.disconnect_sent).then(|| json!({"event_type":"interaction.complete"}))
     }
+
+    fn reattach(&mut self) -> Result<Option<Value>, String> {
+        let Some(id) = self.interaction.as_ref() else {
+            return Ok(None);
+        };
+        self.ready = false;
+        self.draining = false;
+        self.disconnect_sent = false;
+        self.stream.clear();
+        self.transcripts.clear();
+        Ok(Some(json!({"event_type":"interaction.connect","id":id})))
+    }
+
+    fn begin_drain(&mut self) -> Result<Batch, String> {
+        let mut out = Batch::default();
+        self.ready = false;
+        self.draining = true;
+        self.stream.clear();
+        self.transcripts.clear();
+        if self.interaction.is_some() && !self.disconnect_sent {
+            // Wait for server EOF after interaction.disconnect (bounded by supervisor drain timeout).
+            self.disconnect_sent = true;
+            out.send
+                .push(json!({"event_type":"interaction.disconnect"}));
+        } else if self.interaction.is_none() {
+            out.signals.push(LifecycleSignal::Drained);
+        }
+        Ok(out)
+    }
+
     fn push_media(&mut self, m: Media) -> Result<Batch, String> {
-        if !self.ready || m.audio.is_empty() || !m.audio.len().is_multiple_of(2) {
+        if !self.ready || self.draining || m.audio.is_empty() || !m.audio.len().is_multiple_of(2) {
             return Err("expected Gemini PCM16".into());
         }
         let mut out =
@@ -81,11 +129,18 @@ impl RealtimeModelAdapter for GeminiLive {
         }
         Ok(out)
     }
+
     fn append_context(&mut self, c: Context) -> Result<Batch, String> {
         if !self.ready {
             return Err("Gemini session not connected".into());
         }
-        let Context::ToolResult { id, text, is_error } = c else {
+        let Context::ToolResult {
+            id, text, is_error, ..
+        } = c
+        else {
+            if matches!(c, Context::UserText(_)) {
+                return Err("Gemini Live does not support typed user text".into());
+            }
             return Err("Gemini Duplex accepts only function results".into());
         };
         let name = self
@@ -96,6 +151,7 @@ impl RealtimeModelAdapter for GeminiLive {
             json!({"event_type":"function_result","name":name,"call_id":id,"is_error":is_error,"result":{"text":text}}),
         ))
     }
+
     fn report_playout(&mut self, p: Playout) -> Batch {
         let mut batch = Batch::default();
         if p.state == Playback::Progress {
@@ -131,6 +187,7 @@ impl RealtimeModelAdapter for GeminiLive {
         }
         batch
     }
+
     fn receive(&mut self, v: Value) -> Result<Batch, String> {
         let mut out = Batch::default();
         let kind = field(&v, "event_type")?;
@@ -139,23 +196,19 @@ impl RealtimeModelAdapter for GeminiLive {
                 if kind == "interaction.created" {
                     self.interaction = Some(field(&v, "interaction_id")?.into());
                 }
+                self.draining = false;
+                self.disconnect_sent = false;
                 self.ready = true;
                 out.events.push(Event::ActivityHint(ActivityHint::Ready));
             }
             "interaction.requires_reconnection" => {
                 self.ready = false;
-                self.generation += 1;
                 self.stream.clear();
                 self.transcripts.clear();
                 out.events.push(Event::StopAudio);
-                let id = self
-                    .interaction
-                    .as_ref()
-                    .ok_or("missing live interaction ID")?;
-                out.send
-                    .push(json!({"event_type":"interaction.disconnect"}));
-                out.wait_for_eof = true;
-                out.reconnect = Some(json!({"event_type":"interaction.connect","id":id}));
+                out.signals.push(LifecycleSignal::Draining {
+                    recovery: RecoveryMode::Reattach,
+                });
             }
             "output.audio.start" | "output.audio.append" => {
                 if let Some(stream) = v["stream_id"].as_str() {
@@ -270,13 +323,10 @@ impl RealtimeModelAdapter for GeminiLive {
 
 impl GeminiLive {
     fn output(&self) -> Output {
-        Output::Stream(format!("gemini:{}:{}", self.generation, self.stream))
+        Output::Stream(format!("gemini:{}", self.stream))
     }
+
     fn id(&self, v: &Value) -> Result<String, String> {
-        Ok(format!(
-            "{}:{}",
-            self.generation,
-            field(v, "transcript_id")?
-        ))
+        Ok(field(v, "transcript_id")?.into())
     }
 }

@@ -37,7 +37,14 @@ pub enum DialStage {
 // The scope encloses the dial timeout, not vice versa. A timeout drops the
 // inner future but leaves the caller its progress, even across concurrent dials.
 struct Progress {
-    checkpoint: Box<dyn Fn(DialStage, Option<&maka_remote_transport::PathSummary>) + Send>,
+    checkpoint: Box<
+        dyn Fn(
+                DialStage,
+                Option<&maka_remote_transport::PathSummary>,
+                Option<&maka_remote_transport::PeerEndpoint>,
+                Option<&str>,
+            ) + Send,
+    >,
     current: DialStage,
     path: Option<maka_remote_transport::PathSummary>,
     since: Instant,
@@ -57,6 +64,14 @@ tokio::task_local! {
 
 impl DialStage {
     pub(crate) fn enter(self) {
+        self.enter_with_endpoint(None);
+    }
+
+    pub(crate) fn enter_route(endpoint: &maka_remote_transport::PeerEndpoint, peer: &str) {
+        Self::Route.enter_with_endpoint(Some((endpoint, peer)));
+    }
+
+    fn enter_with_endpoint(self, route: Option<(&maka_remote_transport::PeerEndpoint, &str)>) {
         let _ = CURRENT.try_with(|cell| {
             let mut progress = cell.borrow_mut();
             if progress.current != self {
@@ -64,7 +79,12 @@ impl DialStage {
                 progress.finish(now);
                 progress.current = self;
                 progress.since = now;
-                (progress.checkpoint)(self, progress.path.as_ref());
+                (progress.checkpoint)(
+                    self,
+                    progress.path.as_ref(),
+                    route.map(|(ep, _)| ep),
+                    route.map(|(_, peer)| peer),
+                );
             }
         });
     }
@@ -74,7 +94,11 @@ impl DialStage {
             let mut progress = cell.borrow_mut();
             let path = link.path_summary();
             progress.path = path;
-            (progress.checkpoint)(progress.current, progress.path.as_ref());
+            let endpoint = match link {
+                crate::link::Link::Peer(peer) => Some(peer.endpoint.as_ref()),
+                crate::link::Link::WebSocket(_) => None,
+            };
+            (progress.checkpoint)(progress.current, progress.path.as_ref(), endpoint, None);
         });
     }
 
@@ -92,7 +116,26 @@ impl DialStage {
         Vec<(Self, u128)>,
         Option<maka_remote_transport::PathSummary>,
     ) {
-        checkpoint(self, None);
+        self.observe_network(dial, move |stage, path, _, _| checkpoint(stage, path))
+            .await
+    }
+
+    pub async fn observe_network<F: Future>(
+        self,
+        dial: F,
+        checkpoint: impl Fn(
+            DialStage,
+            Option<&maka_remote_transport::PathSummary>,
+            Option<&maka_remote_transport::PeerEndpoint>,
+            Option<&str>,
+        ) + Send
+        + 'static,
+    ) -> (
+        F::Output,
+        Vec<(Self, u128)>,
+        Option<maka_remote_transport::PathSummary>,
+    ) {
+        checkpoint(self, None, None, None);
         let start = Progress {
             checkpoint: Box::new(checkpoint),
             current: self,

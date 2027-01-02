@@ -59,6 +59,10 @@ pub struct AudioTranscriptionFacts {
     pub default_model: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderFacts {
@@ -70,6 +74,8 @@ pub struct ProviderFacts {
     pub runtime_adapter: RuntimeAdapter,
     pub protocol_adapters: BTreeMap<ApiProtocol, RuntimeAdapter>,
     pub retired: bool,
+    #[serde(default = "default_true")]
+    pub supports_model_discovery: bool,
     pub model_discovery: ModelDiscovery,
     pub fallback_models: Vec<String>,
     pub models: BTreeMap<String, ModelFacts>,

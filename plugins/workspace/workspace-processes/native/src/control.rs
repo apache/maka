@@ -116,6 +116,9 @@ impl Processes {
                 .write(stdin::Input::parse(value)?, access, floor, cancellation)
                 .await;
         }
+        if name == "handover" {
+            return self.handover(value, access, cancellation).await;
+        }
         let input: Reference = serde_json::from_value(value).map_err(failed)?;
         let id = require_ref(&input.reference)?;
         let mut record = self.read_model(tool, id).await?;

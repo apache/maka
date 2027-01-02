@@ -58,3 +58,8 @@ export function clipboardFilePath(display: string): string {
   // An unpaired backslash marks an undecodable byte. Keep that spelling intact.
   return /^(?:[^\\]|\\\\)*$/.test(display) ? display.replaceAll('\\\\', '\\') : display;
 }
+
+export function workspaceLeaf(path: string | undefined): string | undefined {
+  const separator = path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path) ? /[\\/]/ : '/';
+  return path?.split(separator).filter(Boolean).pop();
+}

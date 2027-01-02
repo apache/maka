@@ -602,7 +602,7 @@ pub fn mark_archived_worker_read_in_tx(c: &Connection, session: &str) -> Result<
     let owner: Option<String> = c
         .prepare_cached(
             "SELECT owner FROM agent_runs r WHERE session=?1
-         AND EXISTS(SELECT 1 FROM agent_catalog_runs k WHERE k.run=r.run)
+         AND EXISTS(SELECT 1 FROM agent_catalog_sessions a WHERE a.owner=r.owner AND a.session=r.session)
          ORDER BY admission_sequence DESC LIMIT 1",
         )?
         .query_row([session], |r| r.get(0))

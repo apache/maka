@@ -25,35 +25,50 @@ type Message = BakaOutbox['messages'][number];
 export type BakaPublication = {
   key: string;
   part: string;
+  at: Message['at'];
   text: string;
+  files?: { items: NonNullable<Message['attachments']>; body: string };
   workerTitle?: string;
   replyToMessageId?: string;
 };
+
+export function retainedBakaPage<T extends { outbox: BakaWindow }>(
+  page: T | undefined,
+  sessionId: string,
+) {
+  return page?.outbox.sessionId === sessionId ? page : undefined;
+}
 
 export function bakaRows(
   generation: number,
   messages: readonly Pick<
     Message,
-    'sequence' | 'turnId' | 'text' | 'choices' | 'attachments' | 'workerResult' | 'replyToMessageId'
+    | 'at'
+    | 'sequence'
+    | 'turnId'
+    | 'text'
+    | 'choices'
+    | 'attachments'
+    | 'workerResult'
+    | 'replyToMessageId'
   >[],
 ) {
   const byTurn = new Map<string, BakaPublication[]>();
   for (const message of messages) {
     if (!message.turnId) continue;
-    const text = [
-      message.text,
-      message.choices?.prompt,
-      ...(message.attachments ?? []).map((item) => item.name),
-    ]
-      .filter(Boolean)
-      .join('\n');
-    if (!text.trim()) continue;
+    const body = [message.text, message.choices?.prompt].filter(Boolean).join('\n');
+    const items = message.attachments;
+    if (!body.trim() && !items?.length) continue;
     const rows = byTurn.get(message.turnId) ?? [];
     const worker = message.workerResult;
     rows.push({
       key: bakaRowKey(generation, message.sequence),
+      at: message.at,
       part: `baka/${message.sequence}`,
-      text,
+      text: items?.length
+        ? [body, ...items.map((item) => item.name)].filter(Boolean).join('\n')
+        : body,
+      ...(items?.length ? { files: { items, body } } : {}),
       ...(worker && message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
       ...(worker ? { workerTitle: worker.title.trim() || worker.sessionId } : {}),
     });
@@ -69,7 +84,7 @@ function bakaRowKey(generation: number, sequence: number) {
 
 export function pendingWorkerReply(
   generation: number,
-  outbox: Pick<BakaWindow, 'readThrough' | 'messages' | 'firstUnreadWorkerSequence'>,
+  outbox: Pick<BakaWindow, 'readThrough' | 'messages' | 'firstUnreadWorkerSequence' | 'nextBefore'>,
 ) {
   const pending = outbox.messages.filter(
     (m) => m.sequence > outbox.readThrough && m.workerResult && m.turnId,
@@ -83,6 +98,7 @@ export function pendingWorkerReply(
   if (message?.turnId)
     return {
       count: pending.length,
+      partial: outbox.nextBefore != null && message.sequence + 1 < outbox.nextBefore,
       turnId: message.turnId,
       sequence: message.sequence,
       workerKey: bakaRowKey(generation, message.sequence),

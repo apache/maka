@@ -137,6 +137,23 @@ async fn prepare_mutation(client: &Client, method: &str, input: Value) -> LocalC
     call
 }
 
+async fn client_query(client: &Client, method: &str, input: Value) -> Value {
+    let mut call = client
+        .call("terminal", method.into(), input, Attachments::default())
+        .await
+        .unwrap();
+    call.start().await.unwrap();
+    let value = match call.receive().await.unwrap() {
+        Reply::Finished { result, cleanup } => {
+            cleanup.unwrap();
+            result.unwrap()
+        }
+        other => panic!("unexpected client query reply: {other:?}"),
+    };
+    call.close().await.unwrap();
+    value
+}
+
 async fn client_mutate(client: &Client, method: &str, input: Value) -> Value {
     let mut call = prepare_mutation(client, method, input).await;
     let reply = call.confirm(json!({})).await.unwrap();
@@ -257,8 +274,9 @@ impl NativeCallAccess for TestAgentAccess {
         _through: Option<u64>,
         _before: Option<&'a str>,
         _context: &'a Context,
-    ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
-        Box::pin(async { Ok((String::new(), None)) })
+    ) -> BoxFuture<'a, Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>>
+    {
+        Box::pin(async { Ok(maka_agent_authority::computer::RenderedSessionResource::default()) })
     }
     fn read_external_history<'a>(
         &'a self,
@@ -743,7 +761,7 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
     );
     assert_eq!(user_acq, bogus_acq);
 
-    let agent_control = native_mutate(
+    let agent_control = native_call(
         &agent_req,
         "control",
         json!({
@@ -862,7 +880,7 @@ async fn terminal_service_rpc_enforces_user_visibility_isolation_and_single_cont
     );
 
     // Legitimate UI caller A can send control input and release cleanly.
-    let controlled_a = client_mutate(
+    let controlled_a = client_query(
         &ui_a,
         "control",
         json!({

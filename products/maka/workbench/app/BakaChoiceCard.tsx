@@ -62,30 +62,24 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
 import {
-  actionFocusStyle,
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  cardFocusStyle,
-  controlStyle,
-  motion,
-  focusRingColor,
-  fontWeights,
-  ink,
-  isDark,
-  inputBorderRadius,
-  inputTextStyle,
-  isTouchIdiom,
-  layered,
-  lineWidth,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MOTION_TOKENS,
+  layeredColor,
+  resolveActionFocusStyle,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveInputBorderRadius,
+  resolveOnSolidColor,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+  withAlpha,
+} from '@maka-agent/ui';
 
 export type BakaChoiceSubmitHandler = (
   input: BakaChoiceRespondInput,
@@ -123,7 +117,21 @@ export function BakaChoiceCard(props: {
   let pointerClickState: BakaChoicePointerClickState = createChoicePointerClickState();
   let noteComposing = false;
 
-  const isTerminal = () => platform.idiom === 'terminal';
+  const theme = () => useResolvedTheme();
+  const isTerminal = () => theme().terminal;
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+  const bodyStyle = () => ({
+    fontSize: FONT_SIZES.body,
+    lineHeight: isTerminal() ? 16 : 20,
+  });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: isTerminal() ? 16 : 20,
+  });
+  const inputStyle = () => ({
+    fontSize: isTouch() ? 16 : FONT_SIZES.body,
+    lineHeight: isTerminal() ? 16 : isTouch() ? 22 : 20,
+  });
   const resolution = () => props.choices().resolution ?? null;
   const readOnly = () => !props.sessionId || !props.onSubmit;
   const busy = () => submitting() || dismissing();
@@ -132,17 +140,36 @@ export function BakaChoiceCard(props: {
   const singleAction = () => isSingleActionChoice(props.choices());
   const modeLabel = () => (isMulti() ? tr('Multiple choice') : tr('Single choice'));
 
-  const optionWash = (selected: boolean) =>
-    selected ? `${C.accent}26` : ink(isDark() ? 0.075 : 0.05);
+  const optionWash = (selected: boolean) => {
+    const t = theme();
+    return selected
+      ? withAlpha(t.colors.accent, 0.15)
+      : withAlpha(t.colors.text, t.dark ? 0.075 : 0.05);
+  };
   const confirmFill = () => {
-    if (!props.floating) return canConfirm() ? C.action : C.card;
-    if (!canConfirm()) return ink(0.08);
-    return isDark() ? '#9ac6ff' : '#245ac2';
+    const t = theme();
+    if (!props.floating) {
+      return canConfirm()
+        ? resolveOnSolidColor(t.colors.action, t).fill
+        : t.surfaces.group.background;
+    }
+    if (!canConfirm()) return withAlpha(t.colors.text, 0.08);
+    return resolveOnSolidColor(t.colors.accent, t).fill;
   };
   const confirmInk = () => {
-    if (!props.floating) return canConfirm() ? C.onAction : C.muted;
-    if (!canConfirm()) return C.secondary;
-    return isDark() ? '#0b203c' : '#ffffff';
+    const t = theme();
+    if (!props.floating) {
+      if (canConfirm()) return resolveOnSolidColor(t.colors.action, t).foreground;
+      return resolveReadableToneForeground(t.colors.muted, t.surfaces.group.background, t);
+    }
+    if (!canConfirm()) {
+      const disabledBg = resolveOpaqueLayer(
+        withAlpha(t.colors.text, 0.08),
+        t.surfaces.floating.background,
+      );
+      return resolveReadableToneForeground(t.colors.secondary, disabledBg, t);
+    }
+    return resolveOnSolidColor(t.colors.accent, t).foreground;
   };
   const canSubmitDraft = () =>
     Boolean(!controlsDisabled() && !resolution() && canSubmitChoice(props.choices(), draft()));
@@ -319,16 +346,16 @@ export function BakaChoiceCard(props: {
           }}
           class={
             !reduceMotion()
-              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+              ? `transition-colors duration-${MOTION_TOKENS.release} ease-[cubic-bezier(${MOTION_TOKENS.easeCurve.join(',')})]`
               : undefined
           }
           style={{
             alignSelf: 'stretch',
             ...(!props.floating && {
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: highlighted() ? C.accent : C.line,
-              borderRadius: radius(8),
+              backgroundColor: theme().surfaces.group.background,
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: highlighted() ? theme().colors.accent : theme().colors.line,
+              borderRadius: resolveThemeNominalRadius(theme(), 8),
               padding: props.compact ? (isTerminal() ? 6 : 10) : isTerminal() ? 8 : 12,
             }),
             gap: props.floating
@@ -344,7 +371,7 @@ export function BakaChoiceCard(props: {
               ? {
                   outlineStyle: 'solid' as const,
                   outlineWidth: 2,
-                  outlineColor: focusRingColor(),
+                  outlineColor: theme().states.focusRing,
                   outlineOffset: -1,
                 }
               : {}),
@@ -361,22 +388,43 @@ export function BakaChoiceCard(props: {
             <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
               <Text
                 style={{
-                  ...bodyTextStyle,
-                  color: C.text,
-                  fontWeight: fontWeights.semibold,
+                  ...bodyStyle(),
+                  color: theme().colors.text,
+                  fontWeight: FONT_WEIGHTS.semibold,
                 }}
               >
                 {props.choices().prompt}
               </Text>
               <If when={singleAction() && Boolean(props.choices().options[0]?.description?.trim())}>
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: resolveReadableToneForeground(
+                      theme().colors.secondary,
+                      props.floating
+                        ? theme().surfaces.floating.background
+                        : theme().surfaces.group.background,
+                      theme(),
+                    ),
+                  }}
+                >
                   {props.choices().options[0]!.description!}
                 </Text>
               </If>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
               <If when={!props.floating}>
-                <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: resolveReadableToneForeground(
+                      theme().colors.muted,
+                      theme().surfaces.group.background,
+                      theme(),
+                    ),
+                    flexShrink: 0,
+                  }}
+                >
                   {singleAction()
                     ? `#${props.choices().id}`
                     : `#${props.choices().id} · ${modeLabel()}`}
@@ -388,7 +436,22 @@ export function BakaChoiceCard(props: {
                     const p = nav();
                     return p ? `${p.index}/${p.total}` : '';
                   };
-                  const btnSize = () => (isTerminal() ? 18 : isTouchIdiom() ? 36 : 22);
+                  const btnSize = () => (isTerminal() ? 18 : isTouch() ? 36 : 22);
+                  const navIconColor = () => {
+                    const t = theme();
+                    const bg = props.floating
+                      ? t.surfaces.floating.background
+                      : t.surfaces.group.background;
+                    return resolveReadableToneAcross(
+                      t.colors.secondary,
+                      [
+                        bg,
+                        resolveOpaqueLayer(t.states.hover, bg),
+                        resolveOpaqueLayer(t.states.press, bg),
+                      ],
+                      { dark: t.dark, highContrast: t.highContrast },
+                    );
+                  };
                   return (
                     <View
                       style={{
@@ -401,9 +464,9 @@ export function BakaChoiceCard(props: {
                       <If when={!isTerminal()}>
                         <View
                           style={{
-                            width: lineWidth(),
+                            width: theme().geometry.lineWidth,
                             height: 12,
-                            backgroundColor: C.lineSoft,
+                            backgroundColor: theme().colors.lineSoft,
                             marginHorizontal: 3,
                             flexShrink: 0,
                           }}
@@ -411,9 +474,10 @@ export function BakaChoiceCard(props: {
                       </If>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          color: C.secondary,
-                          fontWeight: fontWeights.medium,
+                          ...captionStyle(),
+                          color: navIconColor(),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          fontVariant: ['tabular-nums'],
                           paddingHorizontal: 2,
                           flexShrink: 0,
                         }}
@@ -421,12 +485,9 @@ export function BakaChoiceCard(props: {
                         {navLabel()}
                       </Text>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Previous pending choice')}
-                        tooltip={
-                          isTerminal()
-                            ? undefined
-                            : textTooltip(() => tr('Previous pending choice'))
-                        }
+                        tooltip={isTerminal() ? undefined : tr('Previous pending choice')}
                         onPress={() => {
                           const p = nav();
                           if (p) props.onNavigateChoice?.(p.prev);
@@ -434,21 +495,21 @@ export function BakaChoiceCard(props: {
                         style={{
                           width: btnSize(),
                           height: btnSize(),
-                          borderRadius: radius(5),
+                          minHeight: btnSize(),
+                          paddingHorizontal: 0,
+                          paddingVertical: 0,
+                          borderRadius: resolveThemeNominalRadius(theme(), 5),
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
-                        hoverStyle={quietHoverStyle()}
-                        activeStyle={quietActiveStyle()}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="send" size={12} color={C.secondary} />
+                        <Icon name="send" size={12} color={navIconColor()} />
                       </Button>
                       <Button
+                        emphasis="quiet"
                         accessibilityLabel={tr('Next pending choice')}
-                        tooltip={
-                          isTerminal() ? undefined : textTooltip(() => tr('Next pending choice'))
-                        }
+                        tooltip={isTerminal() ? undefined : tr('Next pending choice')}
                         onPress={() => {
                           const p = nav();
                           if (p) props.onNavigateChoice?.(p.next);
@@ -456,15 +517,16 @@ export function BakaChoiceCard(props: {
                         style={{
                           width: btnSize(),
                           height: btnSize(),
-                          borderRadius: radius(5),
+                          minHeight: btnSize(),
+                          paddingHorizontal: 0,
+                          paddingVertical: 0,
+                          borderRadius: resolveThemeNominalRadius(theme(), 5),
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
-                        hoverStyle={quietHoverStyle()}
-                        activeStyle={quietActiveStyle()}
-                        focusStyle={quietFocusStyle()}
+                        focusStyle={resolveFocusRingStyle(theme())}
                       >
-                        <Icon name="latest" size={12} color={C.secondary} />
+                        <Icon name="latest" size={12} color={navIconColor()} />
                       </Button>
                     </View>
                   );
@@ -472,22 +534,47 @@ export function BakaChoiceCard(props: {
               </If>
               <If when={Boolean(props.onDismiss) && !readOnly()}>
                 <Button
+                  emphasis="quiet"
                   accessibilityLabel={tr('Dismiss item')}
-                  tooltip={isTerminal() ? undefined : textTooltip(() => tr('Dismiss item'))}
+                  tooltip={isTerminal() ? undefined : tr('Dismiss item')}
                   disabled={!canDismiss()}
                   onPress={() => void onDismiss()}
                   style={{
                     width: isTerminal() ? 20 : 24,
                     height: isTerminal() ? 20 : 24,
-                    borderRadius: radius(6),
+                    minHeight: isTerminal() ? 20 : 24,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
+                    borderRadius: resolveThemeNominalRadius(theme(), 6),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  activeStyle={{ backgroundColor: stateLayer('press') }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="close" color={C.muted} />
+                  <Icon
+                    name="close"
+                    color={resolveReadableToneAcross(
+                      theme().colors.muted,
+                      [
+                        props.floating
+                          ? theme().surfaces.floating.background
+                          : theme().surfaces.group.background,
+                        resolveOpaqueLayer(
+                          theme().states.hover,
+                          props.floating
+                            ? theme().surfaces.floating.background
+                            : theme().surfaces.group.background,
+                        ),
+                        resolveOpaqueLayer(
+                          theme().states.press,
+                          props.floating
+                            ? theme().surfaces.floating.background
+                            : theme().surfaces.group.background,
+                        ),
+                      ],
+                      { dark: theme().dark, highContrast: theme().highContrast },
+                    )}
+                  />
                 </Button>
               </If>
             </View>
@@ -520,16 +607,53 @@ export function BakaChoiceCard(props: {
                     !controlsDisabled() &&
                     clampChoiceFocusIndex(props.choices().options.length, focusedIndex()) ===
                       optionIndex();
-                  const fillColor = () =>
-                    props.floating
+                  const fillColor = () => {
+                    const t = theme();
+                    return props.floating
                       ? optionWash(selected())
                       : selected()
-                        ? layered(C.card, 'selected')
+                        ? layeredColor(
+                            t.surfaces.group.background,
+                            t.colors.text,
+                            'selected',
+                            t.dark,
+                            t.highContrast,
+                          )
                         : keyboardFocused()
                           ? isTerminal()
-                            ? C.raised
-                            : layered(C.background, 'hover')
-                          : C.background;
+                            ? t.colors.raised
+                            : layeredColor(
+                                t.colors.background,
+                                t.colors.text,
+                                'hover',
+                                t.dark,
+                                t.highContrast,
+                              )
+                          : t.colors.background;
+                  };
+                  const optionDescColor = () => {
+                    const t = theme();
+                    const hostBg = props.floating
+                      ? t.surfaces.floating.background
+                      : t.surfaces.group.background;
+                    const restBg = resolveOpaqueLayer(fillColor(), hostBg);
+                    const hoverBg = props.floating
+                      ? resolveOpaqueLayer(
+                          selected()
+                            ? withAlpha(t.colors.accent, 0.19)
+                            : withAlpha(t.colors.text, 0.1),
+                          hostBg,
+                        )
+                      : layeredColor(restBg, t.colors.text, 'hover', t.dark, t.highContrast);
+                    const pressBg = props.floating
+                      ? resolveOpaqueLayer(withAlpha(t.colors.accent, 0.22), hostBg)
+                      : layeredColor(restBg, t.colors.text, 'press', t.dark, t.highContrast);
+                    return resolveReadableToneAcross(
+                      t.colors.secondary,
+                      [restBg, hoverBg, pressBg],
+                      { dark: t.dark, highContrast: t.highContrast },
+                    );
+                  };
                   return (
                     <Button
                       ref={(node) => {
@@ -543,6 +667,7 @@ export function BakaChoiceCard(props: {
                           }
                         });
                       }}
+                      emphasis="default"
                       role={isMulti() ? 'checkbox' : 'radio'}
                       accessibilityLabel={option().label}
                       accessibilityState={{ checked: selected(), disabled: controlsDisabled() }}
@@ -554,28 +679,41 @@ export function BakaChoiceCard(props: {
                         alignSelf: 'stretch',
                         flexDirection: 'row',
                         alignItems: 'flex-start',
+                        justifyContent: 'flex-start',
                         gap: props.floating ? 8 : 10,
                         paddingHorizontal: props.floating ? 12 : isTerminal() ? 6 : 10,
                         paddingVertical: isTerminal() ? 4 : 8,
-                        borderRadius: props.floating ? controlRadius : radius(6),
-                        borderWidth: props.floating ? 0 : lineWidth(),
-                        borderColor: selected() || keyboardFocused() ? C.accent : C.line,
+                        borderRadius: props.floating
+                          ? controlRadius
+                          : resolveThemeNominalRadius(theme(), 6),
+                        borderWidth: props.floating ? 0 : theme().geometry.lineWidth,
+                        borderColor:
+                          selected() || keyboardFocused()
+                            ? theme().colors.accent
+                            : theme().colors.line,
                         backgroundColor: fillColor(),
                         ...(keyboardFocused() && !isTerminal() && !props.floating
                           ? {
                               outlineStyle: 'solid' as const,
                               outlineWidth: 2,
-                              outlineColor: focusRingColor(),
+                              outlineColor: theme().states.focusRing,
                               outlineOffset: -2,
                             }
                           : {}),
                       }}
-                      surface="filled"
                       fill={fillColor()}
-                      {...(props.floating && {
-                        hoverStyle: { backgroundColor: selected() ? `${C.accent}30` : ink(0.1) },
-                        activeStyle: { backgroundColor: `${C.accent}38` },
-                      })}
+                      {...(props.floating
+                        ? {
+                            hoverStyle: {
+                              backgroundColor: selected()
+                                ? withAlpha(theme().colors.accent, 0.19)
+                                : withAlpha(theme().colors.text, 0.1),
+                            },
+                            activeStyle: {
+                              backgroundColor: withAlpha(theme().colors.accent, 0.22),
+                            },
+                          }
+                        : {})}
                     >
                       <View style={{ paddingTop: isTerminal() ? 0 : 2 }}>
                         <ChoiceIndicator
@@ -585,9 +723,11 @@ export function BakaChoiceCard(props: {
                         />
                       </View>
                       <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
-                        <Text style={{ ...bodyTextStyle, color: C.text }}>{option().label}</Text>
+                        <Text style={{ ...bodyStyle(), color: theme().colors.text }}>
+                          {option().label}
+                        </Text>
                         <If when={Boolean(option().description?.trim())}>
-                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          <Text style={{ ...captionStyle(), color: optionDescColor() }}>
                             {option().description!}
                           </Text>
                         </If>
@@ -601,13 +741,23 @@ export function BakaChoiceCard(props: {
 
           <If when={props.floating && props.editNote && props.choices().allowOther && !readOnly()}>
             <Button
+              emphasis="quiet"
               disabled={controlsDisabled()}
               onPress={async () => {
                 const note = await props.editNote!(draft().note);
                 if (note !== null) draft.set(setChoiceNote(draft(), note));
               }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  ...bodyStyle(),
+                  color: resolveReadableToneForeground(
+                    theme().colors.secondary,
+                    theme().surfaces.floating.background,
+                    theme(),
+                  ),
+                }}
+              >
                 {draft().note || tr('Add a note')}
               </Text>
             </Button>
@@ -637,17 +787,17 @@ export function BakaChoiceCard(props: {
                 }
               }}
               style={{
-                ...inputTextStyle,
+                ...inputStyle(),
                 alignSelf: 'stretch',
                 minHeight: isTerminal() ? 24 : 32,
                 maxHeight: 120,
                 paddingHorizontal: 10,
                 paddingVertical: isTerminal() ? 2 : 6,
-                borderRadius: inputBorderRadius(),
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                backgroundColor: C.background,
-                color: C.text,
+                borderRadius: resolveInputBorderRadius(theme()),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.line,
+                backgroundColor: theme().colors.background,
+                color: theme().colors.text,
               }}
             />
           </If>
@@ -655,15 +805,29 @@ export function BakaChoiceCard(props: {
           <If when={!readOnly()}>
             <View style={{ alignSelf: 'stretch', gap: isTerminal() ? 4 : 6 }}>
               <If when={errorKey() !== null}>
-                <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
+                <Text
+                  style={{
+                    ...captionStyle(),
+                    color: resolveReadableToneForeground(
+                      theme().colors.danger,
+                      props.floating
+                        ? theme().surfaces.floating.background
+                        : theme().surfaces.group.background,
+                      theme(),
+                    ),
+                  }}
+                >
+                  {tr(errorKey()!)}
+                </Text>
               </If>
               <View style={{ flexDirection: 'row', gap: 8, alignSelf: 'stretch' }}>
                 <Button
+                  emphasis={!props.floating && canConfirm() ? 'primary' : 'default'}
                   accessibilityLabel={tr('Submit decision')}
                   disabled={!canConfirm()}
                   onPress={() => void onConfirm(undefined, singleAction())}
                   style={{
-                    ...controlStyle(),
+                    ...resolveControlStyle(theme(), { touch: isTouch() }),
                     flex: 1,
                     justifyContent: 'center',
                     alignItems: 'center',
@@ -672,17 +836,20 @@ export function BakaChoiceCard(props: {
                     paddingVertical: isTerminal() ? 4 : 8,
                     backgroundColor: confirmFill(),
                     ...(props.floating && { borderRadius: controlRadius }),
-                    borderWidth: props.floating ? 0 : lineWidth(),
-                    borderColor: canConfirm() ? C.action : C.line,
+                    borderWidth: props.floating ? 0 : theme().geometry.lineWidth,
+                    borderColor: canConfirm() ? theme().colors.action : theme().colors.line,
                   }}
-                  surface={!props.floating && canConfirm() ? 'action' : 'filled'}
                   fill={confirmFill()}
-                  focusStyle={canConfirm() ? actionFocusStyle() : cardFocusStyle()}
+                  focusStyle={
+                    canConfirm()
+                      ? resolveActionFocusStyle(theme())
+                      : resolveControlFocusStyle(theme())
+                  }
                 >
                   <Text
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.semibold,
+                      ...captionStyle(),
+                      fontWeight: FONT_WEIGHTS.semibold,
                       color: confirmInk(),
                     }}
                   >
@@ -695,29 +862,29 @@ export function BakaChoiceCard(props: {
                 </Button>
                 <If when={canSubmitNoteOnly()}>
                   <Button
+                    emphasis="default"
                     accessibilityLabel={tr('Confirm')}
                     disabled={!canSubmitNoteOnly()}
                     onPress={() => void onConfirm(undefined, false)}
                     style={{
-                      ...controlStyle(),
+                      ...resolveControlStyle(theme(), { touch: isTouch() }),
                       justifyContent: 'center',
                       alignItems: 'center',
                       minHeight: isTerminal() ? 24 : 34,
                       paddingHorizontal: 12,
                       paddingVertical: isTerminal() ? 4 : 8,
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
+                      backgroundColor: theme().surfaces.group.background,
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.line,
                     }}
-                    surface="filled"
-                    fill={C.card}
-                    focusStyle={cardFocusStyle()}
+                    fill={theme().surfaces.group.background}
+                    focusStyle={resolveControlFocusStyle(theme())}
                   >
                     <Text
                       style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.semibold,
-                        color: C.text,
+                        ...captionStyle(),
+                        fontWeight: FONT_WEIGHTS.semibold,
+                        color: theme().colors.text,
                       }}
                     >
                       {tr('Confirm')}
@@ -744,15 +911,23 @@ export function BakaChoiceCard(props: {
               ? tr('Expired')
               : tr('Dismissed')
           : tr('Decided');
+        const settledBg = () =>
+          props.floating ? theme().surfaces.floating.background : theme().surfaces.group.background;
+        const settledMuted = () =>
+          resolveReadableToneForeground(theme().colors.muted, settledBg(), theme());
+        const settledSecondary = () =>
+          resolveReadableToneForeground(theme().colors.secondary, settledBg(), theme());
+        const settledAccent = () =>
+          resolveReadableToneForeground(theme().colors.accentText, settledBg(), theme());
         return (
           <View
             style={{
               alignSelf: 'stretch',
               ...(!props.floating && {
-                backgroundColor: C.card,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: radius(8),
+                backgroundColor: theme().surfaces.group.background,
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: theme().colors.line,
+                borderRadius: resolveThemeNominalRadius(theme(), 8),
                 paddingHorizontal: isTerminal() ? 8 : 12,
                 paddingVertical: isTerminal() ? 6 : 10,
               }),
@@ -778,30 +953,30 @@ export function BakaChoiceCard(props: {
               >
                 <Icon
                   name={dismissed ? 'close' : 'check'}
-                  color={dismissed ? C.muted : C.accentText}
+                  color={dismissed ? settledMuted() : settledAccent()}
                 />
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: dismissed ? C.muted : C.secondary,
-                    fontWeight: fontWeights.medium,
+                    ...captionStyle(),
+                    color: dismissed ? settledMuted() : settledSecondary(),
+                    fontWeight: FONT_WEIGHTS.medium,
                     flexShrink: 1,
                   }}
                 >
                   {props.choices().prompt}
                 </Text>
               </View>
-              <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+              <Text style={{ ...captionStyle(), color: settledMuted(), flexShrink: 0 }}>
                 {props.floating ? settledLabel : `#${props.choices().id} · ${settledLabel}`}
               </Text>
             </View>
             <If when={hasSelectedLabels}>
-              <Text style={{ ...bodyTextStyle, color: C.text }}>
+              <Text style={{ ...bodyStyle(), color: theme().colors.text }}>
                 {`${tr('Selected')}: ${summary}`}
               </Text>
             </If>
             <If when={note.length > 0}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text style={{ ...captionStyle(), color: settledSecondary() }}>
                 {dismissed ? note : `${tr('Note')}: ${note}`}
               </Text>
             </If>
