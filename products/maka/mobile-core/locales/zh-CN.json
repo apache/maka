@@ -1564,7 +1564,10 @@
   "Could not open the image.": "无法打开图片。",
   "Avatar image must be 1 MiB or smaller.": "头像图片不能超过 1 MiB。",
   "Baka appearance": "Baka 形象",
-  "Choose photo": "从相册选择",
+  "Choose photo": "选择照片",
+  "Choose still photo": "选择静态照片",
+  "Choose original (keeps animation)": "选择原图（保留动图）",
+  "Avatar images must be at most 2048 × 2048 pixels.": "形象图片不能超过 2048 × 2048 像素。",
   "Restore default avatar": "恢复默认形象",
   "Saving also updates Baka on {name}.": "保存后，{name} 上的 Baka 形象也会更新。"
 }

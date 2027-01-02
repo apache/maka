@@ -46,9 +46,9 @@ export function avatarChange(original: BakaAvatar, next: BakaAvatar | undefined)
 }
 
 export function withPhoto(avatar: BakaAvatar, slot: PhotoSlot, src: string): Photos {
-  return avatar.kind === 'custom'
-    ? { ...avatar, [slot]: src }
-    : { kind: 'custom', defaultAsset: src };
+  // A custom avatar needs a default, but replacing it must not erase the chosen state.
+  if (avatar.kind === 'preset') return { kind: 'custom', defaultAsset: src, [slot]: src };
+  return { ...avatar, [slot]: src };
 }
 
 // A revision covers all assistant preferences. Only carry edited photos across a refresh.
