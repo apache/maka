@@ -121,6 +121,7 @@ export function createSpecSessions() {
 }
 
 export function SpecView(props: {
+  copyOwner: string;
   session: SpecSession;
   source: string;
   streaming: boolean;
@@ -153,6 +154,7 @@ export function SpecView(props: {
     ),
     Markdown: ({ props: p }) => (
       <ChatMarkdown
+        copyOwner={props.copyOwner}
         markdown={str(p().content)}
         onLinkPress={({ url }) => props.onLink(url)}
         renderImage={props.renderImage}

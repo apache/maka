@@ -577,6 +577,7 @@ export function ReplyMarkdown(
     passages?: Passage[];
     onView?: (view: TextViewRef) => void;
     sessions: ReturnType<typeof createSpecSessions>;
+    copyOwner: string;
     part: string | LivePreviewSnapshot['bodyParts'];
     media?: ReplyMedia;
     onLink: (url: string) => void;
@@ -683,7 +684,7 @@ export function ReplyMarkdown(
           },
         })
       : null;
-  const markdown = (body: () => string, wholeReply: () => boolean) => {
+  const markdown = (body: () => string, wholeReply: () => boolean, segment?: string) => {
     const markdownInput = computed(() =>
       replyMarkdownInput(body(), wholeReply() ? parsed() : undefined),
     );
@@ -721,6 +722,7 @@ export function ReplyMarkdown(
     return (
       <ChatMarkdown
         {...props}
+        copyOwner={segment ?? props.copyOwner}
         ref={(node) => {
           view.set(node);
           props.onView?.(node);
@@ -758,6 +760,7 @@ export function ReplyMarkdown(
           if (node.name === 'spec')
             return (
               <SpecView
+                copyOwner={props.copyOwner}
                 session={
                   typeof node.data === 'string' ? props.sessions(node.data) : new SpecSession()
                 }
@@ -882,11 +885,13 @@ export function ReplyMarkdown(
             return markdown(
               () => (part() as typeof current).text,
               () => parts().length === 1,
+              current.key,
             );
           }
           const card = () => part() as typeof current;
           return (
             <SpecView
+              copyOwner={current.key}
               session={props.sessions(current.key)}
               source={card().source}
               streaming={!!props.options?.streaming && !card().closed}
@@ -969,6 +974,7 @@ export function MessageBody(props: {
             when={source()}
             else={
               <ReplyMarkdown
+                copyOwner={props.row.key}
                 sessions={props.sessions}
                 part={historyBodyKey(props.row.first)}
                 codeBlockActions={props.selecting ? [] : undefined}
@@ -1391,6 +1397,7 @@ export function HistoryQuotes(props: {
   quotes: SentQuote[];
   onLocate?: (quote: SentQuote) => void;
 }) {
+  const ios = platform.os === 'ios';
   const canLocate = (entry: SentQuote) =>
     !!props.onLocate && canLocateSentQuote(entry, props.sessionId);
   return (
@@ -1407,18 +1414,44 @@ export function HistoryQuotes(props: {
           class={canLocate(entry()) ? 'active:opacity-70' : ''}
           style={{
             minHeight: canLocate(entry()) ? 44 : undefined,
-            paddingLeft: 8,
-            paddingVertical: 2,
             gap: 2,
-            borderLeftWidth: 3,
-            borderLeftColor: token('muted-foreground'),
+            ...(ios
+              ? {
+                  paddingVertical: 6,
+                  paddingLeft: 14,
+                  paddingRight: 10,
+                  borderRadius: 10,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('quote-inset'),
+                }
+              : {
+                  paddingLeft: 8,
+                  paddingVertical: 2,
+                  borderLeftWidth: 3,
+                  borderLeftColor: token('muted-foreground'),
+                }),
           }}
         >
+          <If when={ios}>
+            <View
+              style={{
+                position: 'absolute',
+                left: 6,
+                top: 6,
+                bottom: 6,
+                width: 2.5,
+                borderRadius: 2,
+                backgroundColor: token('primary'),
+                pointerEvents: 'none',
+              }}
+            />
+          </If>
           <Text
             style={{
               ...type.caption,
-              fontWeight: '600',
-              color: token('foreground'),
+              fontSize: ios ? 11 : type.caption.fontSize,
+              fontWeight: ios ? '500' : '600',
+              color: token(ios ? 'muted-foreground' : 'foreground'),
               numberOfLines: 1,
               textOverflow: 'ellipsis',
             }}
@@ -1428,8 +1461,8 @@ export function HistoryQuotes(props: {
           <Text
             style={{
               ...type.footnote,
-              color: entry().note ? token('muted-foreground') : token('foreground'),
-              numberOfLines: 3,
+              color: ios || entry().note ? token('muted-foreground') : token('foreground'),
+              numberOfLines: ios ? 2 : 3,
               textOverflow: 'ellipsis',
             }}
           >

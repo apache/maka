@@ -21,6 +21,9 @@ import {
   announce,
   cleanup,
   Clipboard,
+  computed,
+  effect,
+  fontScale,
   Keyboard,
   platform,
   reduceMotion,
@@ -53,7 +56,7 @@ const copying = signal(false);
 
 type CopyResult = 'Copied' | 'Copy failed';
 
-async function copyText(text: string): Promise<CopyResult | undefined> {
+async function copyText(text: string, requireReceipt = false): Promise<CopyResult | undefined> {
   if (!text || copying()) return;
   copying.set(true);
   try {
@@ -64,6 +67,7 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
       console.warn('Could not copy text', cause);
       result = 'failed' as const;
     }
+    if (requireReceipt && result === 'requested') return;
     const feedback = copyFeedback(result);
     if (feedback.impact) hapticImpact(feedback.impact);
     return feedback.message;
@@ -72,20 +76,9 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
   }
 }
 
-function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
-  if (codeBlockOpen()) return;
-  if (id === 'expand') {
-    Keyboard.dismiss();
-    hapticSelection();
-    reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
-  } else if (id === 'copyCode') {
-    void copyText(code.code).then((result) => {
-      if (result) showToast(tr(result));
-    });
-  }
-}
-
-export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: string) => void }) {
+export function ChatMarkdown(
+  props: TextViewProps & { copyOwner: string; onShareFile?: (path: string) => void },
+) {
   const open = { id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' };
   const menu = {
     openTextLink: true,
@@ -125,8 +118,86 @@ export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: strin
   return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
 }
 
-export function Markdown(props: TextViewProps) {
-  // NSH fixes the action button at 24pt and skips the renderer for its built-in "copy".
+function CodeCopyLabel(props: { result?: CopyResult }) {
+  const compact = () => fontScale() > 1.3;
+  const failed = () => props.result === 'Copy failed';
+  const label = (copied: boolean) => {
+    const color = () =>
+      token(copied ? 'approval-accepted' : failed() ? 'glass-destructive' : 'foreground');
+    return (
+      <View
+        class="transition-opacity duration-150 motion-reduce:transition-none"
+        style={{
+          ...(copied
+            ? { height: 24 }
+            : { position: 'absolute' as const, top: 0, bottom: 0, left: 0, right: 0 }),
+          flexDirection: 'row',
+          gap: 4,
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          opacity: copied === (props.result === 'Copied') ? 1 : 0,
+        }}
+      >
+        <Icon name={copied ? 'check' : failed() ? 'warning' : 'copy'} size={17} color={color()} />
+        <If when={!compact()}>
+          <Text
+            adjustsFontSizeToFit
+            style={{
+              ...type.footnote,
+              fontWeight: '500',
+              numberOfLines: 1,
+              flexShrink: 1,
+              color: token('foreground'),
+            }}
+          >
+            {copied ? tr('Copied') : failed() ? tr('Failed') : tr('Copy')}
+          </Text>
+        </If>
+      </View>
+    );
+  };
+  return (
+    <View
+      accessibilityElementsHidden
+      style={{ minWidth: compact() ? 34 : 24, maxWidth: 88 * fontScale(), pointerEvents: 'none' }}
+    >
+      {label(false)}
+      {label(true)}
+    </View>
+  );
+}
+
+export function Markdown(props: TextViewProps & { copyOwner?: string }) {
+  const feedback = signal<{ owner: string; key: number; result: CopyResult }>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const owner = computed(() => (platform.os === 'ios' ? props.copyOwner : undefined));
+  let generation = 0;
+  effect(() => {
+    owner();
+    feedback.set(undefined);
+    return () => {
+      ++generation;
+      clearTimeout(timer);
+    };
+  });
+  const codeAction = async ({ id, code, zoomSource, blockKey }: TextViewCodeActionEvent) => {
+    if (codeBlockOpen()) return;
+    if (id === 'expand') {
+      Keyboard.dismiss();
+      hapticSelection();
+      reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
+    } else if (id === 'copyCode') {
+      const request = generation;
+      const target = owner();
+      const result = await copyText(code.code, target !== undefined);
+      if (request !== generation || !result || target !== owner()) return;
+      if (target === undefined) return showToast(tr(result));
+      announce(tr(result));
+      clearTimeout(timer);
+      feedback.set({ owner: target, key: blockKey, result });
+      timer = setTimeout(() => feedback.set(undefined), 1600);
+    }
+  };
   return (
     <TextView
       {...props}
@@ -141,15 +212,34 @@ export function Markdown(props: TextViewProps) {
         ]
       }
       onCodeBlockAction={codeAction}
-      renderCodeBlockAction={({ id }) => (
-        <View
-          testID={id === 'expand' ? 'chat-code' : undefined}
-          hitSlop={{ top: 10, bottom: 10 }}
-          style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
-        >
-          <Icon name={id === 'expand' ? 'expand' : 'copy'} size={17} color={token('foreground')} />
-        </View>
-      )}
+      renderCodeBlockAction={({ id, blockKey }) =>
+        owner() !== undefined && id === 'copyCode' ? (
+          <CodeCopyLabel
+            result={
+              feedback()?.owner === owner() && feedback()?.key === blockKey
+                ? feedback()?.result
+                : undefined
+            }
+          />
+        ) : (
+          <View
+            testID={id === 'expand' ? 'chat-code' : undefined}
+            hitSlop={{ top: 10, bottom: 10 }}
+            style={{
+              width: owner() !== undefined && id === 'expand' && fontScale() <= 1.3 ? 24 : 44,
+              height: 24,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon
+              name={id === 'expand' ? 'expand' : 'copy'}
+              size={17}
+              color={token('foreground')}
+            />
+          </View>
+        )
+      }
     />
   );
 }

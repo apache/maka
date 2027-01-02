@@ -694,6 +694,8 @@ pub struct TextViewSelectionEvent {
 /// An action of the code blocks of a [`TextView`] (`codeBlockActions`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct TextViewCodeAction {
+    /// The mounted block in `renderCodeBlockAction`, also reported by `onCodeBlockAction`.
+    pub block_key: Option<u32>,
     /// Which it is: `"copy"` (built in: copies the code, then shows a check
     /// for a moment), or an id of the app's.
     pub id: SharedString,
@@ -705,6 +707,7 @@ impl TextViewCodeAction {
     /// Action `id`.
     pub fn new(id: impl Into<SharedString>) -> Self {
         Self {
+            block_key: None,
             id: id.into(),
             label: None,
         }
@@ -802,6 +805,8 @@ pub struct TextViewTaskPressEvent {
 /// A press on a code block's action (`onCodeBlockAction`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct TextViewCodeActionEvent {
+    /// The mounted block, also passed to `renderCodeBlockAction`.
+    pub block_key: u32,
     /// The action's id.
     pub id: SharedString,
     /// The code block.
@@ -3688,16 +3693,16 @@ impl Cx {
                 .any(|a| a.id.as_ref() == "wrap"),
         );
         let props = self.props;
-        let zoom_id = {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let block_key = {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
             NEXT.fetch_add(1, Ordering::Relaxed)
         };
         let zoom_source = computed(move || {
             props
                 .code_block_zoom
                 .get()
-                .then(|| Arc::<str>::from(format!("nsh-code-{zoom_id}")))
+                .then(|| Arc::<str>::from(format!("nsh-code-{block_key}")))
         });
         let actions = computed(move || props.code_block_actions.get());
         let action_cx = self.clone();
@@ -3723,13 +3728,15 @@ impl Cx {
                 actions,
                 |action: &TextViewCodeAction| action.id.clone(),
                 move |action, _| {
-                    let action = computed(move || action.get());
-                    let key = format!("{action_key}.{}", action.get_untracked().id);
+                    let action = computed(move || TextViewCodeAction {
+                        block_key: Some(block_key),
+                        ..action.get()
+                    });
                     action_cx.code_action_live(
                         action,
                         code,
                         wrapped,
-                        &key,
+                        block_key,
                         &action_key,
                         zoom_source,
                     )
@@ -4057,7 +4064,7 @@ impl Cx {
         action: Memo<TextViewCodeAction>,
         code: Memo<CodeBlock>,
         wrapped: Signal<bool>,
-        key: &str,
+        block_key: u32,
         choice_key: &str,
         zoom_source: Memo<Option<Arc<str>>>,
     ) -> AnyElement {
@@ -4079,7 +4086,7 @@ impl Cx {
             copy_icon(&done)
         } else {
             let render = self.props.render_code_block_action;
-            let key = format!("action:{key}");
+            let key = format!("action:{choice_key}.{id}");
             dynamic(move || match render.get() {
                 Some(render) => render.render(key.clone(), action.get()).into_element(),
                 None => text(move || label.get())
@@ -4139,6 +4146,7 @@ impl Cx {
                     });
                 }
                 scope.emit(TextViewEvent::CodeBlockAction(TextViewCodeActionEvent {
+                    block_key,
                     id: id.clone(),
                     code,
                     zoom_source: zoom_source.get_untracked().map(SharedString::from),
@@ -6650,10 +6658,9 @@ mod tests {
                     text_view()
                         .markdown(source)
                         .source_id(move || Some(source_id.get()))
-                        .code_block_actions(vec![TextViewCodeAction {
-                            id: "wrap".into(),
-                            label: Some("Wrap code".into()),
-                        }])
+                        .code_block_actions(vec![
+                            TextViewCodeAction::new("wrap").with_label("Wrap code"),
+                        ])
                         .on_link_press(move |event: &TextViewLinkPressEvent| {
                             target.set(event.target.clone());
                             presses.update(|value| *value += 1);

@@ -105,6 +105,40 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
         .unwrap();
 }
 
+#[component]
+fn CopyTargets() -> impl IntoElement {
+    use nsh_base::text_view::{TextViewCodeAction, TextViewCodeActionEvent};
+    let pressed = signal(None);
+    text_view()
+        .markdown("~~~\nsame\n~~~\n\n~~~\nsame\n~~~")
+        .code_block_actions(vec![
+            TextViewCodeAction::new("copyCode").with_label("Copy code"),
+        ])
+        .render_code_block_action(move |action: &TextViewCodeAction| {
+            let key = action.block_key;
+            text(move || {
+                if pressed.get() == key {
+                    "Copied"
+                } else {
+                    "Ready"
+                }
+            })
+        })
+        .on_code_block_action(move |e: &TextViewCodeActionEvent| pressed.set(Some(e.block_key)))
+}
+
+#[test]
+fn duplicate_code_blocks_can_show_independent_feedback_without_zoom() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<CopyTargets>(),
+    ))
+    .unwrap();
+    app.wait_for("text:Ready >> nth=1").unwrap();
+    app.press("label:Copy code >> nth=1").unwrap();
+    app.wait_for("text:Copied").unwrap();
+    app.wait_for("text:Ready").unwrap();
+}
+
 /// The hit slop the platforms last got for the code block action
 /// Export, with the app on `os`.
 fn code_action_slop(os: nsh_core::platform::Os) -> nsh_core::EdgeInsets {

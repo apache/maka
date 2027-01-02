@@ -49,6 +49,7 @@ import {
 import { showToast } from '../../state/hostPool';
 import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
+import { fitReplyImage } from './replyGallery';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;
@@ -555,7 +556,6 @@ export type OnAttachmentPreview = {
 const chipStyle = {
   flexDirection: 'row',
   alignItems: 'center',
-  alignSelf: 'flex-start',
   maxWidth: '100%',
   gap: 6,
   borderRadius: 8,
@@ -581,11 +581,25 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   });
   return (
     <If when={props.items.length}>
-      <View style={{ gap: 4 }}>
+      <View
+        style={{
+          maxWidth: props.thumbnails ? '100%' : undefined,
+          gap: 4,
+          alignItems: props.thumbnails ? 'flex-end' : 'flex-start',
+        }}
+      >
         <If when={hasImages()}>
           <View
             style={
-              multipleImages() ? { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } : { gap: 4 }
+              multipleImages()
+                ? {
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    justifyContent: 'flex-end',
+                    maxWidth: 212,
+                    gap: 4,
+                  }
+                : { alignItems: 'flex-end', gap: 4 }
             }
           >
             <Each of={props.items}>
@@ -617,12 +631,18 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
         <Each of={props.items}>
           {(item, index) => {
             const source = () => props.source(item(), index());
+            const stacked = () =>
+              !!props.thumbnails && (isVideo(item().mimeType) || fontScale() > 1.3);
             return (
               <If when={!isThumbnail(item(), index())}>
-                <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
+                <If
+                  when={props.onPreview && source()}
+                  else={<AttachmentChip item={item()} stacked={stacked()} />}
+                >
                   {(location) => (
                     <AttachmentChip
                       item={item()}
+                      stacked={stacked()}
                       sheet={props.sheet}
                       onPress={(source) =>
                         props.onPreview!.open(item(), location(), source, props.items)
@@ -670,12 +690,8 @@ function HistoryImage(props: {
   const size = () => {
     const image = loaded()?.size;
     if (props.multiple) return { width: 104, height: 104 };
-    if (!image || image.width <= 0 || image.height <= 0) return { width: 180, height: 120 };
-    const ratio = Math.max(0.5, Math.min(2, image.width / image.height));
-    const longest = Math.min(240, Math.max(image.width, image.height));
-    return ratio >= 1
-      ? { width: longest, height: longest / ratio }
-      : { width: longest * ratio, height: longest };
+    const fitted = image && fitReplyImage(image, image.width < image.height ? 132 : 240, 220);
+    return fitted ?? { width: 180, height: 120 };
   };
   const file = () => {
     const value = url();
@@ -700,7 +716,7 @@ function HistoryImage(props: {
           minHeight: 44,
           maxWidth: '100%',
           overflow: 'hidden',
-          borderRadius: 10,
+          borderRadius: props.multiple ? 10 : 18,
           borderCurve: 'continuous',
           borderWidth: 0.5,
           borderColor: token('glass-border'),
@@ -742,7 +758,7 @@ function HistoryImage(props: {
               style={{
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: props.multiple ? 'cover' : 'contain',
                 pointerEvents: 'none',
               }}
             />
@@ -769,6 +785,7 @@ export function UploadedAttachments(props: {
 }
 
 function AttachmentChip(props: {
+  stacked: boolean;
   item: AttachmentInfo;
   sheet?: boolean;
   onPress?: (source?: string) => void;
@@ -792,6 +809,22 @@ function AttachmentChip(props: {
     ]
       .filter(Boolean)
       .join(' · ');
+  const labels = () => (
+    <>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token(props.onPress ? 'glass-accent' : 'glass-foreground'),
+          flexShrink: 1,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {props.item.name}
+      </Text>
+      <Text style={{ ...type.caption, color: token('glass-muted') }}>{detail()}</Text>
+    </>
+  );
   const content = () => (
     <>
       <If
@@ -811,18 +844,9 @@ function AttachmentChip(props: {
           <Icon name="play" size={16} color={token('glass-primary-fg')} />
         </View>
       </If>
-      <Text
-        style={{
-          ...type.footnote,
-          color: token(props.onPress ? 'glass-accent' : 'glass-foreground'),
-          flexShrink: 1,
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {props.item.name}
-      </Text>
-      <Text style={{ ...type.caption, color: token('glass-muted') }}>{detail()}</Text>
+      <If when={props.stacked} else={labels()}>
+        <View style={{ flexShrink: 1 }}>{labels()}</View>
+      </If>
     </>
   );
   return (
@@ -842,7 +866,6 @@ function AttachmentChip(props: {
       <View
         sharedElement={zoomSource()}
         style={{
-          alignSelf: chipStyle.alignSelf,
           maxWidth: chipStyle.maxWidth,
           borderRadius: chipStyle.borderRadius,
         }}
