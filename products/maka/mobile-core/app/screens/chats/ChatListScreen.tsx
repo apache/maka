@@ -51,18 +51,16 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { SheetDialog, TabStrip, TabStripItem } from '@maka-agent/ui';
 import {
   AlertDialog,
   ContextMenu,
   createNavStack,
-  Dialog,
   Input,
   MenuButton,
   NavPage,
   NavStack,
   Sheet,
-  Tab,
-  Tabs,
 } from 'nsh/base';
 import { hasAgentEndpoint, type AgentHistoryPage } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
@@ -275,15 +273,10 @@ function ChatTabs(props: {
           showTab(props.selected, false);
         }}
       >
-        <Tabs
+        <TabStrip
           orientation="horizontal"
           accessibilityLabel={tr('Chats')}
-          style={{ flexDirection: 'row' }}
           indicatorStyle={{
-            bottom: 0,
-            marginHorizontal: 8,
-            height: 3,
-            borderRadius: spacing.pillRadius,
             backgroundColor: token('primary'),
           }}
         >
@@ -293,10 +286,9 @@ function ChatTabs(props: {
               const label = () => tr(tab().label);
               const count = () => props.counts[tab().id] ?? 0;
               return (
-                <Tab
+                <TabStripItem
                   testID={'chat-tab-' + tab().id}
                   selected={active()}
-                  class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
                   accessibilityActions={
                     active() && props.canPage ? [{ name: 'nextPage', label: tr('Load more') }] : []
                   }
@@ -311,9 +303,6 @@ function ChatTabs(props: {
                   onPress={() => props.onSelect(tab().id)}
                   activeStyle={{ backgroundColor: token('row-pressed') }}
                   style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'center',
                     flexShrink: 0,
                     maxWidth: width() || undefined,
                     minWidth: 44,
@@ -349,11 +338,11 @@ function ChatTabs(props: {
                       {formatCount(count())}
                     </Text>
                   </If>
-                </Tab>
+                </TabStripItem>
               );
             }}
           </Each>
-        </Tabs>
+        </TabStrip>
       </Scroll>
     </View>
   );
@@ -945,10 +934,10 @@ function SessionRow(props: {
           <If when={numericUnread()}>
             <View
               style={{
-                minWidth: 18,
-                height: 18,
-                paddingHorizontal: 5,
-                borderRadius: 9,
+                minWidth: 20,
+                height: 20,
+                paddingHorizontal: 6,
+                borderRadius: spacing.pillRadius,
                 backgroundColor: token('glass-destructive'),
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -2119,11 +2108,10 @@ export function ChatListScreen(props: {
     if (ios) {
       const nav = createNavStack(['rename']);
       return (
-        <Dialog
+        <SheetDialog
           open={renamingItem() !== null}
           presentation="pageSheet"
           detents={['medium', 'large']}
-          animation={reduceMotion() ? 'none' : 'slide'}
           accessibilityLabel={tr('Rename conversation')}
           closeOnSwipe={canDismissRename()}
           closeOnEscape={canDismissRename()}
@@ -2166,7 +2154,7 @@ export function ChatListScreen(props: {
               </NavPage>
             )}
           </NavStack>
-        </Dialog>
+        </SheetDialog>
       );
     }
     return (

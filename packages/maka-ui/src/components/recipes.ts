@@ -1189,11 +1189,12 @@ export type SwitchRecipe = {
  */
 export function resolveSwitchRecipe(
   theme: ResolvedTheme,
-  options: { checked: boolean; disabled?: boolean; rtl?: boolean },
+  options: { checked: boolean; disabled?: boolean; rtl?: boolean; touch?: boolean },
 ): SwitchRecipe {
-  const trackWidth = 32;
-  const trackHeight = 16;
-  const trackPadding = 3;
+  const touch = Boolean(options.touch) && !theme.terminal;
+  const trackWidth = touch ? 44 : 32;
+  const trackHeight = touch ? 26 : 16;
+  const trackPadding = touch ? 2 : 3;
   const thumbSize = trackHeight - trackPadding * 2;
   const travel = trackWidth - trackPadding * 2 - thumbSize;
   const thumbTranslateX = options.checked ? (options.rtl ? -travel : travel) : 0;
@@ -1206,18 +1207,26 @@ export function resolveSwitchRecipe(
   const panelBg = theme.surfaces.panel.background;
   const groupBg = theme.surfaces.group.background;
 
+  const boundaryMin = theme.highContrast ? 4.5 : 3.0;
+
   if (options.checked) {
     const thumbColor =
       contrast(c.onAccent, c.accent) >= 3.0
         ? c.onAccent
         : resolveOnSolidColor(c.accent, theme).foreground;
+    const needsTrackBorder =
+      theme.highContrast ||
+      Math.min(contrast(c.accent, panelBg), contrast(c.accent, groupBg)) < boundaryMin;
+    const trackBorderColor = needsTrackBorder
+      ? resolveReadableToneAcross(c.line, [panelBg, groupBg], theme, boundaryMin)
+      : undefined;
     return {
       trackWidth,
       trackHeight,
       trackPadding,
       trackRadius,
       trackBackgroundColor: c.accent,
-      trackBorderColor: undefined,
+      trackBorderColor,
       thumbSize,
       thumbRadius,
       thumbBackgroundColor: thumbColor,
@@ -1225,7 +1234,8 @@ export function resolveSwitchRecipe(
     };
   }
 
-  // Unchecked state: ensure thumb vs composited track >= 3.0:1 on both panel and group surfaces.
+  // Unchecked state: ensure thumb vs composited track >= 3.0:1 and track boundary >= 3.0:1
+  // (>= 4.5:1 in highContrast) on both panel and group surfaces across all 36 built-in themes.
   const trackAlpha = theme.dark
     ? theme.highContrast
       ? 0.34
@@ -1243,6 +1253,12 @@ export function resolveSwitchRecipe(
     theme,
     3.0,
   );
+  const needsTrackBorder =
+    theme.highContrast ||
+    Math.min(contrast(opaqueOnPanel, panelBg), contrast(opaqueOnGroup, groupBg)) < boundaryMin;
+  const trackBorderColor = needsTrackBorder
+    ? resolveReadableToneAcross(c.line, [panelBg, groupBg], theme, boundaryMin)
+    : undefined;
 
   return {
     trackWidth,
@@ -1250,7 +1266,7 @@ export function resolveSwitchRecipe(
     trackPadding,
     trackRadius,
     trackBackgroundColor: trackBg,
-    trackBorderColor: theme.highContrast ? c.line : undefined,
+    trackBorderColor,
     thumbSize,
     thumbRadius,
     thumbBackgroundColor: thumbColor,
@@ -3009,6 +3025,66 @@ export function resolveScrollFadeEdgeLength(
   if (edges === 'start') return { start: fadeSize };
   if (edges === 'end') return { end: fadeSize };
   return fadeSize;
+}
+
+export type TabStripRecipe = {
+  readonly indicatorColor: string;
+  readonly indicatorThickness: number;
+  readonly indicatorRadius: number;
+};
+
+/**
+ * Resolves `TabStrip` indicator color and geometry with >= 3.0:1 WCAG 1.4.11 non-text
+ * contrast against both panel and group surfaces across all Looks (and 0px sharp corners
+ * in bauhaus, zero-radius, and terminal looks).
+ */
+export function resolveTabStripRecipe(theme: ResolvedTheme): TabStripRecipe {
+  const sharp = theme.terminal || isSharpCornerLook(theme.look);
+  const indicatorThickness = theme.terminal ? 1 : 3;
+  const indicatorRadius = sharp ? 0 : capsuleRadius(indicatorThickness);
+  const indicatorColor = resolveReadableToneAcross(
+    theme.colors.accent,
+    [theme.surfaces.panel.background, theme.surfaces.group.background],
+    theme,
+    3.0,
+  );
+  return {
+    indicatorColor,
+    indicatorThickness,
+    indicatorRadius,
+  };
+}
+
+export type SheetDialogAnimation = 'slide' | 'fade' | 'none';
+export type SheetDialogPresentation = 'auto' | 'fullScreen' | 'pageSheet' | 'formSheet';
+
+/**
+ * Resolves native sheet/full-screen dialog animation and iOS zoom-transition options
+ * while strictly enforcing reduced-motion accessibility.
+ */
+export function resolveSheetDialogMotion<TIos extends { zoomTransition?: unknown }>(options: {
+  presentation?: SheetDialogPresentation;
+  animation?: SheetDialogAnimation;
+  ios?: TIos;
+  reducedMotion: boolean;
+}): {
+  animation: SheetDialogAnimation;
+  ios: TIos | undefined;
+} {
+  if (options.reducedMotion) {
+    const ios = options.ios
+      ? options.ios.zoomTransition !== undefined
+        ? { ...options.ios, zoomTransition: undefined }
+        : options.ios
+      : undefined;
+    return { animation: 'none', ios };
+  }
+  const defaultAnimation: SheetDialogAnimation =
+    options.presentation === 'fullScreen' ? 'fade' : 'slide';
+  return {
+    animation: options.animation ?? defaultAnimation,
+    ios: options.ios,
+  };
 }
 
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

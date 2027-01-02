@@ -205,7 +205,6 @@ export const suites = {
           'products/maka/workbench/app/pluginLifecycle.ts',
           'products/maka/workbench/app/promptHistory.ts',
           'products/maka/workbench/app/promptTemplatesCore.ts',
-          'products/maka/workbench/app/queueOrder.ts',
           'products/maka/workbench/app/roleSettingsCore.ts',
           'products/maka/workbench/app/roomMessage.ts',
           'products/maka/workbench/app/roomSpacesCore.ts',

@@ -19,7 +19,7 @@
 
 import { cleanup, platform, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import { Dialog } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import { tr } from '../../locale';
 import type { HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
@@ -111,7 +111,7 @@ export function ReplyImagePreview(props: {
   const pageSheet = () => reduceMotion();
 
   return (
-    <Dialog
+    <SheetDialog
       presentation={pageSheet() ? 'pageSheet' : 'fullScreen'}
       detents={pageSheet() ? ['large'] : undefined}
       grabber={pageSheet()}
@@ -202,6 +202,6 @@ export function ReplyImagePreview(props: {
           </If>
         </View>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }

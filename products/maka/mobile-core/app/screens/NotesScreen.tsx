@@ -44,13 +44,13 @@ import {
 import {
   AlertDialog,
   ContextMenu,
-  Dialog,
   Input,
   MenuButton,
   NavPage,
   TextView,
   type TextViewRef,
 } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import { Share } from 'nsh-extra';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
 import { Markdown } from '../CodeBlockModal';
@@ -1852,11 +1852,10 @@ function OutlineSheet(props: {
   const insets = safeAreaInsets();
   const isRemote = () => props.remote.length > 0;
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
       detents={['medium', 'large']}
       grabber
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Outline')}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -1929,7 +1928,7 @@ function OutlineSheet(props: {
           </InsetGroup>
         </Scroll>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 
@@ -1942,11 +1941,10 @@ function BacklinksSheet(props: {
   const insets = safeAreaInsets();
   const data = resource(() => queryNotes(props.target, 'backlinks', { id: props.id }));
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
       detents={['medium', 'large']}
       grabber
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Backlinks')}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -1991,7 +1989,7 @@ function BacklinksSheet(props: {
           </If>
         </Scroll>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 
@@ -2007,9 +2005,8 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
   });
   const size = signal({ width: 0, height: 0 });
   return (
-    <Dialog
+    <SheetDialog
       presentation="fullScreen"
-      animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={props.item.name}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -2068,7 +2065,7 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
           </If>
         </View>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 

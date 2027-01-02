@@ -18,7 +18,8 @@
  */
 
 import { computed, type JSX, signal, type Signal, Text, token, View } from 'nsh';
-import { Checkbox, Input, Radio, RadioGroup, Select, Slider, Toggle } from 'nsh/base';
+import { Select } from '@maka-agent/ui';
+import { Checkbox, Input, Radio, RadioGroup, Slider, Toggle } from 'nsh/base';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import {
   type SpecComponentRegistry,
@@ -249,18 +250,23 @@ function select(ctx: Context, menu = false) {
   return (
     <Field label={menu ? '' : f.label()} errors={f.errors()} helper={str(p().helperText)}>
       <Select
-        items={items()}
+        options={items().map((o) => ({
+          value: o.value,
+          label: o.title,
+          detail: o.description,
+          disabled: o.disabled,
+        }))}
         value={value()}
         disabled={f.disabled()}
         accessibilityLabel={f.label() || title()}
         offset={4}
         margin={8}
-        onChange={({ value }) => {
-          if (value === null) return;
+        onChange={(nextValue) => {
+          if (nextValue === null) return;
           if (menu) {
-            f.write(value);
+            f.write(nextValue);
             ctx.emit('select');
-          } else f.change(value);
+          } else f.change(nextValue);
         }}
         popupStyle={{
           minWidth: 200,

@@ -324,7 +324,7 @@ export function BakaTitle(props: {
               </If>
               <Icon name="chevronDown" size={14} color={token('glass-muted')} />
             </View>
-            <View style={{ minHeight: 14, maxWidth: '100%' }}>
+            <View style={{ minHeight: 16, maxWidth: '100%' }}>
               <Text
                 maxFontSizeMultiplier={hasLiquidGlass ? 1.2 : undefined}
                 adjustsFontSizeToFit

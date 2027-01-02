@@ -36,6 +36,8 @@ import {
   type SelectItem,
   type SelectProps as BaseSelectProps,
   type SwitchProps as BaseSwitchProps,
+  type TabProps as BaseTabProps,
+  type TabsProps as BaseTabsProps,
 } from 'nsh/base';
 import {
   FONT_WEIGHTS,
@@ -46,11 +48,12 @@ import {
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
 import { dropdownMotionConfig } from './Overlays.tsx';
-import { resolveSegmentedRecipe, resolveSwitchRecipe } from './recipes.ts';
+import { resolveSegmentedRecipe, resolveSwitchRecipe, resolveTabStripRecipe } from './recipes.ts';
 
 export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
   checked: boolean;
   onChange: (checked: boolean) => void;
+  size?: 'compact' | 'touch';
   label?: string;
   description?: string;
   containerStyle?: ViewStyle;
@@ -59,15 +62,18 @@ export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
 /**
  * Layer 3 boolean switch built directly over `nsh/base` `Switch`.
  * Provides >= 3.0:1 non-text contrast in checked and unchecked states, smooth color/thumb
- * transitions (respecting reducedMotion), and clickable label/description toggling.
+ * transitions (respecting reducedMotion), touch-ergonomic sizing on mobile idioms, and
+ * clickable label/description toggling.
  */
 export function Switch(props: SwitchProps): JSX.Element {
   const [own, rest] = split(props, [
     'checked',
     'onChange',
+    'size',
     'label',
     'description',
     'containerStyle',
+    'style',
     'trackStyle',
     'thumbStyle',
     'focusVisibleStyle',
@@ -75,11 +81,13 @@ export function Switch(props: SwitchProps): JSX.Element {
   ]);
   const theme = () => useResolvedTheme();
   const shared = useUiShared();
+  const isTouch = () => own.size === 'touch' || (own.size === undefined && shared.isTouchIdiom());
   const recipe = () =>
     resolveSwitchRecipe(theme(), {
       checked: own.checked,
       disabled: rest.disabled,
       rtl: shared.isRtl(),
+      touch: isTouch(),
     });
   const animated = () => !theme().terminal && !theme().reducedMotion;
   const labelSize = () => theme().typography.fontSizes.body;
@@ -95,13 +103,29 @@ export function Switch(props: SwitchProps): JSX.Element {
       checked={own.checked}
       accessibilityLabel={own.accessibilityLabel ?? own.label ?? undefined}
       onChange={(event) => own.onChange(event.checked)}
+      style={[
+        isTouch() && !theme().terminal
+          ? {
+              flexShrink: 0,
+              minWidth: 44,
+              minHeight: 44,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }
+          : undefined,
+        own.style,
+      ]}
       trackStyle={[
         {
           width: recipe().trackWidth,
           height: recipe().trackHeight,
-          padding: recipe().trackPadding,
+          padding: Math.max(
+            0,
+            recipe().trackPadding - (recipe().trackBorderColor ? theme().geometry.lineWidth : 0),
+          ),
           borderRadius: recipe().trackRadius,
           flexDirection: 'row',
+          direction: shared.isRtl() ? 'rtl' : 'ltr',
           alignItems: 'center',
           backgroundColor: recipe().trackBackgroundColor,
           ...(recipe().trackBorderColor
@@ -620,5 +644,95 @@ export function SegmentedControl<T extends string = string>(
         }}
       </Each>
     </Tabs>
+  );
+}
+
+export type TabStripProps = Omit<BaseTabsProps, 'orientation'> & {
+  orientation?: 'horizontal' | 'vertical';
+};
+
+/**
+ * Layer 3 tab strip built on `nsh/base` `Tabs`.
+ * Supports both horizontal (bottom underline) and vertical (leading side-bar) orientations,
+ * with contrast-verified indicator colors via `resolveTabStripRecipe` across all 36 built-in
+ * themes and 0px sharp corners in bauhaus/zero-radius/terminal looks.
+ */
+export function TabStrip(props: TabStripProps): JSX.Element {
+  const [own, rest] = split(props, ['orientation', 'style', 'indicatorStyle', 'children']);
+  const theme = () => useResolvedTheme();
+  const orientation = () => own.orientation ?? 'horizontal';
+  const recipe = () => resolveTabStripRecipe(theme());
+
+  return (
+    <Tabs
+      {...rest}
+      orientation={orientation()}
+      style={[{ flexDirection: orientation() === 'vertical' ? 'column' : 'row' }, own.style]}
+      indicatorStyle={[
+        orientation() === 'vertical'
+          ? {
+              left: 0,
+              marginVertical: 6,
+              width: recipe().indicatorThickness,
+              borderRadius: recipe().indicatorRadius,
+              backgroundColor: recipe().indicatorColor,
+            }
+          : {
+              bottom: 0,
+              marginHorizontal: 8,
+              height: recipe().indicatorThickness,
+              borderRadius: recipe().indicatorRadius,
+              backgroundColor: recipe().indicatorColor,
+            },
+        own.indicatorStyle,
+      ]}
+    >
+      {own.children}
+    </Tabs>
+  );
+}
+
+export type TabStripItemProps = BaseTabProps;
+
+/**
+ * Layer 3 tab item for `TabStrip`, built on `nsh/base` `Tab`.
+ * Enforces touch-ergonomic 44px minimum target on touch idioms, semantic focus ring,
+ * and reduced-motion-safe color transitions.
+ */
+export function TabStripItem(props: TabStripItemProps): JSX.Element {
+  const [own, rest] = split(props, ['style', 'focusVisibleStyle', 'children']);
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const animated = () => !theme().terminal && !theme().reducedMotion;
+
+  return (
+    <Tab
+      {...rest}
+      focusVisibleStyle={
+        own.focusVisibleStyle ??
+        (theme().terminal
+          ? { backgroundColor: theme().colors.pressed }
+          : {
+              outlineWidth: 2,
+              outlineStyle: 'solid',
+              outlineColor: theme().states.focusRing,
+              outlineOffset: 0,
+            })
+      }
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          ...(shared.isTouchIdiom() && !theme().terminal ? { minWidth: 44, minHeight: 44 } : {}),
+          ...(animated()
+            ? { transition: `colors ${theme().motion.release}ms ${theme().motion.easeOut}` }
+            : {}),
+        },
+        own.style,
+      ]}
+    >
+      {own.children}
+    </Tab>
   );
 }

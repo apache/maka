@@ -1652,7 +1652,10 @@ test('shared history and Room changes select iOS without selecting it for unrela
   assert.ok(selectsIos('agentLoader.ts'));
   assert.ok(selectsIos('bakaChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
-  assert.ok(selectsIos('queueOrder.ts'));
+  assert.ok(
+    rootFilter('plugins/shared/queueOrder.ts').includes('package(=maka-ios-shell)'),
+    'plugins/shared/queueOrder.ts must select maka-ios-shell',
+  );
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
   assert.ok(selectsIos('streamPacing.ts'));
@@ -1939,8 +1942,8 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     'plugins/shared/MirrorBrowser.tsx',
     'plugins/shared/ServerEnrollmentForm.tsx',
     'plugins/shared/makaServer.ts',
+    'plugins/shared/queueOrder.ts',
     'products/maka/workbench/app/bakaChoicesCore.ts',
-    'products/maka/workbench/app/queueOrder.ts',
     'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomSpacesCore.ts',
     'products/maka/workbench/app/workerProgress.ts',

@@ -31,7 +31,8 @@ import {
   token,
   type JSX,
 } from 'nsh';
-import { AlertDialog, Input, MenuButton, NavPage, Presence, Switch as BaseSwitch } from 'nsh/base';
+import { MOTION_TW, Switch } from '@maka-agent/ui';
+import { AlertDialog, Input, MenuButton, NavPage, Presence } from 'nsh/base';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import { tr } from '../../locale';
 import { ComputerTitle, OfflineComputer } from './ComputerContext';
@@ -141,7 +142,7 @@ export function SettingsForm(
             onClose={() => {
               if (!props.work.error()) displayedError.set('');
             }}
-            class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+            class={`transition-[opacity,transform] duration-${motion.indicatorIn} ${MOTION_TW.ease} ${MOTION_TW.reduce}`}
             startingClass="opacity-0 -translate-y-[4px]"
             endingClass={`opacity-0 duration-${motion.indicatorOut}`}
             style={{ pointerEvents: Boolean(props.work.error()) ? 'auto' : 'none' }}
@@ -250,25 +251,13 @@ export function SettingSwitchControl(props: {
     <If
       when={platform.os === 'ios'}
       else={
-        <BaseSwitch
+        <Switch
           accessibilityLabel={props.accessibilityLabel}
           checked={props.checked}
           disabled={props.disabled}
-          onChange={({ checked }) => props.onChange(checked)}
+          onChange={props.onChange}
+          size="touch"
           hitSlop={6}
-          style={{
-            flexShrink: 0,
-            borderRadius: 9999,
-            alignItems: 'center',
-            justifyContent: 'center',
-            opacity: props.disabled ? 0.45 : 1,
-          }}
-          trackClass={`w-[44px] h-[26px] p-[2px] rounded-full flex-row items-center checked:justify-end transition-colors duration-${motion.release} motion-reduce:transition-none`}
-          trackStyle={{
-            backgroundColor: props.checked ? token('success') : token('surface-muted'),
-          }}
-          thumbClass={`size-[22px] rounded-full transition-transform duration-${motion.release} motion-reduce:transition-none`}
-          thumbStyle={{ backgroundColor: token('primary-foreground') }}
         />
       }
     >
@@ -294,6 +283,7 @@ export function SettingSwitch(props: {
     <GroupRow
       title={props.title}
       disabled={props.disabled}
+      dimTrailing={false}
       divider={props.divider}
       accessible={false}
       trailing={

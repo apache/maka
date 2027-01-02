@@ -43,7 +43,7 @@ import {
   queueOrder,
   visibleQueuedEntries,
   type QueueMove,
-} from '../../../workbench/app/queueOrder';
+} from '../../../../../plugins/shared/queueOrder.ts';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {

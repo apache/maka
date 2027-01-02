@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { fontScale, reduceMotion, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
-import { Dialog } from 'nsh/base';
+import { fontScale, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
+import { SheetDialog } from '@maka-agent/ui';
 import { hasLiquidGlass, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
@@ -190,13 +190,12 @@ export function RunningChatsSheet(props: {
     spacing.sectionGap +
     Math.min(5, Math.max(2, runningChats().length)) * rowHeight;
   return (
-    <Dialog
+    <SheetDialog
       open={props.open}
       presentation="pageSheet"
       detents={[{ height: compactHeight() }, 'large']}
       grabber
-      ios={reduceMotion() ? undefined : { zoomTransition: 'running-chats-pill' }}
-      animation={reduceMotion() ? 'none' : 'slide'}
+      ios={{ zoomTransition: 'running-chats-pill' }}
       accessibilityLabel={tr('Running')}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -205,7 +204,7 @@ export function RunningChatsSheet(props: {
       style={{ flex: 1, backgroundColor: token('surface') }}
     >
       <RunningChatList close={props.close} choose={props.choose} />
-    </Dialog>
+    </SheetDialog>
   );
 }
 

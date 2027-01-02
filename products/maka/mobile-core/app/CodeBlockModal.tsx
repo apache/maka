@@ -29,9 +29,9 @@ import {
   token,
   View,
 } from 'nsh';
+import { SheetDialog } from '@maka-agent/ui';
 import {
   ContextMenu,
-  Dialog,
   Editor,
   TextView,
   type TextViewCodeActionEvent,
@@ -161,12 +161,11 @@ export function CodeBlockModal() {
   return (
     <If when={reading()}>
       {(block) => (
-        <Dialog
+        <SheetDialog
           presentation="fullScreen"
-          ios={{ zoomTransition: reduceMotion() ? undefined : block().zoomSource }}
+          ios={{ zoomTransition: block().zoomSource }}
           closeOnEscape
           closeOnSwipe={false}
-          animation={reduceMotion() ? 'none' : 'fade'}
           accessibilityLabel={tr('Code block')}
           onOpenChange={({ open }) => {
             if (!open) closeCodeBlock();
@@ -174,7 +173,7 @@ export function CodeBlockModal() {
           style={{ flex: 1, backgroundColor: token('surface') }}
         >
           <ReaderBody block={block()} />
-        </Dialog>
+        </SheetDialog>
       )}
     </If>
   );

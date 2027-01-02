@@ -31,7 +31,6 @@ import {
   keyboardFrame,
   List,
   platform,
-  reduceMotion,
   safeAreaInsets,
   Scroll,
   signal,
@@ -39,7 +38,8 @@ import {
   token,
   View,
 } from 'nsh';
-import { createNavStack, Dialog, Input, MenuButton, NavPage, NavStack } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, Input, MenuButton, NavPage, NavStack } from 'nsh/base';
 import {
   applyDraftTimeZoneChange,
   buildDraftSchedule,
@@ -730,10 +730,10 @@ export function AutomationEditor(props: {
   );
   if (platform.os !== 'ios') {
     return (
-      <Dialog
+      <SheetDialog
         open
         presentation="fullScreen"
-        animation={reduceMotion() ? 'none' : 'slide'}
+        animation="slide"
         accessibilityLabel={title()}
         closeOnSwipe={false}
         closeOnEscape={false}
@@ -773,14 +773,13 @@ export function AutomationEditor(props: {
           />
         </View>
         {form()}
-      </Dialog>
+      </SheetDialog>
     );
   }
   return (
-    <Dialog
+    <SheetDialog
       open
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={title()}
       closeOnSwipe={canDismiss()}
       closeOnEscape={canDismiss()}
@@ -833,6 +832,6 @@ export function AutomationEditor(props: {
           )
         }
       </NavStack>
-    </Dialog>
+    </SheetDialog>
   );
 }
