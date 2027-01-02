@@ -45,7 +45,7 @@ import { RoomComposer, type RoomComposerHandle } from '../../app/RoomComposer';
 import { AgentTerminals } from '../../app/Terminals';
 import type { TerminalsModel } from '../../app/terminalState';
 import { createTurnToc, type BindTextViewToc } from '../../app/turnToc';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 const makeTerminalRow = (ref: string, cmd: string, status: ResourceUpdate['result']['status']) => {
   const entry = signal<ResourceUpdate>({

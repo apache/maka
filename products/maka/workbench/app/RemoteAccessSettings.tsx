@@ -965,6 +965,9 @@ function UnifiedDeviceRows(props: { owner: RemoteAccessSettingsOwner; devices: U
     const parts: string[] = [];
     if (device.kind === 'computer') {
       parts.push(device.online ? tr('Online') : tr('Offline'));
+      if (device.online && device.hasNativeRoute === false) {
+        parts.push(tr('No route'));
+      }
       if (device.online && device.version) {
         parts.push(tr('Version {version}', { version: device.version }));
       }

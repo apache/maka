@@ -19,10 +19,9 @@
 
 import { effect, keymap, signal, Text, View } from 'nsh';
 import { Editor, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import { SpecView } from '../../../../../products/maka/workbench/app/SpecView';
-import { Button, FONT_SIZES, Tooltip, lookRadius, useResolvedTheme } from '@maka-agent/ui';
+import { Button, FONT_SIZES, Tooltip, lookRadius, useResolvedTheme, UiIcon } from '@maka-agent/ui';
 
 export interface SpecBlockCallbacks {
   quoteSpec?: (source: string) => void;
@@ -111,7 +110,7 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon
+                    <UiIcon
                       name="ask"
                       size={12}
                       color={theme().surfaces.panel.foregrounds.accentText}
@@ -136,7 +135,7 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="edit" size={12} color={theme().surfaces.panel.foregrounds.muted} />
+                  <UiIcon name="edit" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
                 <Button
                   emphasis="quiet"
@@ -155,7 +154,7 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="trash" size={12} color={theme().surfaces.panel.foregrounds.muted} />
+                  <UiIcon name="trash" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
               </View>
               <SpecView source={source} />
@@ -191,7 +190,7 @@ export function createSpecBlockView(callbacks?: SpecBlockCallbacks) {
                   gap: 4,
                 }}
               >
-                <Icon
+                <UiIcon
                   name="check"
                   size={13}
                   color={theme().surfaces.group.foregrounds.accentText}

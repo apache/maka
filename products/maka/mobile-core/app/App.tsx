@@ -38,7 +38,6 @@ import {
   nativeComponent,
   Overlay,
   platform,
-  reduceMotion,
   safeAreaInsets,
   signal,
   Text,
@@ -46,15 +45,8 @@ import {
   token,
   untracked,
 } from 'nsh';
-import {
-  AlertDialog,
-  createNavStack,
-  Dialog,
-  NavPage,
-  NavStack,
-  Toast,
-  ToastStack,
-} from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { AlertDialog, createNavStack, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
 import { bakaTabSvg, bakaSelectedSvg } from './ui/Icon';
 import {
   isAvailable,
@@ -63,7 +55,8 @@ import {
   type TabBarItem,
   type TabAccessoryPlacement,
 } from 'nsh/mobile';
-import { formatCount, tr } from './locale';
+import { tr } from './locale';
+import { pendingBadge, pendingStatus } from './screens/inbox/pendingLabel';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
 import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/ChatListScreen';
@@ -176,7 +169,7 @@ import {
   type SessionLink,
 } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
-import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
+import { startInboxStore, pendingSummary, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
   activeHostBakaSessionId,
@@ -500,8 +493,8 @@ function MainTabShell() {
         (selectingChats() || keyboardFrame().height ? 0 : tabHeight()) +
         spacing.pageX;
 
-  const tabItems = (): TabBarItem[] => {
-    const pending = nativeTabs ? 0 : totalPendingCount();
+  const tabItems = (): (TabBarItem & { badgeLabel?: string })[] => {
+    const pending = nativeTabs ? 0 : pendingSummary().count;
     const chats = {
       title: tr('Chats'),
       icon: 'bubble.left.and.bubble.right',
@@ -523,13 +516,14 @@ function MainTabShell() {
               title: tr('Pending'),
               icon: pending > 0 ? 'tray.full' : 'tray',
               selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-              badge: pending > 0 ? formatCount(pending) : undefined,
+              badge: pendingBadge(),
+              badgeLabel: pendingStatus(),
             },
           ]),
       {
-        title: nativeTabs ? tr('Me') : tr('Settings'),
-        icon: nativeTabs ? 'person.crop.circle' : 'gearshape',
-        selectedIcon: nativeTabs ? 'person.crop.circle.fill' : 'gearshape.fill',
+        title: tr('Settings'),
+        icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };
@@ -1414,11 +1408,12 @@ function MainTabShell() {
     if (route.name === 'computer') {
       return (
         <ComputerSettingsScreen
-          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           rootId={route.rootId}
           onOpenNotes={openNotes}
-          onOpenAutomations={(rootId) =>
-            settingsNav.push({ name: 'automations', scope: { rootId } })
+          onOpenAutomations={
+            nativeTabs
+              ? undefined
+              : (rootId) => settingsNav.push({ name: 'automations', scope: { rootId } })
           }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
@@ -1808,7 +1803,9 @@ function MainTabShell() {
             {(item, index) => (
               <Button
                 accessibilityState={{ selected: activeTab() === index() }}
-                accessibilityLabel={[item().title, item().badge].filter(Boolean).join(', ')}
+                accessibilityLabel={[item().title, item().badgeLabel ?? item().badge]
+                  .filter(Boolean)
+                  .join(', ')}
                 onPress={() => handleTabChange(index())}
                 style={{
                   flex: 1,
@@ -1835,6 +1832,7 @@ function MainTabShell() {
                       ...type.caption,
                       fontWeight: '700',
                       color: token('glass-accent'),
+                      fontVariant: ['tabular-nums'],
                     }}
                   >
                     {item().badge}
@@ -1966,10 +1964,10 @@ export function App() {
                 <CodeBlockModal />
               </If>
             </View>
-            <Dialog
+            <SheetDialog
               open={isPairingModalOpen()}
               presentation="fullScreen"
-              animation={reduceMotion() ? 'none' : 'slide'}
+              animation="slide"
               accessibilityLabel={tr('Add Computer')}
               closeOnEscape={!isPairingBusy()}
               onOpen={() => pairingModalPresented.set(true)}
@@ -1983,7 +1981,7 @@ export function App() {
               <If when={isPairingModalOpen()}>
                 <ToastOverlay />
               </If>
-            </Dialog>
+            </SheetDialog>
           </If>
         </View>
       </If>

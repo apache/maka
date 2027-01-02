@@ -491,7 +491,13 @@ export function JoinedRoomScreen(props: {
       >
         <If
           when={sameComputer()}
-          else={<BannerNotice title={tr('Go back and choose the Room again.')} />}
+          else={
+            <BannerNotice
+              title={tr('Go back and choose the Room again.')}
+              actionLabel={tr('Back')}
+              onAction={props.back}
+            />
+          }
         >
           <If
             when={showSpace()}
@@ -539,7 +545,7 @@ export function JoinedRoomScreen(props: {
                   style={{ flex: 1 }}
                   contentStyle={{ padding: spacing.pageX, gap: 12 }}
                   keyboardShouldPersistTaps="handled"
-                  keyboardDismissMode="on-drag"
+                  keyboardDismissMode={platform.os === 'ios' ? 'interactive' : 'on-drag'}
                   maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
                   onContentSizeChange={() => {
                     if (opened || !messages().length) return;

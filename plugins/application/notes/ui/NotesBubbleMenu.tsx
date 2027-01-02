@@ -19,8 +19,7 @@
 
 import { Scroll, Text, View, type JSX } from 'nsh';
 import { command, Input, toggleMark, type RichEditorSession } from 'nsh/base';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -33,6 +32,7 @@ import {
   resolveSheetStyle,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import type { SlashItem } from './editorExtensions';
 import type { ExternalLinkSpan, InlineNoteLinkSpan } from './noteLinks';
@@ -166,7 +166,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                   gap: 8,
                 }}
               >
-                <Icon
+                <UiIcon
                   name={item().icon}
                   size={14}
                   color={
@@ -234,7 +234,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                   gap: 8,
                 }}
               >
-                <Icon
+                <UiIcon
                   name={item().isNew ? 'plus' : 'link'}
                   size={13}
                   color={
@@ -291,7 +291,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             maxWidth: 340,
           }}
         >
-          <Icon name="globe" size={13} color={fg().accentText} />
+          <UiIcon name="globe" size={13} color={fg().accentText} />
           <Text
             style={[
               { ...caption(), color: fg().secondary, flexShrink: 1, minWidth: 0 },
@@ -352,7 +352,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
               paddingVertical: 2,
             }}
           >
-            <Icon
+            <UiIcon
               name="info"
               size={13}
               color={resolveSurfaceStatusForeground(theme(), 'sheet', 'warning')}
@@ -386,7 +386,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
                     gap: 8,
                   }}
                 >
-                  <Icon name="note" size={12} color={fg().accentText} />
+                  <UiIcon name="note" size={12} color={fg().accentText} />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text
                       style={[
@@ -427,7 +427,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           maxWidth: 340,
         }}
       >
-        <Icon
+        <UiIcon
           name={exists ? 'note' : canCreate ? 'plus' : 'info'}
           size={13}
           color={exists ? fg().accentText : fg().muted}
@@ -524,7 +524,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           gap: 6,
         }}
       >
-        <Icon name="ask" size={14} color={fg().accentText} />
+        <UiIcon name="ask" size={14} color={fg().accentText} />
         <Input
           value={props.askDraft()}
           onChange={({ value }) => props.onAskDraftChange(value)}
@@ -584,7 +584,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={fg().muted} />
+          <UiIcon name="close" size={12} color={fg().muted} />
         </Button>
       </View>
     );
@@ -666,7 +666,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
         onPress={() => props.editor.run(toggleMark('code'))}
         style={formatBtnStyle()}
       >
-        <Icon
+        <UiIcon
           name="code"
           size={14}
           color={active('code') ? selectedQuietBtn().iconColor : fg().text}
@@ -684,7 +684,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
             onPress={props.onStartLinkEdit}
             style={formatBtnStyle()}
           >
-            <Icon
+            <UiIcon
               name="link"
               size={13}
               color={active('link') ? selectedQuietBtn().iconColor : fg().text}
@@ -801,7 +801,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           gap: 4,
         }}
       >
-        <Icon name="snippet" size={13} color={fg().secondary} />
+        <UiIcon name="snippet" size={13} color={fg().secondary} />
         <Text style={{ ...caption(), color: fg().text, fontWeight: FONT_WEIGHTS.medium }}>
           {tr('Quote')}
         </Text>
@@ -826,7 +826,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           gap: 4,
         }}
       >
-        <Icon name="ask" size={14} color={selectedQuietBtn().iconColor} />
+        <UiIcon name="ask" size={14} color={selectedQuietBtn().iconColor} />
         <Text
           style={{
             ...caption(),

@@ -29,7 +29,7 @@ import {
 } from '../../app/builtinLocalModelsCore';
 import { createVoiceAssetsController } from '../../app/dictationSettingsCore';
 import { createSettingsOperations, settingsValue } from '../../app/settingsOperations';
-import { C, fontSizes } from '../../app/ui';
+import { FONT_SIZES, useResolvedTheme } from '@maka-agent/ui';
 import type { Host } from '../../app/host';
 
 function okReply(result: unknown) {
@@ -346,16 +346,16 @@ function Fixture() {
       style={{
         flex: 1,
         minHeight: 0,
-        backgroundColor: C.background,
+        backgroundColor: useResolvedTheme().colors.background,
         paddingTop: 14,
       }}
     >
       <View style={{ paddingHorizontal: 22, paddingBottom: 10 }}>
         <Text
           style={{
-            fontSize: fontSizes.title,
+            fontSize: FONT_SIZES.title,
             fontWeight: '600',
-            color: C.text,
+            color: useResolvedTheme().colors.text,
           }}
         >
           Models & Connections

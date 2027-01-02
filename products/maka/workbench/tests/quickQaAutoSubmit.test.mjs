@@ -114,6 +114,30 @@ function createTestController(overrides = {}) {
   });
 }
 
+test('cancelled history loads do not start another local storage batch', async () => {
+  const storage = createMemoryStorage();
+  let active = true;
+  const controller = createTestController({ storage });
+  const thread = { id: 'local', updatedAt: 1, turns: [{ question: 'Q', answer: 'A' }] };
+  const key = 'maka.quick-history.baka-1.local';
+  await storage.setItem(key, JSON.stringify(thread));
+  const reads = [];
+  const get = storage.getItem;
+  storage.getItem = async (key) => {
+    reads.push(key);
+    return get(key);
+  };
+  const keys = storage.keys;
+  storage.keys = async () => {
+    active = false;
+    return keys();
+  };
+  assert.deepEqual(await controller.list(() => active), []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(await controller.list(), [thread]);
+  assert.deepEqual(reads, [key]);
+});
+
 test('bridge.open -> askSelection -> beginSample preserves 5,999-byte multi-line and exact 8,000-byte ASCII selections and safely truncates larger UTF-8/emoji inputs', async () => {
   const sampleCalls = [];
   const bridge = createQuickQaSelectionBridge();
@@ -786,4 +810,28 @@ test('history search matches keywords beyond the 80-char display truncation whil
   assert.ok(matched[0].displayTitle.endsWith('…'));
   assert.ok(!matched[0].displayTitle.includes('\n'));
   assert.ok([...matched[0].displayTitle].length <= QUICK_QA_HISTORY_DETAIL_CHARS + 1);
+});
+
+test('a damaged Quick Q&A record leaves valid history readable and storage untouched', async () => {
+  const storage = createMemoryStorage();
+  const controller = createTestController({ storage });
+  const prefix = 'maka.quick-history.baka-1.';
+  const good = { id: 'good', updatedAt: 1, turns: [{ question: 'Q', answer: 'A' }] };
+  await storage.setItem(prefix + good.id, JSON.stringify(good));
+  for (const bad of [
+    '{truncated-json',
+    JSON.stringify({ ...good, id: 'bad', turns: [] }),
+    JSON.stringify({ ...good, id: 'bad', turns: [...good.turns, null] }),
+    JSON.stringify({ ...good, id: 'bad', turns: [{ ...good.turns[0], quote: {} }] }),
+    JSON.stringify(good),
+  ]) {
+    await storage.setItem(prefix + 'bad', bad);
+    const before = new Map(storage.map);
+    assert.deepEqual(await controller.list(), [good]);
+    assert.deepEqual(storage.map, before);
+  }
+  storage.getItem = async () => {
+    throw new Error('storage unavailable');
+  };
+  await assert.rejects(controller.list(), /storage unavailable/);
 });

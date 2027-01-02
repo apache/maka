@@ -36,6 +36,11 @@ export const notifyNetworkChange = () =>
   typeof host.notifyNetworkChange === 'function'
     ? host.notifyNetworkChange()
     : host.refreshDirectory();
+export const watchRoots = (listener: () => void) => {
+  if (typeof host.watchRoots === 'function') {
+    host.watchRoots(() => listener());
+  }
+};
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
 ) => host.enrollServer(input);

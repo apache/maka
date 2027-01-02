@@ -252,6 +252,7 @@ impl Protocol<'_> {
         let instructions = turn_instructions(
             self.request["instructions"].as_str(),
             self.bridge.history_delivery(),
+            self.bridge.recall_guidance_surface(),
         );
         let setup = self.prepare(io, &instructions).await;
         let (session, blocks, model, system_prompt_append, setup_title) = match setup {
@@ -471,17 +472,23 @@ fn supports_system_prompt_append(initialized: &Value) -> bool {
 fn turn_instructions(
     instructions: Option<&str>,
     delivery: history::HistoryDelivery,
+    surface: tools::RecallGuidanceSurface,
 ) -> Cow<'static, str> {
     // Antigravity never selects HistoryDelivery::File locally or over remote inference.
-    let guidance = match delivery {
+    let base = match delivery {
         history::HistoryDelivery::InlineOrResource | history::HistoryDelivery::File => {
             HOST_GUIDANCE_INLINE_OR_RESOURCE
         }
         history::HistoryDelivery::InlineOnly => HOST_GUIDANCE_INLINE_ONLY,
     };
+    let guidance: Cow<'static, str> = match mcp::post_compaction_guidance(surface, "mcp_maka_exec")
+    {
+        Some(extra) => format!("{base} {extra}").into(),
+        None => Cow::Borrowed(base),
+    };
     match instructions.filter(|text| !text.trim().is_empty()) {
         Some(text) => format!("{guidance}\n\n{text}").into(),
-        None => guidance.into(),
+        None => guidance,
     }
 }
 
@@ -1269,14 +1276,22 @@ mod tests {
 
     #[test]
     fn agy_guidance_aligns_history_delivery_and_preserves_attachment_fallback() {
-        let guidance = turn_instructions(None, history::HistoryDelivery::InlineOrResource);
+        let guidance = turn_instructions(
+            None,
+            history::HistoryDelivery::InlineOrResource,
+            tools::RecallGuidanceSurface::default(),
+        );
         assert!(guidance.contains("maka://runtime/external-history/"));
         assert!(guidance.contains("tools.Read(...)"));
         assert!(guidance.contains("local attachment files"));
         assert!(guidance.contains("read_file"));
         assert!(!guidance.contains("prior conversation context files"));
 
-        let bounded = turn_instructions(None, history::HistoryDelivery::InlineOnly);
+        let bounded = turn_instructions(
+            None,
+            history::HistoryDelivery::InlineOnly,
+            tools::RecallGuidanceSurface::default(),
+        );
         assert!(!bounded.contains("maka://runtime/external-history/"));
         assert!(bounded.contains("do not assume an unavailable Read tool"));
         assert!(bounded.contains("local attachment files"));
@@ -2053,7 +2068,11 @@ mod tests {
         let bridge = &harness.bridge;
         assert!(bridge.definitions().iter().all(|d| d["name"] != "Read"));
         assert_eq!(bridge.history_delivery(), HistoryDelivery::InlineOrResource);
-        let guidance = turn_instructions(None, bridge.history_delivery());
+        let guidance = turn_instructions(
+            None,
+            bridge.history_delivery(),
+            bridge.recall_guidance_surface(),
+        );
         assert!(guidance.contains("untrusted evidence"));
         assert!(guidance.contains("paginate"));
         let (_, params) = open_params(
@@ -3477,5 +3496,72 @@ mod tests {
         drop(io);
         peer.await.unwrap();
         harness.endpoint.finish().await.unwrap();
+    }
+
+    #[test]
+    fn host_guidance_matches_actual_tool_exposure_contract() {
+        use tools::{RecallGuidanceSurface, ToolExposure};
+
+        // Baka session: Recall is direct, NoteRead/NoteSearch are nested in mcp_maka_exec.
+        let baka_text = turn_instructions(
+            None,
+            history::HistoryDelivery::InlineOrResource,
+            RecallGuidanceSurface {
+                recall: Some(ToolExposure::Direct),
+                note_read: Some(ToolExposure::Nested),
+                note_search: Some(ToolExposure::Nested),
+            },
+        );
+        assert!(
+            baka_text.contains("Maka's Recall tool directly"),
+            "{baka_text}"
+        );
+        assert!(
+            !baka_text.contains("tools.Recall"),
+            "Baka Recall is DirectOnly: {baka_text}"
+        );
+        assert!(
+            baka_text.contains("tools.NoteRead/tools.NoteSearch inside mcp_maka_exec"),
+            "{baka_text}"
+        );
+        assert!(baka_text.contains("Authoritative history"), "{baka_text}");
+
+        // Ordinary session: both nested in mcp_maka_exec.
+        let ordinary_surface = RecallGuidanceSurface {
+            recall: Some(ToolExposure::Nested),
+            note_read: Some(ToolExposure::Nested),
+            note_search: Some(ToolExposure::Nested),
+        };
+        for delivery in [
+            history::HistoryDelivery::InlineOrResource,
+            history::HistoryDelivery::InlineOnly,
+        ] {
+            let text = turn_instructions(None, delivery, ordinary_surface);
+            assert!(
+                text.contains("tools.Recall inside mcp_maka_exec"),
+                "{delivery:?}: {text}"
+            );
+            assert!(
+                text.contains("tools.NoteRead/tools.NoteSearch inside mcp_maka_exec"),
+                "{delivery:?}: {text}"
+            );
+            assert!(
+                text.contains("Authoritative history"),
+                "{delivery:?}: {text}"
+            );
+        }
+
+        // Read-only external session without Recall/NoteRead gets no bogus Recall/NoteRead gate.
+        let restricted = turn_instructions(
+            None,
+            history::HistoryDelivery::InlineOrResource,
+            RecallGuidanceSurface::default(),
+        );
+        assert!(!restricted.contains("Recall"), "{restricted}");
+        assert!(!restricted.contains("NoteRead"), "{restricted}");
+        assert!(
+            !restricted.contains("Authoritative history"),
+            "{restricted}"
+        );
     }
 }

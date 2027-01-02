@@ -37,7 +37,7 @@ libc.workspace = true
 serde.workspace = true
 schemars.workspace = true
 uuid.workspace = true
-rusqlite = { workspace = true, features = ["functions", "blob", "hooks"] }
+rusqlite = { workspace = true, features = ["functions", "blob", "hooks", "fallible_uint"] }
 async-channel = "2.5.0"
 base64 = "0.23.1"
 url = "2"
@@ -56,7 +56,7 @@ tokio = { workspace = true, features = ["process", "test-util"] }
 zstd = { workspace = true, features = ["zdict_builder"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_UI_Shell"] }
 
 [[test]]
 name = "root_lease"

@@ -17,25 +17,4 @@
  * under the License.
  */
 
-export type CommandEntry = {
-  id: string;
-  title: string;
-  detail?: string;
-  hint?: string;
-  trigger?: string;
-  takesArgument?: boolean;
-  run(argument?: string): void | boolean | Promise<void | boolean>;
-};
-
-export type ComposerCommand = CommandEntry & { trigger: string };
-
-export function matchComposerCommand<T extends Pick<ComposerCommand, 'trigger' | 'takesArgument'>>(
-  commands: T[],
-  text: string,
-) {
-  const match = /^\s*\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text);
-  if (!match || match[1].startsWith('skill:')) return null;
-  const found = commands.find((entry) => entry.trigger === match[1]);
-  const argument = match[2]?.trim() ?? '';
-  return found && (!argument || found.takesArgument) ? { found, argument } : null;
-}
+export * from '../../../../plugins/shared/composerCommands.ts';

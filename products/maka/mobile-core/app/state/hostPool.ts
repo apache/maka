@@ -817,7 +817,12 @@ function refreshDirectory() {
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
   const hosts = savedHosts();
   let retrying = false;
-  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
+  const directory = joinedServer()?.sync;
+  let refreshMirrors =
+    scopeRootId === null &&
+    (directory === 'unavailable' ||
+      directory === 'accessDenied' ||
+      !hosts.some((host) => host.mirrored));
   for (const { rootId, mirrored, ephemeral } of hosts) {
     if (ephemeral || (scopeRootId !== null && rootId !== scopeRootId)) continue;
     const state = hostConnectionState(rootId);
@@ -1041,7 +1046,7 @@ export function startHostPool() {
           console.warn('Could not reconcile Live Activity', cause),
         );
       }
-      if (active && (resumed || routeChanged) && connectedHosts().length > 0) {
+      if (active && (resumed || routeChanged)) {
         void networkChange().catch((cause) =>
           console.warn('Could not refresh network paths', cause),
         );

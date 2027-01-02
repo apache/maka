@@ -60,7 +60,11 @@ function InlineInteractionCard(props: {
       />
     );
   }
-  if (request.kind === 'form' || request.kind === 'system_permission') {
+  if (
+    request.kind === 'form' ||
+    request.kind === 'system_permission' ||
+    request.kind === 'human_handover'
+  ) {
     return (
       <Text
         ref={headingRef}

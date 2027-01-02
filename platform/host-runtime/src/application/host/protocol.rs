@@ -236,6 +236,9 @@ pub enum Request {
     OpenRootStream {
         channel: String,
     },
+    /// Trusted current-account owner only; streams authorized inbound peer IDs so the
+    /// local desktop FleetClient can clear backoff and re-probe immediately.
+    WatchInboundPeers,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -283,6 +286,9 @@ pub enum Response {
     Finalized(Result<()>),
     LocalPeerAttached,
     RootStream(Result<String>),
+    InboundPeerConnected {
+        peer_id: String,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

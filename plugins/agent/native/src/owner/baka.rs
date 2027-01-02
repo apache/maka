@@ -3211,8 +3211,12 @@ impl Owner {
         }))
     }
 
-    /// Only steering committed for this logical Run can affect its next step.
+    /// Only steering committed for a Run whose active delivery consumes mid-turn steering
+    /// can reach it before the current Turn ends.
     async fn has_steering_for(&self, context: &ToolCallContext) -> Result<bool, String> {
+        if context.execution.is_automation() {
+            return Ok(false);
+        }
         let queue = self
             .durable
             .queue()
@@ -3222,7 +3226,18 @@ impl Owner {
             )
             .await
             .map_err(|error| error.to_string())?;
-        Ok(!queue.entries.is_empty())
+        if queue.entries.is_empty() {
+            return Ok(false);
+        }
+        let view = self
+            .durable
+            .frontier(context.execution.run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(matches!(
+            self.active_delivery(&view).await?,
+            crate::executor::ActiveDelivery::Steer
+        ))
     }
     pub(super) async fn check_baka_invocation(
         &self,
@@ -3899,11 +3914,26 @@ pub(super) fn ordinary_prompt(
     let mut text = String::new();
     if settings.assistant.is_some() {
         text.push_str(assistant::main_prompt(language));
-        if settings.scheduled_tasks
-            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
-        {
+        let has =
+            |name: &str| allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == name));
+        if settings.scheduled_tasks && has("ScheduledTask") {
             text.push('\n');
             text.push_str(assistant::scheduled_task(language));
+        }
+        match (has("Recall"), has("NoteRead")) {
+            (true, true) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_recall_both(language));
+            }
+            (true, false) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_recall_only(language));
+            }
+            (false, true) => {
+                text.push('\n');
+                text.push_str(assistant::compaction_note_read_only(language));
+            }
+            (false, false) => {}
         }
     }
     if inherited_baka_history {
@@ -4067,7 +4097,7 @@ mod delivery_tests;
 pub(in crate::owner) mod realtime_desktop;
 
 #[cfg(test)]
-mod prompt_tests {
+pub(super) mod prompt_tests {
     use super::*;
     use maka_agent_facts::i18n::baka as baka_i18n;
 
@@ -4169,8 +4199,35 @@ mod prompt_tests {
                 "{ordinary}"
             );
             assert!(
-                restricted.contains("Maka") && !restricted.contains("ScheduledTask"),
+                restricted.contains("Maka")
+                    && !restricted.contains("ScheduledTask")
+                    && !restricted.contains("Recall")
+                    && !restricted.contains("NoteRead"),
                 "{restricted}"
+            );
+            let recall_only = ordinary_prompt(language, &settings, Some(&held(&["Recall"])), false);
+            assert!(
+                recall_only.contains("Recall") && !recall_only.contains("NoteRead"),
+                "{language:?}: {recall_only}"
+            );
+            let note_only = ordinary_prompt(language, &settings, Some(&held(&["NoteRead"])), false);
+            assert!(
+                note_only.contains("NoteRead")
+                    && !note_only.contains("NoteSearch")
+                    && !note_only.contains("Recall"),
+                "{language:?}: {note_only}"
+            );
+            assert!(
+                ordinary.contains("Recall")
+                    && ordinary.contains("NoteRead")
+                    && ordinary.contains("tools.Recall")
+                    && ordinary.contains("tools.NoteRead"),
+                "{language:?}: {ordinary}"
+            );
+            assert!(
+                prompt.contains("note://..."),
+                "{language:?}: baka prompt should guide note:// delegation
+{prompt}"
             );
             for name in [
                 "Baka",
@@ -4215,13 +4272,22 @@ mod prompt_tests {
         let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
         let notes = baka_prompt(Language::ZH_CN, &tools, None);
         assert!(notes.contains("背景不明时先查笔记，"));
-        assert!(notes.ends_with("升级整理进笔记。"));
+        assert!(notes.contains("必须先用 NoteRead 或 NoteSearch 核对原始设计文档。"));
         assert!(!notes.contains("Recall"));
         assert!(!notes.contains("ScheduledTask"));
         tools.extend(held(&["Recall", "ScheduledTask"]));
         let full = baka_prompt(Language::ZH_CN, &tools, None);
-        assert!(full.contains("升级整理进笔记。（需要翻历史对话原话再用 Recall）"));
-        assert!(full.contains("（需要翻历史对话原话再用 Recall）\n需要定时提醒"));
+        let recall_line = baka_i18n::prompt_recall(Language::ZH_CN);
+        assert!(
+            full.contains(&format!(
+                "必须先用 NoteRead 或 NoteSearch 核对原始设计文档。{recall_line}"
+            )),
+            "{full}"
+        );
+        assert!(
+            full.contains(&format!("{recall_line}\n需要定时提醒")),
+            "{full}"
+        );
         for index in 0..3 {
             let mut partial = tools.clone();
             partial.remove(index);
@@ -4264,11 +4330,11 @@ mod prompt_tests {
         };
         let full = baka_prompt(Language::ZH_CN, &tools, Some(all));
         assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
-        assert!(full.contains("不授予这些能力）。\n\n个人记忆（ManageMemory）与个人笔记"));
+        assert!(full.contains("减少转述失真。\n\n个人记忆（ManageMemory）与个人笔记"));
         assert!(!full.contains("当前模型"));
         let partial = baka_prompt(Language::ZH_CN, &tools, Some(image));
         assert!(partial.contains(
-            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
+            "减少转述失真。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
         ));
         let text_only = baka_prompt(Language::EN, &[], Some(text));
         assert!(text_only.contains("cannot delegate"));
@@ -4280,7 +4346,12 @@ mod prompt_tests {
         let mut settings = prompt_settings();
         let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
         assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
-        assert_eq!(ordinary.lines().count(), 3);
+        assert_eq!(ordinary.lines().count(), 4);
+        assert!(ordinary.contains("Recall") && ordinary.contains("NoteRead"));
+        let minimal_ordinary =
+            ordinary_prompt(Language::ZH_CN, &settings, Some(&held(&["Read"])), false);
+        assert_eq!(minimal_ordinary.lines().count(), 2);
+        assert!(!minimal_ordinary.contains("Recall") && !minimal_ordinary.contains("NoteRead"));
         let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(fork.starts_with(&ordinary));
         assert!(!fork.contains("Maka Baka"));
@@ -6827,7 +6898,9 @@ mod prompt_tests {
         }
     }
 
-    pub(super) async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
+    pub(in crate::owner) async fn open_baka_on(
+        fx: &super::settings_test_support::Boundary,
+    ) -> String {
         let opened = fx
             .mutate(
                 "openBaka",
@@ -12155,6 +12228,453 @@ mod prompt_tests {
         );
 
         fx.wait_idle(&baka_id).await;
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn baka_sleep_allows_pending_completion_on_interrupt_resume_runtimes_and_rejects_on_steerable_runtimes()
+     {
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply};
+        use maka_agent_facts::{
+            durable::{
+                ExecutionIdentity, ExternalTaskId, FactId, RunId, RunSpec, SCHEMA_VERSION, Trigger,
+                UnixMillis,
+            },
+            executor::{Selection as ExecutorSelection, Settings as ExecutorSettings},
+            input::{DeliveredMessage, MessageInput, RunInput},
+            message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+            tool_call::{ToolCallIdentity, ToolOrigin},
+        };
+        use maka_agent_state::{
+            Admission, ContentBlob,
+            queue::{
+                Placement as QueuePlacement, PreparedEnqueue, PreparedRequest, QueueCommand,
+                QueueEdit, RequestId,
+            },
+        };
+
+        let mock = mock_ai(Arc::new(Script::default()), move |_, _, _| async move {
+            reply("unused")
+        })
+        .await;
+        let external_config = serde_json::json!({
+            "runtimes": {
+                "antigravity": true,
+                "codex": true,
+                "claude": false
+            },
+            "acpAgents": {
+                "custom-acp": {
+                    "name": "Custom ACP",
+                    "enabled": true,
+                    "executable": "/bin/true"
+                }
+            }
+        });
+        struct StubRootRouter;
+        impl maka_host_runtime::application::RootRouter for StubRootRouter {
+            fn call<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: serde_json::Value,
+                _: maka_host_runtime::application::Attachments,
+                _: Option<Uuid>,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<serde_json::Value, maka_host_runtime::application::RootCallError>,
+            > {
+                Box::pin(async {
+                    Err(maka_host_runtime::application::RootCallError::Unavailable(
+                        "unused".into(),
+                    ))
+                })
+            }
+        }
+
+        let fx = Boundary::open_baka_with_external_and_router(
+            mock,
+            Some(external_config),
+            Arc::new(StubRootRouter),
+        )
+        .await;
+        let baka_id = open_baka_on(&fx).await;
+        fx.owner.stop_baka_wake().await;
+        let session = fx.owner.session(&baka_id).await.expect("baka session");
+        let external_owner = fx
+            .owner
+            .executors
+            .local_external_owner()
+            .expect("external owner enabled");
+
+        struct Case<'a> {
+            label: &'a str,
+            host_root_id: Option<&'a str>,
+            runtime: Option<&'a str>,
+            acp_protocol: Option<u8>,
+            expect_rejected: bool,
+        }
+        let cases = [
+            Case {
+                label: "local_antigravity",
+                host_root_id: None,
+                runtime: Some("antigravity"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "local_custom_acp_v1",
+                host_root_id: None,
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(1),
+                expect_rejected: false,
+            },
+            Case {
+                label: "local_custom_acp_v2",
+                host_root_id: None,
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(2),
+                expect_rejected: true,
+            },
+            Case {
+                label: "local_codex",
+                host_root_id: None,
+                runtime: Some("codex"),
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+            Case {
+                label: "local_model",
+                host_root_id: None,
+                runtime: None,
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+            Case {
+                label: "remote_antigravity",
+                host_root_id: Some("peer-1"),
+                runtime: Some("antigravity"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_legacy",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: None,
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_v1",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(1),
+                expect_rejected: false,
+            },
+            Case {
+                label: "remote_custom_acp_v2",
+                host_root_id: Some("peer-1"),
+                runtime: Some("custom-acp"),
+                acp_protocol: Some(2),
+                expect_rejected: true,
+            },
+            Case {
+                label: "remote_codex",
+                host_root_id: Some("peer-1"),
+                runtime: Some("codex"),
+                acp_protocol: None,
+                expect_rejected: true,
+            },
+        ];
+
+        let mut at_ms = 10_000i64;
+        for Case {
+            label,
+            host_root_id,
+            runtime,
+            acp_protocol,
+            expect_rejected,
+        } in cases
+        {
+            at_ms += 1_000;
+            let run = RunId::new();
+            let turn_id = format!("t-{label}-{}", Uuid::new_v4());
+            let empty = ContentBlob::json(&serde_json::json!({})).expect("empty blob");
+            let prompt = MessageInput::from(format!("prompt for {label}"));
+            let prompt_source = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-prompt-{label}"),
+                    submitted_content_digest: prompt.content_digest().expect("digest"),
+                    content: prompt.clone(),
+                    origin: None,
+                },
+                unprepared_content: prompt.clone(),
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input_blob = ContentBlob::json(&RunInput::Message {
+                content: prompt,
+                request_fingerprint: None,
+                source_messages: vec![prompt_source],
+            })
+            .expect("input blob");
+
+            let (backend_json, extra_blobs) = match runtime {
+                Some(runtime_name) => {
+                    let selection = ExecutorSelection {
+                        host_root_id: host_root_id.map(str::to_owned),
+                        executor: "external".into(),
+                        settings: ExecutorSettings {
+                            runtime: Some(runtime_name.into()),
+                            ..Default::default()
+                        },
+                    };
+                    let accepted = fx
+                        .owner
+                        .executors
+                        .select(selection.clone())
+                        .expect("select external executor")
+                        .accepted;
+                    let descriptor = ContentBlob::json(&accepted).expect("descriptor blob");
+                    (
+                        serde_json::json!({
+                            "kind": "executor",
+                            "selection": selection,
+                            "descriptor": descriptor.reference()
+                        }),
+                        vec![descriptor],
+                    )
+                }
+                None => {
+                    let model_desc = ContentBlob::json(&serde_json::json!({
+                        "provider": "mock",
+                        "model": "mock-model"
+                    }))
+                    .expect("model descriptor");
+                    (
+                        serde_json::json!({
+                            "kind": "model",
+                            "binding": {
+                                "connection_id": "mock",
+                                "connection_slug": "mock",
+                                "model": "mock-model"
+                            },
+                            "descriptor": model_desc.reference()
+                        }),
+                        vec![model_desc],
+                    )
+                }
+            };
+
+            let spec: RunSpec = serde_json::from_value(serde_json::json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": baka_id,
+                "owner": fx.owner.run_owner(),
+                "turnId": turn_id,
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-prompt-{label}") },
+                "workspace": session.configuration.workspace.path,
+                "permissionBasis": session.configuration.permission_basis(),
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": backend_json,
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "memoryAdmission": "disabled",
+                "automaticMemoryEpoch": null,
+                "systemPrompt": empty.reference(),
+                "toolSelection": empty.reference(),
+                "input": input_blob.reference(),
+                "budget": { "retries": 0 }
+            }))
+            .expect("construct RunSpec");
+
+            let mut blobs = vec![input_blob, empty.clone()];
+            blobs.extend(extra_blobs.clone());
+            fx.owner
+                .durable
+                .admit(Admission::with_identity(
+                    run,
+                    spec.clone(),
+                    UnixMillis(at_ms),
+                    blobs,
+                ))
+                .await
+                .expect("admit live caller run");
+
+            if let Some(version) = acp_protocol {
+                external_owner.set_active_acp_protocol(run, version);
+            }
+
+            // Enqueue a genuine Placement::Completion targeting this live caller run so SQLite
+            // populates target_run = Some(run) on the pending completion row.
+            let comp_text = MessageInput::from(format!("worker completed for {label}"));
+            let comp_msg_id = format!("m-comp-{label}");
+            let comp_source = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: comp_msg_id.clone(),
+                    submitted_content_digest: comp_text.content_digest().expect("digest"),
+                    content: comp_text.clone(),
+                    origin: Some(MessageOrigin::SessionCompletion {
+                        session_id: format!("worker-{label}"),
+                        message_id: format!("w-msg-{label}"),
+                    }),
+                },
+                unprepared_content: comp_text.clone(),
+                submitted_placement: Placement::NextTurn,
+                disposition: MessageDisposition::Followup,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let comp_source_blob = ContentBlob::json(&comp_source).expect("comp source");
+            let comp_input_blob = ContentBlob::json(&RunInput::Message {
+                content: comp_text,
+                request_fingerprint: None,
+                source_messages: vec![comp_source],
+            })
+            .expect("comp input");
+            let comp_resources_blob =
+                ContentBlob::json(&Vec::<serde_json::Value>::new()).expect("comp resources");
+            let comp_req_id = RequestId(format!("req-comp-{label}"));
+            let mut comp_spec = spec.clone();
+            comp_spec.turn_id = format!("t-comp-{label}-{}", Uuid::new_v4());
+            comp_spec.trigger = Trigger::Message {
+                message_id: comp_msg_id.clone(),
+            };
+            comp_spec.input = comp_input_blob.reference().clone();
+
+            let expected_revision = fx
+                .owner
+                .durable
+                .queue()
+                .revision(baka_id.clone())
+                .await
+                .expect("queue revision");
+            let mut enqueue_blobs = vec![
+                comp_source_blob.clone(),
+                comp_input_blob.clone(),
+                comp_resources_blob.clone(),
+                empty.clone(),
+            ];
+            enqueue_blobs.extend(extra_blobs);
+            let prepared_enqueue = PreparedEnqueue {
+                session: baka_id.clone(),
+                command: QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(at_ms + 1),
+                    expected_revision,
+                    edit: QueueEdit::Enqueue {
+                        request: Box::new(PreparedRequest {
+                            id: comp_req_id.clone(),
+                            message_id: comp_msg_id,
+                            enqueue_memory_epoch: None,
+                            source: comp_source_blob.reference().clone(),
+                            resources: comp_resources_blob.reference().clone(),
+                            required_tools: BTreeSet::new(),
+                            spec: comp_spec,
+                        }),
+                        placement: QueuePlacement::Completion { caller: run },
+                    },
+                },
+                contents: enqueue_blobs,
+                followup: None,
+            };
+            fx.owner
+                .store
+                .data_writer()
+                .expect("data writer")
+                .write(prepared_enqueue)
+                .await
+                .expect("enqueue completion");
+
+            let steering_rows = fx
+                .owner
+                .durable
+                .queue()
+                .steering(baka_id.clone(), run)
+                .await
+                .expect("steering query");
+            assert_eq!(
+                steering_rows.entries.len(),
+                1,
+                "{label}: completion must populate target_run in durable queue"
+            );
+
+            let context = ToolCallContext {
+                execution: ExecutionIdentity {
+                    session_id: baka_id.clone(),
+                    turn_id,
+                    run_id: run,
+                },
+                operation_id: format!("op-sleep-{label}"),
+                call: ToolCallIdentity {
+                    tool_call_id: format!("call-sleep-{label}"),
+                    origin: ToolOrigin::External {
+                        task: ExternalTaskId::new(),
+                        operation: Uuid::new_v4(),
+                        package_id: "maka.agent.agent".into(),
+                        entry_id: "external".into(),
+                        activation: "test-activation".into(),
+                    },
+                },
+                custody: None,
+            };
+            let effect = fx
+                .owner
+                .baka
+                .prepare(
+                    SLEEP.into(),
+                    serde_json::json!({}),
+                    context,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("prepare sleep");
+            let running = effect
+                .begin(0, CancellationToken::new())
+                .expect("begin sleep");
+            let (_custody, execution) = running.execute();
+            let outcome = execution.await;
+            if expect_rejected {
+                let Err(err) = outcome else {
+                    panic!(
+                        "{label}: steerable runtime must reject sleep while completion steering is pending"
+                    );
+                };
+                assert!(
+                    err.to_string().contains("A message is about to reach you"),
+                    "{label}: unexpected rejection error: {err}"
+                );
+            } else {
+                if let Err(err) = outcome {
+                    panic!(
+                        "{label}: interrupt-resume runtime must allow sleep instead of falsely promising mid-turn steering: {err}"
+                    );
+                }
+                let pending = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(baka_id.clone(), comp_req_id)
+                    .await
+                    .expect("query completion entry");
+                assert!(
+                    pending.is_some(),
+                    "{label}: completion must remain queued for followup after sleep"
+                );
+            }
+
+            if acp_protocol.is_some() {
+                external_owner.clear_active_acp_protocol(run);
+            }
+        }
+
         fx.shutdown().await;
     }
 }

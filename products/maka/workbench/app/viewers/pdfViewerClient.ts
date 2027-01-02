@@ -25,6 +25,7 @@ import type {
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
 
+import { PdfFindText } from './pdfFindText';
 import { createPdfSelection } from './pdfSelection';
 import type { PdfSelectionCommand, ViewerInboundMessage } from './pdfTransport';
 
@@ -422,14 +423,20 @@ function foldFindText(text: string): string {
 }
 
 function applyFindMatches(record: PageRecord): void {
-  const allSpans = Array.from(
-    record.textLayerDiv.querySelectorAll<HTMLSpanElement>('span:not(.markedContent)'),
+  const nodes = Array.from(
+    record.textLayerDiv.querySelectorAll<HTMLSpanElement | HTMLBRElement>(
+      'span:not(.markedContent), br',
+    ),
   );
-  if (!allSpans.length) return;
+  if (!nodes.length) return;
 
   const leafSpans: Array<{ span: HTMLSpanElement; raw: string; start: number; end: number }> = [];
-  let totalLen = 0;
-  for (const span of allSpans) {
+  const text = new PdfFindText();
+  for (const span of nodes) {
+    if (span instanceof HTMLBRElement) {
+      text.endLine();
+      continue;
+    }
     if (span.dataset.rawText !== undefined) {
       selection?.beforeTextChange(span);
       span.textContent = span.dataset.rawText;
@@ -438,13 +445,8 @@ function applyFindMatches(record: PageRecord): void {
     if (span.childElementCount > 0) continue;
     const raw = span.textContent ?? '';
     if (!raw) continue;
-    leafSpans.push({
-      span,
-      raw,
-      start: totalLen,
-      end: totalLen + raw.length,
-    });
-    totalLen += raw.length;
+    const start = text.append(raw);
+    leafSpans.push({ span, raw, start, end: start + raw.length });
   }
 
   if (!searchQuery || !searchMatches.length || !leafSpans.length) return;
@@ -462,7 +464,7 @@ function applyFindMatches(record: PageRecord): void {
 
   // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
   // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
-  const domText = leafSpans.map((entry) => entry.raw).join('');
+  const domText = text.toString();
   const domTextLower = foldFindText(domText);
   let effectiveMatches = pageMatches;
   const offsetsAligned = pageMatches.every(
@@ -782,11 +784,13 @@ async function getPageText(pageNumber: number, docId: number): Promise<string> {
   const page = await pdfDoc.getPage(pageNumber);
   try {
     const content = await page.getTextContent();
-    const parts: string[] = [];
+    const text = new PdfFindText();
     for (const item of content.items) {
-      if ('str' in item && item.str.length > 0) parts.push(item.str);
+      if (!('str' in item)) continue;
+      text.append(item.str);
+      if (item.hasEOL) text.endLine();
     }
-    const joined = parts.join('');
+    const joined = text.toString();
     if (docId === activeDocId && pageNumber <= MAX_CACHED_TEXT_PAGES) {
       pageTextCache.set(pageNumber, joined);
     }

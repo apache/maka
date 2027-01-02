@@ -83,9 +83,39 @@ pub(crate) struct RemoteExternalBackend {
     pub package_id: String,
     pub activation: String,
     pub memory_refresh: Option<crate::executor::external::ExternalMemoryRefresh>,
+    pub active_acp_protocols:
+        Arc<std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>>,
 }
 
 impl RemoteExternalBackend {
+    pub(crate) fn set_active_acp_protocol(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+        version: u8,
+    ) {
+        self.active_acp_protocols
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(run_id, version);
+    }
+
+    pub(crate) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
+        self.active_acp_protocols
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
+    }
+
+    pub(crate) fn active_acp_protocol(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+    ) -> Option<u8> {
+        self.active_acp_protocols
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&run_id)
+            .copied()
+    }
     pub(crate) fn source_identity(&self) -> maka_agent_facts::executor::Binding {
         maka_agent_facts::executor::Binding {
             executor_id: "external".to_owned().try_into().expect("executor id"),
@@ -340,6 +370,7 @@ impl RemoteExternalCall {
                 attachments: attachments_meta,
                 history_delivery: Some(history_delivery),
                 supports_turn_usage_timing: true,
+                supports_acp_protocol: true,
             },
             attachment_paths,
             _materials: Some(materials),
@@ -357,9 +388,29 @@ impl RemoteExternalCall {
         let finish_signal = tools.finish_signal();
         let active_calls: Arc<Mutex<BTreeMap<Uuid, CancellationToken>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
+        struct RemoteAcpProtocolGuard {
+            backend: Arc<RemoteExternalBackend>,
+            run_id: maka_agent_facts::durable::RunId,
+        }
+        impl Drop for RemoteAcpProtocolGuard {
+            fn drop(&mut self) {
+                self.backend.clear_active_acp_protocol(self.run_id);
+            }
+        }
+        let _acp_protocol_guard = RemoteAcpProtocolGuard {
+            backend: self.backend.clone(),
+            run_id: self.request.execution.run_id,
+        };
         let mut cancel_sent = false;
         let mut finish_sent = false;
-        let mut steering_closed = false;
+        let mut steering_failed = false;
+        let mut steering_closed = !matches!(
+            crate::executor::remote_external_active_delivery(
+                self.request.settings.runtime.as_deref(),
+                None,
+            ),
+            crate::executor::ActiveDelivery::Steer
+        );
         let mut peak_context_used = 0u64;
         let mut final_context_used = 0u64;
 
@@ -388,6 +439,7 @@ impl RemoteExternalCall {
                     match ready {
                         Err(error) => {
                             tracing::warn!(%error, "Remote steering watcher failed; disabling steering for this turn");
+                            steering_failed = true;
                             steering_closed = true;
                         }
                         Ok(()) => {
@@ -395,6 +447,7 @@ impl RemoteExternalCall {
                                 Ok(pending) => pending,
                                 Err(error) => {
                                     tracing::warn!(%error, "Failed to take pending steering input");
+                                    steering_failed = true;
                                     steering_closed = true;
                                     continue;
                                 }
@@ -518,6 +571,19 @@ impl RemoteExternalCall {
                         Ok(Some(ExternalServerFrame::ToolCancel { call_id })) => {
                             if let Some(tok) = active_calls.lock().unwrap().get(&call_id) {
                                 tok.cancel();
+                            }
+                        }
+                        Ok(Some(ExternalServerFrame::AcpProtocol { version })) => {
+                            self.backend
+                                .set_active_acp_protocol(self.request.execution.run_id, version);
+                            if !steering_failed {
+                                steering_closed = !matches!(
+                                    crate::executor::remote_external_active_delivery(
+                                        self.request.settings.runtime.as_deref(),
+                                        Some(version),
+                                    ),
+                                    crate::executor::ActiveDelivery::Steer
+                                );
                             }
                         }
                         Ok(Some(ExternalServerFrame::Completed(outcome))) => break Ok(outcome),
@@ -758,12 +824,14 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
     let ExternalClientFrame::Start {
         history_delivery,
         supports_turn_usage_timing,
+        supports_acp_protocol,
         ..
     } = parsed
     else {
         panic!("expected Start frame");
     };
     assert!(!supports_turn_usage_timing);
+    assert!(!supports_acp_protocol);
     assert_eq!(history_delivery, None);
 
     #[derive(serde::Deserialize)]
@@ -793,6 +861,7 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
         attachments: Vec::new(),
         history_delivery: Some(HistoryDelivery::InlineOrResource),
         supports_turn_usage_timing: true,
+        supports_acp_protocol: true,
     };
     let wire = serde_json::to_vec(&modern_start).unwrap();
     assert!(matches!(
@@ -850,6 +919,313 @@ async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older
         panic!("older Work Host must receive legacy Output(TurnUsage) frame");
     };
     assert_eq!(forwarded, usage);
+}
+
+#[tokio::test]
+async fn remote_external_skips_steering_for_interrupt_resume_runtimes_and_forwards_for_steerable_runtimes()
+ {
+    use crate::{executor::external::PreparedHistory, service::history::ReadableContextTail};
+    use maka_agent_facts::{
+        durable::{ExecutionIdentity, ExternalTaskId, RunId, RunOwner},
+        executor::Settings as ExecutorSettings,
+        input::MessageInput,
+        language::Language,
+    };
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_host_runtime::application::{Attachments, RootCallError};
+
+    struct DuplexRouter(Mutex<Option<tokio::io::DuplexStream>>);
+    impl RootRouter for DuplexRouter {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+            _: Attachments,
+            _: Option<Uuid>,
+        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
+            Box::pin(async { Err(RootCallError::Unavailable("unused".into())) })
+        }
+
+        fn open_stream<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<RootStream, RootCallError>> {
+            let stream = self.0.lock().unwrap().take();
+            Box::pin(async move {
+                stream
+                    .map(|s| Box::new(s) as RootStream)
+                    .ok_or_else(|| RootCallError::Unavailable("stream already taken".into()))
+            })
+        }
+    }
+
+    struct TestCustody;
+    impl maka_plugin_core::work::WorkCustody for TestCustody {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct TestBinding(CancellationToken);
+    impl TaskBinding for TestBinding {
+        fn observation_retired(&self) -> CancellationToken {
+            self.0.clone()
+        }
+        fn owner_stop(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn admitted_steering_batches(&self) -> BoxFuture<'_, Result<u64, Error>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn stop_requested(&self) -> BoxFuture<'_, Result<bool, Error>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn execution_authority(
+            &self,
+        ) -> Result<Arc<dyn maka_agent_authority::executor::ExecutorAccess>, Error> {
+            Err(Error::Unknown)
+        }
+        fn closed(&self, _: Outcome) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cleanup(&self, _: OperationCleanup) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn bound(&self, _: RecoveryDescriptor) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct NoopSink;
+    impl OutputSink for NoopSink {
+        fn emit(&self, _: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct PendingSteeringInputs {
+        artifacts: maka_agent_state::artifacts::ArtifactStore,
+        scope: maka_agent_state::artifacts::SessionScope,
+        taken: AtomicUsize,
+        pending: Mutex<Option<MessageInput>>,
+    }
+
+    impl Inputs for PendingSteeringInputs {
+        fn artifacts(
+            &self,
+        ) -> (
+            maka_agent_state::artifacts::ArtifactStore,
+            maka_agent_state::artifacts::SessionScope,
+        ) {
+            (self.artifacts.clone(), self.scope.clone())
+        }
+        fn write_history<'a>(
+            &'a self,
+            _: ExternalTaskId,
+            _: Option<RunId>,
+            _: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_history_tail<'a>(
+            &'a self,
+            _: ExternalTaskId,
+            _: Option<RunId>,
+            _: usize,
+        ) -> BoxFuture<'a, Result<ReadableContextTail, Error>> {
+            Box::pin(async {
+                Ok(ReadableContextTail {
+                    text: String::new(),
+                    truncated: false,
+                    complete: true,
+                })
+            })
+        }
+        fn prepare_inline_or_resource<'a>(
+            &'a self,
+            _: ExternalTaskId,
+            _: Option<RunId>,
+            _: usize,
+        ) -> BoxFuture<'a, Result<PreparedHistory, Error>> {
+            Box::pin(async { Ok(PreparedHistory::Inline(String::new())) })
+        }
+        fn steering_ready(&self, _: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>> {
+            let has_pending = self.pending.lock().unwrap().is_some();
+            Box::pin(async move {
+                if has_pending {
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
+            })
+        }
+        fn take_steering(
+            &self,
+            _: ExternalTaskId,
+        ) -> BoxFuture<'_, Result<Option<MessageInput>, Error>> {
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            let next = self.pending.lock().unwrap().take();
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    for (label, runtime, server_acp_version, expect_steer) in [
+        ("antigravity", "antigravity", None, false),
+        ("custom_acp_v1", "custom-acp", Some(1), false),
+        ("custom_acp_v2", "custom-acp", Some(2), true),
+        ("custom_acp_legacy_peer", "custom-acp", None, false),
+        ("codex", "codex", None, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let root_store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(
+            root_store.data_writer().expect("data writer"),
+        );
+        let scope = maka_agent_state::artifacts::SessionScope {
+            owner: RunOwner {
+                deployment: Uuid::new_v4(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+            },
+            session: format!("sess-{label}"),
+        };
+        let inputs = Arc::new(PendingSteeringInputs {
+            artifacts,
+            scope,
+            taken: AtomicUsize::new(0),
+            pending: Mutex::new(Some(MessageInput::from("worker finished"))),
+        });
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let active_acp_protocols = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
+        let backend = Arc::new(RemoteExternalBackend {
+            host_root_id: "peer-root".into(),
+            router: Arc::new(DuplexRouter(Mutex::new(Some(client_io)))),
+            package_id: "maka.agent.agent".into(),
+            activation: "test-activation".into(),
+            memory_refresh: None,
+            active_acp_protocols: active_acp_protocols.clone(),
+        });
+        let run_id = RunId::new();
+        let request = Request {
+            task_id: ExternalTaskId::new(),
+            language: Language::default(),
+            execution: ExecutionIdentity {
+                session_id: format!("sess-{label}"),
+                turn_id: format!("turn-{label}"),
+                run_id,
+            },
+            conversation_key: format!("conv-{label}"),
+            content: MessageInput::from("initial prompt"),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            instructions: None,
+            settings: ExecutorSettings {
+                runtime: Some(runtime.into()),
+                ..Default::default()
+            },
+        };
+        let admitted = backend
+            .admit(
+                request,
+                None,
+                Arc::new(TestBinding(CancellationToken::new())),
+                inputs.clone(),
+            )
+            .expect("admit remote external");
+
+        let live_protocols = active_acp_protocols.clone();
+        let server_task = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server_io);
+            let mut reader = FrameReader::new(read_half);
+            let start: ExternalClientFrame = reader.read_frame().await.unwrap().unwrap();
+            let ExternalClientFrame::Start {
+                supports_acp_protocol,
+                ..
+            } = start
+            else {
+                panic!("{label}: expected Start frame");
+            };
+            assert!(
+                supports_acp_protocol,
+                "{label}: modern Work Host must advertise supports_acp_protocol"
+            );
+
+            if let Some(version) = server_acp_version {
+                write_frame(
+                    &mut write_half,
+                    &ExternalServerFrame::AcpProtocol { version },
+                )
+                .await
+                .unwrap();
+            }
+
+            let mut saw_steer = false;
+            let wait = tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                reader.read_frame::<ExternalClientFrame>(),
+            )
+            .await;
+            if let Ok(Ok(Some(ExternalClientFrame::Steer { .. }))) = wait {
+                saw_steer = true;
+            }
+            let observed_live_protocol = live_protocols.read().unwrap().get(&run_id).copied();
+            write_frame(
+                &mut write_half,
+                &ExternalServerFrame::Completed(Outcome::Completed { message_id: None }),
+            )
+            .await
+            .unwrap();
+            (saw_steer, observed_live_protocol)
+        });
+
+        let settlement = admitted
+            .execution
+            .execute(
+                Arc::new(TestCustody),
+                Arc::new(NoopSink),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(settlement.result, Ok(Outcome::Completed { .. })),
+            "{label}: unexpected outcome: {:?}",
+            settlement.result
+        );
+        let (saw_steer, observed_live_protocol) = server_task.await.unwrap();
+        assert_eq!(
+            observed_live_protocol, server_acp_version,
+            "{label}: live active_acp_protocols must reflect peer negotiated ACP version"
+        );
+        assert_eq!(
+            backend.active_acp_protocol(run_id),
+            None,
+            "{label}: active_acp_protocols must be cleared after run finishes"
+        );
+        assert_eq!(
+            saw_steer, expect_steer,
+            "{label}: unexpected wire Steer frame behavior"
+        );
+        assert_eq!(
+            inputs.taken.load(Ordering::SeqCst),
+            usize::from(expect_steer),
+            "{label}: unexpected take_steering consumption count"
+        );
+    }
 }
 
 fn local_runtime_path(resolved: &Path) -> PathBuf {
@@ -964,6 +1340,7 @@ pub(crate) async fn handle_external_stream(
                 attachments,
                 history_delivery,
                 supports_turn_usage_timing,
+                supports_acp_protocol,
             })) => (
                 session_id,
                 runtime,
@@ -976,6 +1353,7 @@ pub(crate) async fn handle_external_stream(
                 attachments,
                 history_delivery,
                 supports_turn_usage_timing,
+                supports_acp_protocol,
             ),
             _ => return,
         }
@@ -993,6 +1371,7 @@ pub(crate) async fn handle_external_stream(
         attachments,
         history_delivery,
         supports_turn_usage_timing,
+        supports_acp_protocol,
     ) = start;
 
     let exec_guard = match admit_peer_execution(
@@ -1339,6 +1718,13 @@ pub(crate) async fn handle_external_stream(
         supports_turn_usage_timing,
         tokens: AtomicU64::new(0),
     });
+    let on_acp_protocol: Option<crate::executor::external::AcpProtocolListener> =
+        supports_acp_protocol.then(|| {
+            let proto_tx = tx.clone();
+            Box::new(move |version| {
+                let _ = proto_tx.try_send(ExternalServerFrame::AcpProtocol { version });
+            }) as crate::executor::external::AcpProtocolListener
+        });
     let launch_cwd_str = scratch_cwd.to_string_lossy().into_owned();
     let result = external_owner
         .execute_remote(
@@ -1357,6 +1743,7 @@ pub(crate) async fn handle_external_stream(
             output_sink.clone(),
             steering_notify,
             steering_queue,
+            on_acp_protocol,
             isolated,
             turn_cancel.clone(),
         )

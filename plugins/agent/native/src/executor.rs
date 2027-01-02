@@ -108,10 +108,25 @@ pub(crate) struct Executors {
     activation: String,
     memory_refresh: Option<external::ExternalMemoryRefresh>,
 }
-pub(super) enum ActiveDelivery {
+pub(crate) enum ActiveDelivery {
     Steer,
     InterruptResume,
     Queue,
+}
+
+pub(crate) fn remote_external_active_delivery(
+    runtime: Option<&str>,
+    acp_protocol: Option<u8>,
+) -> ActiveDelivery {
+    match runtime {
+        Some("codex" | "claude") => ActiveDelivery::Steer,
+        Some("antigravity") => ActiveDelivery::InterruptResume,
+        Some(_) => match acp_protocol {
+            Some(2) => ActiveDelivery::Steer,
+            _ => ActiveDelivery::InterruptResume,
+        },
+        None => ActiveDelivery::Queue,
+    }
 }
 impl Executors {
     fn setup_backend(&self, name: &str) -> Result<&Backend, &'static str> {
@@ -250,13 +265,10 @@ impl Executors {
                 }
                 _ => ActiveDelivery::Queue,
             },
-            Implementation::RemoteExternal(_) => {
-                match accepted.selection.settings.runtime.as_deref() {
-                    Some("codex" | "claude") => ActiveDelivery::Steer,
-                    Some(_) => ActiveDelivery::InterruptResume,
-                    None => ActiveDelivery::Queue,
-                }
-            }
+            Implementation::RemoteExternal(remote) => remote_external_active_delivery(
+                accepted.selection.settings.runtime.as_deref(),
+                remote.active_acp_protocol(run_id),
+            ),
             Implementation::Service(_) => ActiveDelivery::Queue,
         }
     }
@@ -339,6 +351,7 @@ impl Executors {
                 package_id: self.package_id.clone(),
                 activation: self.activation.clone(),
                 memory_refresh: self.memory_refresh.clone(),
+                active_acp_protocols: self.external.active_acp_protocols(),
             });
             return Ok(Backend {
                 accepted: Accepted {

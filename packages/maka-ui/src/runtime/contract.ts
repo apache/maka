@@ -99,11 +99,28 @@ export interface UiRuntimeTheme {
   resolved?(): ResolvedTheme;
 }
 
+export interface UiRuntimeToastAction {
+  readonly label: string;
+  readonly primary?: boolean;
+  readonly dismissOnPress?: boolean;
+  onPress(): void;
+}
+
+export interface UiRuntimeToastDetails {
+  readonly label?: string;
+  readonly text: string;
+}
+
 export interface UiRuntimeToastOptions {
+  readonly id?: string;
   readonly tone?: 'danger' | 'warning' | 'info';
   readonly title?: string;
   readonly message: string;
   readonly durationMs?: number;
+  readonly details?: UiRuntimeToastDetails;
+  readonly persistent?: boolean;
+  readonly dismissible?: boolean;
+  readonly actions?: readonly UiRuntimeToastAction[];
 }
 
 export interface UiRuntimeIconProps {
@@ -114,6 +131,7 @@ export interface UiRuntimeIconProps {
 
 export interface UiRuntimeOverlays<Element = unknown> {
   toast(input: UiRuntimeToastOptions): void;
+  dismissToast?(id: string): void;
   hasOpenModal?(insideDialog?: boolean): boolean;
   trackModalSurface?(): () => void;
   holdHoverSidebar?(): () => void;
@@ -137,6 +155,7 @@ export interface UiRuntimeContract<Element = unknown> {
   readonly contractVersion?: 1;
   readonly theme: UiRuntimeTheme;
   icon(name: string, props?: UiRuntimeIconProps): Element;
+  hasIcon?(name: string): boolean;
   toast(input: UiRuntimeToastOptions): void;
   readonly overlays?: UiRuntimeOverlays<Element>;
   readonly shared?: UiRuntimeSharedContext;
@@ -197,6 +216,40 @@ export function createRuntimeRegistry<T>(): RuntimeRegistry<T> {
       return stack.length;
     },
   };
+}
+
+/**
+ * Returns whether a BCP-47 locale tag uses a right-to-left script or language.
+ * Matches NSH's `Locale::right_to_left()` and workbench host RTL detection.
+ */
+export function isRtlLocaleTag(tag: string | null | undefined): boolean {
+  if (!tag) return false;
+  const normalized = tag.trim().replaceAll('_', '-');
+  if (!normalized) return false;
+  const script = normalized
+    .split('-')
+    .slice(1)
+    .find((part) => part.length === 4);
+  return script
+    ? /^(Arab|Hebr|Thaa|Syrc|Nkoo|Adlm|Rohg)$/i.test(script)
+    : /^(ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ckb|syr|ks)(-|$)/i.test(normalized);
+}
+
+/**
+ * Resolves RTL layout direction for standalone surfaces without a host `MakaUiProvider`.
+ * Checks the active NSH locale first, and falls back to the primary system language when
+ * the negotiated catalog defaulted to English (matching workbench `isRtlLayout`).
+ */
+export function resolveStandaloneIsRtl(
+  activeLocale: string | null | undefined,
+  preferredLanguages?: readonly string[] | null,
+): boolean {
+  if (isRtlLocaleTag(activeLocale)) return true;
+  const trimmed = activeLocale?.trim().toLowerCase() ?? '';
+  if (trimmed === '' || trimmed === 'en' || trimmed.startsWith('en-')) {
+    return isRtlLocaleTag(preferredLanguages?.[0]);
+  }
+  return false;
 }
 
 /**

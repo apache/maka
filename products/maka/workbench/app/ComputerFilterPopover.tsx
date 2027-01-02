@@ -139,6 +139,30 @@ function useFloatingTone() {
   };
 }
 
+function disconnectedRootStatus(
+  root: RootInfo,
+  reconnecting: boolean,
+  connecting: boolean,
+): { label: string; tone: 'warning' | 'danger' | 'muted' } {
+  if (reconnecting) return { label: tr('Reconnecting…'), tone: 'warning' };
+  if (connecting) return { label: tr('Connecting…'), tone: 'warning' };
+  switch (root.serverConnectFailure) {
+    case 'localAccessBlocked':
+    case 'accessDenied':
+    case 'serverRevoked':
+    case 'serverNotAuthorized':
+      return { label: tr('Access denied'), tone: 'danger' };
+    case 'noNativeRoute':
+      return { label: tr('No route'), tone: 'warning' };
+    case 'timedOut':
+    case 'handshakeFailed':
+    case 'unknown':
+      return { label: tr('Unreachable'), tone: 'warning' };
+    default:
+      return { label: tr('Offline'), tone: 'muted' };
+  }
+}
+
 export function WslComputerRow(props: {
   env: WslEnvironmentInfo;
   activating?: boolean;
@@ -460,6 +484,8 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
             Boolean(props.fleet.openRoomsOn);
           const canUpdate = () => root().updateSupported && Boolean(root().admission);
           const canSettings = () => root().connected && Boolean(props.fleet.openSettingsOn);
+          const disconnectedStatus = () =>
+            disconnectedRootStatus(root(), reconnecting(), connecting());
           const statusLabel = () => {
             const r = root();
             if (r.connected) {
@@ -469,9 +495,21 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
               }
               return null;
             }
-            if (reconnecting()) return tr('Reconnecting…');
-            if (connecting()) return tr('Connecting…');
-            return tr('Offline');
+            return disconnectedStatus().label;
+          };
+          const statusDotColor = () => {
+            if (root().connected) return theme().colors.success;
+            const tone = disconnectedStatus().tone;
+            if (tone === 'danger') return theme().colors.danger;
+            if (tone === 'warning') return theme().colors.warning;
+            return theme().colors.muted;
+          };
+          const statusTextColor = () => {
+            if (root().connected) return floatingTone('muted');
+            const tone = disconnectedStatus().tone;
+            if (tone === 'danger') return floatingTone('danger');
+            if (tone === 'warning') return floatingTone('warning');
+            return floatingTone('muted');
           };
           const displayName = () => (root().kind === 'local' ? tr('This computer') : root().name);
 
@@ -493,7 +531,9 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
             >
               <Button
                 emphasis="bare"
-                accessibilityLabel={displayName()}
+                accessibilityLabel={
+                  statusLabel() ? `${displayName()} · ${statusLabel()}` : displayName()
+                }
                 selected={isSelected()}
                 onPress={() => {
                   const r = root();
@@ -534,11 +574,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                     height: 6,
                     borderRadius: 3,
                     flexShrink: 0,
-                    backgroundColor: root().connected
-                      ? theme().colors.success
-                      : root().mirrored || reconnecting() || connecting()
-                        ? theme().colors.warning
-                        : theme().colors.muted,
+                    backgroundColor: statusDotColor(),
                   }}
                 />
                 <Text
@@ -563,10 +599,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
                     style={[
                       {
                         ...resolveMenuDetailTextStyle(theme()),
-                        color:
-                          !root().connected && root().mirrored
-                            ? floatingTone('warning')
-                            : floatingTone('muted'),
+                        color: statusTextColor(),
                         fontVariant: ['tabular-nums'],
                         flexShrink: 0,
                       },
@@ -942,19 +975,33 @@ export function ComputerSwitcher(props: {
             Boolean(root().wslDistro) &&
             !reconnecting() &&
             !connecting();
+          const disconnectedStatus = () =>
+            disconnectedRootStatus(root(), reconnecting(), connecting());
           const statusLabel = () => {
-            const r = root();
-            if (r.connected) return null;
-            if (reconnecting()) return tr('Reconnecting…');
-            if (connecting()) return tr('Connecting…');
-            return tr('Offline');
+            if (root().connected) return null;
+            return disconnectedStatus().label;
+          };
+          const statusDotColor = () => {
+            if (root().connected) return theme().colors.success;
+            const tone = disconnectedStatus().tone;
+            if (tone === 'danger') return theme().colors.danger;
+            if (tone === 'warning') return theme().colors.warning;
+            return theme().colors.muted;
+          };
+          const statusTextColor = () => {
+            const tone = disconnectedStatus().tone;
+            if (tone === 'danger') return floatingTone('danger');
+            if (tone === 'warning') return floatingTone('warning');
+            return floatingTone('muted');
           };
           const displayName = () => (root().kind === 'local' ? tr('This computer') : root().name);
 
           return (
             <Button
               emphasis="subtle"
-              accessibilityLabel={displayName()}
+              accessibilityLabel={
+                statusLabel() ? `${displayName()} · ${statusLabel()}` : displayName()
+              }
               selected={isSelected()}
               disabled={!root().connected && !canActivateOfflineWsl()}
               onPress={() => {
@@ -987,11 +1034,7 @@ export function ComputerSwitcher(props: {
                   height: 6,
                   borderRadius: 3,
                   flexShrink: 0,
-                  backgroundColor: root().connected
-                    ? theme().colors.success
-                    : reconnecting() || connecting()
-                      ? theme().colors.warning
-                      : theme().colors.muted,
+                  backgroundColor: statusDotColor(),
                 }}
               />
               <Icon
@@ -1023,7 +1066,7 @@ export function ComputerSwitcher(props: {
                   style={[
                     {
                       ...resolveMenuDetailTextStyle(theme()),
-                      color: floatingTone('muted'),
+                      color: statusTextColor(),
                       flexShrink: 0,
                     },
                     { numberOfLines: 1 },

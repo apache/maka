@@ -66,6 +66,7 @@ import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
+import { useBakaNavigation } from '../bakaNavigation';
 import { StageLaunchpad } from '../StageLaunchpad';
 import { Terminal } from '../Terminal';
 import { AgentTerminals, PersonalTerminals, TerminalCloseConfirmDialog } from '../Terminals';
@@ -167,9 +168,11 @@ export function ResourcePane(props: {
   sidebarDocked?: boolean;
   compact?: boolean;
   hidden?: boolean;
+  openBesideSession?(sessionId: string): boolean | void;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
+  const bakaNavigation = useBakaNavigation();
   const compact = () => props.compact && !resources.fullscreen();
   const visible = () => !props.hidden && resources.shown();
   const sessionId = resources.sessionId();
@@ -523,6 +526,7 @@ export function ResourcePane(props: {
         <Scroll
           horizontal
           focusable={false}
+          fadingEdgeLength={12}
           onScroll={() => {
             sectionReorder.invalidate();
             tabReorder.invalidate();
@@ -1288,6 +1292,33 @@ export function ResourcePane(props: {
                         tabSessionId,
                       );
                       return true;
+                    },
+                    openFile(target) {
+                      const sid =
+                        target.sessionId ?? tabSessionId ?? resources.sessionId() ?? undefined;
+                      return resources.openFileSourceRef({ ...target, sessionId: sid });
+                    },
+                    openDiff(target) {
+                      const sid =
+                        target.sessionId ?? tabSessionId ?? resources.sessionId() ?? undefined;
+                      return resources.openDiffSourceRef({ ...target, sessionId: sid });
+                    },
+                    openBesideSession(targetSessionId) {
+                      if (props.openBesideSession) {
+                        const result = props.openBesideSession(targetSessionId);
+                        return result !== false;
+                      }
+                      const nav = bakaNavigation;
+                      const rootId = nav?.work.draftRootId();
+                      if (nav?.work && rootId) {
+                        nav.work.openBeside({
+                          rootId,
+                          sessionId: targetSessionId,
+                          kind: 'agent',
+                        });
+                        return true;
+                      }
+                      return false;
                     },
                     close() {
                       void resources.closeTab({

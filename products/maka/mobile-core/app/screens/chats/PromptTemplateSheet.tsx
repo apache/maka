@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { cleanup, computed, platform, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
-import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
+import { cleanup, computed, platform, Scroll, signal, Text, token, View } from 'nsh';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, NavPage, NavStack, Sheet } from 'nsh/base';
 import { hostQuery } from '../../bridge';
 import {
   filterTemplates,
@@ -205,11 +206,10 @@ export function PromptTemplateSheet(props: {
   );
   if (ios) {
     return (
-      <Dialog
+      <SheetDialog
         open
         presentation="pageSheet"
         detents={['large']}
-        animation={reduceMotion() ? 'none' : 'slide'}
         accessibilityLabel={tr('Prompt templates')}
         onOpenChange={({ open }) => {
           if (!open) props.onClose();
@@ -246,7 +246,7 @@ export function PromptTemplateSheet(props: {
             </NavPage>
           )}
         </NavStack>
-      </Dialog>
+      </SheetDialog>
     );
   }
   const selected = () => {

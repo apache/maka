@@ -236,6 +236,7 @@ export function SessionTree(props: {
       />
       <Scroll
         horizontal
+        fadingEdgeLength={12}
         onLayout={({ bounds }) => viewportWidth.set(bounds.size.width)}
         style={{ flex: 1, minHeight: 0 }}
       >

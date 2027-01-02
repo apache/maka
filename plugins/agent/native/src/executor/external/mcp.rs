@@ -465,6 +465,9 @@ impl Bridge {
     pub fn history_delivery(&self) -> history::HistoryDelivery {
         self.history_delivery
     }
+    pub(crate) fn recall_guidance_surface(&self) -> tools::RecallGuidanceSurface {
+        self.tools.recall_guidance_surface()
+    }
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
     }
@@ -687,7 +690,10 @@ impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.instructions = Some(server_instructions(self.bridge.history_delivery()).into());
+        info.instructions = Some(server_instructions(
+            self.bridge.history_delivery(),
+            self.bridge.recall_guidance_surface(),
+        ));
         info
     }
     async fn list_tools(
@@ -706,8 +712,55 @@ impl ServerHandler for Handler {
     }
 }
 
-fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
-    match delivery {
+pub(super) fn post_compaction_guidance(
+    surface: tools::RecallGuidanceSurface,
+    exec_tool_name: &str,
+) -> Option<String> {
+    use tools::ToolExposure;
+
+    let recall_call = match surface.recall {
+        Some(ToolExposure::Direct) => Some("Maka's Recall tool directly".to_owned()),
+        Some(ToolExposure::Nested) => Some(format!("tools.Recall inside {exec_tool_name}")),
+        None => None,
+    };
+    let notes_call = match surface.note_read {
+        Some(ToolExposure::Direct) => Some(match surface.note_search {
+            Some(ToolExposure::Direct) => "NoteRead/NoteSearch directly".to_owned(),
+            _ => "NoteRead directly".to_owned(),
+        }),
+        Some(ToolExposure::Nested) => Some(match surface.note_search {
+            Some(ToolExposure::Nested) => {
+                format!("tools.NoteRead/tools.NoteSearch inside {exec_tool_name}")
+            }
+            _ => format!("tools.NoteRead inside {exec_tool_name}"),
+        }),
+        None => None,
+    };
+    let (action, target) = match (recall_call, notes_call) {
+        (Some(recall), Some(notes)) => (
+            format!("{recall} and {notes}"),
+            "original decisions and design docs",
+        ),
+        (Some(recall), None) => (recall, "original decisions"),
+        (None, Some(notes)) => (notes, "original design docs"),
+        (None, None) => return None,
+    };
+    let mut text = format!(
+        "If conversation context was compacted or restored from a summary (native or external CLI internal compaction), never guess specs from brief summary phrases before continuing a pre-compaction multi-stage plan, changing architecture or code, or delegating workers: call {action} first to verify {target}."
+    );
+    if surface.recall.is_some() {
+        text.push_str(
+            " Authoritative history across restarts and compactions lives in Maka; prefer Maka Recall over scattered local CLI logs.",
+        );
+    }
+    Some(text)
+}
+
+fn server_instructions(
+    delivery: history::HistoryDelivery,
+    surface: tools::RecallGuidanceSurface,
+) -> String {
+    let base = match delivery {
         history::HistoryDelivery::File => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) or use `Session*` tools."
         }
@@ -717,6 +770,10 @@ fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
         history::HistoryDelivery::InlineOrResource => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. When the prompt provides a `maka://` history resource, pass it to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) and paginate with the returned `next`; otherwise use only tools exposed in this session."
         }
+    };
+    match post_compaction_guidance(surface, "exec") {
+        Some(extra) => format!("{base} {extra}"),
+        None => base.to_owned(),
     }
 }
 
@@ -844,5 +901,100 @@ mod tests {
         assert!(attempt_1.discovered());
 
         endpoint.finish().await.unwrap();
+    }
+
+    #[test]
+    fn server_instructions_match_actual_tool_exposure_contract() {
+        use tools::{RecallGuidanceSurface, ToolExposure};
+
+        // Baka external session: Recall is DirectOnly, NoteRead/NoteSearch are nested in exec.
+        let baka_surface = RecallGuidanceSurface {
+            recall: Some(ToolExposure::Direct),
+            note_read: Some(ToolExposure::Nested),
+            note_search: Some(ToolExposure::Nested),
+        };
+        let baka_text =
+            server_instructions(history::HistoryDelivery::InlineOrResource, baka_surface);
+        assert!(
+            baka_text.contains("Maka's Recall tool directly"),
+            "{baka_text}"
+        );
+        assert!(
+            !baka_text.contains("tools.Recall"),
+            "Baka Recall is DirectOnly: {baka_text}"
+        );
+        assert!(
+            baka_text.contains("tools.NoteRead/tools.NoteSearch inside exec"),
+            "{baka_text}"
+        );
+        assert!(baka_text.contains("Authoritative history"), "{baka_text}");
+
+        // Ordinary external session: Recall and NoteRead/NoteSearch are nested in exec.
+        let ordinary_surface = RecallGuidanceSurface {
+            recall: Some(ToolExposure::Nested),
+            note_read: Some(ToolExposure::Nested),
+            note_search: Some(ToolExposure::Nested),
+        };
+        for delivery in [
+            history::HistoryDelivery::File,
+            history::HistoryDelivery::InlineOnly,
+            history::HistoryDelivery::InlineOrResource,
+        ] {
+            let text = server_instructions(delivery, ordinary_surface);
+            assert!(
+                text.contains("tools.Recall inside exec"),
+                "{delivery:?}: {text}"
+            );
+            assert!(
+                text.contains("tools.NoteRead/tools.NoteSearch inside exec"),
+                "{delivery:?}: {text}"
+            );
+            assert!(
+                text.contains("Authoritative history"),
+                "{delivery:?}: {text}"
+            );
+        }
+
+        // Restricted external session (e.g. Read-only, no Recall or NoteRead): zero bogus guidance.
+        let read_only = server_instructions(
+            history::HistoryDelivery::InlineOrResource,
+            RecallGuidanceSurface::default(),
+        );
+        assert!(!read_only.contains("Recall"), "{read_only}");
+        assert!(!read_only.contains("NoteRead"), "{read_only}");
+        assert!(!read_only.contains("Authoritative history"), "{read_only}");
+
+        // RemoteToolProxy derives direct Recall + deferred NoteRead/NoteSearch accurately.
+        let remote_baka = tools::ToolBackend::Remote(tools::RemoteToolProxy {
+            definitions: vec![
+                json!({
+                    "name": "exec",
+                    "description": "Code mode\n// Deferred tools callable via tools.<name>(input) (inspect schemas in ALL_TOOLS): NoteRead, NoteSearch, SessionRead\n",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+                json!({
+                    "name": "Recall",
+                    "description": "Direct recall",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }),
+            ],
+            finish: CancellationToken::new(),
+            invoke: Arc::new(|_, _, _| Box::pin(async { (json!({}), None) })),
+        });
+        assert_eq!(remote_baka.recall_guidance_surface(), baka_surface);
+
+        let remote_read_only = tools::ToolBackend::Remote(tools::RemoteToolProxy {
+            definitions: vec![json!({
+                "name": "exec",
+                "description": "declare const tools: {\nRead(input: any): Promise<any>;\n};\n",
+                "inputSchema": {"type": "object", "properties": {}}
+            })],
+            finish: CancellationToken::new(),
+            invoke: Arc::new(|_, _, _| Box::pin(async { (json!({}), None) })),
+        });
+        assert_eq!(
+            remote_read_only.recall_guidance_surface(),
+            RecallGuidanceSurface::default()
+        );
     }
 }

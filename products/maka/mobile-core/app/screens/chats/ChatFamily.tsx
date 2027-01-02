@@ -22,7 +22,6 @@ import {
   fontScale,
   keyboardFrame,
   List,
-  reduceMotion,
   Scroll,
   signal,
   Text,
@@ -30,7 +29,7 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Dialog } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import type { AgentSession } from '../../bridge';
 import { formatCount, tr } from '../../locale';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -240,9 +239,8 @@ export function ChatFamily(props: FamilyProps) {
     );
   };
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       open={open()}
       accessibilityLabel={tr('Related conversations')}
       detents={[detent()]}
@@ -264,7 +262,7 @@ export function ChatFamily(props: FamilyProps) {
         onOpen={(target) => finish(() => props.onOpen(target))}
         onOpenSide={(session) => finish(() => props.onOpenSide(session))}
       />
-    </Dialog>
+    </SheetDialog>
   );
 }
 

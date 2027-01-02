@@ -132,8 +132,9 @@ export function InteractionAction(props: {
   onPress: () => void;
   disabled?: boolean;
   primary?: boolean;
-  icon?: 'refresh';
+  icon?: 'refresh' | 'terminal';
   tooltip?: string;
+  testID?: string;
 }) {
   const theme = () => useResolvedTheme();
   const primaryFill = () => Boolean(props.primary && !props.disabled);
@@ -146,6 +147,7 @@ export function InteractionAction(props: {
     });
   return (
     <Button
+      testID={props.testID}
       emphasis={primaryFill() ? 'primary' : 'default'}
       surface="sheet"
       fill={primaryFill() ? undefined : theme().surfaces.group.background}
@@ -218,6 +220,7 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
+  if (outcome.kind === 'human_handover_completed') return uiMessage('Response recorded');
   if (outcome.kind === 'historical_decision') return outcome.decision;
   return uiMessage('Request closed · {reason}', { reason: outcome.reason.replaceAll('_', ' ') });
 }
@@ -229,6 +232,7 @@ export function InteractionComposer({
   focusComposer,
   confirming,
   openBeside,
+  openTerminal,
   root,
 }: {
   sessionId: string;
@@ -237,6 +241,7 @@ export function InteractionComposer({
   focusComposer(): void;
   confirming(): boolean;
   openBeside?: (sessionId: string) => void;
+  openTerminal?: (processRef: string) => void;
   root?: RootClient;
 }) {
   const host = useHost();
@@ -303,6 +308,10 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
   };
+  const humanHandoverRequest = () => {
+    const current = request();
+    return current?.kind === 'human_handover' ? current : null;
+  };
   const quickToolsBridge = signal(getQuickToolsAgentBridge());
   cleanup(subscribeQuickToolsAgentBridge((next) => quickToolsBridge.set(next)));
   const quickToolsApproval = () => {
@@ -333,9 +342,12 @@ export function InteractionComposer({
       resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
     });
   });
-  // A cancel answer has a kind of its own; it applies to its request kind.
-  const cancels = (answer: InteractionAnswer) =>
-    answer.kind === 'system_permission_cancel' && !!systemPermissionRequest();
+  // Out-of-band interactions use dedicated confirm/cancel answer kinds.
+  const matchesRequestAnswer = (answer: InteractionAnswer) =>
+    answer.kind === request()?.kind ||
+    (answer.kind === 'system_permission_cancel' && !!systemPermissionRequest()) ||
+    ((answer.kind === 'human_handover_confirm' || answer.kind === 'human_handover_cancel') &&
+      !!humanHandoverRequest());
   const sameRecord = (value: InteractionRecord | null | undefined) =>
     value?.execution.sessionId === sessionId && value?.requestId === requestId;
   const ownsAction = (owner: InteractionOwner) =>
@@ -349,7 +361,8 @@ export function InteractionComposer({
     approvalRequest() ||
     formRequest() ||
     capabilityRequest() ||
-    systemPermissionRequest()
+    systemPermissionRequest() ||
+    humanHandoverRequest()
       ? JSON.stringify(request())
       : null;
   const form = () => formSubmission(formRequest()?.fields ?? [], formDrafts());
@@ -458,6 +471,7 @@ export function InteractionComposer({
         sessionApprovalRequest() ||
         approvalRequest() ||
         permissionsRequest() ||
+        humanHandoverRequest() ||
         (capabilityRequest() && computerCapability(capabilityRequest()!)),
     );
   const choose = (
@@ -641,7 +655,7 @@ export function InteractionComposer({
     choose(questionStep(), null, false, true);
   };
   const respond = async (answer: InteractionAnswer) => {
-    if (blocked() || (answer.kind !== request()?.kind && !cancels(answer))) return;
+    if (blocked() || !matchesRequestAnswer(answer)) return;
     phase.set('responding');
     error.set('');
     try {
@@ -705,6 +719,8 @@ export function InteractionComposer({
       return form().answer;
     } else if (current.kind === 'client_capability' && computerCapability(current)) {
       return { kind: 'client_capability', decision: 'allow' };
+    } else if (current.kind === 'human_handover') {
+      return { kind: 'human_handover_confirm' };
     }
     return null;
   };
@@ -729,6 +745,7 @@ export function InteractionComposer({
     if (kind === 'form') return { kind, action: 'decline' };
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
+    if (kind === 'human_handover') return { kind: 'human_handover_cancel' };
     return null;
   };
   const deny = () => {
@@ -745,7 +762,7 @@ export function InteractionComposer({
   ) => {
     if (!ownsAction(rendered) || blocked()) return;
     const answer = JSON.parse(rendered.answerJSON) as InteractionAnswer | null;
-    if (!answer || (answer.kind !== request()?.kind && !cancels(answer))) return;
+    if (!answer || !matchesRequestAnswer(answer)) return;
     if (answer.kind === 'question' && rendered.questionsJSON !== questionIdentity()) return;
     if (answer.kind === 'service_approval' && rendered.sourceJSON !== sourceIdentity()) return;
     if (
@@ -755,6 +772,8 @@ export function InteractionComposer({
         'form',
         'client_capability',
         'system_permission_cancel',
+        'human_handover_confirm',
+        'human_handover_cancel',
       ].includes(answer.kind) &&
       rendered.requestJSON !== responseIdentity()
     )
@@ -765,7 +784,8 @@ export function InteractionComposer({
         (answer.kind === 'permissions' && answer.decision.decision === 'allow') ||
         (answer.kind === 'form' && answer.action === 'accept') ||
         (answer.kind === 'client_capability' && answer.decision === 'allow') ||
-        (answer.kind === 'service_approval' && answer.decision === 'allow')) &&
+        (answer.kind === 'service_approval' && answer.decision === 'allow') ||
+        answer.kind === 'human_handover_confirm') &&
       rendered.answerJSON !== JSON.stringify(submissionAnswer())
     )
       return;
@@ -820,6 +840,7 @@ export function InteractionComposer({
           client_capability: tr('Capability request'),
           historical: tr('Review request'),
           system_permission: tr('System permission request'),
+          human_handover: tr('Waiting for input'),
         }[current.kind]
       : tr('Review request');
   };
@@ -1614,6 +1635,33 @@ export function InteractionComposer({
                     }}
                   />
                 </If>
+                <If when={humanHandoverRequest()}>
+                  <View testID="human-handover-body" style={{ gap: 10 }}>
+                    <Text
+                      testID="human-handover-reason"
+                      style={[
+                        {
+                          ...bodyTextStyle(),
+                          color: useResolvedTheme().colors.text,
+                        },
+                        { userSelect: 'text' },
+                      ]}
+                    >
+                      {humanHandoverRequest()!.reason}
+                    </Text>
+                    <If when={Boolean(openTerminal)}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                        <InteractionAction
+                          testID="human-handover-open-terminal"
+                          icon="terminal"
+                          label={tr('Terminal')}
+                          disabled={blocked()}
+                          onPress={() => openTerminal?.(humanHandoverRequest()!.processRef)}
+                        />
+                      </View>
+                    </If>
+                  </View>
+                </If>
               </View>
             }
           >
@@ -1933,6 +1981,23 @@ export function InteractionComposer({
                   marginLeft: 'auto',
                 }}
               >
+                <If when={!record()?.outcome && humanHandoverRequest()}>
+                  <InteractionAction
+                    testID="human-handover-cancel"
+                    label={tr('Cancel')}
+                    tooltip={shortcut(tr('Cancel'), 'd')}
+                    disabled={blocked()}
+                    onPress={answerBinding(denialAnswer())}
+                  />
+                  <InteractionAction
+                    testID="human-handover-confirm"
+                    primary
+                    label={busy() ? tr('Recording answer…') : tr('Done')}
+                    tooltip={shortcut(tr('Done'), 'mod+enter')}
+                    disabled={blocked()}
+                    onPress={answerBinding(submissionAnswer())}
+                  />
+                </If>
                 <If when={request()?.kind === 'form' && !record()?.outcome}>
                   <InteractionAction
                     label={tr('Cancel request')}

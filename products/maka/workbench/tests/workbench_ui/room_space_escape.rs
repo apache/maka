@@ -18,6 +18,7 @@
  */
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nsh_core::{
@@ -46,7 +47,7 @@ impl RoomSpaceEscapeFixtureHost {
     }
 }
 
-fn start_fixture() -> nsh_testing::Headless {
+fn start_fixture(network: Arc<nsh_testing::StubNetwork>) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(RoomSpaceEscapeFixtureHost));
@@ -75,6 +76,7 @@ fn start_fixture() -> nsh_testing::Headless {
             ..Environment::default()
         },
         ui_sets: sets,
+        network: Some(network),
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap();
@@ -83,7 +85,7 @@ fn start_fixture() -> nsh_testing::Headless {
 }
 
 fn escape(mode: &str) -> nsh_testing::Headless {
-    let mut app = start_fixture();
+    let mut app = start_fixture(Arc::default());
     app.wait_for("text:fixture:idle").unwrap();
     app.send_host_event("fixture-go", mode.into()).unwrap();
     app.wait_for("text:Back to chat").unwrap();
@@ -121,4 +123,36 @@ fn escape_without_a_chat_space_falls_back_to_the_local_overlay() {
     let mut app = escape("no-chat");
     app.wait_for("text:requested:none").unwrap();
     assert_can_reopen_space(&mut app);
+}
+
+#[test]
+fn closing_room_spaces_cancels_debounced_discovery() {
+    let mut response = nsh_testing::StubResponse::default();
+    response.delay = Duration::from_secs(2);
+    response.body = br#"{"total_count":0,"items":[]}"#.to_vec();
+    let network = Arc::new(nsh_testing::StubNetwork::new([(
+        "https://api.github.com/search/repositories*".into(),
+        response,
+    )]));
+    let mut app = start_fixture(network.clone());
+    app.wait_for("text:fixture:idle").unwrap();
+    app.send_host_event("fixture-go", "ok".into()).unwrap();
+    app.wait_for("id:room-header-space-picker").unwrap();
+    app.press("id:room-header-space-picker").unwrap();
+    app.wait_for("text:Discover").unwrap();
+    app.press("text:Discover").unwrap();
+    let search = "label:Search room plugins";
+    app.wait_for(search).unwrap();
+    assert_eq!(network.requests().len(), 1);
+    app.type_text(search, "whiteboard").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        app.screen().count("text:No room plugins found.").unwrap(),
+        0,
+        "empty state flashed during discovery"
+    );
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone(search, Duration::from_secs(5)).unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert_eq!(network.requests().len(), 1, "search started after close");
 }

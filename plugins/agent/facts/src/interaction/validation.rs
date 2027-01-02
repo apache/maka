@@ -235,6 +235,26 @@ impl InteractionRequest {
                     location.bundle_url()?;
                 }
             }
+            Self::HumanHandover {
+                tool_use_id,
+                process_ref,
+                reason,
+                ..
+            } => {
+                entity_id(tool_use_id)?;
+                if process_ref.trim().is_empty()
+                    || process_ref.trim() != process_ref
+                    || process_ref.chars().any(char::is_control)
+                {
+                    return Err("Invalid human handover process ref");
+                }
+                if reason.trim().is_empty()
+                    || reason.len() > 512
+                    || reason.chars().any(char::is_control)
+                {
+                    return Err("Invalid human handover reason");
+                }
+            }
         }
         Ok(())
     }
@@ -282,6 +302,7 @@ impl InteractionOutcome {
             | (InteractionRequest::SessionApproval { .. }, Self::SessionApprovalDecision { .. })
             | (InteractionRequest::ServiceApproval { .. }, Self::ServiceApprovalDecision { .. })
             | (InteractionRequest::SystemPermission { .. }, Self::SystemPermissionGranted { .. })
+            | (InteractionRequest::HumanHandover { .. }, Self::HumanHandoverCompleted { .. })
             | (
                 InteractionRequest::ClientCapability { .. },
                 Self::ClientCapabilityDecision { .. },
@@ -348,6 +369,10 @@ impl InteractionAnswer {
             (Self::SystemPermissionCancel {}, InteractionRequest::SystemPermission { .. }) => {
                 Ok(())
             }
+            (
+                Self::HumanHandoverConfirm {} | Self::HumanHandoverCancel {},
+                InteractionRequest::HumanHandover { .. },
+            ) => Ok(()),
             _ => Err("Interaction answer does not match request"),
         }
     }

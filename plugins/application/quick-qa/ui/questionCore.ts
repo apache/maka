@@ -201,6 +201,32 @@ export interface QuickThread {
   updatedAt: number;
 }
 
+function readQuickThread(raw: string, key: string, root: string): QuickThread | null {
+  let item: QuickThread;
+  try {
+    item = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    typeof item?.id !== 'string' ||
+    !item.id ||
+    root + item.id !== key ||
+    !Number.isFinite(item.updatedAt) ||
+    !Array.isArray(item.turns) ||
+    item.turns.length === 0 ||
+    !item.turns.every(
+      (turn) =>
+        typeof turn?.question === 'string' &&
+        typeof turn.answer === 'string' &&
+        (turn.quote === undefined || typeof turn.quote?.text === 'string'),
+    )
+  ) {
+    return null;
+  }
+  return item;
+}
+
 export interface QuickQuestionAskOptions {
   readonly selectionOnly?: boolean;
   readonly replace?: boolean;
@@ -251,11 +277,19 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
 
   const prefix = async () => QUICK_HISTORY_PREFIX + (await openBaka()) + '.';
   const historyOwners = new Map<string, number>();
-  const list = async (): Promise<QuickThread[]> => {
+  const list = async (active: () => boolean = () => true): Promise<QuickThread[]> => {
     const root = await prefix();
+    if (!active()) return [];
     const keys = (await storage.keys()).filter((key) => key.startsWith(root));
+    if (!active()) return [];
     const values = await Promise.all(keys.map((key) => storage.getItem(key)));
-    return values.flatMap((value) => (value ? [JSON.parse(value) as QuickThread] : []));
+    return values.flatMap((value, index) => {
+      if (value === null) return [];
+      const item = readQuickThread(value, keys[index]!, root);
+      if (item) return [item];
+      console.warn('Skipping an unreadable local Quick Q&A history entry');
+      return [];
+    });
   };
 
   const stop = () => {

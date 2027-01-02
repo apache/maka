@@ -517,23 +517,23 @@ impl Owner {
             }
         };
         let automatic_memory_epoch = None;
+        let exposed: Vec<String> = self
+            .select_catalog_tools(
+                &selected_catalog.tools,
+                Some(id),
+                allowed_tools.as_deref(),
+                None,
+            )
+            .definitions()
+            .map(|definition| definition.name.clone())
+            .collect();
         let core = if is_baka {
-            let exposed: Vec<String> = self
-                .select_catalog_tools(
-                    &selected_catalog.tools,
-                    Some(id),
-                    allowed_tools.as_deref(),
-                    None,
-                )
-                .definitions()
-                .map(|definition| definition.name.clone())
-                .collect();
             baka::baka_prompt(language, &exposed, input_modalities)
         } else {
             baka::ordinary_prompt(
                 language,
                 &self.settings,
-                allowed_tools.as_deref(),
+                Some(&exposed),
                 self.settings.baka && self.inherits_baka_history(id).await?,
             )
         };
@@ -573,13 +573,24 @@ impl Owner {
             false
         };
         let memory = if baka_memory_eligible && (new_run || pins == PinCapture::Continuation) {
-            let is_continuation = matches!(pins, PinCapture::Continuation);
-            self.capture_baka_memory_projection(
-                id,
-                is_continuation || backend_changed,
-                is_continuation,
-            )
-            .await?
+            match pins {
+                PinCapture::NewRun => {
+                    if model.is_some() {
+                        self.capture_baka_memory_projection_preflight(id, backend_changed)
+                            .await?
+                    } else {
+                        None
+                    }
+                }
+                PinCapture::Realtime { .. } => {
+                    self.capture_baka_memory_projection(id, backend_changed, false)
+                        .await?
+                }
+                PinCapture::Continuation => {
+                    self.capture_baka_memory_projection(id, true, true).await?
+                }
+                PinCapture::None | PinCapture::Queued => None,
+            }
         } else {
             None
         };
@@ -971,7 +982,7 @@ impl Owner {
         };
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         let skill_tools = self.skill_tool_names(
             &id,
@@ -1156,7 +1167,7 @@ impl Owner {
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         if initial_steering {
-            self.check_pinned_model(&basis)?;
+            self.check_pinned_model(&id, &basis)?;
         }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;

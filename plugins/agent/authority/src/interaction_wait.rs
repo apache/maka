@@ -17,10 +17,45 @@
  * under the License.
  */
 
+use maka_agent_facts::durable::ExecutionIdentity;
 use maka_agent_facts::interaction::ClosureReason;
 use maka_agent_facts::interaction::InteractionOutcome;
 use maka_agent_facts::interaction::InteractionRecord;
 use maka_agent_ports::execution::Interactions;
+use sha2::{Digest, Sha256};
+
+pub struct KeyedHasher(Sha256);
+
+impl KeyedHasher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(key);
+        Self(hasher)
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+pub fn human_handover_request_id(
+    execution: &ExecutionIdentity,
+    operation_id: &str,
+    process_id: &str,
+) -> String {
+    format!(
+        "human_handover_{}",
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&(execution, operation_id, process_id))
+                .expect("trusted handover identity")
+        ))
+    )
+}
 
 pub async fn wait(
     access: &dyn Interactions,

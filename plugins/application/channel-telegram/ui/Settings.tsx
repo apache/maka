@@ -20,7 +20,7 @@
 import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../../shared/ui/SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -30,8 +30,8 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSegmented,
-} from '../../../../products/maka/workbench/app/SettingsPage';
-import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
+} from '../../../shared/ui/SettingsKit';
+import { createSettingsDiscard } from '../../../shared/ui/settingsDiscard';
 import {
   FONT_WEIGHTS,
   proportionalLineHeight,

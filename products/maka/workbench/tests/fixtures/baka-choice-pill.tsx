@@ -28,7 +28,7 @@ import {
 import { BakaComposerActions } from '../../app/BakaComposerActions';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { dispatchPinnedPromptTemplate, type PromptTemplate } from '../../app/promptTemplatesCore';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 installWorkbenchLocaleCatalog();
 

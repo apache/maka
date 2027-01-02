@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { keyboardFrame, computed, effect, Scroll, signal, Text, View, token } from 'nsh';
-import { Input, Sheet, type SheetDetent } from 'nsh/base';
+import { keyboardFrame, computed, effect, platform, Scroll, signal, Text, View, token } from 'nsh';
+import { createNavStack, Input, NavPage, NavStack, Sheet, type SheetDetent } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import type { ServerInvite } from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
 import { classifyConnectLink } from '../../state/connectLink';
@@ -143,10 +144,54 @@ export function AdvancedConnectSheet(props: {
     if (!dirty() || (await confirmDiscard())) close();
   };
 
+  // Wait until the parent modal has finished presenting before asking UIKit for another sheet.
+  const open = () => isAdvancedSheetOpen() && (props.ready?.() ?? true);
+  if (platform.os === 'ios') {
+    const nav = createNavStack(['connect']);
+    return (
+      <SheetDialog
+        open={open()}
+        accessibilityLabel={tr('Connect with Link')}
+        presentation="pageSheet"
+        detents={['large']}
+        grabber
+        closeOnSwipe={canDismiss()}
+        closeOnEscape={canDismiss()}
+        closeOnBackdropPress={canDismiss()}
+        onCancel={() => {
+          if (dirty() && !isPairingBusy()) void cancel();
+        }}
+        onOpenChange={({ open }) => {
+          if (!open) close();
+        }}
+        style={{ flex: 1 }}
+      >
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {() => (
+            <NavPage
+              title={tr('Connect with Link')}
+              style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+              ios={{
+                headerLeftItems: [
+                  {
+                    key: 'cancel',
+                    systemItem: 'cancel',
+                    label: tr('Cancel'),
+                    onPress: () => void cancel(),
+                  },
+                ],
+              }}
+            >
+              {form()}
+            </NavPage>
+          )}
+        </NavStack>
+      </SheetDialog>
+    );
+  }
   return (
-    // Wait until a parent full-screen modal finishes presenting so UIKit does not race nested modal order.
     <Sheet
-      open={isAdvancedSheetOpen() && (props.ready?.() ?? true)}
+      open={open()}
       accessibilityLabel={tr('Connect with Link')}
       detents={['medium', 'large']}
       detent={detent()}
@@ -196,10 +241,22 @@ export function AdvancedConnectSheet(props: {
         onPress={() => void cancel()}
       />
 
+      {form()}
+    </Sheet>
+  );
+
+  function form() {
+    return (
       <Scroll
         testID="advanced-connect-form"
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingBottom: Math.max(layout.bottomPadding(), 28) }}
+        contentStyle={{
+          paddingTop: platform.os === 'ios' ? 16 : 0,
+          paddingBottom:
+            platform.os === 'ios'
+              ? 'calc(env(safe-area-inset-bottom) + 28px)'
+              : Math.max(layout.bottomPadding(), 28),
+        }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
       >
@@ -464,6 +521,6 @@ export function AdvancedConnectSheet(props: {
           </View>
         </If>
       </Scroll>
-    </Sheet>
-  );
+    );
+  }
 }

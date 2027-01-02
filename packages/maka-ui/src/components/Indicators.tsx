@@ -22,12 +22,12 @@ import {
   FONT_WEIGHTS,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
-  capsuleRadius,
   proportionalLineHeight,
   resolveStatusDot,
   type StatusDotTone,
   type SurfaceLevel,
 } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme } from '../runtime/context.tsx';
 import { Button } from './Button.tsx';
 import {
@@ -260,7 +260,9 @@ export function Badge(props: BadgeProps): JSX.Element {
             minWidth: 16,
             height: 16,
             paddingHorizontal: 4,
-            borderRadius: theme().terminal ? 0 : capsuleRadius(16),
+            borderRadius: theme().terminal
+              ? 0
+              : resolveThemeCornerRadius(theme(), { kind: 'capsule', height: 16 }),
             backgroundColor: badgeColors().fill,
             alignItems: 'center',
             justifyContent: 'center',

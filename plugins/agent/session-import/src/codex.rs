@@ -21,6 +21,8 @@
 //! tool observations. Provider message mirrors never become duplicate history.
 mod exact;
 pub use exact::read as read_exact;
+pub(crate) mod lineage;
+pub use lineage::Lineage;
 mod wire;
 use crate::{
     Error, Transcript, jsonl,
@@ -29,42 +31,44 @@ use crate::{
 use maka_agent_facts::import::Content;
 use maka_agent_facts::import::Record;
 use maka_agent_facts::import::Source;
-use maka_capabilities::filesystem::PinnedFile;
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Envelope, Event, ItemKind, Kind, Meta, Response, Turn, decode};
 
-pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transcript, Error> {
+pub async fn read(
+    source: impl Into<Lineage>,
+    expected_session_id: &str,
+) -> Result<Transcript, Error> {
     identity(expected_session_id)?;
-    let expected = expected_session_id.to_owned();
-    let length = file.info().length;
-    file.with_reader(move |reader| {
-        Ok((|| {
-            let mut converter = Converter::new(expected);
-            let fingerprint = jsonl::scan_zstd(reader, length, |line| converter.accept(line))?;
-            if !converter.meta.matched() {
-                return Err(Error::Invalid("Codex session metadata is missing"));
-            }
-            let records = converter.records.finish()?;
-            let title = records
-                .iter()
-                .find_map(|record| match &record.content {
-                    Content::User { text } if !text.trim().is_empty() => Some(title(text)),
-                    _ => None,
-                })
-                .unwrap_or_else(|| converter.expected.clone());
-            Ok(Transcript {
-                source: Source {
-                    adapter: "codex".into(),
-                    session_id: converter.expected,
-                },
-                cwd: converter.cwd,
-                title,
-                records,
-                fingerprint,
-            })
-        })())
+    let (converter, fingerprint) = source
+        .into()
+        .scan(
+            Converter::new(expected_session_id.to_owned()),
+            |converter, line, number, last| {
+                jsonl::parse(&line, number, last, &mut |line| converter.accept(line))
+            },
+        )
+        .await?;
+    if !converter.meta.matched() {
+        return Err(Error::Invalid("Codex session metadata is missing"));
+    }
+    let records = converter.records.finish()?;
+    let title = records
+        .iter()
+        .find_map(|record| match &record.content {
+            Content::User { text } if !text.trim().is_empty() => Some(title(text)),
+            _ => None,
+        })
+        .unwrap_or_else(|| converter.expected.clone());
+    Ok(Transcript {
+        source: Source {
+            adapter: "codex".into(),
+            session_id: converter.expected,
+        },
+        cwd: converter.cwd,
+        title,
+        records,
+        fingerprint,
     })
-    .await?
 }
 
 pub(super) struct MetaTracker {

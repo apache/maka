@@ -29,9 +29,9 @@ import {
   CarouselNext,
   CarouselPrevious,
   Collapsible,
-  Popover,
   Sheet,
 } from 'nsh/base';
+import { Popover } from '@maka-agent/ui';
 import {
   type SpecComponentRegistry,
   type SpecElementRenderContext as Context,

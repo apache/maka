@@ -30,8 +30,8 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { errorMessage } from '../../../products/maka/workbench/app/text';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
+import { errorMessage } from '../../shared/ui/text';
 import { search } from '../../shared/quick-search';
 import {
   applicationDisplayName,

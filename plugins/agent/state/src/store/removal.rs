@@ -118,6 +118,7 @@ const SESSION_RELEASES: &[Step] = &[
          UNION SELECT content_id FROM agent_cell_notifications WHERE session=?1
          UNION SELECT value_content_id FROM agent_session_values WHERE session=?1",
     ),
+    Step::Session("DELETE FROM agent_starred_replies WHERE session=?1"),
     Step::Session("DELETE FROM agent_history_queue_requests WHERE session=?1"),
     Step::Session("DELETE FROM agent_message_submissions WHERE session=?1"),
     Step::Session("DELETE FROM agent_queue_events WHERE session=?1"),

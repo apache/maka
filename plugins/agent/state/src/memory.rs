@@ -101,13 +101,27 @@ fn index_tokens_string(content: &str) -> String {
     memory_tokens(content).join(" ")
 }
 
+// Lowercasing an identifier can introduce a combining dot (İ → i + U+0307).
+fn keyword_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '\u{307}')
+}
+
+// Σ at the end of a typed prefix can lowercase differently in the complete word.
+fn alternate_sigma(needle: &str) -> Option<String> {
+    if let Some(stem) = needle.strip_suffix('ς') {
+        Some(format!("{stem}σ"))
+    } else {
+        needle.strip_suffix('σ').map(|stem| format!("{stem}ς"))
+    }
+}
+
 fn quote_fts_token(token: &str) -> Option<String> {
     let clean: String = token
         .nfc()
         .collect::<String>()
         .to_lowercase()
         .chars()
-        .filter(|ch| ch.is_alphanumeric() || *ch == '_')
+        .filter(|ch| keyword_char(*ch))
         .collect();
     if clean.is_empty() {
         None
@@ -539,14 +553,14 @@ fn search_ranked(
         }
     }
 
-    let mut substring_terms = Vec::new();
-    let mut seen_sub = HashSet::new();
-    for raw in &cleaned_groups {
-        let lower: String = raw.nfc().collect::<String>().to_lowercase();
-        if !lower.is_empty() && seen_sub.insert(lower.clone()) {
-            substring_terms.push(lower);
-        }
-    }
+    let substring_terms: Vec<_> = cleaned_groups
+        .iter()
+        .map(|raw| {
+            let lower = raw.nfc().collect::<String>().to_lowercase();
+            let alternate = alternate_sigma(&lower);
+            (lower, alternate)
+        })
+        .collect();
     if all_tokens.is_empty() && substring_terms.is_empty() {
         return Ok(Vec::new());
     }
@@ -589,11 +603,17 @@ fn search_ranked(
         }
     }
 
-    for needle in &substring_terms {
+    let mut seen_sub = HashSet::new();
+    for (needle, alternate) in &substring_terms {
+        if !seen_sub.insert(needle) {
+            continue;
+        }
         // SQLite lower() only handles ASCII. The FTS index already stores NFC lowercase tokens.
-        let prefix = (!needle.is_ascii()
-            && needle.chars().all(|ch| ch.is_alphanumeric() || ch == '_'))
-        .then(|| format!("\"{needle}\"*"));
+        let prefix =
+            (!needle.is_ascii() && needle.chars().all(keyword_char)).then(|| match alternate {
+                Some(other) => format!("\"{needle}\"* OR \"{other}\"*"),
+                None => format!("\"{needle}\"*"),
+            });
         let mut stmt = c.prepare_cached(
             "SELECT id, content, pinned, source, source_session_id,
                     source_message_id, expires_at, created_at, updated_at
@@ -632,12 +652,12 @@ fn search_ranked(
         let lower_doc: String = record.content.nfc().collect::<String>().to_lowercase();
 
         let mut matched_groups = 0usize;
-        for (idx, group) in group_tokens.iter().enumerate() {
+        for (group, (needle, alternate)) in group_tokens.iter().zip(&substring_terms) {
             let token_hit = !group.is_empty() && group.iter().any(|t| doc_tokens.contains(t));
-            let sub_hit = cleaned_groups.get(idx).is_some_and(|raw| {
-                let needle: String = raw.nfc().collect::<String>().to_lowercase();
-                !needle.is_empty() && lower_doc.contains(&needle)
-            });
+            let sub_hit = lower_doc.contains(needle)
+                || alternate
+                    .as_ref()
+                    .is_some_and(|other| lower_doc.contains(other));
             if token_hit || sub_hit {
                 matched_groups += 1;
             }

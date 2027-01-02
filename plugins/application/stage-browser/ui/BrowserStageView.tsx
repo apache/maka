@@ -39,7 +39,6 @@ import type {
   UiContext,
   UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { Icon, type IconName } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
   darkBackground,
@@ -47,12 +46,14 @@ import {
   FONT_WEIGHTS,
   lookRadius,
   MakaUiProvider,
+  proportionalLineHeight,
   resolveFocusRingStyle,
   resolveOpaqueLayer,
   resolveReadableToneAcross,
   resolveSurfaceStatusForeground,
   resolveSurfaceStyle,
   Tooltip,
+  UiIcon,
   useResolvedTheme,
   useUiShared,
 } from '@maka-agent/ui';
@@ -198,11 +199,11 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
   const maybeTooltip = (label: () => string) =>
     isTerminal() ? undefined : <Tooltip content={label()} />;
 
-  const renderIcon = (name: IconName, size: number, color: string | (() => string)) => {
+  const renderIcon = (name: string, size: number, color: string | (() => string)) => {
     if (context.ui) {
       return context.ui.icon(name, { size, color });
     }
-    return <Icon name={name} size={size} color={typeof color === 'function' ? color() : color} />;
+    return <UiIcon name={name} size={size} color={color} />;
   };
 
   const addressFocused = signal(false);
@@ -737,7 +738,16 @@ function BrowserStageViewBody(props: BrowserStageViewProps) {
                 backgroundColor: colors.card,
               }}
             >
-              <Text style={{ ...captionTextStyle(), fontSize: 11, color: colors.secondary }}>
+              <Text
+                style={{
+                  fontSize: resolved().typography.fontSizes.caption,
+                  lineHeight: proportionalLineHeight(
+                    resolved().typography.fontSizes.caption,
+                    resolved().terminal,
+                  ),
+                  color: colors.secondary,
+                }}
+              >
                 {t('localLabel')}
               </Text>
             </View>

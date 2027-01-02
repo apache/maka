@@ -39,12 +39,54 @@ use maka_remote_pairing::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant, SystemTime},
 };
 
 /// Interval used by sleep-resume watchers to detect host suspension via clock jumps.
 pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
+/// Explicit QUIC keep-alive cadence so data-plane liveness is decided by QUIC itself.
+pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Explicit QUIC idle timeout so genuinely dead peer links fail over promptly without
+/// relying on 90s control-plane heartbeats.
+pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Watches OS-level network interface and route transitions (Wi-Fi switch, VPN toggle, DHCP)
+/// using the same cross-platform netwatch monitor already embedded in iroh.
+pub struct NetworkChangeWatcher {
+    _monitor: netwatch::netmon::Monitor,
+    watcher: n0_watcher::Direct<netwatch::netmon::State>,
+    last: netwatch::netmon::State,
+}
+
+impl NetworkChangeWatcher {
+    pub async fn start() -> Result<Self> {
+        let monitor = netwatch::netmon::Monitor::new().await?;
+        let mut watcher = monitor.interface_state();
+        let last = watcher.get();
+        Ok(Self {
+            _monitor: monitor,
+            watcher,
+            last,
+        })
+    }
+
+    /// Resolves to true on the next major interface/route change, or false if the monitor stops.
+    pub async fn changed(&mut self) -> bool {
+        loop {
+            match self.watcher.updated().await {
+                Ok(next) => {
+                    let major = next.is_major_change(&self.last);
+                    self.last = next;
+                    if major {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
 
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
 pub fn transport_diagnostic(cause: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
@@ -220,15 +262,30 @@ pub(crate) fn validate_bearer(token: &str) -> Result<()> {
     Ok(())
 }
 
+struct PeerRouteState {
+    routes: BTreeMap<RelayUrl, RelayEndpoint>,
+    relay_configs: BTreeMap<RelayUrl, RelayConfig>,
+    relay_hosts: HashMap<RelayUrl, (ServerName<'static>, TlsTrust)>,
+    relay_exp_secs: HashMap<RelayUrl, u64>,
+    min_grant_exp_unix_secs: Option<u64>,
+}
+
+impl PeerRouteState {
+    fn recompute_min_grant_exp(&mut self) {
+        self.min_grant_exp_unix_secs = self.relay_exp_secs.values().copied().min();
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerEndpoint {
     pub(crate) endpoint: Endpoint,
     pub(crate) local_key: DevicePublicKey,
     delegated: Arc<Mutex<Vec<Weak<DelegatedEndpoint>>>>,
     relay_only: bool,
-    routes: BTreeMap<RelayUrl, RelayEndpoint>,
-    relay_map: RelayMap,
-    min_grant_exp_unix_secs: Option<u64>,
+    relay_enabled: bool,
+    trust_store: tls::DynamicTrustStore,
+    route_state: Arc<RwLock<PeerRouteState>>,
+    relay_mutation: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct DelegatedEndpoint {
@@ -294,6 +351,9 @@ impl PeerEndpoint {
     ) -> Result<Self> {
         let mut trust_by_name = HashMap::new();
         let mut routes = BTreeMap::new();
+        let mut relay_configs = BTreeMap::new();
+        let mut relay_hosts = HashMap::new();
+        let mut relay_exp_secs = HashMap::new();
         for relay in relays {
             if routes
                 .insert(relay.config.url.clone(), relay.public.clone())
@@ -310,53 +370,193 @@ impl PeerEndpoint {
                     "relays on the same hostname must use the same TLS trust policy".into(),
                 );
             }
+            let mut config = relay.config.clone();
+            if relay_only {
+                config.quic = None;
+            }
+            relay_configs.insert(relay.config.url.clone(), config);
+            relay_hosts.insert(
+                relay.config.url.clone(),
+                (relay.name.clone(), relay.trust.clone()),
+            );
+            if let Some(exp) = relay.grant_exp_unix_secs() {
+                relay_exp_secs.insert(relay.config.url.clone(), exp);
+            }
         }
         if routes.is_empty() && relay_only {
             return Err("relay-only transport requires a configured relay".into());
         }
-        let map: RelayMap = relays
-            .iter()
-            .map(|relay| {
-                let mut config = relay.config.clone();
-                if relay_only {
-                    config.quic = None;
-                }
-                config
-            })
-            .collect();
+        let map: RelayMap = relay_configs.values().cloned().collect();
+        let relay_enabled = !routes.is_empty();
+        let trust_store = tls::DynamicTrustStore::from_map(trust_by_name, tls::provider())?;
+        let idle_timeout: iroh::endpoint::IdleTimeout = QUIC_MAX_IDLE_TIMEOUT
+            .try_into()
+            .expect("valid QUIC idle timeout");
         let transport_config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
+            .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+            .max_idle_timeout(Some(idle_timeout))
+            .default_path_keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+            .default_path_max_idle_timeout(QUIC_MAX_IDLE_TIMEOUT)
             .build();
         let mut builder = Endpoint::builder(presets::Minimal)
             .transport_config(transport_config)
             .crypto_provider(tls::provider())
             .secret_key(SecretKey::from_bytes(identity.secret_bytes()))
             .alpns(alpns)
-            .relay_mode(if routes.is_empty() {
-                RelayMode::Disabled
+            .relay_mode(if relay_enabled {
+                RelayMode::Custom(map)
             } else {
-                RelayMode::Custom(map.clone())
+                RelayMode::Disabled
             })
             .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::default()))
-            .ca_tls_config(tls::ca_config(trust_by_name));
+            .ca_tls_config(trust_store.ca_config());
         if relay_only {
             builder = builder.clear_ip_transports();
         }
-        let min_grant_exp_unix_secs = relays.iter().filter_map(Relay::grant_exp_unix_secs).min();
+        let mut route_state = PeerRouteState {
+            routes,
+            relay_configs,
+            relay_hosts,
+            relay_exp_secs,
+            min_grant_exp_unix_secs: None,
+        };
+        route_state.recompute_min_grant_exp();
         Ok(Self {
             endpoint: builder.bind().await?,
             delegated: Default::default(),
             relay_only,
+            relay_enabled,
+            trust_store,
             local_key: identity.public_key(),
-            routes,
-            relay_map: map,
-            min_grant_exp_unix_secs,
+            route_state: Arc::new(RwLock::new(route_state)),
+            relay_mutation: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
     /// Prompt discovery to refresh after a route change or app suspension.
     pub async fn network_change(&self) {
         self.endpoint.network_change().await;
+    }
+
+    /// Dynamically register a relay route and its TLS trust policy on this live endpoint.
+    pub async fn insert_relay(&self, relay: &Relay) -> Result<()> {
+        let _guard = self.relay_mutation.lock().await;
+        self.insert_relay_locked(relay).await
+    }
+
+    async fn insert_relay_locked(&self, relay: &Relay) -> Result<()> {
+        if !self.relay_enabled {
+            return Err("direct-only endpoint does not support dynamic relay routes".into());
+        }
+        let url = relay.config.url.clone();
+        let mut config = relay.config.clone();
+        if self.relay_only {
+            config.quic = None;
+        }
+        {
+            let state = self.route_state.read().unwrap();
+            // Reject any conflicting TLS trust policy on the same hostname, including for the
+            // same URL, so a Host heartbeat route can never overwrite an existing trust pin
+            // (such as the control-plane relay pin held by ServerProfile).
+            for (existing_name, existing_trust) in state.relay_hosts.values() {
+                if existing_name == &relay.name && existing_trust != &relay.trust {
+                    return Err(
+                        "relays on the same hostname must use the same TLS trust policy".into(),
+                    );
+                }
+            }
+        }
+        self.trust_store.insert(relay.name.clone(), &relay.trust)?;
+        self.endpoint
+            .insert_relay(url.clone(), Arc::new(config.clone()))
+            .await;
+        let mut state = self.route_state.write().unwrap();
+        state.routes.insert(url.clone(), relay.public.clone());
+        state.relay_configs.insert(url.clone(), config);
+        state
+            .relay_hosts
+            .insert(url.clone(), (relay.name.clone(), relay.trust.clone()));
+        if let Some(exp) = relay.grant_exp_unix_secs() {
+            state.relay_exp_secs.insert(url, exp);
+        } else {
+            state.relay_exp_secs.remove(&url);
+        }
+        state.recompute_min_grant_exp();
+        Ok(())
+    }
+
+    /// Dynamically remove a relay route from this live endpoint.
+    pub async fn remove_relay(&self, url: &RelayUrl) -> bool {
+        let _guard = self.relay_mutation.lock().await;
+        self.remove_relay_locked(url).await
+    }
+
+    async fn remove_relay_locked(&self, url: &RelayUrl) -> bool {
+        let removed_endpoint = self.endpoint.remove_relay(url).await.is_some();
+        let mut state = self.route_state.write().unwrap();
+        let removed_route = state.routes.remove(url).is_some();
+        state.relay_configs.remove(url);
+        state.relay_exp_secs.remove(url);
+        if let Some((removed_name, _)) = state.relay_hosts.remove(url)
+            && !state
+                .relay_hosts
+                .values()
+                .any(|(name, _)| name == &removed_name)
+        {
+            self.trust_store.remove(&removed_name);
+        }
+        state.recompute_min_grant_exp();
+        removed_endpoint || removed_route
+    }
+
+    /// Ensure every relay in the slice is configured on this endpoint; returns true if any relay was added.
+    pub async fn ensure_relays(&self, relays: &[Relay]) -> Result<bool> {
+        let _guard = self.relay_mutation.lock().await;
+        let mut added = false;
+        for relay in relays {
+            let already_configured = {
+                let state = self.route_state.read().unwrap();
+                state.routes.get(&relay.config.url) == Some(&relay.public)
+            };
+            if !already_configured {
+                self.insert_relay_locked(relay).await?;
+                added = true;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Remove any configured relay whose route is not present in keep, releasing its TLS trust
+    /// policy once no remaining route uses that hostname.
+    pub async fn prune_relays(&self, keep: &[RelayEndpoint]) -> usize {
+        let _guard = self.relay_mutation.lock().await;
+        let retired: Vec<RelayUrl> = {
+            let state = self.route_state.read().unwrap();
+            state
+                .routes
+                .iter()
+                .filter(|(_, endpoint)| !keep.contains(endpoint))
+                .map(|(url, _)| url.clone())
+                .collect()
+        };
+        let mut removed = 0;
+        for url in retired {
+            if self.remove_relay_locked(&url).await {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn configured_routes(&self) -> Vec<RelayEndpoint> {
+        self.route_state
+            .read()
+            .unwrap()
+            .routes
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn diagnostic_addresses(&self) -> serde_json::Value {
@@ -470,12 +670,15 @@ impl PeerEndpoint {
         let key = parse_peer_id(peer_id)?;
         let mut target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
             .with_addrs(routes.direct_addrs.iter().copied().map(TransportAddr::Ip));
-        for route in &routes.relays {
-            let url = route.endpoint.url.parse::<RelayUrl>()?;
-            if self.routes.get(&url) != Some(&route.endpoint) {
-                return Err("room relay does not match the configured endpoint".into());
+        {
+            let state = self.route_state.read().unwrap();
+            for route in &routes.relays {
+                let url = route.endpoint.url.parse::<RelayUrl>()?;
+                if state.routes.get(&url) != Some(&route.endpoint) {
+                    return Err("room relay does not match the configured endpoint".into());
+                }
+                target = target.with_relay_url(url);
             }
-            target = target.with_relay_url(url);
         }
         let dial = self.connect_addr(target, alpn);
         if routes.relays.is_empty() {
@@ -504,30 +707,37 @@ impl PeerEndpoint {
     }
 
     fn require_relays(&self) -> Result<()> {
-        if self.routes.is_empty() {
+        if self.route_state.read().unwrap().routes.is_empty() {
             return Err("direct-only endpoint has no relay routes".into());
         }
         Ok(())
     }
 
     async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
-        self.connect_via(
-            host_key,
-            self.routes.keys().cloned().map(TransportAddr::Relay),
-            ConnectOptions::default(),
-        )
-        .await
+        let addrs: Vec<TransportAddr> = self
+            .route_state
+            .read()
+            .unwrap()
+            .routes
+            .keys()
+            .cloned()
+            .map(TransportAddr::Relay)
+            .collect();
+        self.connect_via(host_key, addrs, ConnectOptions::default())
+            .await
     }
 
     #[cfg(feature = "host")]
-    pub fn shared_relay(&self, routes: &[RelayEndpoint]) -> Option<&RelayEndpoint> {
+    pub fn shared_relay(&self, routes: &[RelayEndpoint]) -> Option<RelayEndpoint> {
+        let state = self.route_state.read().unwrap();
         self.endpoint
             .home_relay_status()
             .get()
             .iter()
             .filter(|status| status.is_connected())
-            .filter_map(|status| self.routes.get(status.url()))
+            .filter_map(|status| state.routes.get(status.url()))
             .find(|relay| routes.contains(relay))
+            .cloned()
     }
 
     pub fn local_key(&self) -> DevicePublicKey {
@@ -535,16 +745,26 @@ impl PeerEndpoint {
     }
 
     pub fn has_route(&self, route: &RelayEndpoint) -> bool {
-        self.routes.values().any(|configured| configured == route)
+        self.route_state
+            .read()
+            .unwrap()
+            .routes
+            .values()
+            .any(|configured| configured == route)
     }
 
     pub fn matches_route_url(&self, url: &str) -> bool {
-        url.parse::<RelayUrl>()
-            .is_ok_and(|parsed| self.routes.contains_key(&parsed))
+        url.parse::<RelayUrl>().is_ok_and(|parsed| {
+            self.route_state
+                .read()
+                .unwrap()
+                .routes
+                .contains_key(&parsed)
+        })
     }
 
     pub fn min_grant_exp_unix_secs(&self) -> Option<u64> {
-        self.min_grant_exp_unix_secs
+        self.route_state.read().unwrap().min_grant_exp_unix_secs
     }
 
     pub fn is_closed(&self) -> bool {
@@ -553,15 +773,17 @@ impl PeerEndpoint {
 
     pub fn has_relay_auth_denied(&self) -> bool {
         let statuses = self.endpoint.home_relay_status().get();
-        !self.routes.is_empty()
+        let state = self.route_state.read().unwrap();
+        !state.routes.is_empty()
             && statuses
                 .iter()
-                .any(|status| self.routes.contains_key(status.url()) && relay_auth_denied(status))
+                .any(|status| state.routes.contains_key(status.url()) && relay_auth_denied(status))
     }
 
     /// Returns true when next_relays contains at least one relay whose auth token differs from
     /// what this endpoint was bound with and whose grant is not already expired at now_unix_secs.
     pub fn has_newer_valid_grant(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
+        let state = self.route_state.read().unwrap();
         next_relays.iter().any(|next| {
             let Some(next_token) = next.config.auth_token.as_deref() else {
                 return false;
@@ -572,27 +794,28 @@ impl PeerEndpoint {
             {
                 return false;
             }
-            self.relay_map
+            state
+                .relay_configs
                 .get(&next.config.url)
-                .and_then(|cfg| cfg.auth_token.clone())
-                .as_deref()
+                .and_then(|cfg| cfg.auth_token.as_deref())
                 != Some(next_token)
         })
     }
 
-    /// iroh 1.6.0's ActiveRelayActor snapshots auth_token at spawn and reuses the same
-    /// ClientBuilder on reconnect regardless of RelayMap edits. Callers must recreate the
-    /// PeerEndpoint (close old, bind new) when this returns true so reconnects use the fresh grant.
+    /// iroh's ActiveRelayActor snapshots auth_token at spawn and reuses the same ClientBuilder
+    /// on reconnect regardless of RelayMap edits. Callers must recreate the PeerEndpoint
+    /// (close old, bind new) when this returns true so reconnects use the fresh grant.
     pub fn grant_needs_rotation(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
         if self.has_relay_auth_denied() {
             return true;
         }
-        let Some(current_exp) = self.min_grant_exp_unix_secs else {
+        let state = self.route_state.read().unwrap();
+        let Some(current_exp) = state.min_grant_exp_unix_secs else {
             return false;
         };
         let next_exp = next_relays
             .iter()
-            .filter(|relay| self.routes.contains_key(&relay.config.url))
+            .filter(|relay| state.routes.contains_key(&relay.config.url))
             .filter_map(Relay::grant_exp_unix_secs)
             .min();
         let Some(next_exp) = next_exp else {
@@ -608,14 +831,17 @@ impl PeerEndpoint {
         route: &RelayEndpoint,
     ) -> Result<PeerConnection> {
         let url = self
+            .route_state
+            .read()
+            .unwrap()
             .routes
             .iter()
             .find(|(_, endpoint)| *endpoint == route)
-            .map(|(url, _)| url)
+            .map(|(url, _)| url.clone())
             .ok_or("relay is not configured on this endpoint")?;
         self.with_relay_auth(self.connect_via(
             host_key,
-            [TransportAddr::Relay(url.clone())],
+            [TransportAddr::Relay(url)],
             ConnectOptions::default(),
         ))
         .await
@@ -627,6 +853,9 @@ impl PeerEndpoint {
         routes: &[RelayEndpoint],
     ) -> Result<PeerConnection> {
         let matching: Vec<TransportAddr> = self
+            .route_state
+            .read()
+            .unwrap()
             .routes
             .iter()
             .filter(|(_, endpoint)| routes.contains(endpoint))
@@ -648,8 +877,16 @@ impl PeerEndpoint {
         key: &DevicePublicKey,
         alpn: &[u8],
     ) -> Result<Connection> {
-        let target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
-            .with_addrs(self.routes.keys().cloned().map(TransportAddr::Relay));
+        let addrs: Vec<TransportAddr> = self
+            .route_state
+            .read()
+            .unwrap()
+            .routes
+            .keys()
+            .cloned()
+            .map(TransportAddr::Relay)
+            .collect();
+        let target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?).with_addrs(addrs);
         self.with_relay_auth(self.connect_addr(target, alpn)).await
     }
 
@@ -661,11 +898,16 @@ impl PeerEndpoint {
         loop {
             // iroh only exposes home relay failures. Keep the configured routes and
             // credentials intact: other links can already be using those routes.
-            if self.routes.keys().all(|url| {
-                statuses
-                    .iter()
-                    .any(|status| status.url() == url && relay_auth_denied(status))
-            }) {
+            let all_denied = {
+                let state = self.route_state.read().unwrap();
+                !state.routes.is_empty()
+                    && state.routes.keys().all(|url| {
+                        statuses
+                            .iter()
+                            .any(|status| status.url() == url && relay_auth_denied(status))
+                    })
+            };
+            if all_denied {
                 return Err(Box::new(RelayAuthRejected));
             }
             tokio::select! {
@@ -704,22 +946,28 @@ impl PeerEndpoint {
 
             loop {
                 if !all_relays_denied {
-                    for status in &statuses {
-                        let url = status.url();
-                        if !self.routes.contains_key(url)
-                            || rejected.contains_key(url)
-                            || !relay_auth_denied(status)
-                        {
-                            continue;
-                        }
-                        if rejected.len() + 1 == self.routes.len() {
+                    let (route_count, to_check) = {
+                        let state = self.route_state.read().unwrap();
+                        let urls: Vec<RelayUrl> = statuses
+                            .iter()
+                            .filter(|status| {
+                                state.routes.contains_key(status.url())
+                                    && !rejected.contains_key(status.url())
+                                    && relay_auth_denied(status)
+                            })
+                            .map(|status| status.url().clone())
+                            .collect();
+                        (state.routes.len(), urls)
+                    };
+                    for url in to_check {
+                        if rejected.len() + 1 == route_count {
                             all_relays_denied = true;
                             break;
                         }
                         // iroh reports one home per transport. Remove only a
                         // confirmed rejection so discovery can select the next home.
-                        if let Some(config) = self.endpoint.remove_relay(url).await {
-                            rejected.insert(url.clone(), config);
+                        if let Some(config) = self.endpoint.remove_relay(&url).await {
+                            rejected.insert(url, config);
                         }
                     }
                     if all_relays_denied && !has_direct_addrs {
@@ -768,7 +1016,15 @@ impl PeerEndpoint {
         // Failed latency probes are not auth evidence: try an actual relay dial
         // with the same credentials and TLS policy for each unconfirmed route.
         let dns = self.endpoint.dns_resolver()?;
-        let relays = self.relay_map.relays::<Vec<_>>();
+        let relays: Vec<Arc<RelayConfig>> = self
+            .route_state
+            .read()
+            .unwrap()
+            .relay_configs
+            .values()
+            .cloned()
+            .map(Arc::new)
+            .collect();
         if relays.is_empty() {
             return Ok(false);
         }
@@ -855,20 +1111,25 @@ impl PeerEndpoint {
     pub async fn connect_ticket(&self, ticket: &SignedPairingTicket) -> Result<PeerConnection> {
         let payload = ticket.payload();
         let mut routes = Vec::new();
-        for route in &payload.relays {
-            let url = RelayUrl::from(url::Url::parse(&route.url)?);
-            let Some(configured) = self.routes.get(&url) else {
-                continue;
-            };
-            if let Some(pin) = &route.cert_sha256
-                && !configured
-                    .cert_sha256
-                    .as_ref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(pin))
-            {
-                return Err("configured relay pin does not match the signed pairing ticket".into());
+        {
+            let route_state = self.route_state.read().unwrap();
+            for route in &payload.relays {
+                let url = RelayUrl::from(url::Url::parse(&route.url)?);
+                let Some(configured) = route_state.routes.get(&url) else {
+                    continue;
+                };
+                if let Some(pin) = &route.cert_sha256
+                    && !configured
+                        .cert_sha256
+                        .as_ref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(pin))
+                {
+                    return Err(
+                        "configured relay pin does not match the signed pairing ticket".into(),
+                    );
+                }
+                routes.push(TransportAddr::Relay(url));
             }
-            routes.push(TransportAddr::Relay(url));
         }
         if routes.is_empty() {
             return Err("pairing ticket does not name a configured relay".into());
@@ -890,10 +1151,11 @@ impl PeerEndpoint {
         &self,
         statuses: &[iroh::endpoint::RelayStatus],
     ) -> Vec<RelayEndpoint> {
+        let state = self.route_state.read().unwrap();
         statuses
             .iter()
             .filter(|status| status.is_connected())
-            .filter_map(|status| self.routes.get(status.url()).cloned())
+            .filter_map(|status| state.routes.get(status.url()).cloned())
             .collect()
     }
 
@@ -934,7 +1196,7 @@ impl PeerEndpoint {
                 }
                 // Neither upstream error chains nor auth denial reasons are safe to display.
                 authentication_rejected |= relay_auth_denied(status);
-                if self.routes.len() == rejected.len() + 1 {
+                if self.route_state.read().unwrap().routes.len() == rejected.len() + 1 {
                     break 'registration Err(if authentication_rejected {
                         relay_auth_rejected()
                     } else {
@@ -1747,5 +2009,127 @@ mod tests {
         guest.close().await;
         home.close().await;
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_insert_and_remove_relay_updates_routes_and_trust() {
+        let identity = DeviceIdentity::generate().unwrap();
+        let route_a = RelayEndpoint {
+            url: "https://relay-a.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("aa".repeat(32)),
+        };
+        let route_b = RelayEndpoint {
+            url: "https://relay-b.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("bb".repeat(32)),
+        };
+        let conflicting_b = RelayEndpoint {
+            url: "https://relay-b.example.test:8443".into(),
+            quic_port: None,
+            cert_sha256: Some("cc".repeat(32)),
+        };
+        let relay_a = Relay::new(&route_a, None, None).unwrap();
+        let relay_b = Relay::new(&route_b, None, None).unwrap();
+        let relay_conflict = Relay::new(&conflicting_b, None, None).unwrap();
+
+        let ep = PeerEndpoint::bind(&identity, &[relay_a], true)
+            .await
+            .unwrap();
+        assert!(ep.has_route(&route_a));
+        assert!(!ep.has_route(&route_b));
+
+        assert!(
+            ep.ensure_relays(std::slice::from_ref(&relay_b))
+                .await
+                .unwrap()
+        );
+        assert!(ep.has_route(&route_a));
+        assert!(ep.has_route(&route_b));
+        assert!(!ep.ensure_relays(&[relay_b]).await.unwrap());
+
+        let conflict_err = ep.insert_relay(&relay_conflict).await.unwrap_err();
+        assert!(
+            conflict_err.to_string().contains("TLS trust"),
+            "unexpected conflict error: {conflict_err}"
+        );
+
+        let url_b: RelayUrl = route_b.url.parse().unwrap();
+        assert!(ep.remove_relay(&url_b).await);
+        assert!(!ep.has_route(&route_b));
+        assert!(ep.has_route(&route_a));
+        ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_relay_rejects_same_url_conflicting_pin_and_prune_recovers_retired_hostname() {
+        let identity = DeviceIdentity::generate().unwrap();
+        let control_route = RelayEndpoint {
+            url: "https://control.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("aa".repeat(32)),
+        };
+        let host_route_v1 = RelayEndpoint {
+            url: "https://host-relay.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("bb".repeat(32)),
+        };
+        let same_url_evil_pin = RelayEndpoint {
+            url: "https://control.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("cc".repeat(32)),
+        };
+        let host_route_v2 = RelayEndpoint {
+            url: "https://host-relay.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("dd".repeat(32)),
+        };
+
+        let control_relay = Relay::new(&control_route, None, None).unwrap();
+        let ep = PeerEndpoint::bind(&identity, &[control_relay], true)
+            .await
+            .unwrap();
+
+        // Same URL with a conflicting cert pin must be rejected so a Host route can never
+        // overwrite the control-plane relay's TLS trust policy.
+        let evil = Relay::new(&same_url_evil_pin, None, None).unwrap();
+        let err = ep
+            .ensure_relays(std::slice::from_ref(&evil))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("TLS trust"),
+            "same-URL pin conflict must be rejected: {err}"
+        );
+        assert!(ep.has_route(&control_route));
+        assert!(!ep.has_route(&same_url_evil_pin));
+
+        // Insert host_route_v1, then prune it away so its retired hostname policy is released
+        // and a legitimately rotated certificate (host_route_v2) can be added cleanly.
+        let v1 = Relay::new(&host_route_v1, None, None).unwrap();
+        let v2 = Relay::new(&host_route_v2, None, None).unwrap();
+        assert!(ep.ensure_relays(std::slice::from_ref(&v1)).await.unwrap());
+        assert!(ep.ensure_relays(std::slice::from_ref(&v2)).await.is_err());
+
+        assert_eq!(
+            ep.prune_relays(std::slice::from_ref(&control_route)).await,
+            1
+        );
+        assert!(ep.has_route(&control_route));
+        assert!(!ep.has_route(&host_route_v1));
+
+        assert!(ep.ensure_relays(std::slice::from_ref(&v2)).await.unwrap());
+        assert!(ep.has_route(&host_route_v2));
+        ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn network_change_watcher_starts_cleanly() {
+        let watcher = NetworkChangeWatcher::start().await;
+        assert!(
+            watcher.is_ok(),
+            "NetworkChangeWatcher must start cleanly: {:?}",
+            watcher.err()
+        );
     }
 }

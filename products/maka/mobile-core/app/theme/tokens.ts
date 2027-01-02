@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { MOTION_TOKENS } from '@maka-agent/ui/tokens';
 import { fontScale, host, platform, setTheme, signal } from 'nsh';
 import { themeColors } from './colors';
 
@@ -88,58 +89,12 @@ export const type = {
 } as const;
 
 export const motion = {
-  hoverIn: 120,
-  hoverOut: 200,
-  press: 80,
-  release: 150,
-  pressScale: 0.97,
-  pressScaleIcon: 0.95,
-
-  overlayEnter: 250,
-  overlayExit: 150,
-  sheetEnter: 400,
-  sheetExit: 250,
-  toastEnter: 350,
-  toastExit: 250,
+  ...MOTION_TOKENS,
   tooltipDelay: 80,
-  tooltipEnter: 150,
-
-  swapText: 150,
-  swapIcon: 250,
-  slide: 250,
-  collapse: 250,
-
-  listEnter: 250,
-  listExit: 150,
-  listCollapse: 200,
-  stagger: 40,
-
-  indicatorIn: 150,
-  indicatorOut: 100,
-  feedbackDelay: 300,
-  feedbackMin: 500,
   connectionFade: 200,
   confirmation: 800,
   connectionPulse: 1400,
   avatarPulse: 1600,
-  shake: 280,
-  spin: 800,
-  pulse: 2000,
-
-  ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-  easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
-  easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
-  easePop: 'cubic-bezier(0.34, 1.36, 0.64, 1)',
-  easePopCurve: [0.34, 1.36, 0.64, 1] as readonly [number, number, number, number],
-  easeOut: 'ease-out',
-  easeSwap: 'ease-in-out',
-  easeDrawer: 'cubic-bezier(0.32, 0.72, 0, 1)',
-
-  distanceEnter: 4,
-  scaleModal: 0.96,
-  scaleDropdownIn: 0.97,
-  scaleDropdownOut: 0.99,
-  scaleTooltip: 0.98,
 
   // Legacy iOS aliases kept for existing screen animations.
   fast: 150,

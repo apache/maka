@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shlex
 import tempfile
@@ -27,7 +28,7 @@ from pathlib import Path
 
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
+from harbor.models.agent.context import AgentContext, ModelUsage
 
 
 _REQUIRED_ARTIFACTS = ("guest-result.json", "transcript.json")
@@ -58,21 +59,79 @@ def _populate_agent_context(context: AgentContext, payload: object) -> None:
         raise MakaInfraError(
             f"guest-result.json '{gradable[0]}' missing 'settlement' object"
         )
-    for src_key, ctx_key in (
-        ("inputTokens", "n_input_tokens"),
-        ("cacheTokens", "n_cache_tokens"),
-        ("outputTokens", "n_output_tokens"),
+    n_input_tokens = settlement.get("inputTokens")
+    n_cache_tokens = settlement.get("cacheTokens")
+    n_output_tokens = settlement.get("outputTokens")
+    for key, count in (
+        ("inputTokens", n_input_tokens),
+        ("cacheTokens", n_cache_tokens),
+        ("outputTokens", n_output_tokens),
     ):
-        val = settlement.get(src_key)
-        if val is not None:
-            setattr(context, ctx_key, int(val))
+        if count is not None and (type(count) is not int or count < 0):
+            raise MakaInfraError(
+                f"guest-result.json 'settlement' has invalid '{key}': expected a nonnegative integer"
+            )
+
     metering = settlement.get("metering")
-    if metering == "lower_bound":
-        return
-    if not isinstance(metering, dict) or not isinstance(metering.get("complete"), dict):
-        raise MakaInfraError("guest-result.json 'settlement' has invalid 'metering'")
-    if metering["complete"].get("costUsd") is not None:
-        context.cost_usd = float(metering["complete"]["costUsd"])
+    cost_usd = None
+    model_usage: dict[str, ModelUsage] = {}
+    model_usage_complete = n_cache_tokens is not None
+    if metering != "lower_bound":
+        complete = metering.get("complete") if isinstance(metering, dict) else None
+        if not isinstance(complete, dict):
+            raise MakaInfraError("guest-result.json 'settlement' has invalid 'metering'")
+        if (raw_cost := complete.get("costUsd")) is not None:
+            try:
+                if type(raw_cost) not in (int, float) or not math.isfinite(raw_cost):
+                    raise ValueError("expected a finite number")
+                cost_usd = float(raw_cost)
+            except (ValueError, OverflowError) as exc:
+                raise MakaInfraError(
+                    f"guest-result.json 'settlement' has invalid 'costUsd': {exc}"
+                ) from exc
+
+        try:
+            rows = body["evidence"]["hostUsage"]["summary"]["byModel"]
+            if not isinstance(rows, list):
+                raise ValueError("expected an array")
+            for row in rows:
+                model_id = row["modelId"]
+                if not isinstance(model_id, str) or not model_id or model_id in model_usage:
+                    raise ValueError("expected a unique, non-empty modelId")
+                totals = row["totals"]
+                token_totals = {
+                    "n_input_tokens": totals["input"],
+                    "n_cache_tokens": totals["cacheRead"],
+                    "n_output_tokens": totals["output"],
+                }
+                tokens = {key: total["known"] for key, total in token_totals.items()}
+                missing = tuple(total.get("missing", 0) for total in token_totals.values())
+                cost = totals["cost"]
+                unvalued, known_usd = cost["unvalued"], cost["knownUsd"]
+                if any(
+                    type(count) is not int or count < 0
+                    for count in (*tokens.values(), *missing, unvalued)
+                ):
+                    raise ValueError("expected nonnegative integer usage counts")
+                if type(known_usd) not in (int, float) or not math.isfinite(known_usd):
+                    raise ValueError("expected a finite knownUsd")
+                if any(missing):
+                    model_usage_complete = False
+                model_usage[model_id] = ModelUsage(
+                    **tokens, cost_usd=float(known_usd) if unvalued == 0 else None
+                )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise MakaInfraError(
+                f"guest-result.json has invalid hostUsage.summary.byModel: {exc}"
+            ) from exc
+
+    if not model_usage_complete:
+        model_usage.clear()
+    context.n_input_tokens = n_input_tokens
+    context.n_cache_tokens = n_cache_tokens
+    context.n_output_tokens = n_output_tokens
+    context.cost_usd = cost_usd
+    context.model_usage = model_usage
 
 
 class MakaHostAgent(BaseAgent):
@@ -277,7 +336,8 @@ class MakaHostAgent(BaseAgent):
             # Sync, validate, and populate AgentContext inside run() so artifact errors raise
             # MakaInfraError before verifier grading (SingleStepTrial._recover_outputs re-enters
             # populate_context_post_run even on failed runs).
-            if environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
+            mounted = environment.is_path_mounted(self.environment_logs_dir, self.logs_dir)
+            if mounted:
                 await environment.prepare_logs_for_host()
             else:
                 for artifact_name in _REQUIRED_ARTIFACTS:
@@ -306,6 +366,30 @@ class MakaHostAgent(BaseAgent):
                 ) from exc
 
             _populate_agent_context(context, payload)
+            trajectory = self.logs_dir / "trajectory.json"
+            try:
+                if mounted:
+                    if (source := maka_logs / trajectory.name).is_file():
+                        source.replace(trajectory)
+                else:
+                    remote = f"{remote_maka_logs}/{trajectory.name}"
+                    check = await environment.exec(
+                        f"test -f {shlex.quote(remote)}", user="root", timeout_sec=5
+                    )
+                    if check.return_code == 0:
+                        tmp = trajectory.with_name(".trajectory.json.tmp")
+                        try:
+                            await environment.download_file(remote, tmp)
+                            tmp.replace(trajectory)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                    elif check.return_code != 1:
+                        self.logger.warning(
+                            "failed checking %s (exit %s): %s",
+                            remote, check.return_code, check.stderr or check.stdout,
+                        )
+            except Exception as exc:
+                self.logger.warning("failed to collect optional %s: %s", trajectory.name, exc)
         except MakaInfraError:
             raise
         except Exception as exc:

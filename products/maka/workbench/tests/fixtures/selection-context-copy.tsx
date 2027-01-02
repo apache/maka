@@ -47,7 +47,7 @@ import { ConversationSelectionBar } from '../../../../../plugins/agent/conversat
 import { appendDistinctDraftQuotes } from '../../../../../plugins/agent/conversations/ui/sendReceipt';
 import { hasOpenModalSurface } from '../../app/ModalDialog';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 import {
   exportMessageFromBakaMessage,
   exportMessageFromRoomMessage,

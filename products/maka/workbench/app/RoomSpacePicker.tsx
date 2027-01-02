@@ -759,22 +759,13 @@ export function RoomSpacesModal(props: {
   const discoverError = signal('');
   const installingRepo = signal<string | null>(null);
   let discoverGeneration = 0;
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const clearTimer = () => {
-    if (searchTimer !== null) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
-  };
-  cleanup(clearTimer);
 
   const loadDiscover = async (term: string) => {
     const ticket = ++discoverGeneration;
     discoverBusy.set(true);
     discoverError.set('');
     try {
-      const page = await searchCommunity(term.trim(), 1, currentLocale(), 'room');
+      const page = await searchCommunity(term, 1, currentLocale(), 'room');
       if (ticket !== discoverGeneration) return;
       discoverRows.set(page.repositories);
     } catch (reason) {
@@ -786,14 +777,17 @@ export function RoomSpacesModal(props: {
   };
 
   effect(() => {
-    if (!props.open() || tab() !== 'discover') return;
-    const term = search();
-    clearTimer();
-    if (term.trim()) {
-      searchTimer = setTimeout(() => {
-        searchTimer = null;
-        void loadDiscover(term);
-      }, 380);
+    if (!props.open() || tab() !== 'discover') {
+      discoverBusy.set(false);
+      return;
+    }
+    const term = search().trim();
+    cleanup(() => {
+      discoverGeneration += 1;
+    });
+    if (term) {
+      const timer = setTimeout(() => void loadDiscover(term), 380);
+      cleanup(() => clearTimeout(timer));
     } else {
       void loadDiscover('');
     }

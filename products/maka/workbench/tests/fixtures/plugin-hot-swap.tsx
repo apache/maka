@@ -29,7 +29,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import { createPlugins } from '../../app/plugins/registry';
 import { PluginInstances } from '../../app/plugins/RuntimeView';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 type Source = { deployment: string; revision: number };
 

@@ -19,7 +19,8 @@
 
 import { signal, split, Text, View, type InputRef, type JSX, type ViewStyle } from 'nsh';
 import { Input as BaseInput, Presence, type InputProps as BaseInputProps } from 'nsh/base';
-import { FONT_WEIGHTS, PILL, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
+import { FONT_WEIGHTS, proportionalLineHeight, type SurfaceLevel } from '../tokens/index.ts';
+import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiShared } from '../runtime/context.tsx';
 import { Button, IconButton } from './Button.tsx';
 import {
@@ -327,7 +328,9 @@ export function SearchClearButton(props: SearchClearButtonProps): JSX.Element {
           minHeight: props.compact ? 20 : 24,
           paddingHorizontal: 0,
           paddingVertical: 0,
-          borderRadius: theme().terminal ? 0 : PILL,
+          borderRadius: theme().terminal
+            ? 0
+            : resolveThemeCornerRadius(theme(), { kind: 'control' }),
           alignItems: 'center',
           justifyContent: 'center',
           flexShrink: 0,

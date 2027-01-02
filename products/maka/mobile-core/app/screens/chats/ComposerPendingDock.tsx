@@ -36,13 +36,13 @@ import {
 import {
   ContextMenu,
   createNavStack,
-  Dialog,
   Input,
   NavPage,
   NavStack,
   MenuButton,
   type MenuButtonItem,
 } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import { tr } from '../../locale';
 import { canRetryPendingSend, type createConversationController } from '../../state/chat';
 import { pendingSendBubble } from '../../state/steerQueue';
@@ -763,12 +763,11 @@ export function PendingSheet(props: {
   });
   const ios = platform.os === 'ios';
   return (
-    <Dialog
+    <SheetDialog
       open
       presentation="pageSheet"
       detents={['large']}
       grabber
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={title()}
       closeOnSwipe={dismissible()}
       closeOnBackdropPress={dismissible()}
@@ -971,6 +970,6 @@ export function PendingSheet(props: {
           </NavPage>
         )}
       </NavStack>
-    </Dialog>
+    </SheetDialog>
   );
 }

@@ -17,21 +17,4 @@
  * under the License.
  */
 
-import { WaitIndicator, type AgentLoaderState } from './Loading';
-import { tr } from './locale';
-
-export function BakaWorking(props: {
-  detail: () => string;
-  active?: () => boolean;
-  state?: () => AgentLoaderState;
-}) {
-  const text = () => (props.detail() ? `${tr('Thinking')} · ${props.detail()}` : tr('Thinking'));
-  return (
-    <WaitIndicator
-      active={props.active}
-      state={props.state}
-      label={text}
-      style={{ minHeight: 32, paddingVertical: 6 }}
-    />
-  );
-}
+export * from '../../../../plugins/shared/ui/BakaWorking.tsx';

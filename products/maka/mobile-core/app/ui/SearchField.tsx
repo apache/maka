@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { MOTION_TW } from '@maka-agent/ui/tokens';
 import { Text, View, token } from 'nsh';
 import { Input, Presence } from 'nsh/base';
 import { tr } from '../locale';
@@ -62,7 +63,7 @@ export function SearchField(props: {
       />
       <Presence
         when={props.value.length > 0}
-        class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+        class={`transition-[opacity,transform] duration-${motion.indicatorIn} ${MOTION_TW.ease} ${MOTION_TW.reduce}`}
         startingClass="opacity-0 scale-[0.75]"
         endingClass={`opacity-0 scale-[0.75] duration-${motion.indicatorOut}`}
         style={{ pointerEvents: props.value.length > 0 ? 'auto' : 'none' }}

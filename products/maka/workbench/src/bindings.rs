@@ -328,6 +328,7 @@ impl ApplicationClient {
         self.read(owner, |client| {
             let (endpoint, method, input) = (endpoint.clone(), method.clone(), input.clone());
             async move {
+                require_terminal_control_for_client(&client, &endpoint, &method).await?;
                 let kind = video::subscription_kind(owner, &client, &endpoint, &method).await?;
                 Ok((client.subscribe(&endpoint, &method, input).await?, kind))
             }
@@ -491,84 +492,64 @@ impl Bindings {
         register_space_web_scheme();
         // Start one fleet resilience watcher per top-level desktop owner (guarded by take_reconnect_rx).
         if self.owner.desktop_owner.is_none()
-            && let Some(mut reconnect_rx) = self.owner.fleet.take_reconnect_rx()
+            && let Some(reconnect_rx) = self.owner.fleet.take_reconnect_rx()
         {
             let weak_owner = Arc::downgrade(&self.owner);
             let fleet_stop = self.owner.fleet.shutdown_token();
             let owner_stop = self.owner.stopping.child_token();
             let _ = self.owner.spawn(async move {
-                if let Some(owner) = weak_owner.upgrade() && !owner.is_desktop_local_host().await {
+                let Some(owner) = weak_owner.upgrade() else {
+                    return;
+                };
+                if !owner.is_desktop_local_host().await {
                     return;
                 }
-                let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut last_wall = std::time::SystemTime::now();
-                let mut last_mono = std::time::Instant::now();
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = owner_stop.cancelled() => break,
-                        () = fleet_stop.cancelled() => break,
-                        signal = reconnect_rx.recv() => match signal {
-                            Some(()) => {
-                                let Some(owner) = weak_owner.upgrade() else {
-                                    break;
-                                };
-                                tokio::select! {
-                                    biased;
-                                    () = owner_stop.cancelled() => break,
-                                    () = fleet_stop.cancelled() => break,
-                                    () = async {
-                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
-                                        let _ = owner.fleet.refresh_directory().await;
-                                        if owner.fleet.has_reconnecting_roots() {
-                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                                            if owner.fleet.has_reconnecting_roots() {
-                                                let _ = owner.fleet.refresh_directory().await;
-                                            }
-                                        }
-                                    } => {}
+                let net_watcher = maka_app_client::NetworkChangeWatcher::start().await.ok();
+                let inbound_watcher = owner.client().watch_inbound_peers().await.ok();
+                drop(owner);
+                let weak_in = weak_owner.clone();
+                let weak_start = weak_owner.clone();
+                let weak_delay = weak_owner.clone();
+                let weak_reconn = weak_owner.clone();
+                run_fleet_resilience_loop(
+                    owner_stop,
+                    fleet_stop,
+                    inbound_watcher,
+                    net_watcher,
+                    reconnect_rx,
+                    move |peer_id| {
+                        let Some(owner) = weak_in.upgrade() else {
+                            return false;
+                        };
+                        owner.fleet.note_inbound_peer_connected(peer_id);
+                        true
+                    },
+                    move |kind| {
+                        let owner = weak_start.upgrade()?;
+                        Some(Box::pin(async move {
+                            let _ = remote_access::sync_builtin_fleet(&owner).await;
+                            match kind {
+                                FleetRefreshKind::Directory => {
+                                    owner.fleet.refresh_directory().await
                                 }
-                                last_wall = std::time::SystemTime::now();
-                                last_mono = std::time::Instant::now();
-                                tick.reset();
-                            }
-                            None => break,
-                        },
-                        _ = tick.tick() => {
-                            let now_wall = std::time::SystemTime::now();
-                            let now_mono = std::time::Instant::now();
-                            let resumed = maka_app_client::sleep_resume_detected(
-                                last_wall,
-                                now_wall,
-                                last_mono,
-                                now_mono,
-                                maka_app_client::SLEEP_WATCH_TICK,
-                            );
-                            last_wall = now_wall;
-                            last_mono = now_mono;
-                            if resumed {
-                                let Some(owner) = weak_owner.upgrade() else {
-                                    break;
-                                };
-                                tokio::select! {
-                                    biased;
-                                    () = owner_stop.cancelled() => break,
-                                    () = fleet_stop.cancelled() => break,
-                                    () = async {
-                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
-                                        let _ = owner.fleet.notify_network_change().await;
-                                    } => {}
+                                FleetRefreshKind::NetworkChange => {
+                                    owner.fleet.notify_network_change().await
                                 }
-                                // Re-baseline clocks after I/O so slow HTTP/directory calls are never
-                                // misclassified as another sleep-resume cycle on the next tick.
-                                last_wall = std::time::SystemTime::now();
-                                last_mono = std::time::Instant::now();
-                                tick.reset();
                             }
-                        }
-                    }
-                }
+                        }))
+                    },
+                    move || {
+                        weak_delay
+                            .upgrade()
+                            .and_then(|owner| owner.fleet.next_reconnecting_delay())
+                    },
+                    move || {
+                        weak_reconn
+                            .upgrade()
+                            .is_some_and(|owner| owner.fleet.has_reconnecting_server_roots())
+                    },
+                )
+                .await;
             });
         }
         registry(self.application_host_factory(initial_session))
@@ -800,6 +781,31 @@ fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(
         return Err(format!(
             "Host {endpoint}.{method} has an incompatible method contract; update this Host to use this feature"
         ));
+    }
+    Ok(())
+}
+
+fn require_terminal_control_if_needed(
+    endpoint: &str,
+    method: &str,
+    actual: &Contract,
+) -> Result<(), String> {
+    if endpoint == "terminal" && matches!(method, "acquire" | "control") {
+        // Gate both acquire and control against the live-only Query contract before any keystrokes
+        // can reach an older Host whose Mutation control would persist them to SQLite.
+        require_contract("terminal", "control", actual)?;
+    }
+    Ok(())
+}
+
+async fn require_terminal_control_for_client(
+    client: &Client,
+    endpoint: &str,
+    method: &str,
+) -> Result<(), String> {
+    if endpoint == "terminal" && matches!(method, "acquire" | "control") {
+        let contract = client.describe("terminal").await?.contract;
+        require_terminal_control_if_needed(endpoint, method, &contract)?;
     }
     Ok(())
 }
@@ -1216,11 +1222,12 @@ impl ApplicationHost {
         }
         drop(this);
         execute(owner.clone(), async move {
-            owner
-                .fleet
-                .root(&root_id)?
-                .query(&endpoint, &method, input)
-                .await
+            let root = owner.fleet.root(&root_id)?;
+            if endpoint == "terminal" && method == "control" {
+                let client = root.application().await?;
+                require_terminal_control_for_client(&client, &endpoint, &method).await?;
+            }
+            root.query(&endpoint, &method, input).await
         })
         .await
     }
@@ -1321,11 +1328,12 @@ impl ApplicationHost {
                     .await?;
                 (subscription.into(), kind.video().cloned())
             } else {
-                let subscription = owner
-                    .fleet
-                    .root(&root_id)?
-                    .subscribe(&endpoint, &method, input)
-                    .await?;
+                let root = owner.fleet.root(&root_id)?;
+                if endpoint == "terminal" && method == "acquire" {
+                    let client = root.application().await?;
+                    require_terminal_control_for_client(&client, &endpoint, &method).await?;
+                }
+                let subscription = root.subscribe(&endpoint, &method, input).await?;
                 let video = (endpoint == AGENT && method == "roomSpaceConnect")
                     .then_some(RoomVideo::Remote);
                 (subscription, video)
@@ -1968,6 +1976,30 @@ impl ApplicationHost {
         engine_context::<crate::Foreground>().is_some_and(|foreground| *foreground.0.borrow())
     }
 
+    /// Observe Fleet root connection state changes immediately without waiting for directory polls.
+    pub fn watch_roots(&self, callback: Callback<u64>, cx: CallCx<'_>) {
+        let mut changes = self.owner.fleet.subscribe_roots_changed();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let stop = stopped.clone();
+        let cleanup = cx.on_cleanup(move || stop.cancel());
+        cx.start(async move {
+            while !stopped.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => break,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let rev = *changes.borrow_and_update();
+                        callback.post(rev);
+                    }
+                }
+            }
+            cleanup.release();
+        });
+    }
+
     /// Observe this terminal's current activity for the calling view's lifetime.
     pub fn watch_foreground(&self, callback: Callback<bool>, cx: CallCx<'_>) {
         let Some(foreground) = engine_context::<crate::Foreground>() else {
@@ -2522,7 +2554,10 @@ impl ApplicationHost {
                     let endpoint = endpoint.clone();
                     let method = method.clone();
                     let input = input.clone();
-                    async move { client.query(&endpoint, &method, input).await }
+                    async move {
+                        require_terminal_control_for_client(&client, &endpoint, &method).await?;
+                        client.query(&endpoint, &method, input).await
+                    }
                 })
                 .await
         })
@@ -3418,6 +3453,202 @@ impl ScopedSubscription {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FleetRefreshKind {
+    Directory,
+    NetworkChange,
+}
+
+impl FleetRefreshKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NetworkChange, _) | (_, Self::NetworkChange) => Self::NetworkChange,
+            (Self::Directory, Self::Directory) => Self::Directory,
+        }
+    }
+}
+
+trait InboundPeerEvents: Send {
+    fn next_peer(&mut self) -> impl std::future::Future<Output = Option<String>> + Send;
+}
+
+impl InboundPeerEvents for maka_host_runtime::application::host::InboundPeerWatcher {
+    async fn next_peer(&mut self) -> Option<String> {
+        self.next().await.ok().flatten()
+    }
+}
+
+trait NetworkChangeEvents: Send {
+    fn next_change(&mut self) -> impl std::future::Future<Output = bool> + Send;
+}
+
+impl NetworkChangeEvents for maka_app_client::NetworkChangeWatcher {
+    async fn next_change(&mut self) -> bool {
+        self.changed().await
+    }
+}
+
+type FleetRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn run_fleet_resilience_loop<I, N, OnIn, Start, NextDelay, HasReconn>(
+    owner_stop: tokio_util::sync::CancellationToken,
+    fleet_stop: tokio_util::sync::CancellationToken,
+    mut inbound_watcher: Option<I>,
+    mut net_watcher: Option<N>,
+    mut reconnect_rx: tokio::sync::mpsc::Receiver<()>,
+    mut on_inbound: OnIn,
+    mut start_refresh: Start,
+    mut next_delay: NextDelay,
+    mut has_reconnecting_server_roots: HasReconn,
+) where
+    I: InboundPeerEvents,
+    N: NetworkChangeEvents,
+    OnIn: FnMut(&str) -> bool,
+    Start: FnMut(FleetRefreshKind) -> Option<FleetRefreshFuture>,
+    NextDelay: FnMut() -> Option<std::time::Duration>,
+    HasReconn: FnMut() -> bool,
+{
+    let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_wall = std::time::SystemTime::now();
+    let mut last_mono = std::time::Instant::now();
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut dir_err_backoff = std::time::Duration::from_secs(1);
+    let mut in_flight: Option<FleetRefreshFuture> = None;
+    let mut pending: Option<FleetRefreshKind> = None;
+
+    macro_rules! enqueue_refresh {
+        ($kind:expr) => {{
+            let kind: FleetRefreshKind = $kind;
+            if in_flight.is_none() {
+                match start_refresh(kind) {
+                    Some(fut) => in_flight = Some(fut),
+                    None => break,
+                }
+            } else {
+                pending = Some(match pending {
+                    Some(existing) => existing.merge(kind),
+                    None => kind,
+                });
+            }
+        }};
+    }
+
+    loop {
+        let retry_deadline = in_flight.is_none().then_some(retry_at).flatten();
+        tokio::select! {
+            biased;
+            () = owner_stop.cancelled() => break,
+            () = fleet_stop.cancelled() => break,
+            inbound = async {
+                match &mut inbound_watcher {
+                    Some(watcher) => watcher.next_peer().await,
+                    None => std::future::pending().await,
+                }
+            } => match inbound {
+                Some(peer_id) => {
+                    if !on_inbound(&peer_id) {
+                        break;
+                    }
+                }
+                None => {
+                    inbound_watcher = None;
+                }
+            },
+            changed = async {
+                match &mut net_watcher {
+                    Some(watcher) => watcher.next_change().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !changed {
+                    net_watcher = None;
+                    continue;
+                }
+                retry_at = None;
+                dir_err_backoff = std::time::Duration::from_secs(1);
+                last_wall = std::time::SystemTime::now();
+                last_mono = std::time::Instant::now();
+                tick.reset();
+                enqueue_refresh!(FleetRefreshKind::NetworkChange);
+            }
+            signal = reconnect_rx.recv() => match signal {
+                Some(()) => {
+                    retry_at = None;
+                    dir_err_backoff = std::time::Duration::from_secs(1);
+                    enqueue_refresh!(FleetRefreshKind::Directory);
+                }
+                None => break,
+            },
+            res = async {
+                match &mut in_flight {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                in_flight = None;
+                // Re-baseline clocks after I/O so slow HTTP/directory calls are never
+                // misclassified as another sleep-resume cycle on the next tick.
+                last_wall = std::time::SystemTime::now();
+                last_mono = std::time::Instant::now();
+                tick.reset();
+                if let Some(next_kind) = pending.take() {
+                    retry_at = None;
+                    match start_refresh(next_kind) {
+                        Some(fut) => in_flight = Some(fut),
+                        None => break,
+                    }
+                } else {
+                    match res {
+                        Ok(()) => {
+                            dir_err_backoff = std::time::Duration::from_secs(1);
+                            retry_at = next_delay().map(|wait| tokio::time::Instant::now() + wait);
+                        }
+                        Err(_) => {
+                            if has_reconnecting_server_roots() {
+                                retry_at = Some(tokio::time::Instant::now() + dir_err_backoff);
+                                dir_err_backoff =
+                                    (dir_err_backoff * 2).min(std::time::Duration::from_secs(4));
+                            } else {
+                                retry_at = None;
+                            }
+                        }
+                    }
+                }
+            }
+            () = async {
+                match retry_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                retry_at = None;
+                enqueue_refresh!(FleetRefreshKind::Directory);
+            }
+            _ = tick.tick() => {
+                let now_wall = std::time::SystemTime::now();
+                let now_mono = std::time::Instant::now();
+                let resumed = maka_app_client::sleep_resume_detected(
+                    last_wall,
+                    now_wall,
+                    last_mono,
+                    now_mono,
+                    maka_app_client::SLEEP_WATCH_TICK,
+                );
+                last_wall = now_wall;
+                last_mono = now_mono;
+                if resumed {
+                    retry_at = None;
+                    dir_err_backoff = std::time::Duration::from_secs(1);
+                    enqueue_refresh!(FleetRefreshKind::NetworkChange);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::require_file_to_open;
@@ -3493,5 +3724,186 @@ mod tests {
             require_file_to_open(&sock_path),
             Err("open_path_unsupported".to_owned())
         );
+    }
+
+    #[test]
+    fn legacy_mutation_terminal_control_contract_blocks_acquire_and_control_before_input() {
+        use super::require_terminal_control_if_needed;
+        use maka_plugin_core::contract::{Interface, MethodMode};
+
+        let current = maka_workspace_api::terminal::contract();
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "acquire", &current),
+            Ok(())
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "control", &current),
+            Ok(())
+        );
+
+        let mut legacy = current.clone();
+        let Interface::Service { methods } = &mut legacy.interface else {
+            panic!("terminal contract must be a service");
+        };
+        methods
+            .get_mut("control")
+            .expect("terminal.control descriptor")
+            .mode = MethodMode::Mutation;
+
+        let expected_err = Err(
+            "Host terminal.control has an incompatible method contract; update this Host to use this feature"
+                .to_owned(),
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "acquire", &legacy),
+            expected_err
+        );
+        assert_eq!(
+            require_terminal_control_if_needed("terminal", "control", &legacy),
+            expected_err
+        );
+        // Read-only terminal inspection on an older Host remains permitted.
+        for readonly_method in ["list", "read", "watch", "watchOutput"] {
+            assert_eq!(
+                require_terminal_control_if_needed("terminal", readonly_method, &legacy),
+                Ok(())
+            );
+        }
+    }
+
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        FleetRefreshKind, InboundPeerEvents, NetworkChangeEvents, run_fleet_resilience_loop,
+    };
+
+    impl InboundPeerEvents for tokio::sync::mpsc::Receiver<String> {
+        async fn next_peer(&mut self) -> Option<String> {
+            self.recv().await
+        }
+    }
+
+    impl NetworkChangeEvents for tokio::sync::mpsc::Receiver<()> {
+        async fn next_change(&mut self) -> bool {
+            self.recv().await.is_some()
+        }
+    }
+
+    #[tokio::test]
+    async fn resilience_loop_consumes_inbound_and_network_events_while_refresh_is_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let owner_stop = CancellationToken::new();
+        let fleet_stop = CancellationToken::new();
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let (net_tx, net_rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (reconnect_tx, reconnect_rx) = tokio::sync::mpsc::channel::<()>(4);
+
+        let inbound_seen = Arc::new(tokio::sync::Notify::new());
+        let inbound_peers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let second_done = Arc::new(tokio::sync::Notify::new());
+        let started_kinds = Arc::new(Mutex::new(Vec::<FleetRefreshKind>::new()));
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let max_concurrency = Arc::new(AtomicUsize::new(0));
+
+        let task = tokio::spawn({
+            let owner_stop = owner_stop.clone();
+            let fleet_stop = fleet_stop.clone();
+            let inbound_seen = inbound_seen.clone();
+            let inbound_peers = inbound_peers.clone();
+            let first_started = first_started.clone();
+            let release_first = release_first.clone();
+            let second_done = second_done.clone();
+            let started_kinds = started_kinds.clone();
+            let active_count = active_count.clone();
+            let max_concurrency = max_concurrency.clone();
+            let reconnect_tx = reconnect_tx.clone();
+            async move {
+                run_fleet_resilience_loop(
+                    owner_stop,
+                    fleet_stop,
+                    Some(inbound_rx),
+                    Some(net_rx),
+                    reconnect_rx,
+                    move |peer_id| {
+                        inbound_peers.lock().unwrap().push(peer_id.to_owned());
+                        let _ = reconnect_tx.try_send(());
+                        inbound_seen.notify_one();
+                        true
+                    },
+                    move |kind| {
+                        let call_index = {
+                            let mut kinds = started_kinds.lock().unwrap();
+                            kinds.push(kind);
+                            kinds.len()
+                        };
+                        let cur = active_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_concurrency.fetch_max(cur, Ordering::SeqCst);
+                        let active_count = active_count.clone();
+                        let first_started = first_started.clone();
+                        let release_first = release_first.clone();
+                        let second_done = second_done.clone();
+                        Some(Box::pin(async move {
+                            if call_index == 1 {
+                                first_started.notify_one();
+                                release_first.notified().await;
+                            }
+                            active_count.fetch_sub(1, Ordering::SeqCst);
+                            if call_index == 2 {
+                                second_done.notify_one();
+                            }
+                            Ok(())
+                        }))
+                    },
+                    || None,
+                    || false,
+                )
+                .await;
+            }
+        });
+
+        // 1. Trigger a Directory refresh that blocks (simulating a 15s HTTP request).
+        reconnect_tx.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first refresh must start");
+
+        // 2. While the first refresh is still blocked, inbound peer and network change events
+        //    must be consumed immediately without blocking and without violating single-in-flight.
+        inbound_tx.send("win-peer-1".into()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), inbound_seen.notified())
+            .await
+            .expect("inbound peer event must be processed immediately while refresh is in flight");
+        assert_eq!(inbound_peers.lock().unwrap().as_slice(), ["win-peer-1"]);
+
+        net_tx.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            started_kinds.lock().unwrap().as_slice(),
+            [FleetRefreshKind::Directory],
+            "network change while in flight must coalesce instead of running concurrently"
+        );
+        assert_eq!(max_concurrency.load(Ordering::SeqCst), 1);
+
+        // 3. Unblock the first refresh: the coalesced follow-up must run immediately as
+        //    NetworkChange (upgraded over Directory) while maintaining concurrency == 1.
+        release_first.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), second_done.notified())
+            .await
+            .expect("coalesced NetworkChange refresh must run immediately after first finishes");
+        assert_eq!(
+            started_kinds.lock().unwrap().as_slice(),
+            [FleetRefreshKind::Directory, FleetRefreshKind::NetworkChange]
+        );
+        assert_eq!(max_concurrency.load(Ordering::SeqCst), 1);
+
+        owner_stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("resilience loop must exit promptly on cancellation")
+            .unwrap();
     }
 }

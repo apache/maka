@@ -28,14 +28,14 @@ import {
   resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
-import { tr } from '../../products/maka/workbench/app/locale';
-import { SettingsAnchor } from '../../products/maka/workbench/app/SettingsAnchor';
+import { tr } from './ui/locale';
+import { SettingsAnchor } from './ui/SettingsAnchor';
 import {
   SettingsButton,
   SettingsRow,
   SettingsSection,
   SettingsSwitchControl,
-} from '../../products/maka/workbench/app/SettingsPage';
+} from './ui/SettingsKit';
 
 export interface ChannelStatusAccount {
   readonly enabled: boolean;

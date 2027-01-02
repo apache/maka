@@ -17,6 +17,29 @@
  * under the License.
  */
 
+import type {
+  AgentFileCandidates,
+  AgentFileEntry,
+  UiSubscription,
+} from '../../../../../packages/plugin-sdk/src/index.js';
+
+export async function readLaunchpadFiles(
+  stream: Pick<UiSubscription<AgentFileCandidates>, 'next'>,
+  current: () => boolean,
+): Promise<AgentFileEntry[]> {
+  const files: AgentFileEntry[] = [];
+  while (current()) {
+    const batch = await stream.next();
+    if (!batch) break;
+    for (const entry of batch.entries) {
+      if (entry.kind !== 'file') continue;
+      files.push(entry);
+      if (files.length === 8) return files;
+    }
+  }
+  return files;
+}
+
 export const WORKSPACE_FILES_PACKAGE_ID = 'maka.agent.workspace-files';
 
 export interface LaunchpadStageContributionLike {

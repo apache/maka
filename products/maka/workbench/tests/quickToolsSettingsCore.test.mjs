@@ -44,6 +44,7 @@ import {
   readQuickToolsPreferences,
   sanitizeCommandCatalog,
   startQuickToolsSyncEngine,
+  writeQuickToolsPreferences,
 } from '../app/quickToolsSettingsCore.ts';
 
 function memoryStorage(initial = {}, options = {}) {
@@ -58,6 +59,9 @@ function memoryStorage(initial = {}, options = {}) {
         throw options.failSetItem(key, value);
       }
       map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
     },
   };
 }
@@ -136,6 +140,63 @@ test('shortcut whitelist respects macOS vs non-Apple reserved shortcuts', () => 
   assert.equal(isRecordableShortcut('f11', false), false);
   assert.equal(isRecordableShortcut('shift+a', true), false);
   assert.equal(isRecordableShortcut('a', true), false);
+});
+
+test('a rejected Quick Tools batch restores raw settings and permits the original retry', async () => {
+  const { clipboardHistoryLimit, screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  for (const failedKey of [clipboardHistoryLimit, screenshot]) {
+    const storage = memoryStorage({ [screenshot]: '{"future":true,"size":"medium"}' });
+    const original = new Map(storage.map);
+    const write = storage.setItem;
+    storage.setItem = async (key, value) => {
+      await write(key, value);
+      if (key === failedKey) {
+        storage.setItem = write;
+        throw new Error('disk write failed');
+      }
+    };
+    let revision = 1;
+    const request = {
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 1,
+      expectedBefore: await readQuickToolsPreferences(storage, 'macos'),
+      changes: [
+        { field: 'clipboardHistoryLimit', before: 50, after: 100 },
+        { field: 'screenshot.size', before: 'medium', after: 'large' },
+      ],
+    };
+    await assert.rejects(applyQuickToolsSettingsLocally(request), /disk write failed/);
+    assert.deepEqual(storage.map, original);
+    assert.equal(revision, 1);
+    assert.equal((await applyQuickToolsSettingsLocally(request)).status, 'applied');
+    assert.equal(revision, 2);
+  }
+});
+
+test('Quick Tools rollback preserves a newer value and reports incomplete recovery', async () => {
+  const { clipboardHistoryLimit, toolsEnabled, screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const storage = memoryStorage({ [clipboardHistoryLimit]: '50' });
+  const write = storage.setItem;
+  storage.setItem = async (key, value) => {
+    if (key === screenshot) {
+      storage.map.set(toolsEnabled, 'false');
+      throw new Error('batch rejected');
+    }
+    if (key === clipboardHistoryLimit && value === '50') throw new Error('restore rejected');
+    await write(key, value);
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      { ...DEFAULT_QUICK_TOOLS_PREFERENCES, toolsEnabled: true, clipboardHistoryLimit: 100 },
+      new Set(['toolsEnabled', 'clipboardHistoryLimit', 'screenshot.size']),
+    ),
+    (error) => error instanceof AggregateError && error.errors.length === 2,
+  );
+  assert.equal(storage.map.get(toolsEnabled), 'false');
 });
 
 test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {

@@ -2193,6 +2193,7 @@ export type AgentRealtimeCallOutput_Output =
   | {
       Stream: string;
     };
+export type AgentRealtimeCallOutput_FcTurnState = 'speaking' | 'turn_ended' | 'listening';
 export type AgentRealtimePushInput_RealtimeCommand =
   | {
       kind: 'media';
@@ -4239,6 +4240,13 @@ export type AgentSessionReadOutput_InteractionRequest =
        */
       application: string;
       applicationLocation?: AgentSessionReadOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'human_handover';
+      toolUseId: string;
+      processRef: string;
+      reason: string;
+      promptKind: AgentSessionReadOutput_HumanHandoverPromptKind;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4384,6 +4392,10 @@ export type AgentSessionReadOutput_GrantScope =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentSessionReadOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentSessionReadOutput_HumanHandoverPromptKind =
+  | 'secret_prompt'
+  | 'suspected_prompt'
+  | 'explicit_handover';
 export type AgentSessionReadOutput_InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4438,6 +4450,10 @@ export type AgentSessionReadOutput_InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'human_handover_completed';
       committedAt: number;
     }
   | {
@@ -7708,7 +7724,7 @@ export interface ServiceMethods {
         | {
             kind: 'fcDecision';
             unit: number;
-            listen: boolean;
+            state: AgentRealtimeCallOutput_FcTurnState;
           }
         | {
             kind: 'awaitPlayout';
@@ -8582,6 +8598,11 @@ export interface ServiceMethods {
             kind: 'changed';
           };
     };
+    setReplyStarred: {
+      mode: 'mutation';
+      input: Runtime.AgentSetReplyStarred;
+      output: boolean;
+    };
     setSystemPrompt: {
       mode: 'mutation';
       input: {
@@ -8629,6 +8650,11 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentHistorySourceRead;
       output: Runtime.AgentHistorySourcePage;
+    };
+    starredReplies: {
+      mode: 'query';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     stop: {
       mode: 'mutation';
@@ -8923,6 +8949,11 @@ export interface ServiceMethods {
         sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
         [k: string]: unknown | undefined;
       };
+    };
+    watchStarredReplies: {
+      mode: 'subscription';
+      input: Runtime.AgentSessionRead;
+      output: Runtime.AgentStarredReplies;
     };
     watchWorkerProgress: {
       mode: 'subscription';
@@ -10263,7 +10294,7 @@ export interface ServiceMethods {
       output: Runtime.TerminalOutcome_TerminalLeaseUpdate;
     };
     control: {
-      mode: 'mutation';
+      mode: 'query';
       input: Runtime.TerminalControl;
       output: Runtime.TerminalOutcome_TerminalControlReceipt;
     };
@@ -10729,6 +10760,8 @@ export interface ServiceMethods {
         status?: string | null;
         limit?: number | null;
         offset?: number | null;
+        excludeInactive?: boolean;
+        pinnedFirst?: boolean;
       };
       output: {
         notes: NotesSearchOutput_NoteSearchHit[];

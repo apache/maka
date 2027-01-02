@@ -219,3 +219,97 @@ fn bench_restyle_colors() {
         times[times.len() / 2].as_secs_f64() * 1e6,
     );
 }
+
+#[test]
+fn unchanged_input_props_do_not_dirty_input() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Placeholder("Type here".into()),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Readonly(false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AutoCorrect(true),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AutoCapitalize(crate::AutoCapitalize::Sentences),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    assert!(
+        initial
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Input { id: 2, .. }))
+    );
+
+    // Re-pushing identical input props must neither dirty::INPUT nor re-measure.
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Placeholder("Type here".into()),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Readonly(false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AutoCorrect(true),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AutoCapitalize(crate::AutoCapitalize::Sentences),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+        ],
+    );
+    assert!(!c.needs_layout);
+    assert!(
+        c.commit().is_none(),
+        "unchanged input props emitted a commit batch"
+    );
+
+    // Changing a value must still emit MountItem::Input.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Placeholder("Updated".into()),
+        }],
+    );
+    let updated = c.commit().unwrap();
+    assert!(
+        updated
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Input { id: 2, .. }))
+    );
+}

@@ -673,11 +673,6 @@ export function TurnSummary(props: {
     if (props.turn().turnKey === action.turnKey && props.canFold()) props.toggle(action.open);
   };
   const liveDesktop = computed(() => platform.idiom !== 'terminal' && running());
-  let wasLive = untracked(liveDesktop);
-  effect(() => {
-    if (wasLive && !liveDesktop()) animateDisclosure();
-    wasLive = liveDesktop();
-  });
   const peek = computed(() =>
     liveDesktop() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
   );
@@ -957,12 +952,6 @@ export function QuietRunSummary(props: {
   const choose = (action: { groupKey: string; open: boolean }) => {
     if (props.groupKey === action.groupKey) props.toggle(action.open);
   };
-  const liveDesktop = computed(() => platform.idiom !== 'terminal' && running());
-  let wasLive = untracked(liveDesktop);
-  effect(() => {
-    if (wasLive && !liveDesktop()) animateDisclosure();
-    wasLive = liveDesktop();
-  });
   return (
     <View
       style={{
@@ -1736,11 +1725,6 @@ export function TurnPanel(props: TurnPanelProps) {
     hadSteps = nowHasSteps;
   });
   const windowed = computed(() => desktop && thought() !== null);
-  let wasWindowed = untracked(windowed);
-  effect(() => {
-    if (windowed() !== wasWindowed) animateDisclosure();
-    wasWindowed = windowed();
-  });
   const suppressRedundantRow = computed(() =>
     shouldSuppressRedundantWorkingGroup({
       desktop,

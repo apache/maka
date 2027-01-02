@@ -70,11 +70,8 @@ export function codePieces(text: string, gutter?: string, wrapWidth?: number): C
     wrapWidth === undefined ? undefined : Math.max(1, Math.floor(wrapWidth / columnWidth));
   const limit = perRow === undefined ? lineColumns : perRow * Math.floor((pieceLines - 1) / 2);
   const lines = text.split('\n').map((line) => cut(line, limit));
-  const rows = (line: string) =>
-    perRow === undefined ? 1 : Math.max(1, 2 * Math.ceil(columns(line) / perRow) + 1);
-  const total =
-    perRow === undefined ? lines.length : lines.reduce((sum, line) => sum + rows(line), 0);
-  if (total <= pieceLines) return [{ index: 0, text: lines.join('\n'), gutter }];
+  const single = () => [{ index: 0, text: lines.join('\n'), gutter }];
+  if (perRow === undefined && lines.length <= pieceLines) return single();
   // Numbers padded to one width keep every piece's text in one column.
   const split = gutter?.split('\n');
   const digits = Math.max(0, ...(split ?? []).map((mark) => mark.length));
@@ -93,13 +90,15 @@ export function codePieces(text: string, gutter?: string, wrapWidth?: number): C
   let start = 0;
   let used = 0;
   lines.forEach((line, index) => {
-    if (used > 0 && used + rows(line) > pieceLines) {
+    const count = perRow === undefined ? 1 : 2 * Math.ceil(columns(line) / perRow) + 1;
+    if (used > 0 && used + count > pieceLines) {
       close(start, index);
       start = index;
       used = 0;
     }
-    used += rows(line);
+    used += count;
   });
+  if (!pieces.length) return single();
   close(start, lines.length);
   return pieces;
 }

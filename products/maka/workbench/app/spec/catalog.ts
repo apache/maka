@@ -30,6 +30,67 @@ const CheckItemSchema = z.object({
 
 const ChecksSchema = z.array(CheckItemSchema).nullable().optional();
 
+const SourceRefSchema = z
+  .union([
+    z.object({
+      kind: z.literal('file'),
+      path: z.string(),
+      line: z.number().nullable().optional(),
+      endLine: z.number().nullable().optional(),
+      column: z.number().nullable().optional(),
+      label: z.string().nullable().optional(),
+    }),
+    z.object({
+      kind: z.literal('diff'),
+      path: z.string(),
+      line: z.number().nullable().optional(),
+      endLine: z.number().nullable().optional(),
+      side: z.enum(['old', 'new']).nullable().optional(),
+      label: z.string().nullable().optional(),
+    }),
+    z.object({
+      kind: z.literal('session'),
+      sessionId: z.string(),
+      label: z.string().nullable().optional(),
+    }),
+    z.object({
+      kind: z.literal('tool'),
+      toolName: z.string().nullable().optional(),
+      callId: z.string().nullable().optional(),
+      path: z.string().nullable().optional(),
+      line: z.number().nullable().optional(),
+      summary: z.string().nullable().optional(),
+      detail: z.string().nullable().optional(),
+      label: z.string().nullable().optional(),
+    }),
+  ])
+  .nullable()
+  .optional();
+
+const EngineeringStatusSchema = z
+  .enum(['todo', 'doing', 'done', 'failed', 'changed', 'dim'])
+  .nullable()
+  .optional();
+
+const ComparisonSideSchema = z.object({
+  label: z.string().nullable().optional(),
+  badge: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  language: z.string().nullable().optional(),
+  metrics: z
+    .array(
+      z.object({
+        label: z.string(),
+        value: z.string(),
+      }),
+    )
+    .nullable()
+    .optional(),
+  items: z.array(z.string()).nullable().optional(),
+  sourceRef: SourceRefSchema,
+});
+
 const SelectOptionSchema = z.union([
   z.string(),
   z.object({
@@ -97,6 +158,7 @@ export const specComponentDefinitions = {
   Grid: {
     props: z.object({
       columns: z.number().nullable().optional(),
+      minColumnWidth: z.number().nullable().optional(),
       gap: z
         .union([z.enum(['none', 'xs', 'sm', 'md', 'lg']), z.number()])
         .nullable()
@@ -1084,6 +1146,248 @@ export const specComponentDefinitions = {
       'External link opened through the workbench link handler (or firing client press actions).',
     example: { label: 'Apache License 2.0', href: 'https://www.apache.org/licenses/LICENSE-2.0' },
   },
+
+  FlowDiagram: {
+    props: z.object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      direction: z.enum(['horizontal', 'vertical']).nullable().optional(),
+      selected: z.string().nullable().optional(),
+      nodes: z.array(
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          detail: z.string().nullable().optional(),
+          badge: z.string().nullable().optional(),
+          status: EngineeringStatusSchema,
+          sourceRef: SourceRefSchema,
+        }),
+      ),
+      edges: z
+        .array(
+          z.object({
+            from: z.string(),
+            to: z.string(),
+            label: z.string().nullable().optional(),
+            active: z.boolean().nullable().optional(),
+            status: z.enum(['default', 'failed', 'error']).nullable().optional(),
+          }),
+        )
+        .nullable()
+        .optional(),
+      sourceRef: SourceRefSchema,
+    }),
+    slots: [],
+    events: ['select'],
+    description:
+      'Directed engineering flow diagram with status semantics (todo, doing, done, failed, changed, dim), active edge highlight, and clickable sourceRef provenance on nodes.',
+    example: {
+      title: 'Request Pipeline',
+      nodes: [
+        { id: 'parse', label: 'Parse', detail: 'RFC 6902 patch', status: 'done' },
+        { id: 'diff', label: 'Reconcile', detail: 'Delta merge', status: 'doing', badge: '2.1ms' },
+        { id: 'paint', label: 'Paint', detail: 'Native GPU pass', status: 'todo' },
+      ],
+      edges: [
+        { from: 'parse', to: 'diff', active: true },
+        { from: 'diff', to: 'paint' },
+      ],
+    },
+  },
+
+  SequenceTrace: {
+    props: z.object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      participants: z.array(
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          role: z.string().nullable().optional(),
+          sourceRef: SourceRefSchema,
+        }),
+      ),
+      steps: z.array(
+        z.object({
+          from: z.string(),
+          to: z.string(),
+          label: z.string(),
+          detail: z.string().nullable().optional(),
+          kind: z.enum(['call', 'return', 'async', 'error']).nullable().optional(),
+          durationMs: z.number().nullable().optional(),
+          status: z.enum(['ok', 'error', 'failed']).nullable().optional(),
+          sourceRef: SourceRefSchema,
+        }),
+      ),
+      sourceRef: SourceRefSchema,
+    }),
+    slots: [],
+    events: [],
+    description:
+      'Structured call-sequence trace across participants with solid call arrows, dashed returns, highlighted error steps, tabular durations, and clickable sourceRef links.',
+    example: {
+      title: 'Lock Contention Trace',
+      participants: [
+        { id: 'ui', label: 'UI Thread', role: 'Main' },
+        { id: 'worker', label: 'Worker', role: 'Pool' },
+        { id: 'db', label: 'SQLite', role: 'WAL' },
+      ],
+      steps: [
+        { from: 'ui', to: 'worker', label: 'enqueueFlush()', kind: 'call', durationMs: 2 },
+        {
+          from: 'worker',
+          to: 'db',
+          label: 'BEGIN IMMEDIATE',
+          kind: 'error',
+          durationMs: 148,
+          detail: 'SQLITE_BUSY',
+        },
+        { from: 'worker', to: 'ui', label: 'retryScheduled', kind: 'return', durationMs: 1 },
+      ],
+    },
+  },
+
+  BeforeAfter: {
+    props: z.object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      layout: z.enum(['split', 'stacked']).nullable().optional(),
+      before: ComparisonSideSchema,
+      after: ComparisonSideSchema,
+      sourceRef: SourceRefSchema,
+    }),
+    slots: [],
+    events: [],
+    description:
+      'Clean two-column (or auto-stacked on narrow widths) before/after comparison for code snippets, structure, or metrics with subtle red/green semantic surfaces and optional sourceRef.',
+    example: {
+      title: 'Query Plan Comparison',
+      before: {
+        label: 'Before',
+        badge: 'Full scan',
+        metrics: [{ label: 'p99 latency', value: '184ms' }],
+        code: 'SELECT * FROM events WHERE session_id = ?',
+      },
+      after: {
+        label: 'After',
+        badge: 'Covering index',
+        metrics: [{ label: 'p99 latency', value: '6.4ms' }],
+        code: 'SELECT id, ts FROM events INDEXED BY idx_session_ts WHERE session_id = ?',
+      },
+    },
+  },
+
+  WaterfallSpans: {
+    props: z.object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      unit: z.string().nullable().optional(),
+      totalMs: z.number().nullable().optional(),
+      spans: z.array(
+        z.object({
+          id: z.string().nullable().optional(),
+          label: z.string(),
+          detail: z.string().nullable().optional(),
+          startMs: z.number(),
+          durationMs: z.number(),
+          previousStartMs: z.number().nullable().optional(),
+          previousDurationMs: z.number().nullable().optional(),
+          status: z
+            .enum(['ok', 'slow', 'error', 'improved', 'changed', 'dim'])
+            .nullable()
+            .optional(),
+          sourceRef: SourceRefSchema,
+        }),
+      ),
+      sourceRef: SourceRefSchema,
+    }),
+    slots: [],
+    events: [],
+    description:
+      'Latency waterfall chart with tabular time ruler and optional translucent ghost baseline bars (previousDurationMs) to visualize before/after speedup shrinkage.',
+    example: {
+      title: 'Cold Start Breakdown',
+      unit: 'ms',
+      spans: [
+        {
+          label: 'Bundle parse',
+          startMs: 0,
+          durationMs: 42,
+          previousDurationMs: 118,
+          status: 'improved',
+        },
+        {
+          label: 'Layout pass',
+          startMs: 42,
+          durationMs: 19,
+          previousDurationMs: 31,
+          status: 'improved',
+        },
+      ],
+    },
+  },
+
+  ExecutionSteps: {
+    props: z.object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      language: z.string().nullable().optional(),
+      code: z.string().nullable().optional(),
+      startLine: z.number().nullable().optional(),
+      lines: z
+        .array(
+          z.object({
+            num: z.number().nullable().optional(),
+            text: z.string(),
+          }),
+        )
+        .nullable()
+        .optional(),
+      step: z.number().nullable().optional(),
+      initialStep: z.number().nullable().optional(),
+      steps: z.array(
+        z.object({
+          title: z.string(),
+          explanation: z.string().nullable().optional(),
+          activeLine: z.number().nullable().optional(),
+          highlightLines: z.array(z.number()).nullable().optional(),
+          state: z
+            .array(
+              z.object({
+                key: z.string(),
+                value: z.string(),
+                changed: z.boolean().nullable().optional(),
+              }),
+            )
+            .nullable()
+            .optional(),
+          badge: z.string().nullable().optional(),
+          status: EngineeringStatusSchema,
+          sourceRef: SourceRefSchema,
+        }),
+      ),
+      sourceRef: SourceRefSchema,
+    }),
+    slots: [],
+    events: ['change'],
+    description:
+      'Interactive step-by-step code and state walkthrough highlighting the active line and changed variables on each step, ideal for bug root-cause and algorithm trace explanations.',
+    example: {
+      title: 'Ring Buffer Wrap-Around',
+      code: 'let next = (head + 1) % cap;\nif (next === tail) dropOldest();\nbuf[head] = item;\nhead = next;',
+      steps: [
+        {
+          title: 'Compute next slot',
+          activeLine: 1,
+          explanation: 'Wrap head index from 3 back to 0.',
+          state: [
+            { key: 'head', value: '3' },
+            { key: 'next', value: '0', changed: true },
+          ],
+        },
+      ],
+    },
+  },
 };
 
 export const specCatalog = defineCatalog(specSchema, {
@@ -1097,8 +1401,11 @@ export function buildSpecCatalogPrompt(): string {
     mode: 'inline',
     directives: standardDirectives,
     customRules: [
-      'Prefer interactive client state ($bindState, Slider, Tabs, Select, Switch, Table sorting) over static prose when the user is comparing trade-offs, exploring parameters, inspecting structured metrics, or filling a calculator/checklist.',
-      'Do NOT emit ```spec blocks for plain text answers, simple 2-row tables, or flowcharts/sequence diagrams (use ```mermaid for architecture/sequence diagrams, and ```spec for data charts, dashboards, metrics, and interactive UI).',
+      'Prefer interactive client state ($bindState, Slider, Tabs, Select, Switch, Table sorting) and engineering cognitive primitives (FlowDiagram, SequenceTrace, BeforeAfter, WaterfallSpans, ExecutionSteps) over long explanatory prose when diagnosing bugs, comparing before/after changes, tracing concurrent calls, or showing latency optimizations.',
+      'ANTI-SLOP LIMITS: Keep card titles <= 6 words, subtitles <= 12 words, node/step labels <= 4 words, and metric values tight. Never stuff multi-sentence essays into cards or Metric captions. Never wrap cards inside cards unnecessarily.',
+      'RESTRAINED SEMANTIC PALETTE: Lead with the theme accent and neutral surfaces. Use success/warning/danger strictly for genuine status semantics (pass, slow/caution, error/regression); never assign random rainbow colors across unrelated tiles.',
+      'SOURCE PROVENANCE: When citing real workspace files, diffs, tools, or worker sessions, attach optional sourceRef ({ kind: "file" | "diff" | "session" | "tool", ... }) to nodes, spans, steps, or cards so the user can jump straight into Maka Stage in place.',
+      'Do NOT emit ```spec blocks for plain prose answers or tiny 2-row static tables; use ```mermaid only for freeform multi-branch graph topologies that do not fit FlowDiagram or SequenceTrace.',
     ],
   });
 

@@ -306,6 +306,41 @@ pub(crate) struct Boundary {
     _temp: tempfile::TempDir,
 }
 
+impl ExtraService {
+    fn is_skill_library(&self) -> bool {
+        self.contract == maka_skills_api::contract()
+    }
+
+    pub(super) fn skill_declarations() -> Self {
+        use maka_host_runtime::application::{Context, Handler, HandlerResult};
+        struct Skills;
+        impl Handler for Skills {
+            fn call(
+                &self,
+                method: String,
+                _: Value,
+                _: Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                panic!("unexpected Skills call: {method}")
+            }
+        }
+        Self {
+            import_name: "skills".into(),
+            contract: maka_skills_api::contract(),
+            handler: Arc::new(Skills),
+            tools: [("Skill", "load"), ("SkillSearch", "search")]
+                .map(|(name, method)| {
+                    json!({
+                        "name": name, "description": name, "method": method, "input": "skill",
+                        "target": {"kind": "import", "name": "skills"}, "result": "json",
+                        "confirmation": "preapproved", "nestable": true
+                    })
+                })
+                .into(),
+        }
+    }
+}
+
 impl Boundary {
     pub(crate) async fn open(mock: MockAiServer, baka: bool) -> Self {
         Self::open_with(mock, baka, "danger_full_access", None).await
@@ -371,9 +406,30 @@ impl Boundary {
         mock: MockAiServer,
         extra_service: ExtraService,
     ) -> Self {
+        let skills = extra_service.is_skill_library();
         Self::open_full_with_options(
             mock,
+            skills,
+            "danger_full_access",
+            None,
+            None,
+            skills,
             false,
+            None,
+            None,
+            None,
+            Some(extra_service),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_baka_with_extra_service(
+        mock: MockAiServer,
+        extra_service: ExtraService,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            true,
             "danger_full_access",
             None,
             None,
@@ -399,6 +455,28 @@ impl Boundary {
             external,
             false,
             false,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_baka_with_external_and_router(
+        mock: MockAiServer,
+        external: Option<Value>,
+        root_router: Arc<dyn maka_host_runtime::application::RootRouter>,
+    ) -> Self {
+        Self::open_full_with_options_and_router(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(root_router),
         )
         .await
     }
@@ -520,6 +598,38 @@ impl Boundary {
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
         extra_service: Option<ExtraService>,
     ) -> Self {
+        Self::open_full_with_options_and_router(
+            mock,
+            baka,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            extra_service,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_options_and_router(
+        mock: MockAiServer,
+        baka: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
         std::fs::create_dir_all(&ws_dir).expect("workspace dir");
@@ -554,6 +664,13 @@ impl Boundary {
             "scope": "profile",
             "name": "openai-compatible"
         });
+        let code_mode = extra_service
+            .as_ref()
+            .is_some_and(ExtraService::is_skill_library);
+        let mut model_override = json!({"contextWindow": 128000, "codeMode": code_mode});
+        if code_mode {
+            model_override["vision"] = json!(false);
+        }
         let base = mock.base_url();
         let CatalogMutationResult::Committed {
             connection: Some(connection),
@@ -570,7 +687,7 @@ impl Boundary {
                         "enabled": true,
                         "enabledModelIds": [MODEL],
                         "modelOverrides": {
-                            MODEL: { "contextWindow": 128000, "codeMode": false }
+                            MODEL: model_override
                         }
                     }
                 }))
@@ -643,7 +760,7 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services, owner) = Self::activate(
+        let (host, services, owner) = Self::activate_with_router(
             store,
             state,
             deployment,
@@ -657,6 +774,7 @@ impl Boundary {
             model_observation,
             rooms,
             extra_service,
+            root_router,
         )
         .await;
         Self {
@@ -710,11 +828,50 @@ impl Boundary {
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
         extra_service: Option<ExtraService>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
+        Self::activate_with_router(
+            store,
+            state,
+            deployment,
+            expected_revision,
+            access,
+            baka,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            extra_service,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_with_router(
+        store: Arc<RootStore>,
+        state: AgentStore,
+        deployment: Uuid,
+        expected_revision: u64,
+        access: &str,
+        baka: bool,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let (owner_tx, owner_rx) = oneshot::channel::<Arc<super::Owner>>();
         let owner_tx = Arc::new(AsyncMutex::new(Some(owner_tx)));
         let mut native = NativeRegistry::default();
+        if let Some(router) = root_router {
+            native.set_root_router(router);
+        }
         let catalog = Arc::new(maka_providers::catalog::Catalog::new(
             maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
         ));
@@ -978,6 +1135,9 @@ impl Boundary {
             });
             packages.push(dec_pkg);
         }
+        let tool_discovery = extra_service
+            .as_ref()
+            .is_some_and(ExtraService::is_skill_library);
         let extra_tools = if let Some(extra) = extra_service {
             let impl_name = format!("test.{}", extra.import_name);
             let export_name = extra.import_name.clone();
@@ -1097,10 +1257,16 @@ impl Boundary {
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
+            values["toolDiscovery"] = json!(tool_discovery);
             values["goals"] = json!(true);
             values["todo"] = json!(true);
             let tools = values["tools"].as_array_mut().unwrap();
             tools[0]["nestable"] = json!(true);
+            if tool_discovery {
+                let mut mcp_tool = service_tool("mcp__fixture__list", "sessionList");
+                mcp_tool["nestable"] = json!(true);
+                tools.extend([mcp_tool, service_tool("AskUserQuestion", "sessionList")]);
+            }
             for (name, method) in [
                 ("RoomSpaceAct", "roomSpaceAct"),
                 ("RoomSpaceObserve", "roomSpaceObserve"),
@@ -1120,6 +1286,7 @@ impl Boundary {
                 }
                 tools.push(tool);
             }
+            let process_input = ("ProcessInput", "processes", "writeStdin", "json", "json");
             for (name, service, method, input, result) in [
                 ("Shell", "processes", "execute", "shell", "json"),
                 (
@@ -1132,7 +1299,10 @@ impl Boundary {
                 ("ProcessStop", "processes", "stop", "json", "json"),
                 ("Read", "files", "read", "json", "image"),
                 ("SaveFile", "files", "write", "json", "json"),
-            ] {
+            ]
+            .into_iter()
+            .chain(tool_discovery.then_some(process_input))
+            {
                 tools.push(json!({
                     "name":name, "description":name, "target":{"kind":"import","name":service},
                     "method":method, "input":input, "confirmation":"preapproved", "result":result, "nestable":true

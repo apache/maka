@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 mod control;
 mod execute;
+mod handover;
 mod health;
 pub mod protocol;
 pub mod terminal;
@@ -225,7 +226,7 @@ impl Handler for Service {
         let result = async move {
             if !matches!(
                 name.as_str(),
-                "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "stop"
+                "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "handover" | "stop"
             ) {
                 return Err("workspace_process_method_unavailable".into());
             }

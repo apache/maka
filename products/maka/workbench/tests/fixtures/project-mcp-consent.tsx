@@ -33,7 +33,7 @@ import type { Host, ScopedHost } from '../../app/host';
 import { currentLocale, tr } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { createProjectMcp } from '../../app/projectMcp';
-import { Button, C } from '../../app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
 
 installWorkbenchLocaleCatalog();
 
@@ -264,7 +264,7 @@ function Fixture() {
       style={{
         width: '100%',
         height: '100%',
-        backgroundColor: C.background,
+        backgroundColor: useResolvedTheme().colors.background,
         padding: 16,
         justifyContent: 'space-between',
       }}

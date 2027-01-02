@@ -26,7 +26,23 @@ import type {
 import { ComposerDetails } from '../../app/ComposerDetails';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { C, bodyTextStyle, composerFieldStyle, composerTrayStyle, radius } from '../../app/ui';
+import {
+  FONT_SIZES,
+  proportionalLineHeight,
+  resolveComposerFieldStyle,
+  resolveComposerTrayStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: proportionalLineHeight(FONT_SIZES.body, useResolvedTheme().terminal),
+});
+const composerTrayStyle = (corner: number, hasShelf = true) =>
+  resolveComposerTrayStyle(useResolvedTheme(), corner, hasShelf);
+const composerFieldStyle = (focused = false, standalone = false) =>
+  resolveComposerFieldStyle(useResolvedTheme(), { focused, standalone });
+const radius = (n: number) => resolveThemeNominalRadius(useResolvedTheme(), n);
 
 installWorkbenchLocaleCatalog();
 
@@ -94,7 +110,7 @@ mount(() => {
     <View
       style={{
         flex: 1,
-        backgroundColor: C.background,
+        backgroundColor: useResolvedTheme().colors.background,
         padding: 16,
         gap: 12,
         justifyContent: 'flex-end',
@@ -127,7 +143,9 @@ mount(() => {
             paddingVertical: 10,
           }}
         >
-          <Text style={{ ...bodyTextStyle, color: C.muted }}>Message Maka</Text>
+          <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.muted }}>
+            Message Maka
+          </Text>
         </View>
       </View>
     </View>

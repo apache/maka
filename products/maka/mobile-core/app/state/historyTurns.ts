@@ -332,3 +332,33 @@ export function groupBakaActivity(
   }
   return rows;
 }
+
+export function needsOpeningPage(turns: readonly DisplayTurn[], pagesRead: number) {
+  return (
+    pagesRead < 4 &&
+    !turns.some(
+      (turn) => turn.role === 'user' || turn.baka || turn.bodies.length || turn.failures?.length,
+    )
+  );
+}
+
+export function createOpeningPages() {
+  let generation: number | undefined;
+  let attempts = 0;
+  let request: AbortController | undefined;
+  return {
+    next(connection: number, turns: readonly DisplayTurn[]) {
+      if (generation !== connection) {
+        generation = connection;
+        attempts = 0;
+      }
+      if (!needsOpeningPage(turns, attempts)) return;
+      attempts++;
+      request = new AbortController();
+      return request.signal;
+    },
+    preempt() {
+      request?.abort();
+    },
+  };
+}

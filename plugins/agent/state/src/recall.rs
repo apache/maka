@@ -59,6 +59,40 @@ pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
 pub(crate) use index::migrate_external_effect_observations;
 
+// Keep literal Find aligned with the history regex and Workbench's foldSimpleUnicodeCase.
+// These variants need a further substitution after ordinary Unicode lowercasing.
+pub(crate) const FIND_SYMBOLS: [(char, &str); 10] = [
+    ('ς', "σ"),
+    ('ſ', "s"),
+    ('µ', "μ"),
+    ('ϐ', "β"),
+    ('ϑ', "θ"),
+    ('ϕ', "φ"),
+    ('ϖ', "π"),
+    ('ϰ', "κ"),
+    ('ϱ', "ρ"),
+    ('ϵ', "ε"),
+];
+
+/// Fold text for literal Find, not the normalized Recall term index.
+pub fn fold_find_text(text: &str) -> String {
+    let mut folded = text.to_lowercase();
+    // A short non-ASCII Room query scans every body. Skip the symbol table unless
+    // a UTF-8 lead byte for µ, ſ or one of the Greek variants occurs.
+    if !folded.is_ascii()
+        && [0xc2, 0xc5, 0xcf]
+            .iter()
+            .any(|byte| folded.as_bytes().contains(byte))
+    {
+        for (symbol, letter) in FIND_SYMBOLS {
+            if folded.contains(symbol) {
+                folded = folded.replace(symbol, letter);
+            }
+        }
+    }
+    folded
+}
+
 pub(crate) fn number(n: u64) -> Result<i64, StoreError> {
     i64::try_from(n).map_err(|_| invalid("Recall value exceeds SQLite range"))
 }

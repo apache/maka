@@ -19,8 +19,7 @@
 
 import { effect, keymap, signal, Text, View } from 'nsh';
 import { Editor, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import { MermaidView } from '../../../../../products/maka/workbench/app/MermaidView';
 import {
   Button,
@@ -29,6 +28,7 @@ import {
   lookRadius,
   resolveButtonRecipe,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 
 export interface MermaidBlockCallbacks {
@@ -103,7 +103,11 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="children" size={12} color={theme().surfaces.group.foregrounds.accentText} />
+            <UiIcon
+              name="children"
+              size={12}
+              color={theme().surfaces.group.foregrounds.accentText}
+            />
             <Text
               style={{
                 ...caption(),

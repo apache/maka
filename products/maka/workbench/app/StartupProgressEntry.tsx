@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Canvas, Text, View, host as shell, mount, reduceMotion, signal } from 'nsh';
+import { Canvas, cleanup, Text, View, host as shell, mount, reduceMotion, signal } from 'nsh';
 import { Window } from 'nsh/desktop';
 import { mainWindowTitleBar, WINDOW_MIN_SIZE } from './chrome';
 import { tr } from './locale';
@@ -27,6 +27,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MakaUiProvider,
+  registerHostUiRuntime,
   resolveControlStyle,
   resolveFocusRingStyle,
   resolveSurfaceStatusForeground,
@@ -231,8 +232,11 @@ function StartupProgressEntry() {
   );
 }
 
-mount(() => (
-  <MakaUiProvider runtime={workbenchUiRuntime}>
-    <StartupProgressEntry />
-  </MakaUiProvider>
-));
+mount(() => {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
+  return (
+    <MakaUiProvider runtime={workbenchUiRuntime}>
+      <StartupProgressEntry />
+    </MakaUiProvider>
+  );
+});

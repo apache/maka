@@ -21,7 +21,7 @@ import { nativeComponent } from 'nsh';
 
 export const CatalogSearch = nativeComponent<
   { initialQuery?: string; placeholder: string },
-  { query: { value: string } }
+  { query: { value: string; composing: boolean } }
 >('MakaCatalogSearch', {
   props: ['initialQuery', 'placeholder'],
   events: ['query'],

@@ -39,9 +39,9 @@ import {
   createPreviewDialog,
 } from '../../../../products/maka/workbench/app/Workbench';
 import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
-import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
+import { HostProvider, type Host } from '../../../shared/ui/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 import {
   bindStageShortcuts,
@@ -240,6 +240,9 @@ export function RoomView(props: {
     },
     openLink: resources.openLink,
     openAttachment: resources.openAttachment,
+    openFileSourceRef: resources.openFileSourceRef,
+    openDiffSourceRef: resources.openDiffSourceRef,
+    openOverlay: resources.openOverlay,
   });
   if (props.registerFind) {
     const canFind = () => input.visible() && !input.blocked?.();
@@ -344,6 +347,14 @@ export function RoomView(props: {
               resources={resources}
               docked={docked()}
               sidebarDocked={navigationDocked()}
+              openBesideSession={
+                canOpenSide() && !input.blocked()
+                  ? (targetSessionId) => {
+                      openBeside(targetSessionId);
+                      return true;
+                    }
+                  : undefined
+              }
             />
           )}
         </Each>

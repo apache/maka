@@ -41,16 +41,13 @@ import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { trayMenuPreferences } from '../../../products/maka/workbench/app/trayMenuPreferences';
 import { inputSourcePreferences } from '../../../products/maka/workbench/app/inputSourcePreferences';
-import {
-  dictationPreferences,
-  supportsDictation,
-} from '../../../products/maka/workbench/app/dictationPreferences';
+import { dictationPreferences, supportsDictation } from '../../shared/ui/dictationPreferences';
 import { BUILTIN_LOCAL_MODELS_ANCHOR_ID } from '../../../products/maka/workbench/app/builtinLocalModelsCore';
 import {
   createDictationDraft,
   DictationSettings,
 } from '../../../products/maka/workbench/app/DictationSettings';
-import { useSettingsAnchorHighlight } from '../../../products/maka/workbench/app/SettingsAnchor';
+import { useSettingsAnchorHighlight } from '../../shared/ui/SettingsAnchor';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
@@ -62,7 +59,7 @@ import type { ApplicationHost } from 'maka/host';
 import { createRemoteAccessSettings } from '../../../products/maka/workbench/app/remoteAccessSettingsState';
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
-import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
+import { createStorageSettings } from '../../shared/ui/storageSettingsState';
 import { ImportSettings } from '../../../products/maka/workbench/app/ImportSettings';
 import { createImportSettings } from '../../../products/maka/workbench/app/importSettingsState';
 import { parseImportSettingsPage } from '../../../products/maka/workbench/app/importConversationCore';
@@ -98,31 +95,25 @@ import {
   createPluginSettings,
   type PluginSettingsSnapshot,
 } from '../../../products/maka/workbench/app/pluginSettingsState';
-import { createSettingsOperations } from '../../../products/maka/workbench/app/settingsOperations';
-import { tr } from '../../../products/maka/workbench/app/locale';
+import { createSettingsOperations } from '../../shared/ui/settingsOperations';
+import { tr } from '../../shared/ui/locale';
 import { providerVendorTitle } from '../../../products/maka/workbench/app/providerCatalog';
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
 import { supportsAppIcon } from '../../../products/maka/workbench/app/appIcons';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
-import {
-  composerToolbar,
-  initializeComposerToolbar,
-} from '../../../products/maka/workbench/app/composerToolbar';
-import { promptTemplates } from '../../../products/maka/workbench/app/promptTemplates';
-import { collectReservedSlashTriggers } from '../../../products/maka/workbench/app/promptTemplatesCore';
+import { composerToolbar, initializeComposerToolbar } from '../../shared/ui/composerToolbar';
+import { promptTemplates } from '../../shared/ui/promptTemplates';
+import { collectReservedSlashTriggers } from '../../shared/ui/promptTemplatesCore';
 import {
   initializeUiScale,
   uiScale,
   type UiScaleSnapshot,
 } from '../../../products/maka/workbench/app/uiScale';
 import { sameValue } from '../../shared/value';
-import { createHost, HostProvider, uiHost } from '../../../products/maka/workbench/app/host';
+import { createHost, HostProvider, uiHost } from '../../shared/ui/host';
 
 import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
-import {
-  createRoleSettings,
-  type RoleSettingsSnapshot,
-} from '../../../products/maka/workbench/app/roleSettingsState';
+import { createRoleSettings, type RoleSettingsSnapshot } from '../../shared/ui/roleSettingsState';
 
 type Snapshot = {
   roles?: RoleSettingsSnapshot;
