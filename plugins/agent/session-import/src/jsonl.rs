@@ -293,48 +293,91 @@ pub(crate) fn stream_chunks(
     Ok((digest, false))
 }
 
+/// The first line of a file, without reading the rest of it.
+pub(crate) fn first_line(reader: &mut PinnedReader<'_>, limit: u64) -> Result<Vec<u8>, Error> {
+    let first = reader.read(ReadRange {
+        offset: 0,
+        limit: 64 * 1024,
+    })?;
+    let compressed = first.bytes.starts_with(&ZSTD_MAGIC);
+    let mut source = DigestReader::new(Input::Pinned(reader), first.bytes, first.next_offset);
+    let mut line = Vec::new();
+    let result = if compressed {
+        zstd::stream::read::Decoder::with_buffer(&mut source).and_then(|mut decoder| {
+            decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+            io::BufReader::new(decoder)
+                .take(limit)
+                .read_until(b'\n', &mut line)
+        })
+    } else {
+        (&mut source).take(limit).read_until(b'\n', &mut line)
+    };
+    if let Some(error) = source.error.take() {
+        return Err(error.into());
+    }
+    result.map_err(|_| Error::Invalid("corrupt compressed JSONL stream"))?;
+    if line.last() != Some(&b'\n') {
+        return Err(Error::Invalid("JSONL file has no complete first record"));
+    }
+    Ok(line)
+}
+
+/// Splits chunks into numbered lines, across files if one continues another.
+#[derive(Default)]
+pub(crate) struct Lines {
+    pending: Vec<u8>,
+    number: u64,
+}
+impl Lines {
+    /// Leaves out what follows `end`, counted in decompressed bytes. It must be the end of a line.
+    pub fn read(
+        &mut self,
+        input: Input<'_, '_>,
+        framing: Framing,
+        end: Option<u64>,
+        mut accept: impl FnMut(Vec<u8>, u64) -> Result<(), Error>,
+    ) -> Result<(Sha256, bool), Error> {
+        let mut left = end.unwrap_or(u64::MAX);
+        let result = stream_chunks(input, framing, |bytes| {
+            let kept = usize::try_from(left).map_or(bytes.len(), |left| left.min(bytes.len()));
+            left -= kept as u64;
+            for segment in bytes[..kept].split_inclusive(|byte| *byte == b'\n') {
+                self.pending.extend_from_slice(segment);
+                if segment.last() == Some(&b'\n') {
+                    self.number += 1;
+                    accept(std::mem::take(&mut self.pending), self.number)?;
+                }
+            }
+            Ok(())
+        })?;
+        if end.is_some() && (left != 0 || !self.pending.is_empty()) {
+            return Err(Error::Invalid("kept history does not end with a record"));
+        }
+        Ok(result)
+    }
+    /// What follows the last newline.
+    pub fn unfinished(self) -> Option<(Vec<u8>, u64)> {
+        (!self.pending.is_empty()).then_some((self.pending, self.number + 1))
+    }
+}
+
 /// All formats get strict interior parsing, chunked reads and a source digest.
 /// Only a syntactically unfinished final write is ignored, never a corrupt row.
 pub(crate) fn scan(
     reader: &mut PinnedReader<'_>,
     length: u64,
-    accept: impl FnMut(Line<'_>) -> Result<(), Error>,
-) -> Result<Fingerprint, Error> {
-    scan_with_options(reader, length, Framing::Plain, accept)
-}
-
-pub(crate) fn scan_zstd(
-    reader: &mut PinnedReader<'_>,
-    length: u64,
-    accept: impl FnMut(Line<'_>) -> Result<(), Error>,
-) -> Result<Fingerprint, Error> {
-    scan_with_options(reader, length, Framing::AutoZstd, accept)
-}
-
-fn scan_with_options(
-    reader: &mut PinnedReader<'_>,
-    length: u64,
-    framing: Framing,
     mut accept: impl FnMut(Line<'_>) -> Result<(), Error>,
 ) -> Result<Fingerprint, Error> {
-    let mut pending = Vec::new();
-    let mut number = 0;
-    let (digest, _) = stream_chunks(Input::Pinned(reader), framing, |bytes| {
-        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-            pending.extend_from_slice(segment);
-            if segment.last() == Some(&b'\n') {
-                number += 1;
-                parse(&pending, number, false, &mut accept)?;
-                pending.clear();
-            }
-        }
-        Ok(())
-    })?;
-    let incomplete_tail = if pending.is_empty() {
-        false
-    } else {
-        number += 1;
-        parse(&pending, number, true, &mut accept)?
+    let mut lines = Lines::default();
+    let (digest, _) = lines.read(
+        Input::Pinned(reader),
+        Framing::Plain,
+        None,
+        |line, number| parse(&line, number, false, &mut accept).map(drop),
+    )?;
+    let incomplete_tail = match lines.unfinished() {
+        Some((line, number)) => parse(&line, number, true, &mut accept)?,
+        None => false,
     };
     Ok(Fingerprint {
         bytes: length,
@@ -342,7 +385,7 @@ fn scan_with_options(
         incomplete_tail,
     })
 }
-fn parse(
+pub(crate) fn parse(
     bytes: &[u8],
     number: u64,
     last: bool,

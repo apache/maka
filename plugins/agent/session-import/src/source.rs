@@ -194,7 +194,11 @@ impl Source {
                 crate::deepseek_harness::read_exact(&dir, &file, selection, sink).await
             }
             catalog::Format::Codex => {
-                crate::codex::read_exact(views, &file, &selection.session_id, sink).await
+                let id = &selection.session_id;
+                match crate::codex::Lineage::resolve(&dir, &file, &selection.path, id).await {
+                    Ok(lineage) => crate::codex::read_exact(views, lineage, id, sink).await,
+                    Err(error) => Err(error),
+                }
             }
             catalog::Format::ClaudeCode => {
                 match crate::claude::read_exact(views, &file, &selection.session_id, sink).await {
@@ -273,7 +277,13 @@ impl Source {
             catalog::Format::DeepseekHarness => {
                 crate::deepseek_harness::read(&file, selection).await
             }
-            catalog::Format::Codex => crate::codex::read(&file, &selection.session_id).await,
+            catalog::Format::Codex => {
+                let id = &selection.session_id;
+                match crate::codex::Lineage::resolve(&dir, &file, &selection.path, id).await {
+                    Ok(lineage) => crate::codex::read(lineage, id).await,
+                    Err(error) => Err(error),
+                }
+            }
             catalog::Format::ClaudeCode => {
                 match crate::claude::read(&file, &selection.session_id).await {
                     Ok(mut transcript) => {

@@ -20,6 +20,7 @@
 use super::{Entry, Format, Page, Query, matches_query, page, prepare, query_hash, summary};
 use crate::{
     Error,
+    codex::lineage::rollout_id,
     transcript::{source_cwd, title},
 };
 use maka_capabilities::filesystem::OpenFile;
@@ -527,10 +528,7 @@ fn relative_path(root: &Path, path: &str, id: &str) -> Option<String> {
         return None;
     }
     let filename = relative.file_name()?.to_str()?;
-    let stem = filename
-        .strip_suffix(".jsonl.zst")
-        .or_else(|| filename.strip_suffix(".jsonl"))?;
-    if !stem.starts_with("rollout-") || !stem.ends_with(&format!("-{id}")) {
+    if !filename.starts_with("rollout-") || rollout_id(filename, id).is_none() {
         return None;
     }
     Some(relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))
