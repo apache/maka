@@ -22,6 +22,7 @@ use maka_agent_engine::{DriverExit, RunError};
 use maka_agent_facts::durable::{Fact, RunId, Terminal};
 use maka_event_log::StoreError;
 use maka_host_runtime::application::{NativeRequest, Subscription};
+use maka_mock_ai::{FinishReason, NormalizedRole, TurnPlan, Usage};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -1787,23 +1788,39 @@ async fn restricted_agent_create_wake_room_mention_and_steer_keep_external_agent
 
 #[tokio::test]
 async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_approval() {
-    let created_child_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-    let created_child_cb = created_child_slot.clone();
+    let script = Arc::new(Script::default());
     // Request a path outside both the session workspace and temp_dir (which workspace_write allows).
     let outside_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("__maka_outside_workspace_probe__")
         .to_string_lossy()
         .into_owned();
-
-    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
-        let user = last_user(&request).to_owned();
-        let tools_done = tools_after_last_user(&request);
-        let last = last_tool(&request).map(str::to_owned);
-        let created_child_cb = created_child_cb.clone();
-        let outside_path_cb = outside_path.clone();
+    let mock = mock_ai(script.clone(), move |_, request, _| {
+        let outside_path = outside_path.clone();
         async move {
-            if user.contains("native-shell-network") {
-                if tools_done == 0 {
+            let user = last_user(&request);
+            let first = tools_after_last_user(&request) == 0;
+            let network = user.contains("native-shell-network");
+            let legacy = user.contains("native-shell-legacy");
+            if first && (network || legacy) {
+                let schema = request
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "Shell")
+                    .and_then(|tool| tool.parameters.as_ref())
+                    .expect("Shell input schema");
+                let serialized = schema.to_string();
+                for keyword in [r#""$defs":"#, r#""definitions":"#, r#""$ref":"#] {
+                    assert!(!serialized.contains(keyword), "{serialized}");
+                }
+                let properties = schema["properties"].as_object().expect("Shell properties");
+                for field in ["additional_permissions", "justification"] {
+                    assert_eq!(properties.contains_key(field), network, "{schema}");
+                }
+                if network {
+                    let permissions = properties["additional_permissions"].to_string();
+                    for field in [r#""filesystem":"#, r#""network":"#] {
+                        assert!(permissions.contains(field), "{permissions}");
+                    }
                     return tool_call(
                         "call_shell_net".into(),
                         "Shell",
@@ -1811,7 +1828,7 @@ async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_
                             "command": "echo should-need-approval",
                             "additional_permissions": {
                                 "filesystem": [{
-                                    "path": outside_path_cb,
+                                    "path": outside_path,
                                     "scope": "subtree",
                                     "access": "write"
                                 }],
@@ -1821,28 +1838,72 @@ async fn native_model_sessions_keep_role_narrowing_caller_cap_and_shell_network_
                         }),
                     );
                 }
-                return reply(&format!("shell-result:{}", last.unwrap_or_default()));
+                return Some(
+                    TurnPlan::new()
+                        .push_tool_call(
+                            "call_shell_legacy",
+                            "Shell",
+                            json!({
+                                "command": "echo legacy-permission-ok",
+                                "additional_permissions": {"filesystem": [], "network": "allowed"},
+                                "justification": "check legacy Shell arguments"
+                            }),
+                        )
+                        .push_tool_call(
+                            "call_shell_null",
+                            "Shell",
+                            json!({
+                                "command": "echo null-permission-ok",
+                                "additional_permissions": null
+                            }),
+                        )
+                        .push_tool_call(
+                            "call_shell_unknown",
+                            "Shell",
+                            json!({"command": "echo unexpected-execution", "unknown_field": true}),
+                        )
+                        .with_usage(Usage::new(25, 8))
+                        .finish(FinishReason::ToolCalls),
+                );
             }
-            if user.contains("native-create-child") {
-                if tools_done == 0 {
-                    return tool_call(
-                        "call_create_native_child".into(),
-                        "SessionCreate",
-                        json!({
-                            "title": "Native Child"
-                        }),
+            if legacy {
+                let output = |id| {
+                    &request
+                        .messages
+                        .iter()
+                        .find(|msg| {
+                            msg.role == NormalizedRole::Tool
+                                && msg.tool_call_id.as_deref() == Some(id)
+                        })
+                        .unwrap_or_else(|| panic!("missing Shell result for {id}"))
+                        .text
+                };
+                for (id, expected) in [
+                    ("call_shell_legacy", "legacy-permission-ok"),
+                    ("call_shell_null", "null-permission-ok"),
+                ] {
+                    let result: Value =
+                        serde_json::from_str(output(id)).expect("Shell result JSON");
+                    assert_eq!(result["kind"], "completed", "{result}");
+                    assert_eq!(result["value"]["exitCode"], 0, "{result}");
+                    assert_eq!(
+                        result["value"]["output"]["stdout"].as_str().map(str::trim),
+                        Some(expected)
                     );
                 }
-                if tools_done == 1 {
-                    let parsed: Value = serde_json::from_str(last.as_deref().unwrap_or("{}"))
-                        .unwrap_or(Value::Null);
-                    let child_id = parsed["session"]["id"]
-                        .as_str()
-                        .expect("SessionCreate returned native child id")
-                        .to_owned();
-                    *created_child_cb.lock().unwrap() = Some(child_id);
-                }
-                return reply("native-child-created");
+                let invalid = output("call_shell_unknown");
+                assert!(
+                    invalid.contains("arguments do not match the declared schema")
+                        && invalid.contains("unknown_field"),
+                    "{invalid}"
+                );
+            }
+            if first && user.contains("native-create-child") {
+                return tool_call(
+                    "call_create_native_child".into(),
+                    "SessionCreate",
+                    json!({"title": "Native Child"}),
+                );
             }
             reply("ok")
         }
@@ -1871,8 +1932,6 @@ Native workspace_write role.
 ",
     );
 
-    // 1. Native model Room member with workspace_write role MUST still be narrowed to workspace_write
-    //    (even though homeRoom defaults to danger_full_access before role clipping).
     let room = fx
         .mutate(
             "create",
@@ -1884,7 +1943,7 @@ Native workspace_write role.
             }),
         )
         .await;
-    let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+    let room_id = room["session"]["id"].as_str().unwrap();
     let native_member = fx
         .mutate(
             "create",
@@ -1901,18 +1960,16 @@ Native workspace_write role.
         )
         .await;
     assert_eq!(native_member["kind"], "created", "{native_member}");
-    let native_id = native_member["session"]["id"].as_str().unwrap().to_owned();
+    let native_id = native_member["session"]["id"].as_str().unwrap();
     assert_eq!(
         native_member["session"]["permissions"]["access"], "workspace_write",
         "native model with workspace_write role must still be narrowed: {native_member}"
     );
 
-    // 2. Shell requesting out-of-workspace write access on a native workspace_write session MUST
-    //    trigger a permissions approval interaction rather than silently running with Sandbox::Disabled.
-    let sent_shell = fx.send(&native_id, json!("native-shell-network")).await;
+    let sent_shell = fx.send(native_id, json!("native-shell-network")).await;
     let req_id = tokio::time::timeout(
         Duration::from_secs(15),
-        fx.pending_request(&native_id, "permissions"),
+        fx.pending_request(native_id, "permissions"),
     )
     .await
     .expect("native workspace_write Shell requesting out-of-workspace write must prompt for permissions");
@@ -1929,36 +1986,66 @@ Native workspace_write role.
     assert_eq!(denied["kind"], "recorded", "{denied}");
     tokio::time::timeout(
         Duration::from_secs(15),
-        fx.wait_done(&native_id, &sent_shell),
+        fx.wait_done(native_id, &sent_shell),
     )
     .await
     .expect("native shell turn finished after denial");
     assert!(
         matches!(
-            latest_run_sandbox(&fx, &native_id).await,
+            latest_run_sandbox(&fx, native_id).await,
             maka_sandbox::Sandbox::Managed { .. }
         ),
         "native workspace_write run must freeze a Managed sandbox"
     );
-    fx.wait_idle(&native_id).await;
+    fx.wait_idle(native_id).await;
 
-    // 3. Workspace_write native agent creating a native child session still caps child at workspace_write.
-    let sent_child = fx.send(&native_id, json!("native-create-child")).await;
+    let sent_child = fx.send(native_id, json!("native-create-child")).await;
     tokio::time::timeout(
         Duration::from_secs(15),
-        fx.wait_done(&native_id, &sent_child),
+        fx.wait_done(native_id, &sent_child),
     )
     .await
     .expect("native child creation completed");
-    let child_id = created_child_slot
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("native child created");
+    let outputs = script.all().await;
+    let child_result: Value =
+        serde_json::from_str(outputs.last().expect("SessionCreate result")).unwrap();
+    let child_id = child_result["session"]["id"]
+        .as_str()
+        .expect("native child id");
     let child_obs = fx.query("observe", json!({ "sessionId": child_id })).await;
     assert_eq!(
         child_obs["session"]["permissions"]["access"], "workspace_write",
         "native child of workspace_write agent must stay workspace_write: {child_obs}"
+    );
+
+    fx.wait_idle(native_id).await;
+    let observed = fx.query("observe", json!({"sessionId": native_id})).await;
+    let changed = fx
+        .mutate(
+            "metadata",
+            json!({
+                "sessionId": native_id,
+                "expectedRevision": observed["session"]["revision"],
+                "title": observed["session"]["title"],
+                "labels": [],
+                "permissions": {
+                    "settings": {"access": "danger_full_access", "requestPermissions": false},
+                    "revokeGrants": false
+                }
+            }),
+        )
+        .await;
+    assert_eq!(changed["kind"], "committed", "{changed}");
+    let sent_legacy = fx.send(native_id, json!("native-shell-legacy")).await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        fx.wait_done(native_id, &sent_legacy),
+    )
+    .await
+    .expect("full-access Shell calls finished without approval");
+    assert_eq!(
+        latest_run_sandbox(&fx, native_id).await,
+        maka_sandbox::Sandbox::Disabled
     );
 
     fx.shutdown().await;

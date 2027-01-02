@@ -82,6 +82,14 @@ pub(super) fn title(input: &Value) -> Option<Text> {
         .or_else(|| input["command"].as_str().and_then(Text::single_line))
 }
 
+fn omit_escalation(input: &mut Value) {
+    let properties = input["properties"]
+        .as_object_mut()
+        .expect("shell input properties");
+    properties.remove("additional_permissions");
+    properties.remove("justification");
+}
+
 pub(super) struct Binding {
     pub service: Service,
     pub configuration: Arc<maka_config::ConfigurationStore>,
@@ -113,15 +121,25 @@ impl RequestBinding for Binding {
             };
             #[cfg(not(windows))]
             let available = true;
-            let input = apply_policy((*input).clone(), &shell, available);
-            Ok(BTreeMap::from([(
-                service.selection.name.clone(),
+            let schema = apply_policy((*input).clone(), &shell, available);
+            let name = service.selection.name.clone();
+            let handler = Arc::new(service);
+            let bound = if handler.access.spec().permission_ceiling.sandbox
+                == maka_sandbox::Sandbox::Disabled
+            {
+                BoundTool::InputWithModelProjection {
+                    handler,
+                    validation_schema: schema,
+                    project_model: omit_escalation,
+                }
+            } else {
                 BoundTool::Input {
-                    handler: Arc::new(service),
-                    schema: input,
+                    handler,
+                    schema,
                     description: None,
-                },
-            )]))
+                }
+            };
+            Ok(BTreeMap::from([(name, bound)]))
         })
     }
 }
