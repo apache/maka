@@ -32,22 +32,25 @@ const hidden = new Map<string, string>();
 const touchedBeforeHydration = new Set<string>();
 let hydrated = false;
 
-function remember(entries: Map<string, string>, id: string, digest: string) {
+function remember<T>(entries: Map<string, T>, id: string, value: T) {
   entries.delete(id);
   if (entries.size >= MAX_HIDDEN_SESSIONS) {
     const oldest = entries.keys().next().value;
     if (oldest !== undefined) entries.delete(oldest);
   }
-  entries.set(id, digest);
+  entries.set(id, value);
 }
 
 function readHidden(raw: string | null) {
   const entries = new Map<string, string>();
   if (raw === null) return entries;
-  const saved: unknown = JSON.parse(raw);
-  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
-    throw new Error('Invalid checklist dismissals');
+  let saved: unknown;
+  try {
+    saved = JSON.parse(raw);
+  } catch {
+    return entries;
   }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return entries;
   for (const [id, digest] of Object.entries(saved)) {
     if (typeof digest === 'string' && digest.length > 0) remember(entries, id, digest);
   }
@@ -66,19 +69,30 @@ const hydration = Storage.getItem(STORAGE_KEY)
     touchedBeforeHydration.clear();
   });
 
+const pending = new Map<string, { digest: string; remove: boolean }>();
 let saving = Promise.resolve();
 
 function persistHidden(sessionId: string, digest: string, remove: boolean) {
+  remember(pending, sessionId, { digest, remove });
   saving = saving
     .then(async () => {
+      if (!pending.size) return;
       const latest = readHidden(await Storage.getItem(STORAGE_KEY));
-      if (remove) {
-        if (latest.get(sessionId) !== digest) return;
-        latest.delete(sessionId);
-      } else {
-        remember(latest, sessionId, digest);
+      const submitted = new Map(pending);
+      let changed = false;
+      for (const [id, edit] of submitted) {
+        if (edit.remove) {
+          if (latest.get(id) !== edit.digest) continue;
+          latest.delete(id);
+        } else {
+          remember(latest, id, edit.digest);
+        }
+        changed = true;
       }
-      await Storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(latest)));
+      if (changed) await Storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(latest)));
+      for (const [id, edit] of submitted) {
+        if (pending.get(id) === edit) pending.delete(id);
+      }
     })
     .catch((reason) => console.warn('Saving checklist dismissals', reason));
 }

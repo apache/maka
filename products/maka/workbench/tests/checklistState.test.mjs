@@ -101,3 +101,46 @@ test('checklist dismissals in separate tabs preserve other sessions without revi
   assert.equal((await latest('b', 'b1')).shown(), false);
   assert.equal((await latest('c', 'c1')).shown(), false);
 });
+
+test('only an explicit dismissal repairs a malformed checklist record', async () => {
+  for (const raw of ['', '{', '[]', 'null']) {
+    const writes = [];
+    const tab = openTab({
+      async getItem() {
+        return raw;
+      },
+      async setItem(key, value) {
+        writes.push([key, JSON.parse(value)]);
+      },
+    });
+    const state = await tab('a', 'a1');
+    assert.deepEqual(writes, []);
+    state.hide();
+    await drain();
+    assert.deepEqual(writes, [['maka.checklist.dismissed', { a: 'a1' }]]);
+  }
+});
+
+test('after a read failure the next hide retries the first dismissal against fresh storage', async () => {
+  let readable = true;
+  let saved = null;
+  const tab = openTab({
+    async getItem() {
+      if (!readable) throw new Error('unavailable');
+      return saved;
+    },
+    async setItem(key, value) {
+      saved = value;
+    },
+  });
+  const a = await tab('a', 'a1');
+  readable = false;
+  a.hide();
+  await drain();
+  assert.equal(saved, null);
+  saved = JSON.stringify({ other: 'new', invalid: null });
+  readable = true;
+  (await tab('b', 'b1')).hide();
+  await drain();
+  assert.deepEqual(JSON.parse(saved), { other: 'new', a: 'a1', b: 'b1' });
+});
