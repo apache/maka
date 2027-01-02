@@ -1136,6 +1136,7 @@ export function ChatScreen(
     backToChat?: boolean;
     bakaHome?: {
       feedback: Accessor<Feedback>;
+      onAppearance: (rootId: string) => void;
       settings: () => void;
       switchComputer: (rootId: string) => void;
       pending: () => void;
@@ -4445,6 +4446,7 @@ export function ChatScreen(
         props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
             feedback={props.bakaHome.feedback()}
+            onAppearance={props.bakaHome.onAppearance}
             rightItems={nativeHeader().headerRightItems.length}
             avatarState={avatarState()}
             portrait={portrait()}

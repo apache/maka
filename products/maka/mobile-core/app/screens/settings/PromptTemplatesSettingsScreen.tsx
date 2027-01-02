@@ -37,7 +37,7 @@ import {
   validateTemplate,
 } from '../../state/settings/promptTemplates';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
-import { BannerNotice, GroupFooter, GroupRow, InsetGroup, SearchField } from '../../ui';
+import { GroupFooter, GroupRow, InsetGroup, SearchField } from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
 import {
   confirmSettingAction,
@@ -79,17 +79,6 @@ function templatePage(
   return { work, rpc, stale, refresh };
 }
 
-function RefreshNotice(props: { busy: boolean; refresh: () => void }) {
-  return (
-    <BannerNotice
-      tone="warning"
-      title={tr('These settings changed elsewhere. Reload before saving again.')}
-      actionLabel={props.busy ? undefined : tr('Refresh')}
-      onAction={props.refresh}
-    />
-  );
-}
-
 export function PromptTemplatesSettingsScreen(
   props: SettingsPageProps & {
     target: PromptTemplatesTarget;
@@ -123,11 +112,9 @@ export function PromptTemplatesSettingsScreen(
       work={work}
       ready
       refreshable
+      stale={stale()}
       reload={() => refresh()}
     >
-      <If when={stale()}>
-        <RefreshNotice busy={work.busy()} refresh={() => refresh()} />
-      </If>
       <SearchField
         value={query()}
         placeholder={tr('Search prompt templates…')}
@@ -245,14 +232,12 @@ export function PromptTemplateEditor(props: SettingsPageProps & { target: Prompt
       title={props.target.original ? tr('Edit template') : tr('New template')}
       work={work}
       ready
+      stale={stale()}
       reload={() => void reload()}
       dirty={dirty()}
-      saveDisabled={!validation().valid || stale()}
+      saveDisabled={!validation().valid}
       save={() => commit(upsertTemplate(draft(), items))}
     >
-      <If when={stale()}>
-        <RefreshNotice busy={work.busy()} refresh={() => void reload()} />
-      </If>
       <InsetGroup footer={issue()}>
         <SettingField
           label={tr('Shortcut')}

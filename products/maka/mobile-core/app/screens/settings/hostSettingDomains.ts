@@ -33,6 +33,13 @@ const groups = [
     header: 'Assistant & models',
     rows: [
       {
+        domain: 'bakaAppearance',
+        title: 'Baka appearance',
+        icon: 'baka',
+        badge: 'primary',
+        requires: ['settings'],
+      },
+      {
         domain: 'models',
         title: 'Models & Connections',
         icon: 'sparkles',
@@ -134,12 +141,17 @@ export type HostSettingDomain = Exclude<
   'notes' | 'automations'
 >;
 
-export function hostSettingGroups(endpoints: readonly string[], showAutomations: boolean) {
+export function hostSettingGroups(
+  endpoints: readonly string[],
+  showAutomations: boolean,
+  showBakaAppearance: boolean,
+) {
   return groups
     .map(({ header, rows }) => ({
       header,
       rows: rows.filter(
         (row) =>
+          (row.domain !== 'bakaAppearance' || showBakaAppearance) &&
           (row.domain !== 'automations' || showAutomations) &&
           row.requires.every((endpoint) => endpoints.includes(endpoint)),
       ),

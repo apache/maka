@@ -83,6 +83,7 @@ import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
+import { BakaAppearanceScreen } from './screens/settings/BakaAppearanceScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import {
   MemoryEditor,
@@ -194,6 +195,7 @@ type OnboardingRoute =
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'bakaAppearance'; rootId: string }
   | { name: 'automations'; scope: AutomationScope }
   | { name: 'baka'; rootId?: string }
   | InboxRoute
@@ -950,6 +952,19 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'bakaAppearance')
+      return (
+        <BakaAppearanceScreen
+          rootId={route.rootId}
+          onBack={() => nav.pop()}
+          active={() =>
+            activeTab() === tab &&
+            nav.routes().at(-1) === route &&
+            !chatsCovered() &&
+            !currentDeepLink()
+          }
+        />
+      );
     if (route.name === 'automations') {
       const active = () =>
         activeTab() === tab &&
@@ -998,6 +1013,7 @@ function MainTabShell() {
           }
           chats={() => openRootLink('chats')}
           settings={() => handleTabChange(2)}
+          onAppearance={(rootId) => nav.push({ name: 'bakaAppearance', rootId })}
           choose={switchComputer}
           onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
@@ -1142,6 +1158,7 @@ function MainTabShell() {
               ? {
                   feedback,
                   switchComputer,
+                  onAppearance: (rootId) => nav.push({ name: 'bakaAppearance', rootId }),
                   pending: () => showPending(),
                   settings: () => handleTabChange(2),
                 }
@@ -1541,6 +1558,15 @@ function MainTabShell() {
     if (route.name === 'hostSetting') {
       const backLabel = route.backLabel ?? tr('Settings');
       switch (route.domain) {
+        case 'bakaAppearance':
+          return (
+            <BakaAppearanceScreen
+              active={active}
+              rootId={route.rootId}
+              onBack={back}
+              backLabel={backLabel}
+            />
+          );
         case 'memory':
           return (
             <MemorySettingsScreen
@@ -1663,6 +1689,14 @@ function MainTabShell() {
     }
     return (
       <SettingsRootScreen
+        bakaRoot={nativeTabs ? homeRoot() : undefined}
+        onAppearance={(rootId) =>
+          settingsNav.push({
+            name: 'hostSetting',
+            domain: 'bakaAppearance',
+            rootId,
+          })
+        }
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
         onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
