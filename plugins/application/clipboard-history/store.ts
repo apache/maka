@@ -45,6 +45,7 @@ const LIMIT_STORAGE_KEY = 'maka.clipboard-history.limit';
 export interface ClipboardStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
+  removeItem(key: string): Promise<void>;
 }
 
 export interface ClipboardStoreOptions {
@@ -156,16 +157,44 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
   const initialLoad = Promise.all([limitLoad, pinnedLoad]).then(() => undefined);
   let queue: Promise<void> = initialLoad;
 
-  const persistSnapshot = (
-    rollback?: { readonly id: string; readonly pinnedAt: number },
-    onError?: (reason: unknown) => void,
-  ) => {
+  type PinIntent = { readonly id: string; readonly pinnedAt: number };
+  const pendingPins = new Map<string, PinIntent>();
+
+  const writeSnapshot = async (pin?: PinIntent) => {
+    // An earlier queued save must not persist a later optimistic pin before its own turn.
+    if (pin && pendingPins.get(pin.id) === pin) pendingPins.delete(pin.id);
+    const value = serializePinnedEntries(
+      pendingPins.size
+        ? currentEntries.filter((entry) => !pendingPins.has(entry.id))
+        : currentEntries,
+    );
+    const before = pin ? await storage.getItem(PINNED_STORAGE_KEY) : undefined;
+    try {
+      await storage.setItem(PINNED_STORAGE_KEY, value);
+    } catch (reason) {
+      // A failed native flush can leave the rejected pin in memory for the next save.
+      if (before !== undefined && before !== value) {
+        try {
+          if ((await storage.getItem(PINNED_STORAGE_KEY)) === value) {
+            if (before === null) await storage.removeItem(PINNED_STORAGE_KEY);
+            else await storage.setItem(PINNED_STORAGE_KEY, before);
+          }
+        } catch (recovery) {
+          throw new AggregateError([reason, recovery], 'Clipboard pin write and rollback failed');
+        }
+      }
+      throw reason;
+    }
+  };
+
+  const persistSnapshot = (rollback?: PinIntent, onError?: (reason: unknown) => void) => {
+    if (rollback) pendingPins.set(rollback.id, rollback);
     queue = queue.then(async () => {
       if (hydrateError !== null) return;
       try {
-        await storage.setItem(PINNED_STORAGE_KEY, serializePinnedEntries(currentEntries));
+        await writeSnapshot(rollback);
       } catch (reason) {
-        if (rollback) {
+        if (rollback && !pendingPins.has(rollback.id)) {
           setEntries(rollbackPin(currentEntries, rollback.id, rollback.pinnedAt, currentLimit));
         }
         setStorageFailure(reason);
@@ -263,7 +292,7 @@ export function createClipboardStore(options: ClipboardStoreOptions): ClipboardS
         if (hydrateError !== null) return;
         if (isPinned(target) || (match !== undefined && isPinned(match))) {
           try {
-            await storage.setItem(PINNED_STORAGE_KEY, serializePinnedEntries(currentEntries));
+            await writeSnapshot();
           } catch (reason) {
             setStorageFailure(reason);
           }
