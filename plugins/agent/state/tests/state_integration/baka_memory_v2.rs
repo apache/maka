@@ -395,6 +395,8 @@ async fn hot_tier_enforces_20_pinned_40_active_15_temp_caps_and_stable_order() {
     }
 
     let projection = MemoryProjection {
+        note_index: vec![],
+        note_index_incomplete: false,
         entries: vec![
             ActiveMemory {
                 id: pinned_ids[0].clone(),

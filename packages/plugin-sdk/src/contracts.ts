@@ -118290,6 +118290,12 @@ export const contracts: {
                 format: 'uint',
                 minimum: 0,
               },
+              excludeInactive: {
+                type: 'boolean',
+              },
+              pinnedFirst: {
+                type: 'boolean',
+              },
             },
             title: 'NotesSearchInput',
             $schema: 'https://json-schema.org/draft/2020-12/schema',

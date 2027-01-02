@@ -348,7 +348,7 @@ impl DriverModel {
                 }
                 let active_memory = self.seed_compacted_memory(baseline, compacted);
                 if let Some(memory) = &active_memory
-                    && !memory.entries.is_empty()
+                    && !memory.is_empty()
                 {
                     builder
                         .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
@@ -728,7 +728,7 @@ impl DriverModel {
         let result = async {
             let active_memory = self.seed_compacted_memory(baseline, compacted);
             if let Some(memory) = &active_memory
-                && !memory.entries.is_empty()
+                && !memory.is_empty()
             {
                 seed_builder
                     .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)

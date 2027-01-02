@@ -10760,6 +10760,8 @@ export interface ServiceMethods {
         status?: string | null;
         limit?: number | null;
         offset?: number | null;
+        excludeInactive?: boolean;
+        pinnedFirst?: boolean;
       };
       output: {
         notes: NotesSearchOutput_NoteSearchHit[];

@@ -423,6 +423,26 @@ impl Boundary {
         .await
     }
 
+    pub(crate) async fn open_baka_with_extra_service(
+        mock: MockAiServer,
+        extra_service: ExtraService,
+    ) -> Self {
+        Self::open_full_with_options(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(extra_service),
+        )
+        .await
+    }
+
     pub(crate) async fn open_baka_with_external(
         mock: MockAiServer,
         external: Option<Value>,
