@@ -150,6 +150,15 @@ mod tests {
             Path::new(&policy)
         );
     }
+
+    #[test]
+    fn windows_glob_casing_matches_invariant_mapping() {
+        let ascii: String = (0u8..=127).map(char::from).collect();
+        assert_eq!(ascii.to_ascii_uppercase(), uppercase(&ascii).unwrap());
+        for path in ["C:/Repo/MiXeD.Pem", "C:/café/子目录/𐐨.pem"] {
+            assert_eq!(glob_text(path).unwrap(), uppercase(path).unwrap());
+        }
+    }
 }
 
 pub(crate) fn validate(path: &Path) -> Result<(), Error> {
@@ -323,6 +332,10 @@ pub(crate) fn glob_text(text: &str) -> Result<String, Error> {
     }
     #[cfg(windows)]
     {
+        if normalized.is_ascii() {
+            normalized.make_ascii_uppercase();
+            return Ok(normalized);
+        }
         uppercase(&normalized)
     }
     #[cfg(target_os = "macos")]
