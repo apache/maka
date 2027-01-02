@@ -324,7 +324,13 @@ import { findDraftQuote, updateQuoteNote } from '../../state/draftQuotes';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
-import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import {
+  chatSearchKeyScope,
+  readingGutter,
+  transcriptInsets,
+  type ReadingGutter,
+  type SearchHit,
+} from '../../state/chatSearch';
 import {
   bakaBefore,
   bakaRows,
@@ -4854,6 +4860,19 @@ export function ChatScreen(
           (ctrl.isRoom() && roomSpace.escapedFromPlugin()),
       }),
     );
+    const gutter = computed<ReadingGutter | undefined>((previous) => {
+      if (platform.os !== 'ios' || !props.bakaHome || !showLatest() || searching()) return;
+      const { listTop, headerTop } = transcriptLayout();
+      if (headerTop !== null) return;
+      const { width, height } = windowSize();
+      return readingGutter(previous, {
+        width,
+        height,
+        scale: fontScale(),
+        safeTop: insets().top,
+        listTop,
+      });
+    });
     // Reclaim the reading viewport, never the list's start padding or scroll anchor.
     const transcriptTop = () =>
       tuckedPin() && showContext() && transcriptLayout().headerTop === null
@@ -6039,7 +6058,7 @@ export function ChatScreen(
             paddingLeft: left(),
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
-            paddingTop: transcriptLayout().listTop,
+            paddingTop: gutter()?.listTop ?? transcriptLayout().listTop,
             paddingBottom: transcriptBottom() + tailGap(),
             gap: listGap(),
           }}

@@ -50,6 +50,30 @@ export function canMoveSearch(total: number) {
   return total > 1;
 }
 
+export type ReadingGutter = {
+  width: number;
+  height: number;
+  scale: number;
+  safeTop: number;
+  listTop: number;
+};
+
+export function readingGutter(
+  previous: ReadingGutter | undefined,
+  current: ReadingGutter | undefined,
+) {
+  if (
+    previous &&
+    current &&
+    previous.width === current.width &&
+    previous.height === current.height &&
+    previous.scale === current.scale &&
+    previous.safeTop === current.safeTop
+  )
+    return previous;
+  return current;
+}
+
 export function transcriptInsets(options: {
   safeTop: number;
   contextHeight: number;

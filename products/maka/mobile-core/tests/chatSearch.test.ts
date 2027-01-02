@@ -23,6 +23,7 @@ import {
   canMoveSearch,
   chatSearchKeyScope,
   createChatSearch,
+  readingGutter,
   transcriptInsets,
   type SearchRow,
 } from '../app/state/chatSearch.ts';
@@ -78,6 +79,24 @@ test('search reserves the safe area and measured bar once, even in a Room histor
     });
     assert.equal(transcriptInsets({ ...options, searchHeight: 92 }).listTop, 163);
     assert.equal(transcriptInsets({ ...options, searchHeight: 0 }).listTop, 71);
+  }
+});
+
+test('reading keeps the first row steady when a task pin disappears, until return or reflow', () => {
+  const viewport = { width: 390, height: 844, scale: 1, safeTop: 101 };
+  const layout = (contextHeight: number) =>
+    transcriptInsets({ safeTop: viewport.safeTop, contextHeight, roomHeader: false });
+  const task = { ...viewport, listTop: layout(47).listTop };
+  const offline = { ...viewport, listTop: layout(13).listTop };
+  const start = readingGutter(undefined, task);
+  const dropped = readingGutter(start, offline);
+  assert.equal(dropped?.listTop, 160);
+  assert.equal(readingGutter(dropped, task)?.listTop, 160);
+  const returned = readingGutter(dropped, undefined);
+  assert.equal(readingGutter(returned, offline)?.listTop, 126);
+  for (const change of [{ width: 844, height: 390 }, { scale: 1.5 }, { safeTop: 90 }]) {
+    const resized = { ...offline, ...change, listTop: 135 };
+    assert.equal(readingGutter(dropped, resized)?.listTop, 135);
   }
 });
 
