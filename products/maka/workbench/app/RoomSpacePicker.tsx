@@ -777,11 +777,13 @@ export function RoomSpacesModal(props: {
   };
 
   effect(() => {
-    if (!props.open() || tab() !== 'discover') return;
+    if (!props.open() || tab() !== 'discover') {
+      discoverBusy.set(false);
+      return;
+    }
     const term = search().trim();
     cleanup(() => {
       discoverGeneration += 1;
-      discoverBusy.set(false);
     });
     if (term) {
       const timer = setTimeout(() => void loadDiscover(term), 380);

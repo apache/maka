@@ -128,6 +128,7 @@ fn escape_without_a_chat_space_falls_back_to_the_local_overlay() {
 #[test]
 fn closing_room_spaces_cancels_debounced_discovery() {
     let mut response = nsh_testing::StubResponse::default();
+    response.delay = Duration::from_secs(2);
     response.body = br#"{"total_count":0,"items":[]}"#.to_vec();
     let network = Arc::new(nsh_testing::StubNetwork::new([(
         "https://api.github.com/search/repositories*".into(),
@@ -144,6 +145,12 @@ fn closing_room_spaces_cancels_debounced_discovery() {
     app.wait_for(search).unwrap();
     assert_eq!(network.requests().len(), 1);
     app.type_text(search, "whiteboard").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        app.screen().count("text:No room plugins found.").unwrap(),
+        0,
+        "empty state flashed during discovery"
+    );
     app.press("role:button[Done]").unwrap();
     app.wait_for_gone(search, Duration::from_secs(5)).unwrap();
     app.wait(Duration::from_millis(500)).unwrap();
