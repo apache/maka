@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use maka_app_client::{Client, Journal};
 use maka_host_runtime::application::host::Client as HostClient;
 use maka_host_runtime::application::host::discovery;
 use maka_mock_ai::{
@@ -158,13 +159,8 @@ impl IsolatedEnv {
         max_steps: Option<u32>,
         timeout_ms: Option<u64>,
     ) -> (std::process::ExitStatus, String, Value, PathBuf, PathBuf) {
-        let id = self.seq.fetch_add(1, Ordering::SeqCst);
-        let artifacts = self.tmp.join(format!("artifacts-live-{id}"));
-        let req_path = self.tmp.join(format!("req-live-{id}.json"));
-        let res_path = artifacts.join("guest-result.json");
         let mut req_obj = json!({
             "instruction": "Execute evaluation task.",
-            "artifactsDir": artifacts,
             "baseUrl": base_url,
             "apiKey": "sk-eval-key",
             "provider": "deepseek",
@@ -175,8 +171,20 @@ impl IsolatedEnv {
         if let Some(level) = thinking_level {
             req_obj["thinkingLevel"] = json!(level);
         }
-        let payload = serde_json::to_vec(&req_obj).unwrap();
-        std::fs::write(&req_path, payload).unwrap();
+        self.run_guest_live_request(req_obj, timeout_ms).await
+    }
+
+    async fn run_guest_live_request(
+        &self,
+        mut request: Value,
+        timeout_ms: Option<u64>,
+    ) -> (std::process::ExitStatus, String, Value, PathBuf, PathBuf) {
+        let id = self.seq.fetch_add(1, Ordering::SeqCst);
+        let artifacts = self.tmp.join(format!("artifacts-live-{id}"));
+        let req_path = self.tmp.join(format!("req-live-{id}.json"));
+        let res_path = artifacts.join("guest-result.json");
+        request["artifactsDir"] = json!(artifacts);
+        std::fs::write(&req_path, request.to_string()).unwrap();
 
         let mut cmd = self.eval_command();
         cmd.current_dir(&self.workspace);
@@ -1400,6 +1408,67 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
 }
 
 #[tokio::test]
+async fn guest_run_sets_only_dynamic_effort_for_a_decision_model() {
+    for dynamic_effort in [false, true] {
+        let env = IsolatedEnv::new(true);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mock_server = start_mock_provider(MockMode::SingleTurnRecord { recorded }).await;
+        let url = format!("{}/decisions", mock_server.base_url());
+        let request = json!({
+            "instruction": "Execute evaluation task.",
+            "baseUrl": mock_server.base_url(),
+            "apiKey": "sk-eval-key",
+            "provider": "deepseek",
+            "modelId": "deepseek-chat",
+            "sandboxMode": "danger-full-access",
+            "decisionModel": {
+                "config": {
+                    "protocol": "openai_decisions", "url": url, "model": "decision-model",
+                    "apiKeyEnv": "DECISION_API_KEY", "dynamicEffort": dynamic_effort,
+                },
+                "apiKey": "sk-decision-key",
+            },
+        });
+        let (status, stderr, ..) = env.run_guest_live_request(request, None).await;
+        assert!(status.success(), "guest-run failed: {stderr}");
+
+        let run_dir = env.host_run_dirs().remove(0);
+        let host = discovery::read(&run_dir.join("root")).unwrap();
+        let client = Client::new(
+            HostClient::connect(&host.endpoint, Some(host.host_epoch))
+                .await
+                .unwrap(),
+            Journal::open(&env.tmp.join("journal.sqlite"))
+                .await
+                .unwrap(),
+            "receipts".into(),
+        )
+        .unwrap();
+        let decisions = client
+            .query("decisions_api", "snapshot", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(decisions["settings"]["enabled"], true);
+        assert_eq!(decisions["settings"]["url"], url);
+        assert_eq!(decisions["settings"]["model"], "decision-model");
+        assert_eq!(decisions["apiKeyConfigured"], true);
+        let preferences = client
+            .query("settings", "assistantPreferences", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            preferences["decisions"],
+            json!({
+                "recommendTools": false, "recommendSkills": false,
+                "computerRisk": false, "dynamicEffort": dynamic_effort,
+            })
+        );
+        client.close().await.unwrap();
+        assert_eq!(env.retire_live_hosts().await, 1);
+    }
+}
+
+#[tokio::test]
 async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
     let env = IsolatedEnv::new(true);
     let worker_calls = Arc::new(AtomicUsize::new(0));
@@ -1521,6 +1590,10 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
         .tmp
         .join("long-temporary-directory-name-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
     std::fs::create_dir_all(&long_tmp).unwrap();
+    let decision_model = json!({
+        "protocol": "openai_decisions", "url": format!("{}/decisions", mock_server.base_url()),
+        "model": "decision-model", "apiKeyEnv": "EVAL_API_KEY", "dynamicEffort": true,
+    });
     let mut cmd = env.eval_command();
     cmd.env("EVAL_API_KEY", "sk-eval-key")
         .env("TMPDIR", &long_tmp)
@@ -1539,6 +1612,8 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
             &mock_server.base_url(),
             "--timeout-ms",
             "60000",
+            "--decision-model",
+            &decision_model.to_string(),
         ]);
     let out = tokio::process::Command::from(cmd)
         .output()
@@ -1552,6 +1627,7 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
     );
     let report = read_json(&out_dir.join("discovery-report.json"));
     assert_eq!(report["scenario"], "seeded-inbox");
+    assert_eq!(report["model"]["decisionModel"], decision_model);
     assert_eq!(report["misses"], json!([]));
     assert_eq!(report["repeats"].as_array().unwrap().len(), 2);
     assert_eq!(report["told"].as_array().unwrap().len(), 5);

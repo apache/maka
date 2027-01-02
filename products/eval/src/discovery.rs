@@ -36,9 +36,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::guest::{
-    Budget, HostEnvironment, HostInitSettings, HostServerProcess, commit_value,
-    connect_host_client, host_diagnostics, init_host, prepend_binary_dir_to_path,
-    query_settled_usage_summary, query_typed, resolve_maka_binary, spawn_host_serve,
+    Budget, DecisionModel, DecisionModelConfig, HostEnvironment, HostInitSettings,
+    HostServerProcess, commit_value, configure_decision_model, connect_host_client,
+    host_diagnostics, init_host, prepend_binary_dir_to_path, query_settled_usage_summary,
+    query_typed, resolve_maka_binary, spawn_host_serve,
 };
 
 const SCENARIO_JSON: &str = include_str!("../fixtures/discovery/scenario.json");
@@ -65,6 +66,8 @@ pub(crate) struct DiscoveryCliOptions {
     pub maka_bin: Option<PathBuf>,
     #[arg(long)]
     pub timeout_ms: Option<NonZeroU64>,
+    #[arg(long, value_name = "JSON", value_parser = crate::harbor::parse_decision_model)]
+    pub decision_model: Option<DecisionModelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +111,8 @@ struct ModelReport {
     provider: String,
     model_id: String,
     thinking_level: Option<ThinkingLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_model: Option<DecisionModelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -431,24 +436,23 @@ async fn prepare_output_dir(out: &Path) -> Result<(), String> {
 }
 
 fn read_api_key(opts: &DiscoveryCliOptions) -> Result<String, String> {
-    crate::harbor::validate_api_key_env(&opts.api_key_env)?;
-    crate::harbor::validate_base_url(opts.base_url.as_deref())?;
+    crate::harbor::validate_url("baseUrl", opts.base_url.as_deref())?;
     if opts.provider.trim().is_empty() {
         return Err("provider must not be empty".into());
     }
     if opts.model_id.trim().is_empty() {
         return Err("model must not be empty".into());
     }
-    let api_key = std::env::var(&opts.api_key_env).map_err(|_| {
-        format!(
-            "api-key-env '{}' is unset or not valid UTF-8",
-            opts.api_key_env
-        )
-    })?;
-    if api_key.trim().is_empty() {
-        return Err(format!("api-key-env '{}' is empty", opts.api_key_env));
+    if let Some(config) = &opts.decision_model {
+        crate::harbor::validate_decision_model(config)?;
     }
-    Ok(api_key)
+    read_key_env(&opts.api_key_env)
+}
+
+fn read_key_env(api_key_env: &str) -> Result<String, String> {
+    crate::harbor::validate_api_key_env(api_key_env)?;
+    std::env::var(api_key_env)
+        .map_err(|_| format!("api-key-env '{api_key_env}' is unset or not valid UTF-8"))
 }
 
 async fn create_run_dir() -> Result<PathBuf, String> {
@@ -609,6 +613,10 @@ async fn run_session(
 ) -> Result<DiscoveryReport, String> {
     let client = connect_host_client(host_proc, journal_path, budget).await?;
     let result = async {
+        if let Some(config) = opts.decision_model.clone() {
+            let api_key = read_key_env(&config.api_key_env)?;
+            configure_decision_model(&client, &DecisionModel { config, api_key }).await?;
+        }
         let baka_id = open_baka(&client).await?;
         let observation: Observation =
             query_typed(&client, "agent", "observe", json!({ "sessionId": baka_id })).await?;
@@ -705,6 +713,7 @@ async fn run_session(
                 provider: opts.provider.clone(),
                 model_id: opts.model_id.clone(),
                 thinking_level: opts.thinking_level,
+                decision_model: opts.decision_model.clone(),
             },
             told: score.told,
             misses: score.misses,

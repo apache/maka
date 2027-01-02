@@ -264,6 +264,21 @@ class MakaHostAgentTests(unittest.TestCase):
         }})
         self.assertEqual(self._run_agent(_FakeEnvironment()), _StubAgentContext())
 
+    def test_run_sends_the_decision_model_with_its_own_key(self):
+        config = {"protocol": "openai_decisions", "apiKeyEnv": "MAKA_DECISION_KEY"}
+        agent = _make_agent(self.logs_dir, decision_model=config)
+        with self.assertRaisesRegex(MakaInfraError, "MAKA_DECISION_KEY"):
+            self._run_agent(_FakeEnvironment(), agent)
+
+        self._write_artifacts(_completed())
+        env = _FakeEnvironment()
+        with mock.patch.dict(os.environ, {"MAKA_DECISION_KEY": "decision-secret"}):
+            self._run_agent(env, agent)
+        [(_, _, payload)] = env.uploaded_files
+        self.assertEqual(
+            payload["decisionModel"], {"config": config, "apiKey": "decision-secret"}
+        )
+
     def test_run_deducts_setup_elapsed_and_fails_when_budget_exhausted(self):
         self._write_artifacts(_completed())
         for budget, readings, remaining in [(5000, [100.0, 101.2], 3800), (1000, [200.0, 201.0], None)]:

@@ -34,14 +34,14 @@ use maka_agent_facts::accounting::{
     Activity, ActivityKind, Group, ModelAttempt, ModelTotals, Origin, Outcome, Pending, Selection,
     ToolScope, ToolSummary, ToolTotals,
 };
-use maka_agent_facts::configuration::policy::ChatDefaults;
+use maka_agent_facts::configuration::policy::{ChatDefaults, DecisionPolicy};
 use maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER;
 use maka_agent_facts::durable::{RunId, StepId, Terminal};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::session::history::Role;
 use maka_agent_state::usage::{UsageActivityCursor, UsageFence, UsageGroupCursor};
 use maka_app_client::{Client, Journal, Mutation, Subscription, SubscriptionEvent};
-use maka_capabilities::call::Attachments;
+use maka_capabilities::call::{Attachments, immutable_utf8};
 use maka_event_log::root::RootNamespaces;
 use maka_host_runtime::application::host::Client as HostClient;
 use maka_host_runtime::logs::Source as HostLogSource;
@@ -49,6 +49,9 @@ use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationR
 use maka_sandbox::Mode as SandboxMode;
 use maka_settings_native::contract::{DefaultModel, ModelsPage};
 use maka_settings_native::usage::{Page as UsagePage, Report as UsageReport};
+use maka_workspace_api::decisions_api::{
+    Protocol as DecisionProtocol, Settings as DecisionSettings,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -107,6 +110,23 @@ impl From<&GuestRunRequest> for HostInitSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DecisionModelConfig {
+    pub protocol: DecisionProtocol,
+    pub url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub dynamic_effort: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionModel {
+    pub config: DecisionModelConfig,
+    pub api_key: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GuestRunRequest {
@@ -122,6 +142,8 @@ struct GuestRunRequest {
     sandbox_mode: SandboxMode,
     #[serde(default)]
     max_steps: Option<NonZeroU32>,
+    #[serde(default)]
+    decision_model: Option<DecisionModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -598,6 +620,82 @@ pub(crate) async fn connect_host_client(
         .map_err(|e| format!("failed to create maka app client: {e}"))
 }
 
+pub(crate) async fn configure_decision_model(
+    client: &Client,
+    DecisionModel { config, api_key }: &DecisionModel,
+) -> Result<(), String> {
+    let settings = DecisionSettings {
+        protocol: config.protocol,
+        enabled: true,
+        url: config.url.clone(),
+        model: config.model.clone(),
+        ..DecisionSettings::default()
+    };
+    commit_setting(
+        client,
+        "decisions_api",
+        "save",
+        json!({ "revision": null, "settings": settings }),
+        Attachments::new(),
+    )
+    .await?;
+    commit_setting(
+        client,
+        "decisions_api",
+        "credential",
+        json!({
+            "url": config.url,
+            "revision": null,
+            "target": { "kind": "api_key" },
+            "change": "replace",
+        }),
+        Attachments::from([(
+            "secret".into(),
+            immutable_utf8("secret".into(), api_key.clone()),
+        )]),
+    )
+    .await?;
+
+    let preferences: Value =
+        query_typed(client, "settings", "assistantPreferences", json!({})).await?;
+    let policy = DecisionPolicy {
+        recommend_tools: false,
+        recommend_skills: false,
+        computer_risk: false,
+        dynamic_effort: config.dynamic_effort,
+    };
+    commit_setting(
+        client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": preferences["revision"],
+            "mutation": { "kind": "decisions", "value": policy },
+        }),
+        Attachments::new(),
+    )
+    .await
+}
+
+async fn commit_setting(
+    client: &Client,
+    endpoint: &str,
+    method: &str,
+    input: Value,
+    resources: Attachments,
+) -> Result<(), String> {
+    let label = format!("{endpoint}.{method}");
+    let mutation = client
+        .settings_mutation(Uuid::new_v4(), endpoint, method, input, resources)
+        .await
+        .map_err(|e| format!("{label} open failed: {e}"))?;
+    let reply = commit_value(&label, mutation).await?;
+    match reply["kind"].as_str() {
+        Some("updated" | "committed") => Ok(()),
+        _ => Err(format!("{label} was not applied: {reply}")),
+    }
+}
+
 async fn run_session(
     req: &GuestRunRequest,
     canonical_workspace_str: &str,
@@ -619,6 +717,9 @@ async fn run_session_with_client(
 ) -> Result<GuestRunResult, String> {
     let (session_id, watch) = budget
         .run("session setup", async {
+            if let Some(decision_model) = &req.decision_model {
+                configure_decision_model(client, decision_model).await?;
+            }
             let backend = resolve_backend(client, req).await?;
 
             let created: Created = commit_typed(
