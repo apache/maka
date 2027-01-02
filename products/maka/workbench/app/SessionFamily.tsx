@@ -29,7 +29,7 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { ContextMenu, Menu, Popover } from 'nsh/base';
+import { ContextMenu } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -42,7 +42,9 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  Menu,
   PILL,
+  Popover,
   Tooltip,
   dropdownMotionConfig,
   lookRadius,
@@ -141,7 +143,6 @@ function FamilyPopover(props: {
       align={props.align}
       offset={6}
       margin={8}
-      {...dropdownMotionConfig(theme(), 'bottom', props.align ?? 'start')}
       style={props.shrink ? { minWidth: 0, flexShrink: 1 } : undefined}
       popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 336 }}
       trigger={props.trigger}
@@ -443,7 +444,6 @@ function FamilyPopover(props: {
                                 offset={4}
                                 margin={8}
                                 align="end"
-                                {...dropdownMotionConfig(theme(), 'bottom', 'end')}
                                 popupStyle={resolveFloatingSurfaceStyle(theme())}
                                 onOpenChange={({ open }) => actionsMenuOpen.set(open)}
                                 trigger={

@@ -28,7 +28,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Menu, MenuItem, Popover } from 'nsh/base';
 import {
   COMPACT_HEADER_BUTTON_RADIUS,
   COMPACT_HEADER_BUTTON_SIZE,
@@ -44,8 +43,10 @@ import { terminalShortcut } from '../terminalLayout';
 import {
   Button,
   FONT_SIZES,
+  Menu,
+  MenuItem,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   lookRadius,
   resolveButtonRecipe,
   resolveFloatingSurfaceStyle,
@@ -345,7 +346,6 @@ export function CompactStageHeader(props: {
         align="start"
         offset={4}
         margin={8}
-        {...dropdownMotionConfig(theme(), 'bottom', 'start')}
         style={{ flexShrink: 1, minWidth: 0, maxWidth: 200 }}
         popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), width: 264 }}
         trigger={
@@ -516,7 +516,6 @@ export function CompactStageHeader(props: {
         align="end"
         offset={4}
         margin={8}
-        {...dropdownMotionConfig(theme(), 'bottom', 'end')}
         popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 212 }}
         trigger={
           <Button

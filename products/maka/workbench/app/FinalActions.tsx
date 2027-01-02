@@ -26,7 +26,6 @@ import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, platform, signal, Text, View } from 'nsh';
 import type { Bounds, JSX } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
 import { useHost } from './host';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
@@ -47,10 +46,11 @@ import type { MessageSelection } from './messageSelection';
 import { executorCompactTokenSummary, executorUsageSummary, TurnUsage } from './TurnUsage';
 import {
   Button,
-  dropdownMotionConfig,
   floatingSurfaceStyle,
   FONT_SIZES,
   IconButton,
+  Menu,
+  MenuItem,
   PILL,
   resolveDisabledStyle,
   resolveFocusRingStyle,
@@ -369,7 +369,6 @@ export function FinalActions(props: {
             offset={4}
             margin={8}
             onOpenChange={({ open }) => props.onMenuOpenChange?.(open)}
-            {...dropdownMotionConfig(theme())}
             popupStyle={{ ...floatingSurfaceStyle(theme()), minWidth: 168 }}
             trigger={
               <Button

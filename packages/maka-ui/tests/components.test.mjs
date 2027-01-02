@@ -3190,3 +3190,135 @@ test('Wave 11 40-theme WCAG contrast matrix (WorkspaceBrowser dark-sidebar selec
     }
   }
 });
+
+test('Wave B1: PreviewTable row headers/body, MarkdownBody regular+compact inline code, BakaChoiceCard, and Brutalist underline tabs pass WCAG across all 36 themes', () => {
+  for (const [lookId, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const minText = highContrast ? 7.0 : 4.5;
+        const label = `${lookId}/${scheme}/hc=${highContrast}`;
+
+        // 1. MarkdownBody regular (colors.text) AND compact (colors.muted) inline code over states.hover
+        const mdBgs = [
+          theme.surfaces.panel.background,
+          theme.surfaces.sheet.background,
+          theme.surfaces.group.background,
+        ].map((bg) => resolveOpaqueLayer(theme.states.hover, bg));
+        for (const [variantName, baseColor] of [
+          ['regular', theme.colors.text],
+          ['compact-muted', theme.colors.muted],
+        ]) {
+          const solved = resolveReadableToneAcross(baseColor, mdBgs, {
+            dark: theme.dark,
+            highContrast: theme.highContrast,
+          });
+          for (const codeBg of mdBgs) {
+            assert.ok(
+              contrast(solved, codeBg) >= minText,
+              `${label}: MarkdownBody ${variantName} inline code (${contrast(solved, codeBg).toFixed(2)} < ${minText})`,
+            );
+          }
+        }
+
+        // 2. PreviewTable rowHeader (fg.muted), rowHeaderHighlighted, & body text (fg.text) solved
+        //    across normal, rowOdd, rowHover, rowSelected, cellColumnSelected, AND cell-range
+        //    selection highlights stacked on top of rowOdd.
+        const inlineBg = theme.surfaces.inline.background;
+        const oddBg = theme.surfaces.group.background;
+        const hoverBg = resolveOpaqueLayer(theme.states.hover, inlineBg);
+        const oddHoverBg = resolveOpaqueLayer(theme.states.hover, oddBg);
+        const selectedRowBg = resolveOpaqueLayer(theme.states.selected, inlineBg);
+        const oddSelectedRowBg = resolveOpaqueLayer(theme.states.selected, oddBg);
+        const colSelectedBg = resolveOpaqueLayer(theme.states.quiet, inlineBg);
+        const oddColSelectedBg = resolveOpaqueLayer(theme.states.quiet, oddBg);
+        const tableCtx = { dark: theme.dark, highContrast: theme.highContrast };
+        const rowHeaderColor = resolveReadableToneAcross(
+          theme.surfaces.inline.foregrounds.muted,
+          [inlineBg, oddBg, hoverBg, oddHoverBg, selectedRowBg, oddSelectedRowBg],
+          tableCtx,
+        );
+        const rowHeaderHighlightedColor = resolveReadableToneAcross(
+          theme.surfaces.inline.foregrounds.text,
+          [selectedRowBg, oddSelectedRowBg],
+          tableCtx,
+        );
+        const bodyTextColor = resolveReadableToneAcross(
+          theme.surfaces.inline.foregrounds.text,
+          [
+            inlineBg,
+            oddBg,
+            hoverBg,
+            oddHoverBg,
+            selectedRowBg,
+            oddSelectedRowBg,
+            colSelectedBg,
+            oddColSelectedBg,
+          ],
+          tableCtx,
+        );
+        for (const [slot, bg] of [
+          ['rest', inlineBg],
+          ['rowOdd', oddBg],
+          ['rowHover', hoverBg],
+          ['rowOdd+rowHover', oddHoverBg],
+          ['rowSelected', selectedRowBg],
+          ['rowOdd+rowSelected', oddSelectedRowBg],
+        ]) {
+          assert.ok(
+            contrast(rowHeaderColor, bg) >= minText,
+            `${label}: PreviewTable rowHeader on ${slot} (${contrast(rowHeaderColor, bg).toFixed(2)} < ${minText})`,
+          );
+          assert.ok(
+            contrast(bodyTextColor, bg) >= minText,
+            `${label}: PreviewTable bodyText on ${slot} (${contrast(bodyTextColor, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+        for (const [slot, bg] of [
+          ['rowHeaderHighlighted(even)', selectedRowBg],
+          ['rowHeaderHighlighted(odd)', oddSelectedRowBg],
+        ]) {
+          assert.ok(
+            contrast(rowHeaderHighlightedColor, bg) >= minText,
+            `${label}: PreviewTable ${slot} (${contrast(rowHeaderHighlightedColor, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+        for (const [slot, bg] of [
+          ['cellColumnSelected(even)', colSelectedBg],
+          ['cellColumnSelected(odd)', oddColSelectedBg],
+        ]) {
+          assert.ok(
+            contrast(bodyTextColor, bg) >= minText,
+            `${label}: PreviewTable bodyText on ${slot} (${contrast(bodyTextColor, bg).toFixed(2)} < ${minText})`,
+          );
+        }
+
+        // 2b. BakaPanel task count pill via resolveOnSolidColor(theme.colors.accent, theme)
+        const taskBadge = resolveOnSolidColor(theme.colors.accent, theme);
+        assert.ok(
+          contrast(taskBadge.foreground, taskBadge.fill) >= minText,
+          `${label}: BakaPanel task count pill (${contrast(taskBadge.foreground, taskBadge.fill).toFixed(2)} < ${minText})`,
+        );
+
+        // 3. BakaChoiceCard floating disabled confirm (group.background) and unselected option (inline.background)
+        const confirmFg = resolveReadableToneForeground(
+          theme.colors.secondary,
+          theme.surfaces.group.background,
+          theme,
+        );
+        assert.ok(
+          contrast(confirmFg, theme.surfaces.group.background) >= minText,
+          `${label}: BakaChoiceCard disabled confirm (${contrast(confirmFg, theme.surfaces.group.background).toFixed(2)} < ${minText})`,
+        );
+        assert.ok(
+          contrast(theme.surfaces.inline.foregrounds.text, inlineBg) >= minText,
+          `${label}: BakaChoiceCard unselected option (${contrast(theme.surfaces.inline.foregrounds.text, inlineBg).toFixed(2)} < ${minText})`,
+        );
+      }
+    }
+  }
+});

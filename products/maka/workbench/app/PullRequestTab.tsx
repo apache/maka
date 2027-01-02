@@ -19,7 +19,7 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Popover, Tab, Tabs, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
@@ -50,7 +50,9 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
-  dropdownMotionConfig,
+  Popover,
+  Tab,
+  Tabs,
   resolveActionFocusStyle,
   resolveControlStyle,
   resolveDisabledStyle,
@@ -401,6 +403,7 @@ export function PullRequestTab(props: {
         }}
       >
         <Tabs
+          variant="pill"
           orientation="horizontal"
           indicatorStyle={{
             top: 0,
@@ -517,7 +520,6 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
-              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
               popupStyle={{
                 ...resolveFloatingSurfaceStyle(theme(), { padding: 12, maxWidth: 320 }),
                 width: 320,
@@ -705,7 +707,6 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
-              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
               popupStyle={{
                 ...resolveFloatingSurfaceStyle(theme(), { padding: 12, maxWidth: 280 }),
                 width: 280,

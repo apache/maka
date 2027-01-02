@@ -23,7 +23,6 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
 
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
-import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   BakaChoiceAutoExpire,
   LanguagePreference,
@@ -90,11 +89,13 @@ import {
 } from './SettingsPage';
 import {
   Button,
-  dropdownMotionConfig,
   floatingSurfaceStyle,
   FONT_WEIGHTS,
   lookRadius,
+  Menu,
+  MenuItem,
   PILL,
+  Select,
   resolveDisabledStyle,
   resolveFocusRingStyle,
   resolveInteractiveTransition,
@@ -518,7 +519,6 @@ function PreferenceEditor(props: {
               align="start"
               offset={6}
               margin={8}
-              {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'start')}
               popupStyle={generalFloatingStyle()}
               trigger={
                 <Button
@@ -685,16 +685,18 @@ function TimePartSelect(props: {
   const terminal = platform.idiom === 'terminal';
   return (
     <Select
-      items={props.choices}
+      options={props.choices.map((choice) => ({
+        value: choice.value,
+        label: choice.title,
+      }))}
       value={props.value}
-      onChange={({ value }) => {
+      onChange={(value) => {
         if (value !== null && value !== props.value) props.onSelect(value);
       }}
       accessibilityLabel={props.label}
       offset={4}
       margin={8}
       align="end"
-      {...dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end')}
       popupStyle={{
         ...generalFloatingStyle(),
         minWidth: 88,

@@ -18,7 +18,7 @@
  */
 
 import { Buffer } from 'buffer';
-import { effect, host as fixture, mount, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, effect, host as fixture, mount, Scroll, signal, Text, View } from 'nsh';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { appearance } from '../../app/appearance';
 import { HistoryAttachments } from '../../app/Attachments';
@@ -39,7 +39,8 @@ import { MarkdownBody } from '../../app/MarkdownBody';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { bindStageShortcuts, ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
-import { useResolvedTheme } from '@maka-agent/ui';
+import { MakaUiProvider, registerHostUiRuntime, useResolvedTheme } from '@maka-agent/ui';
+import { workbenchUiRuntime } from '../../app/uiRuntime';
 
 const SESSION_ID = 'sess-gallery';
 const ROOM_ID = 'room-gallery';
@@ -742,4 +743,11 @@ function Harness() {
   );
 }
 
-mount(() => <Harness />);
+mount(() => {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
+  return (
+    <MakaUiProvider runtime={workbenchUiRuntime}>
+      <Harness />
+    </MakaUiProvider>
+  );
+});

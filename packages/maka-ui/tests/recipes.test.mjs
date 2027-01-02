@@ -107,6 +107,7 @@ import {
   resolveSegmentedRecipe,
   resolveSurfaceStyle,
   resolveSheetDialogMotion,
+  resolveTabRecipe,
   resolveSwitchRecipe,
   resolveTabStripRecipe,
   resolveTextFieldRecipe,
@@ -889,6 +890,12 @@ test('bauhaus and zero-radius sharp looks enforce 0px corners across all compone
       assert.equal(resolvePillRecipe(theme, { tone: 'accent', size: 'md' }).borderRadius, 0);
       assert.equal(resolveSegmentedRecipe(theme).wellRadius, 0);
       assert.equal(resolveSegmentedRecipe(theme).segmentRadius, 0);
+      for (const variant of ['underline', 'pill', 'segmented', 'strip']) {
+        const tab = resolveTabRecipe(theme, { variant });
+        assert.equal(tab.trackRadius, 0, `variant ${variant} trackRadius must stay 0px`);
+        assert.equal(tab.tabRadius, 0, `variant ${variant} tabRadius must stay 0px`);
+        assert.equal(tab.indicatorRadius, 0, `variant ${variant} indicatorRadius must stay 0px`);
+      }
       assert.equal(resolveComposerTrayStyle(theme).borderRadius, 0);
       assert.equal(resolveAsyncProgressRecipe(theme, 'panel', 'running').trackRadius, 0);
       assert.equal(resolveCollectionRecipe(theme).skeletonRowRadius, 0);
@@ -1323,4 +1330,67 @@ test('resolveSheetDialogMotion enforces reducedMotion for animations and iOS zoo
   });
   assert.equal(reduced.animation, 'none');
   assert.equal(reduced.ios?.zoomTransition, undefined);
+});
+
+test('resolveTabRecipe passes WCAG AA/AAA across all 36 built-in themes, all 4 variants, and enforces selected != hover', () => {
+  for (const [lookId, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const minText = highContrast ? 7.0 : 4.5;
+        const minUi = highContrast ? 4.5 : 3.0;
+        for (const variant of ['underline', 'pill', 'segmented', 'strip']) {
+          for (const surface of ['canvas', 'panel', 'group', 'sheet', 'modal']) {
+            const tab = resolveTabRecipe(theme, { variant, surface });
+            const label = `${lookId}/${scheme}/hc=${highContrast}/${variant}/${surface}`;
+            const hostBg =
+              variant === 'segmented'
+                ? tab.trackBackgroundColor
+                : theme.surfaces[surface].background;
+            const hoverBg = resolveOpaqueLayer(tab.hoverBackgroundColor, hostBg);
+            const pressBg = resolveOpaqueLayer(tab.pressBackgroundColor, hostBg);
+            const selectedBg =
+              variant === 'underline'
+                ? hostBg
+                : resolveOpaqueLayer(tab.indicatorBackgroundColor, hostBg);
+
+            assert.ok(
+              contrast(tab.selectedTextColor, selectedBg) >= minText,
+              `${label}: selectedText ${contrast(tab.selectedTextColor, selectedBg).toFixed(2)} < ${minText}`,
+            );
+            for (const [stateName, bg] of [
+              ['rest', hostBg],
+              ['hover', hoverBg],
+              ['press', pressBg],
+            ]) {
+              assert.ok(
+                contrast(tab.unselectedTextColor, bg) >= minText,
+                `${label}: unselectedText on ${stateName} ${contrast(tab.unselectedTextColor, bg).toFixed(2)} < ${minText}`,
+              );
+            }
+            assert.ok(
+              contrast(tab.disabledTextColor, hostBg) >= minText,
+              `${label}: disabledText ${contrast(tab.disabledTextColor, hostBg).toFixed(2)} < ${minText}`,
+            );
+            if (variant === 'underline') {
+              assert.ok(
+                contrast(tab.indicatorBackgroundColor, hostBg) >= minUi,
+                `${label}: underline indicator ${contrast(tab.indicatorBackgroundColor, hostBg).toFixed(2)} < ${minUi}`,
+              );
+            } else {
+              assert.notEqual(
+                tab.indicatorBackgroundColor,
+                tab.hoverBackgroundColor,
+                `${label}: selected indicator must never reuse hover fill`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
 });

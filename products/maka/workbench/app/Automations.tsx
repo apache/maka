@@ -33,17 +33,16 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Popover } from 'nsh/base';
 import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Popover,
   SearchClearButton,
   SegmentedControl,
   StatusDot as MakaStatusDot,
   darkBackground,
-  dropdownMotionConfig,
   layeredColor,
   resolveControlStyle,
   resolveDisabledStyle,
@@ -504,7 +503,6 @@ function SessionPicker(props: {
     <FieldLabel label={tr('Target conversation')} error={props.error}>
       <Popover
         open={open()}
-        {...dropdownMotionConfig(theme())}
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
@@ -741,7 +739,6 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
-          {...dropdownMotionConfig(theme(), 'bottom', 'start')}
           popupStyle={{
             ...resolveFloatingSurfaceStyle(theme()),
             width: 300,

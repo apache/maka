@@ -59,6 +59,7 @@ import {
   DISCLOSURE_LEADING_SLOT,
   DisclosureChevron,
   FONT_SIZES,
+  MOTION_TW,
   Tooltip,
   animateDisclosure,
   layeredColor,
@@ -453,7 +454,7 @@ function InlineSummaryTrigger(props: {
     if (platform.idiom === 'terminal') return undefined;
     const transition = reduceMotion()
       ? ''
-      : ' transition-opacity duration-150 ease-[cubic-bezier(0,0,0.2,1)]';
+      : ` transition-opacity duration-150 ${MOTION_TW.easeOut} ${MOTION_TW.reduce}`;
     if (props.emphasized()) return `opacity-100${transition}`;
     return `opacity-70 hover:opacity-100 focus:opacity-100${transition}`;
   };
@@ -717,7 +718,7 @@ export function TurnSummary(props: {
     <View
       class={
         hasMergedHeader() && !reduceMotion()
-          ? `transition-colors duration-${useResolvedTheme().motion.release} ease-[cubic-bezier(${useResolvedTheme().motion.easeCurve.join(',')})]`
+          ? `transition-colors duration-${useResolvedTheme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
           : undefined
       }
       style={{

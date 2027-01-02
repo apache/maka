@@ -32,13 +32,12 @@ import {
   type ListRef,
   type ViewRef,
 } from 'nsh';
-import { Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
   Button,
-  dropdownMotionConfig,
+  Popover,
   floatingSurfaceStyle,
   FONT_SIZES,
   FONT_WEIGHTS,
@@ -382,7 +381,6 @@ export function InlineSections(props: {
         align={align}
         offset={6}
         margin={8}
-        {...dropdownMotionConfig(theme(), 'bottom', align)}
         popupStyle={{ ...floatingSurfaceStyle(theme()), padding: 6 }}
         trigger={
           <Button
@@ -503,7 +501,6 @@ function CompactTocRail(props: {
     >
       <Popover
         open={mode() !== 'closed'}
-        {...dropdownMotionConfig(useResolvedTheme(), 'right', 'center')}
         onOpenChange={({ reason }) => {
           if (reason !== 'triggerPress') return;
           clearClose();

@@ -46,6 +46,7 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
   MenuItem,
   PILL,
   Popover,
@@ -471,7 +472,7 @@ export function RoomEmojiPickerPopover(props: {
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-transform duration-[${theme().motion.press}ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:bg-[${theme().surfaces.floating.states.hover}] focus:bg-[${theme().surfaces.floating.states.hover}] active:scale-[${theme().motion.pressScaleIcon}]`}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-transform duration-[${theme().motion.press}ms] ${MOTION_TW.ease} ${MOTION_TW.reduce} hover:bg-[${theme().surfaces.floating.states.hover}] focus:bg-[${theme().surfaces.floating.states.hover}] active:scale-[${theme().motion.pressScaleIcon}]`}
         searchPrefix={<Icon name="search" size={13} color={theme().colors.muted} />}
         searchSuffix={
           <Button
@@ -695,7 +696,7 @@ export function RoomQuickReactBar(props: {
                   }}
                   class={
                     motionEnabled()
-                      ? `transition-transform duration-150 ease-[cubic-bezier(${REACTION_EASE_OUT.join(',')})]`
+                      ? `transition-transform duration-150 ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                       : undefined
                   }
                   style={{

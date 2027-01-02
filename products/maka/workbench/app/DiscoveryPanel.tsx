@@ -31,7 +31,6 @@ import {
   inputAction,
   windowSize,
 } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
 import type {
   AgentScheduledDetail,
   AgentScheduledSummary,
@@ -97,8 +96,9 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
+  Menu,
+  MenuItem,
   SegmentedControl,
-  dropdownMotionConfig,
   resolveFloatingSurfaceStyle,
   resolveFocusRingStyle,
   resolveHeaderControlStyle,
@@ -1154,7 +1154,6 @@ export function DiscoveryDialog(
                 align="end"
                 offset={4}
                 margin={8}
-                {...dropdownMotionConfig(theme(), 'bottom', 'end')}
                 popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 144 }}
                 trigger={
                   <Button

@@ -18,12 +18,11 @@
  */
 
 import { platform, Text, View, windowSize } from 'nsh';
-import { Select } from 'nsh/base';
 import {
   FONT_SIZES,
   FONT_WEIGHTS,
+  Select,
   Tooltip,
-  dropdownMotionConfig,
   resolveComposerIconSlotStyle,
   resolveComposerToolbarControlStyle,
   resolveComposerToolbarMetrics,
@@ -64,7 +63,6 @@ export function RecentWorkspaces(props: {
       : '';
   const iconOnly = () => useToolbarCompact();
   const metrics = () => resolveComposerToolbarMetrics(theme(), { touch: isTouch() });
-  const dropdown = () => dropdownMotionConfig(theme(), 'top', 'start');
   const triggerTone = (role: 'muted' | 'secondary') => {
     const t = theme();
     const bg = t.surfaces.sheet.background;
@@ -89,18 +87,18 @@ export function RecentWorkspaces(props: {
       accessibilityLabel={tr('Choose composer workspace')}
       disabled={props.disabled()}
       value={props.path() || null}
-      items={[
+      options={[
         ...props.recent().map((item) => ({
           value: item.path,
-          title: tr('Use folder {path}', { path: item.path }),
+          label: tr('Use folder {path}', { path: item.path }),
         })),
         {
           value: 'browse',
-          title: tr('Choose another folder…'),
+          label: tr('Choose another folder…'),
           ...(props.recent().length ? { group: 'actions' } : {}),
         },
       ]}
-      onChange={({ value }) => {
+      onChange={(value) => {
         if (value === 'browse') props.browse();
         else {
           const selected = props.recent().find((item) => item.path === value);
@@ -113,11 +111,8 @@ export function RecentWorkspaces(props: {
       align="start"
       offset={8}
       margin={8}
-      popupStartingStyle={dropdown().popupStartingStyle}
-      popupEndingStyle={dropdown().popupEndingStyle}
       popupStyle={{
         ...resolveFloatingSurfaceStyle(theme()),
-        ...dropdown().popupTransitionStyle,
         width: 260,
         maxHeight: Math.min(380, windowSize().height - 32),
       }}

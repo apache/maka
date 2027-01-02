@@ -47,12 +47,13 @@ import { appearance } from './appearance';
 import {
   FONT_SIZES,
   sideMarkPalette,
+  darkBackground,
   FONT_WEIGHTS,
+  resolveOpaqueLayer,
   resolveReadableToneAcross,
   resolveReadingTextStyle,
   resolveThemeNominalRadius,
   useResolvedTheme,
-  withAlpha,
   type ResolvedTheme,
 } from '@maka-agent/ui';
 
@@ -141,6 +142,20 @@ export function chatMarkdownStyles(options: {
     [theme.surfaces.panel.background, theme.surfaces.group.background],
     { dark: theme.dark, highContrast: theme.highContrast },
   );
+  const codeColor = terminal
+    ? resolveReadableToneAcross(color, [theme.surfaces.group.background], {
+        dark: darkBackground(theme.surfaces.group.background),
+        highContrast: theme.highContrast,
+      })
+    : resolveReadableToneAcross(
+        color,
+        [
+          theme.surfaces.panel.background,
+          theme.surfaces.sheet.background,
+          theme.surfaces.group.background,
+        ].map((bg) => resolveOpaqueLayer(theme.states.hover, bg)),
+        { dark: theme.dark, highContrast: theme.highContrast },
+      );
   const headingStyle = (
     fontSize: number,
     standardLineHeight: number,
@@ -227,17 +242,14 @@ export function chatMarkdownStyles(options: {
     link: { color: linkColor, textDecorationColor: linkColor },
     ...resolveSideMarkStyles(theme),
     code: {
-      color,
+      color: codeColor,
       ...(terminal
         ? { backgroundColor: theme.surfaces.group.background }
         : {
             fontSize: compact
               ? FONT_SIZES.small
               : Math.max(FONT_SIZES.small, Math.round(reading.fontSize * 0.875)),
-            backgroundColor: withAlpha(
-              theme.colors.text,
-              theme.dark ? (theme.highContrast ? 0.16 : 0.1) : theme.highContrast ? 0.1 : 0.065,
-            ),
+            backgroundColor: theme.states.hover,
             borderRadius: r(5),
             paddingHorizontal: compact ? 4 : 5,
             paddingVertical: compact ? 1 : 1.5,

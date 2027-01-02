@@ -33,7 +33,6 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { Tab, Tabs } from 'nsh/base';
 import {
   Button,
   FONT_SIZES,
@@ -43,6 +42,8 @@ import {
   PILL,
   Popover,
   SearchClearButton,
+  Tab,
+  Tabs,
   Tooltip,
   darkBackground,
   layeredColor,
@@ -3377,6 +3378,7 @@ export function RoomInspectorPane(props: {
       }}
     >
       <Tabs
+        variant="pill"
         orientation="horizontal"
         style={{
           flexDirection: 'row',

@@ -120,6 +120,7 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
   Menu,
   MenuItem,
   MenuSeparator,
@@ -129,6 +130,7 @@ import {
   darkBackground,
   floatingSurfaceStyle,
   layeredColor,
+  proportionalLineHeight,
   resolveButtonRecipe,
   resolveControlStyle,
   resolveFocusRingStyle,
@@ -142,6 +144,7 @@ import {
   resolveSidebarLabelStyle,
   resolveSidebarSelectedRowInteractiveColors,
   resolveSidebarSelectedRowStyle,
+  resolveThemeCornerRadius,
   resolveThemeNominalRadius,
   useResolvedTheme,
   type ResolvedTheme,
@@ -1401,29 +1404,42 @@ export function createRoomWorkspace(options: {
                         />
                       }
                     >
-                      <View
-                        style={{
-                          minWidth: 16,
-                          height: 16,
-                          paddingHorizontal: 4,
-                          borderRadius: 8,
-                          backgroundColor: resolveOnSolidColor(pal().accent, theme()).fill,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <Text
-                          style={{
-                            ...captionText(),
-                            fontSize: 10,
-                            lineHeight: 12,
-                            color: resolveOnSolidColor(pal().accent, theme()).foreground,
-                            fontVariant: ['tabular-nums'],
-                          }}
-                        >
-                          {unreadCount() > 99 ? '99+' : String(unreadCount())}
-                        </Text>
-                      </View>
+                      {(() => {
+                        const badgeFontSize = () => theme().typography.fontSizes.small;
+                        const badgeLineHeight = () =>
+                          proportionalLineHeight(badgeFontSize(), theme().terminal);
+                        const badgeMinHeight = () => Math.max(18, badgeLineHeight());
+                        return (
+                          <View
+                            style={{
+                              minWidth: badgeMinHeight(),
+                              minHeight: badgeMinHeight(),
+                              paddingHorizontal: 5,
+                              borderRadius: theme().terminal
+                                ? 0
+                                : resolveThemeCornerRadius(theme(), {
+                                    kind: 'capsule',
+                                    height: badgeMinHeight(),
+                                  }),
+                              backgroundColor: resolveOnSolidColor(pal().accent, theme()).fill,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Text
+                              style={{
+                                ...captionText(),
+                                fontSize: badgeFontSize(),
+                                lineHeight: badgeLineHeight(),
+                                color: resolveOnSolidColor(pal().accent, theme()).foreground,
+                                fontVariant: ['tabular-nums'],
+                              }}
+                            >
+                              {unreadCount() > 99 ? '99+' : String(unreadCount())}
+                            </Text>
+                          </View>
+                        );
+                      })()}
                     </If>
                   </If>
                 }
@@ -4977,7 +4993,7 @@ export function RoomTimeline(props: {
                     class={
                       platform.idiom === 'terminal'
                         ? undefined
-                        : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+                        : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                     }
                     startingClass={
                       platform.idiom === 'terminal'

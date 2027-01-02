@@ -30,7 +30,6 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Tab } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 
 import type {
@@ -67,6 +66,7 @@ import {
   PILL,
   Popover,
   SearchClearButton,
+  Tab,
   Tooltip,
   alphaHex,
   dropdownMotionConfig,

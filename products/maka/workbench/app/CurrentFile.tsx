@@ -47,8 +47,6 @@ import {
   type EditorRef,
   type EditorSearchResult,
   type EditorSelection,
-  MenuItem,
-  Popover,
   TextView,
 } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
@@ -110,6 +108,8 @@ import {
   AnimatedOverlay,
   Button,
   FONT_SIZES,
+  MenuItem,
+  Popover,
   SegmentedControl,
   Tooltip,
   dropdownMotionConfig,
@@ -2198,7 +2198,6 @@ function SourceEditorView(props: {
           align="end"
           offset={4}
           margin={8}
-          {...dropdownMotionConfig(theme(), 'bottom', 'end')}
           open={fileMenu()}
           onOpenChange={({ open }) => fileMenu.set(open)}
           popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 166 }}

@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, inputAction, List, Scroll, signal, Text, View, type JSX } from 'nsh';
-import { ContextMenu, Menu } from 'nsh/base';
+import { ContextMenu } from 'nsh/base';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import type { AgentSession, AgentSessionPage } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
@@ -32,6 +32,7 @@ import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycl
 import {
   Button,
   FONT_SIZES,
+  Menu,
   Tooltip,
   dropdownMotionConfig,
   lookRadius,
@@ -495,7 +496,6 @@ export function SessionTree(props: {
                               align="end"
                               offset={4}
                               margin={8}
-                              {...dropdownMotionConfig(theme(), 'bottom', 'end')}
                               popupStyle={resolveFloatingSurfaceStyle(theme())}
                               trigger={
                                 <Button

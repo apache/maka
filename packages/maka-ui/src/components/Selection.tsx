@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  context,
   effect,
   signal,
   split,
@@ -31,8 +32,8 @@ import {
 import {
   Select as BaseSelect,
   Switch as BaseSwitch,
-  Tab,
-  Tabs,
+  Tab as BaseTab,
+  Tabs as BaseTabs,
   type SelectItem,
   type SelectProps as BaseSelectProps,
   type SwitchProps as BaseSwitchProps,
@@ -44,11 +45,19 @@ import {
   concentricRadius,
   layeredColor,
   proportionalLineHeight,
+  type SurfaceLevel,
 } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
 import { dropdownMotionConfig } from './Overlays.tsx';
-import { resolveSegmentedRecipe, resolveSwitchRecipe, resolveTabStripRecipe } from './recipes.ts';
+import {
+  resolveInteractiveTransition,
+  resolveSegmentedRecipe,
+  resolveSwitchRecipe,
+  resolveTabRecipe,
+  resolveTabStripRecipe,
+  type TabVariant,
+} from './recipes.ts';
 
 export type SwitchProps = Omit<BaseSwitchProps, 'onChange'> & {
   checked: boolean;
@@ -525,7 +534,7 @@ export function SegmentedControl<T extends string = string>(
   const countSize = () => theme().typography.fontSizes.caption;
 
   return (
-    <Tabs
+    <BaseTabs
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
       style={[
@@ -560,7 +569,7 @@ export function SegmentedControl<T extends string = string>(
           const isSelected = () => option().value === props.value;
           const isDisabled = () => Boolean(props.disabled || option().disabled);
           return (
-            <Tab
+            <BaseTab
               testID={option().testID}
               accessibilityLabel={option().accessibilityLabel ?? option().label}
               selected={isSelected()}
@@ -639,11 +648,263 @@ export function SegmentedControl<T extends string = string>(
                   {String(option().count)}
                 </Text>
               </If>
-            </Tab>
+            </BaseTab>
           );
         }}
       </Each>
-    </Tabs>
+    </BaseTabs>
+  );
+}
+
+type TabListConfig = {
+  variant: () => TabVariant;
+  surface: () => SurfaceLevel;
+  size: () => 'sm' | 'md';
+};
+
+const TabListContext = context<TabListConfig>({
+  variant: () => 'pill',
+  surface: () => 'panel',
+  size: () => 'md',
+});
+
+export type TabsProps = BaseTabsProps & {
+  /** Visual presentation: `underline`, `pill`, `segmented`, or `strip`. Defaults to `'pill'`. */
+  variant?: TabVariant;
+  /** Backing surface used for WCAG contrast solving (defaults to `'panel'`). */
+  surface?: SurfaceLevel;
+  /** Control density (defaults to `'md'`). */
+  size?: 'sm' | 'md';
+};
+
+/**
+ * Layer 3 composable tab list built on `nsh/base` `Tabs`.
+ * Applies theme-verified `resolveTabRecipe` surfaces, indicators, concentric/0px corners,
+ * and broadcasts `variant`/`surface`/`size` to descendant `Tab` items.
+ */
+export function Tabs(props: TabsProps): JSX.Element {
+  const [own, rest] = split(props, [
+    'variant',
+    'surface',
+    'size',
+    'style',
+    'indicatorStyle',
+    'children',
+  ]);
+  const theme = () => useResolvedTheme();
+  const variant = () => own.variant ?? 'pill';
+  const surface = () => own.surface ?? 'panel';
+  const size = () => own.size ?? 'md';
+  const recipe = () =>
+    resolveTabRecipe(theme(), {
+      variant: variant(),
+      surface: surface(),
+      size: size(),
+    });
+
+  const baseStyle = (): ViewStyle => {
+    const r = recipe();
+    const isHorizontal = (rest.orientation ?? 'horizontal') !== 'vertical';
+    const base: ViewStyle = {
+      flexDirection: isHorizontal ? 'row' : 'column',
+      alignItems: r.variant === 'underline' && isHorizontal ? 'stretch' : 'center',
+      gap: r.trackGap,
+    };
+    if (r.variant === 'segmented') {
+      base.padding = r.trackPadding;
+      base.borderRadius = r.trackRadius;
+      base.backgroundColor = r.trackBackgroundColor;
+      if (r.trackBorderWidth > 0 && r.trackBorderColor) {
+        base.borderWidth = r.trackBorderWidth;
+        base.borderColor = r.trackBorderColor;
+      }
+      if (r.trackBoxShadow) base.boxShadow = r.trackBoxShadow;
+    } else if (r.variant === 'underline' && r.trackBorderWidth > 0 && r.trackBorderColor) {
+      base.borderBottomWidth = r.trackBorderWidth;
+      base.borderBottomColor = r.trackBorderColor;
+    }
+    return base;
+  };
+
+  const defaultIndicatorStyle = (): ViewStyle | undefined => {
+    if (theme().terminal || variant() === 'strip') return undefined;
+    const r = recipe();
+    if (r.variant === 'underline') {
+      return {
+        bottom: 0,
+        height: 2,
+        marginHorizontal: 8,
+        borderRadius: r.indicatorRadius,
+        backgroundColor: r.indicatorBackgroundColor,
+      };
+    }
+    return {
+      top: r.trackPadding,
+      bottom: r.trackPadding,
+      borderRadius: r.indicatorRadius,
+      backgroundColor: r.indicatorBackgroundColor,
+      ...(r.indicatorBoxShadow ? { boxShadow: r.indicatorBoxShadow } : {}),
+      ...(r.indicatorBorderWidth > 0 && r.indicatorBorderColor
+        ? { borderWidth: r.indicatorBorderWidth, borderColor: r.indicatorBorderColor }
+        : {}),
+    };
+  };
+
+  const Provider = TabListContext.Provider;
+
+  return (
+    <BaseTabs
+      orientation="horizontal"
+      {...rest}
+      style={[baseStyle(), own.style]}
+      indicatorStyle={
+        own.indicatorStyle !== undefined
+          ? [defaultIndicatorStyle(), own.indicatorStyle]
+          : defaultIndicatorStyle()
+      }
+    >
+      <Provider value={{ variant, surface, size }}>{own.children}</Provider>
+    </BaseTabs>
+  );
+}
+
+export type TabProps = BaseTabProps & {
+  /** Optional text label rendered with contrast-verified colors and `proportionalLineHeight`. */
+  label?: string;
+  /** Override inherited `Tabs` variant. */
+  variant?: TabVariant;
+  /** Override inherited `Tabs` backing surface. */
+  surface?: SurfaceLevel;
+  /** Override inherited `Tabs` density. */
+  size?: 'sm' | 'md';
+  textStyle?: TextStyle;
+};
+
+/**
+ * Layer 3 composable tab item built on `nsh/base` `Tab`.
+ * Inherits `variant`/`surface`/`size` from its enclosing `Tabs`, enforces distinct
+ * selected vs. hover states, focus-visible ring, disabled styling, and reduced-motion transitions.
+ */
+function styleHasHeight(style: unknown): boolean {
+  if (!style || typeof style !== 'object') return false;
+  if (Array.isArray(style)) return style.some(styleHasHeight);
+  const rec = style as Record<string, unknown>;
+  return rec.height !== undefined || rec.minHeight !== undefined;
+}
+
+export function Tab(props: TabProps): JSX.Element {
+  const hasHoverProp = 'hoverStyle' in props;
+  const hasActiveProp = 'activeStyle' in props;
+  const [own, rest] = split(props, [
+    'label',
+    'variant',
+    'surface',
+    'size',
+    'textStyle',
+    'style',
+    'hoverStyle',
+    'activeStyle',
+    'focusVisibleStyle',
+    'disabledStyle',
+    'accessibilityLabel',
+    'children',
+  ]);
+  const theme = () => useResolvedTheme();
+  const list = TabListContext();
+  const variant = () => own.variant ?? list.variant();
+  const surface = () => own.surface ?? list.surface();
+  const size = () => own.size ?? list.size();
+  const recipe = () =>
+    resolveTabRecipe(theme(), {
+      variant: variant(),
+      surface: surface(),
+      size: size(),
+    });
+  const isSelected = () => Boolean(rest.selected);
+  const labelSize = () =>
+    size() === 'sm' ? theme().typography.fontSizes.small : theme().typography.fontSizes.secondary;
+  const tabBackgroundColor = () => {
+    if (theme().terminal && isSelected()) return theme().colors.raised;
+    if (variant() === 'strip' && isSelected()) return recipe().indicatorBackgroundColor;
+    return 'transparent';
+  };
+
+  return (
+    <BaseTab
+      {...rest}
+      accessibilityLabel={own.accessibilityLabel ?? own.label ?? undefined}
+      hoverStyle={
+        hasHoverProp
+          ? own.hoverStyle
+          : isSelected() && variant() !== 'underline'
+            ? undefined
+            : { backgroundColor: recipe().hoverBackgroundColor }
+      }
+      activeStyle={
+        hasActiveProp
+          ? own.activeStyle
+          : isSelected() && variant() !== 'underline'
+            ? undefined
+            : { backgroundColor: recipe().pressBackgroundColor }
+      }
+      focusVisibleStyle={
+        own.focusVisibleStyle !== undefined
+          ? own.focusVisibleStyle
+          : theme().terminal
+            ? { backgroundColor: theme().colors.pressed }
+            : {
+                outlineWidth: 2,
+                outlineStyle: 'solid',
+                outlineColor: theme().states.focusRing,
+                outlineOffset: 0,
+              }
+      }
+      disabledStyle={
+        own.disabledStyle !== undefined
+          ? own.disabledStyle
+          : theme().terminal
+            ? undefined
+            : { opacity: 0.45 }
+      }
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          ...(styleHasHeight(own.style) ? {} : { minHeight: recipe().tabMinHeight }),
+          paddingHorizontal: recipe().tabPaddingHorizontal,
+          borderRadius: recipe().tabRadius,
+          backgroundColor: tabBackgroundColor(),
+          ...resolveInteractiveTransition(theme()),
+        },
+        own.style,
+      ]}
+    >
+      {own.children !== undefined ? (
+        own.children
+      ) : (
+        <If when={own.label !== undefined}>
+          <Text
+            style={[
+              {
+                fontSize: labelSize(),
+                lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
+                fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                color: rest.disabled
+                  ? recipe().disabledTextColor
+                  : isSelected()
+                    ? recipe().selectedTextColor
+                    : recipe().unselectedTextColor,
+                numberOfLines: 1,
+              },
+              own.textStyle,
+            ]}
+          >
+            {own.label}
+          </Text>
+        </If>
+      )}
+    </BaseTab>
   );
 }
 
@@ -664,7 +925,7 @@ export function TabStrip(props: TabStripProps): JSX.Element {
   const recipe = () => resolveTabStripRecipe(theme());
 
   return (
-    <Tabs
+    <BaseTabs
       {...rest}
       orientation={orientation()}
       style={[{ flexDirection: orientation() === 'vertical' ? 'column' : 'row' }, own.style]}
@@ -688,7 +949,7 @@ export function TabStrip(props: TabStripProps): JSX.Element {
       ]}
     >
       {own.children}
-    </Tabs>
+    </BaseTabs>
   );
 }
 
@@ -706,7 +967,7 @@ export function TabStripItem(props: TabStripItemProps): JSX.Element {
   const animated = () => !theme().terminal && !theme().reducedMotion;
 
   return (
-    <Tab
+    <BaseTab
       {...rest}
       focusVisibleStyle={
         own.focusVisibleStyle ??
@@ -733,6 +994,6 @@ export function TabStripItem(props: TabStripItemProps): JSX.Element {
       ]}
     >
       {own.children}
-    </Tab>
+    </BaseTab>
   );
 }

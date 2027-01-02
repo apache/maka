@@ -20,9 +20,13 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import {
+  FLAT_TEXT_ALPHA_RATCHET,
+  NSH_BASE_CONTROL_RATCHET,
+  RAW_CUBIC_BEZIER_RATCHET,
+  SMALL_FONT_SIZE_RATCHET,
   countFlatTextAlphaCalls,
   countRawCubicBezier,
   countSmallFontSizes,
@@ -247,30 +251,83 @@ test('runDesignGuards hard-blocks regressions in packages/maka-ui, plugins, web-
   }
 });
 
-test('runDesignGuards rejects ratchet baseline increases and flags stale entries when files shrink', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-design-ratchet-'));
+test('products/maka/workbench/* has zero remaining ratchet debt and hard-blocks regressions', () => {
+  for (const [name, ratchet] of [
+    ['NSH_BASE_CONTROL_RATCHET', NSH_BASE_CONTROL_RATCHET],
+    ['SMALL_FONT_SIZE_RATCHET', SMALL_FONT_SIZE_RATCHET],
+    ['FLAT_TEXT_ALPHA_RATCHET', FLAT_TEXT_ALPHA_RATCHET],
+    ['RAW_CUBIC_BEZIER_RATCHET', RAW_CUBIC_BEZIER_RATCHET],
+  ]) {
+    const wbEntries = Object.keys(ratchet).filter((p) => p.startsWith('products/maka/workbench/'));
+    assert.deepEqual(wbEntries, [], `${name} must have zero workbench/* entries`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-design-wb-zero-'));
   try {
     mkdirSync(join(dir, 'products/maka/workbench/app'), { recursive: true });
-    // Ratcheted file BakaPanel.tsx has smallFont baseline 1; putting 2 must fail, while
-    // ratcheted file Workbench.tsx has Menu/Popover baseline; adding Dialog must fail.
     writeFileSync(
-      join(dir, 'products/maka/workbench/app/BakaPanel.tsx'),
-      'export const a = { fontSize: 10, b: { fontSize: 11 } };\n',
+      join(dir, 'products/maka/workbench/app/Regression.tsx'),
+      "import { Popover } from 'nsh/base';\nexport const x = [Popover, { fontSize: 10 }, withAlpha(theme.colors.text, 0.05), 'cubic-bezier(0.22, 1, 0.36, 1)'];\n",
     );
-    writeFileSync(
-      join(dir, 'products/maka/workbench/app/Workbench.tsx'),
-      "import { Dialog, Menu } from 'nsh/base'; export const x = [Dialog, Menu];\n",
-    );
+    const { violations } = runDesignGuards(dir, { checkStale: false });
+    assert.deepEqual(violations.nshBaseControls, [
+      'products/maka/workbench/app/Regression.tsx: Popover',
+    ]);
+    assert.deepEqual(violations.smallFontSizes, [
+      'products/maka/workbench/app/Regression.tsx (1 > baseline 0)',
+    ]);
+    assert.deepEqual(violations.flatTextAlpha, [
+      'products/maka/workbench/app/Regression.tsx (1 > baseline 0)',
+    ]);
+    assert.deepEqual(violations.rawCubicBezier, [
+      'products/maka/workbench/app/Regression.tsx (1 > baseline 0)',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runDesignGuards rejects ratchet baseline increases and flags stale entries when files shrink', () => {
+  const smallEntry = Object.entries(SMALL_FONT_SIZE_RATCHET)[0];
+  const nshEntry = Object.entries(NSH_BASE_CONTROL_RATCHET).find(([, syms]) => syms.length >= 2);
+  if (!smallEntry && !nshEntry) return;
+
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ui-design-ratchet-'));
+  try {
+    if (smallEntry) {
+      const [rel, baseCount] = smallEntry;
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      const items = Array.from({ length: baseCount + 1 }, (_, i) => `k${i}: { fontSize: 10 }`).join(
+        ', ',
+      );
+      writeFileSync(join(dir, rel), `export const a = { ${items} };\n`);
+    }
+    if (nshEntry) {
+      const [rel, syms] = nshEntry;
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      const extraSym = ['Dialog', 'Switch', 'Select', 'Tabs', 'Tooltip', 'Popover', 'Menu'].find(
+        (s) => !syms.includes(s),
+      );
+      writeFileSync(
+        join(dir, rel),
+        `import { ${syms[0]}, ${extraSym} } from 'nsh/base'; export const x = [${syms[0]}, ${extraSym}];\n`,
+      );
+    }
     const { violations, stale } = runDesignGuards(dir, { checkStale: true });
-    assert.ok(
-      violations.smallFontSizes.includes(
-        'products/maka/workbench/app/BakaPanel.tsx (2 > baseline 1)',
-      ),
-    );
-    assert.ok(
-      violations.nshBaseControls.includes('products/maka/workbench/app/Workbench.tsx: Dialog'),
-    );
-    assert.ok(stale.nshBaseControls.includes('products/maka/workbench/app/Workbench.tsx: Popover'));
+    if (smallEntry) {
+      const [rel, baseCount] = smallEntry;
+      assert.ok(
+        violations.smallFontSizes.includes(`${rel} (${baseCount + 1} > baseline ${baseCount})`),
+      );
+    }
+    if (nshEntry) {
+      const [rel, syms] = nshEntry;
+      const extraSym = ['Dialog', 'Switch', 'Select', 'Tabs', 'Tooltip', 'Popover', 'Menu'].find(
+        (s) => !syms.includes(s),
+      );
+      assert.ok(violations.nshBaseControls.includes(`${rel}: ${extraSym}`));
+      assert.ok(stale.nshBaseControls.includes(`${rel}: ${syms.slice(1).join(', ')}`));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

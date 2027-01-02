@@ -18,13 +18,10 @@
  */
 
 import {
-  cleanup,
-  effect,
   keyboardFrame,
   platform,
   safeArea,
   signal,
-  split,
   Text,
   untracked,
   View,
@@ -33,8 +30,8 @@ import {
   type Signal,
   type ViewStyle,
 } from 'nsh';
-import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import {
+  Dialog,
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
@@ -73,121 +70,10 @@ export const hasOpenModalSurface = (insideDialog = false) =>
   openModalSurfaces()() > (insideDialog ? 1 : 0);
 
 /**
- * Main-window modal `<Dialog>` wrapper: tracks mounted modal dialogs so page-level
- * `Escape` bindings (such as Settings) yield while any main-window dialog is open.
+ * Main-window modal `<Dialog>` alias backed by Layer 3 `@maka-agent/ui` `Dialog`,
+ * which tracks open modal surfaces via `UiContext.ui.overlays.trackModalSurface()`.
  */
-export function WindowDialog(
-  props: DialogProps & { startingClass?: string; endingClass?: string },
-) {
-  const [anim, dialog] = split(props, ['startingClass', 'endingClass']);
-  if (anim.startingClass == null && anim.endingClass == null) {
-    return (
-      <If when={props.open !== false}>
-        <MountedDialog {...dialog} />
-      </If>
-    );
-  }
-
-  const [body, host] = split(dialog, [
-    'open',
-    'children',
-    'class',
-    'style',
-    'backdropClass',
-    'backdropStyle',
-    'backdropTestID',
-    'onOpenChange',
-    'onClose',
-  ]);
-  const theme = () => useResolvedTheme();
-  const animated = () => !theme().terminal && !theme().reducedMotion;
-  const phase = signal<'open' | 'closing' | 'closed'>('closed');
-  const close = () => {
-    if (untracked(phase) === 'open') phase.set('closing');
-  };
-  effect(() => {
-    if (body.open !== false) phase.set('open');
-    else close();
-  });
-  const cancel = ({ reason }: { reason: DialogChangeReason }) => {
-    if (phase() !== 'open') return;
-    host.onCancel?.({ reason });
-    const allowed =
-      reason === 'swipe'
-        ? host.closeOnSwipe
-        : reason === 'cancel'
-          ? host.closeOnEscape
-          : host.closeOnBackdropPress;
-    if (allowed !== false) {
-      close();
-      body.onOpenChange?.({ open: false, reason });
-    }
-  };
-  const duration = () =>
-    phase() === 'open' ? theme().motion.overlayEnter : theme().motion.overlayExit;
-  return (
-    <If when={phase() !== 'closed'}>
-      <MountedDialog
-        {...host}
-        animation="none"
-        closeOnEscape={false}
-        closeOnBackdropPress={false}
-        closeOnSwipe={false}
-        onCancel={cancel}
-        style={{ flex: 1, pointerEvents: 'box-none' }}
-      >
-        <If when={body.backdropClass != null || body.backdropStyle != null}>
-          <Presence
-            when={phase() === 'open'}
-            class={
-              animated()
-                ? `absolute inset-0 transition-opacity duration-${duration()} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-                : 'absolute inset-0'
-            }
-            startingClass={!animated() || anim.startingClass == null ? undefined : 'opacity-0'}
-            endingClass={
-              !animated() || anim.endingClass == null
-                ? undefined
-                : `opacity-0 duration-${theme().motion.overlayExit}`
-            }
-            style={phase() === 'open' ? undefined : { pointerEvents: 'none' }}
-          >
-            <View
-              testID={body.backdropTestID}
-              class={`absolute inset-0 ${body.backdropClass ?? ''}`}
-              style={[
-                body.backdropStyle,
-                phase() === 'open' ? undefined : { pointerEvents: 'none' },
-              ]}
-              focusable={false}
-              accessibilityElementsHidden
-              onPress={() => cancel({ reason: 'backdropPress' })}
-            />
-          </Presence>
-        </If>
-        <Presence
-          when={phase() === 'open'}
-          class={
-            animated()
-              ? `transition-[opacity,transform] duration-${duration()} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${body.class ?? ''}`
-              : body.class
-          }
-          style={[body.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
-          startingClass={animated() ? anim.startingClass : undefined}
-          endingClass={animated() ? anim.endingClass : undefined}
-          onClose={() => {
-            if (phase() === 'closing') {
-              phase.set('closed');
-              body.onClose?.();
-            }
-          }}
-        >
-          {body.children}
-        </Presence>
-      </MountedDialog>
-    </If>
-  );
-}
+export const WindowDialog = Dialog;
 
 /** Registers an open modal surface in the window's modal counter; returns an idempotent disposer. */
 export function trackOpenModalSurface(): () => void {
@@ -199,11 +85,6 @@ export function trackOpenModalSurface(): () => void {
     released = true;
     modals.set(Math.max(0, untracked(modals) - 1));
   };
-}
-
-function MountedDialog(props: DialogProps) {
-  cleanup(trackOpenModalSurface());
-  return <Dialog {...props} />;
 }
 
 const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;

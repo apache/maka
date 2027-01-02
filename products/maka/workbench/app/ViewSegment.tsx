@@ -18,10 +18,11 @@
  */
 
 import { Text, type JSX, type TextStyle, type ViewStyle } from 'nsh';
-import { Tab, Tabs } from 'nsh/base';
 import {
   FONT_WEIGHTS,
   PILL,
+  Tab,
+  Tabs,
   resolveDisabledStyle,
   resolveFocusRingStyle,
   resolveInteractiveTransition,
@@ -41,6 +42,8 @@ export function ViewSegmentGroup(props: {
   const recipe = () => resolveViewSegmentRecipe(theme(), props.surface ?? 'panel');
   return (
     <Tabs
+      variant="pill"
+      surface={props.surface ?? 'panel'}
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
       style={{

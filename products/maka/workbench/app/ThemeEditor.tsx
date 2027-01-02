@@ -31,7 +31,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
+import { ColorArea, ColorField, ColorPicker, ColorSlider, Slider } from 'nsh/base';
 import { tr } from './locale';
 import { appearance, colorThemes } from './appearance';
 import {
@@ -89,7 +89,7 @@ import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { MiniWindow, Specimen } from './ThemeSpecimen';
 import {
   Button,
-  dropdownMotionConfig,
+  Popover,
   floatingSurfaceStyle,
   FONT_SIZES,
   PILL,
@@ -603,7 +603,6 @@ function ColorWell(props: {
   change(color: string, save: boolean): void;
 }) {
   const open = signal(false);
-  const popoverMotion = computed(() => dropdownMotionConfig(useResolvedTheme(), 'bottom', 'end'));
   const color = (value: string) => value.slice(0, 7).toLowerCase();
   const thumb = {
     width: 16,
@@ -630,11 +629,8 @@ function ColorWell(props: {
         align="end"
         offset={4}
         margin={8}
-        popupStartingStyle={popoverMotion().popupStartingStyle}
-        popupEndingStyle={popoverMotion().popupEndingStyle}
         popupStyle={{
           ...floatingSurfaceStyle(useResolvedTheme(), { padding: 12 }),
-          ...popoverMotion().popupTransitionStyle,
           width: 248,
           gap: 10,
         }}

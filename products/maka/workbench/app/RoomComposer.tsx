@@ -86,6 +86,7 @@ import {
   COMPOSER_CORNER,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
   PILL,
   actionPressColorOf,
   darkBackground,
@@ -110,7 +111,6 @@ const ROOM_COMPOSER_COLUMN_STYLE = {
   alignSelf: 'center' as const,
   paddingHorizontal: 24,
 };
-const COMPOSER_EASE_OUT = [0.16, 1, 0.3, 1] as const;
 import { tr } from './locale';
 import {
   appendRoomPrompt,
@@ -2075,8 +2075,8 @@ export function RoomComposer(props: {
                     <RoomAvatar
                       id={id}
                       name={() => props.name(id())}
-                      size={14}
-                      fontSize={9}
+                      size={18}
+                      fontSize={FONT_SIZES.small}
                       sessionId={props.sessionId}
                       avatarId={() => props.avatarId?.(id())}
                     />
@@ -2248,8 +2248,8 @@ export function RoomComposer(props: {
                       <RoomAvatar
                         id={id}
                         name={() => props.name(id())}
-                        size={15}
-                        fontSize={9}
+                        size={18}
+                        fontSize={FONT_SIZES.small}
                         sessionId={props.sessionId}
                         avatarId={() => props.avatarId?.(id())}
                       />
@@ -2295,8 +2295,8 @@ export function RoomComposer(props: {
                 <RoomAvatar
                   id={() => activeDefaultResponder()!}
                   name={() => props.name(activeDefaultResponder()!)}
-                  size={15}
-                  fontSize={9}
+                  size={18}
+                  fontSize={FONT_SIZES.small}
                   sessionId={props.sessionId}
                   avatarId={() => props.avatarId?.(activeDefaultResponder()!)}
                 />
@@ -2360,7 +2360,7 @@ export function RoomComposer(props: {
               disabled={!canSend()}
               class={
                 motionEnabled()
-                  ? `transition-colors duration-150 ease-[cubic-bezier(${COMPOSER_EASE_OUT.join(',')})]`
+                  ? `transition-colors duration-150 ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                   : undefined
               }
               style={{

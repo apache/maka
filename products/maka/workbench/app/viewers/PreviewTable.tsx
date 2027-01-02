@@ -25,12 +25,14 @@ import {
   type DataTableStyles,
 } from 'nsh/base';
 import {
+  darkBackground,
   FONT_SIZES,
   FONT_WEIGHTS,
   lookRadius,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
   type ResolvedTheme,
   useResolvedTheme,
-  withAlpha,
 } from '@maka-agent/ui';
 import { tr } from '../locale';
 import type { TableAskController } from './TableAsk';
@@ -73,13 +75,46 @@ export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
   }
 
   const lw = theme.geometry.lineWidth;
+  const inlineBg = theme.surfaces.inline.background;
+  const oddBg = theme.surfaces.group.background;
+  const hoverBg = resolveOpaqueLayer(theme.states.hover, inlineBg);
+  const oddHoverBg = resolveOpaqueLayer(theme.states.hover, oddBg);
+  const selectedRowBg = resolveOpaqueLayer(selectedBg, inlineBg);
+  const oddSelectedRowBg = resolveOpaqueLayer(selectedBg, oddBg);
+  const colSelectedBg = resolveOpaqueLayer(theme.states.quiet, inlineBg);
+  const oddColSelectedBg = resolveOpaqueLayer(theme.states.quiet, oddBg);
+  const contrastCtx = { dark: darkBackground(inlineBg), highContrast: theme.highContrast };
+  const bodyTextColor = resolveReadableToneAcross(
+    fg.text,
+    [
+      inlineBg,
+      oddBg,
+      hoverBg,
+      oddHoverBg,
+      selectedRowBg,
+      oddSelectedRowBg,
+      colSelectedBg,
+      oddColSelectedBg,
+    ],
+    contrastCtx,
+  );
+  const rowHeaderColor = resolveReadableToneAcross(
+    fg.muted,
+    [inlineBg, oddBg, hoverBg, oddHoverBg, selectedRowBg, oddSelectedRowBg],
+    contrastCtx,
+  );
+  const rowHeaderHighlightedColor = resolveReadableToneAcross(
+    fg.text,
+    [selectedRowBg, oddSelectedRowBg],
+    contrastCtx,
+  );
   return {
     root: {
-      backgroundColor: theme.surfaces.inline.background,
+      backgroundColor: inlineBg,
       borderRadius: lookRadius(theme.look, 8),
       borderWidth: lw,
       borderColor: c.line,
-      color: fg.text,
+      color: bodyTextColor,
     },
     header: {
       backgroundColor: theme.surfaces.group.background,
@@ -108,7 +143,7 @@ export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
       borderColor: c.lineSoft,
     },
     rowOdd: {
-      backgroundColor: withAlpha(fg.text, 0.025),
+      backgroundColor: oddBg,
     },
     rowHover: {
       backgroundColor: theme.states.hover,
@@ -124,10 +159,10 @@ export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
       borderColor: c.accent,
     },
     cellColumnSelected: {
-      backgroundColor: withAlpha(fg.text, 0.04),
+      backgroundColor: theme.states.quiet,
     },
     rowHeader: {
-      color: fg.muted,
+      color: rowHeaderColor,
       paddingHorizontal: 6,
       borderRightWidth: lw,
       borderColor: c.lineSoft,
@@ -138,8 +173,8 @@ export function dataTableStyles(theme: ResolvedTheme): DataTableStyles {
       borderColor: c.lineSoft,
     },
     rowHeaderHighlighted: {
-      backgroundColor: selectedBg,
-      color: fg.text,
+      backgroundColor: selectedRowBg,
+      color: rowHeaderHighlightedColor,
     },
     selectionFill: {
       backgroundColor: selectedBg,

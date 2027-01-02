@@ -18,7 +18,6 @@
  */
 
 import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Popover } from 'nsh/base';
 import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameDraftWorkspace } from '../../../../plugins/agent/conversations/ui/draftPermissions';
 import { useHost } from './host';
@@ -31,8 +30,8 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   lookRadius,
   resolveButtonRecipe,
   resolveComposerToolbarControlStyle,
@@ -362,7 +361,6 @@ export function RoleSelect(props: {
       align="end"
       offset={8}
       margin={8}
-      {...dropdownMotionConfig(theme(), 'top', 'end')}
       style={{
         minWidth: 0,
         flexShrink: iconOnly() ? 0 : 1,

@@ -101,6 +101,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   IconButton,
+  MOTION_TW,
   Tooltip,
   dropdownMotionConfig,
   layeredColor,
@@ -488,7 +489,7 @@ export function BakaReply(props: {
     <View
       class={
         props.highlighted && !reduceMotion()
-          ? `transition-colors duration-${theme().motion.release} ease-[cubic-bezier(${theme().motion.easeCurve.join(',')})]`
+          ? `transition-colors duration-${theme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
           : undefined
       }
       style={{
@@ -651,7 +652,7 @@ export function BakaReply(props: {
               }
               class={
                 !reduceMotion()
-                  ? `group transition-colors duration-${theme().motion.release} ease-[cubic-bezier(${theme().motion.easeCurve.join(',')})]`
+                  ? `group transition-colors duration-${theme().motion.release} ${MOTION_TW.ease} ${MOTION_TW.reduce}`
                   : 'group'
               }
               style={{

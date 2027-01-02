@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
+import { cleanup, mount, signal, Text, View } from 'nsh';
 import type { UiHost } from '../../../../../packages/plugin-sdk/src/workbench';
 import type { ConversationHandle } from '../../../../../plugins/agent/conversations/ui/Conversation';
 import type { LibraryItem } from '../../../../../plugins/application/quick-library/library';
@@ -41,7 +41,15 @@ import { SessionSystemPrompt } from '../../app/SessionSystemPrompt';
 import { SettingsField } from '../../app/SettingsField';
 import { createToastStore } from '../../app/toastStore';
 import { ReturnToLatest } from '../../app/TurnNavigation';
-import { Button, SearchClearButton, useDelayedLoading } from '@maka-agent/ui';
+import {
+  Button,
+  Dialog,
+  MakaUiProvider,
+  registerHostUiRuntime,
+  SearchClearButton,
+  useDelayedLoading,
+} from '@maka-agent/ui';
+import { workbenchUiRuntime } from '../../app/uiRuntime';
 import type { Row } from '../../app/history';
 
 const LONG_PROMPT = 'First line of instructions\nSecond line of instructions\nFinal line';
@@ -53,6 +61,8 @@ function Fixture() {
   const mode = signal<'idle' | 'compact' | 'compaction' | 'system' | 'snippets'>('idle');
   const showing = signal(false);
   const reason = signal('');
+  const uncontrolledOpen = signal(false);
+  const uncontrolledClosed = signal(false);
   const protectedModalOpen = signal(false);
   const dismissibleModalOpen = signal(false);
   const roomSchedulesOpen = signal(false);
@@ -272,7 +282,21 @@ function Fixture() {
         <Button accessibilityLabel="Show modal" onPress={() => showing.set(true)}>
           <Text>{hasOpenModalSurface() ? 'Modal mounted' : 'Modal gone'}</Text>
         </Button>
+        <Button
+          accessibilityLabel="Open uncontrolled dialog"
+          onPress={() => {
+            uncontrolledClosed.set(false);
+            uncontrolledOpen.set(true);
+          }}
+        >
+          <Text>{'Uncontrolled closed:' + String(uncontrolledClosed())}</Text>
+        </Button>
         <Text>{reason()}</Text>
+        <If when={uncontrolledOpen()}>
+          <Dialog testID="uncontrolled" onClose={() => uncontrolledClosed.set(true)}>
+            <Text>Uncontrolled dialog</Text>
+          </Dialog>
+        </If>
         <WindowDialog
           open={showing()}
           testID="controlled"
@@ -615,4 +639,11 @@ function Fixture() {
   );
 }
 
-mount(Fixture);
+mount(() => {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
+  return (
+    <MakaUiProvider runtime={workbenchUiRuntime}>
+      <Fixture />
+    </MakaUiProvider>
+  );
+});

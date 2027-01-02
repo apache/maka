@@ -43,7 +43,6 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
@@ -153,9 +152,11 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MOTION_TOKENS,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   PILL,
   darkBackground,
-  dropdownMotionConfig,
   resolveFloatingSurfaceStyle,
   resolveInputBorderRadius,
   resolveInteractiveSurfaceTextColors,
@@ -1622,7 +1623,6 @@ export function Launcher(props: {
                   margin={0}
                   placement="top"
                   align="end"
-                  {...dropdownMotionConfig(theme(), 'top', 'end')}
                   trigger={
                     <Button
                       emphasis="quiet"

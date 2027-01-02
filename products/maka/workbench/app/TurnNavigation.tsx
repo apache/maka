@@ -22,8 +22,9 @@ import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
+  Popover,
   Tooltip,
-  dropdownMotionConfig,
   layeredColor,
   resolveControlStyle,
   resolveFloatingElevation,
@@ -35,7 +36,6 @@ import {
 } from '@maka-agent/ui';
 const theme = () => useResolvedTheme();
 const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
-const TURN_EASE_OUT = [0.16, 1, 0.3, 1] as const;
 const captionStyleOf = (t: ResolvedTheme) => ({
   fontSize: FONT_SIZES.secondary,
   lineHeight: t.terminal ? 16 : 20,
@@ -64,7 +64,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ViewRef } from 'nsh';
-import { Popover, Presence } from 'nsh/base';
+import { Presence } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
@@ -152,7 +152,7 @@ function TurnMark(props: { active: boolean; important: boolean; busy: boolean; d
             class={
               reduceMotion()
                 ? undefined
-                : `transition-transform duration-${150} ease-[cubic-bezier(${TURN_EASE_OUT.join(',')})]`
+                : `transition-transform duration-150 ${MOTION_TW.ease} ${MOTION_TW.reduce}`
             }
             style={{
               width: 26,
@@ -418,8 +418,6 @@ function NavigationMark(props: {
           align="center"
           offset={6}
           margin={12}
-          popupStartingStyle={dropdownMotionConfig(theme(), 'right', 'center').popupStartingStyle}
-          popupEndingStyle={dropdownMotionConfig(theme(), 'right', 'center').popupEndingStyle}
           onOpenChange={({ open, reason }) => {
             if (!open && reason !== 'triggerPress') {
               close();
@@ -664,7 +662,7 @@ export function ReturnToLatest(props: {
   const motionClass = () =>
     isTerminal()
       ? undefined
-      : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`;
+      : `transition-[opacity,transform] duration-${theme().motion.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`;
   const startingClass = () =>
     isTerminal() ? undefined : 'opacity-0 translate-y-[8px] scale-[0.96]';
   const endingClass = () =>
