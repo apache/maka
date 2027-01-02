@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::owner::decisions::EffortPass;
 use crate::owner::send::PinCapture;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use maka_agent_facts::durable::{FactId, UnixMillis};
@@ -382,6 +383,7 @@ impl Owner {
             let mut retries = BTreeMap::new();
             let mut storage_retry = None;
             let mut scripts = ScriptChecks::default();
+            let mut efforts = None;
             loop {
                 if owner.stop.is_cancelled() {
                     return;
@@ -394,8 +396,20 @@ impl Owner {
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
+                let mut effort_requests = Vec::new();
                 if storage_retry.is_none_or(|retry: Retry| retry.ready(Instant::now())) {
-                    let error = match owner.tick_schedules(recover, &mut retries, &mut scripts).await {
+                    let effort_pass = match (&efforts, owner.dynamic_effort_language().await) {
+                        (Some(efforts), _) => EffortPass::Apply(efforts),
+                        (None, Some(language)) => EffortPass::Collect {
+                            language,
+                            requests: &mut effort_requests,
+                        },
+                        (None, None) => EffortPass::None,
+                    };
+                    let error = match owner
+                        .tick_schedules(recover, &mut retries, &mut scripts, effort_pass)
+                        .await
+                    {
                         Ok((next, has_pending, error)) => {
                             planned_wake = next;
                             pending = has_pending;
@@ -411,6 +425,7 @@ impl Owner {
                     if let Some(error) = &error
                         && previous_error.as_ref() != Some(error) { eprintln!("Scheduled tasks: {error}"); }
                     previous_error = error;
+                    efforts = None;
                 }
                 let retry_at = if let Some(retry) = storage_retry {
                     Some(retry.at)
@@ -418,6 +433,10 @@ impl Owner {
                     retries.values().map(|retry| retry.retry.at).min()
                 };
                 drop(producer);
+                if !effort_requests.is_empty() {
+                    efforts = Some(owner.classify_notification_efforts(effort_requests).await);
+                    continue;
+                }
                 tokio::select! {
                     () = owner.stop.cancelled() => return,
                     () = owner.scheduler.wake.notified() => {},
@@ -484,6 +503,7 @@ impl Owner {
         recover: bool,
         retries: &mut BTreeMap<String, FireRetry>,
         scripts: &mut ScriptChecks,
+        mut effort_pass: EffortPass<'_>,
     ) -> Result<(Option<i64>, bool, Option<String>), String> {
         let _gate = self.scheduler.gate.lock().await;
         let loaded_at = now() as i64;
@@ -680,8 +700,14 @@ impl Owner {
             };
             let expired = plan.task.expires_at.is_some_and(|expires| at >= expires);
             let exhausted = retry.is_some_and(|retry| retry.delay >= Retry::MAX_DELAY);
+            // Collecting returns `Ok(None)`, which would reset this retry's backoff.
+            let effort_pass = if retry.is_some() {
+                EffortPass::None
+            } else {
+                effort_pass.reborrow()
+            };
             match crate::owner::box_future(|| {
-                self.dispatch_scheduled(fire, &plan, expired, exhausted)
+                self.dispatch_scheduled(fire, &plan, expired, exhausted, effort_pass)
             })
             .await
             {
@@ -872,6 +898,7 @@ impl Owner {
         plan: &Plan,
         expired: bool,
         retries_exhausted: bool,
+        effort_pass: EffortPass<'_>,
     ) -> Result<Option<Run>, String> {
         let active = plan.task.status == Status::Active;
         if matches!(fire.effect, ScheduledEffect::Discovery { .. }) {
@@ -881,6 +908,7 @@ impl Owner {
                     active && !expired,
                     &plan.timezone,
                     plan.task.runs.first(),
+                    effort_pass,
                 )
                 .await;
         }

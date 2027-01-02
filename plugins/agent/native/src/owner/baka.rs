@@ -11965,6 +11965,105 @@ pub(super) mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn discovery_report_reaches_the_baka_with_dynamic_effort() {
+        use super::settings_test_support::{Boundary, mock_ai, tool_call, tools_after_last_user};
+        use serde_json::json;
+
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|_| effort_reply("low", 0.92, 0.92, 0.02, 0.20)),
+            barrier: None,
+        });
+        let (report_turn, mut report_turns) = tokio::sync::mpsc::unbounded_channel();
+        let mock = mock_ai(Arc::default(), move |_, request, n| {
+            let has_sleep = request.raw_body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == SLEEP));
+            let (tool, input) = if has_sleep {
+                report_turn.send(request.raw_body).ok();
+                (SLEEP, json!({}))
+            } else if tools_after_last_user(&request) == 0 {
+                ("Read", json!({"path": "README.md"}))
+            } else {
+                (
+                    "DiscoveryComplete",
+                    json!({"request": {"kind": "report", "text": "The build is green"}}),
+                )
+            };
+            async move { tool_call(format!("call-{n}"), tool, input) }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let fx = Boundary::open_full_with_options(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            None,
+            true,
+            false,
+            Some(decisions.clone()),
+            Some(|_, model| {
+                model.ephemeral_effort = true;
+                None
+            }),
+            None,
+            None,
+        )
+        .await;
+        let connection =
+            register_openai_test_connection(&fx, &base_url, "discovery-effort", &["gpt-5.4"]).await;
+        set_dynamic_effort(&fx, true).await;
+        let baka = open_baka_on(&fx).await;
+        let observed = fx.query("observe", json!({"sessionId": baka})).await;
+        let session = &observed["session"];
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "create", "input": {
+                    "timezone": "UTC",
+                    "misfire": "latest",
+                    "task": {
+                        "title": "Build watch",
+                        "intentBody": "Check the build",
+                        "maxFires": null,
+                        "expiresAt": null,
+                        "schedule": {"kind": "once", "runAt": now() + 2_000},
+                        "effect": {
+                            "kind": "discovery",
+                            "target": {
+                                "sessionId": session["id"],
+                                "workspace": session["workspace"],
+                                "permissions": session["permissions"],
+                                "boundaryRevision": session["boundaryRevision"],
+                                "binding": session["binding"]
+                            },
+                            "model": {"connectionId": connection, "modelId": "gpt-5.4"},
+                            "thinkingLevel": "high",
+                            "workerTools": "read_only"
+                        }
+                    }
+                }}),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+
+        let body = tokio::time::timeout(std::time::Duration::from_secs(20), report_turns.recv())
+            .await
+            .expect("the report should reach the Baka")
+            .expect("report turn");
+        assert_eq!(
+            body["input"].as_array().and_then(|input| input.last()),
+            Some(&json!({
+                "type": "configuration_update",
+                "reasoning": {"effort": "low"}
+            }))
+        );
+        assert_eq!(decisions.effort_inputs.lock().unwrap().len(), 1);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn run_baka_wake_pass_delivers_healthy_wake_when_pass1_records_unreadable_error() {
         use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
         use maka_agent_state::queue::RequestId;
