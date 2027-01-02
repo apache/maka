@@ -23,6 +23,7 @@ import {
   computed,
   host as shell,
   importModule,
+  platform,
   signal,
   untracked,
   type JSX,
@@ -179,7 +180,8 @@ export function createPlugins(
     }
   >();
   const hasShell = () =>
-    Boolean(shell && typeof shell.available === 'function' && shell.available());
+    Boolean(shell && typeof shell.available === 'function' && shell.available()) &&
+    platform.os !== 'web';
   // Owner scoping here is cooperative API-level isolation: UI plugins execute in
   // the shared workbench JS isolate with `capabilities.host = ["*"]`, so this
   // binds each plugin's `ctx.statusItems` handle to its own owner key without
