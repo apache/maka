@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  avatarChange,
   rebaseAvatar,
   saveAvatar,
   withPhoto,
@@ -91,6 +92,19 @@ test('restoring the default sends only an avatar change against the original rev
     kind: 'custom',
     defaultAsset: 'picked',
   });
+});
+
+test('a matching receipt-less refresh leaves no avatar to save again', () => {
+  const previous = basis.bakaAppearance.avatar;
+  const photo = withPhoto(previous, 'workingAsset', 'picked');
+  const latest = { ...photo, waitingAsset: null };
+  assert.equal(avatarChange(latest, rebaseAvatar(previous, photo, latest)), undefined);
+  assert.equal(avatarChange(previous, photo), photo);
+  const changed = withPhoto(photo, 'errorAsset', 'new');
+  assert.equal(avatarChange(photo, changed), changed);
+  const preset = defaultBakaAppearance.avatar;
+  assert.equal(avatarChange(preset, { ...preset }), undefined);
+  assert.equal(avatarChange(previous, preset), preset);
 });
 
 test('refresh keeps the edited photo but picks up concurrent settings for the next explicit save', async () => {

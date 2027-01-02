@@ -26,19 +26,34 @@ import type { SettingsRpc } from './rpc';
 export type AppearanceBasis = { revision: number; bakaAppearance: BakaAppearance };
 export type PhotoSlot = 'defaultAsset' | 'workingAsset' | 'waitingAsset' | 'errorAsset';
 
-export function withPhoto(avatar: BakaAvatar, slot: PhotoSlot, src: string): BakaAvatar {
+type Photos = Extract<BakaAvatar, { kind: 'custom' }>;
+
+export function avatarChange(original: BakaAvatar, next: BakaAvatar | undefined) {
+  if (!next) return undefined;
+  if (next.kind === 'preset')
+    return original.kind === 'preset' &&
+      original.shape === next.shape &&
+      original.color === next.color
+      ? undefined
+      : next;
+  return original.kind === 'custom' &&
+    original.defaultAsset === next.defaultAsset &&
+    (original.workingAsset ?? null) === (next.workingAsset ?? null) &&
+    (original.waitingAsset ?? null) === (next.waitingAsset ?? null) &&
+    (original.errorAsset ?? null) === (next.errorAsset ?? null)
+    ? undefined
+    : next;
+}
+
+export function withPhoto(avatar: BakaAvatar, slot: PhotoSlot, src: string): Photos {
   // A custom avatar needs a default, but replacing it must not erase the chosen state.
   if (avatar.kind === 'preset') return { kind: 'custom', defaultAsset: src, [slot]: src };
   return { ...avatar, [slot]: src };
 }
 
 // A revision covers all assistant preferences. Only carry edited photos across a refresh.
-export function rebaseAvatar(
-  previous: BakaAvatar,
-  edited: BakaAvatar,
-  latest: BakaAvatar,
-): BakaAvatar {
-  if (edited.kind !== 'custom' || latest.kind !== 'custom') return edited;
+export function rebaseAvatar(previous: BakaAvatar, edited: Photos, latest: BakaAvatar): Photos {
+  if (latest.kind !== 'custom') return edited;
   if (previous.kind !== 'custom') return { ...latest, ...edited };
   const merged = { ...latest };
   if (edited.defaultAsset !== previous.defaultAsset) merged.defaultAsset = edited.defaultAsset;
