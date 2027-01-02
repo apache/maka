@@ -84,6 +84,12 @@ impl OperationRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalPayload {
+    Store,
+    ReceiptOnly,
+}
+
 pub(crate) enum JournalDispatch {
     Send(Value),
     Cached(OperationReceipt),
@@ -366,12 +372,32 @@ impl PendingOperationJournal {
         &self,
         root_id: &RootId,
     ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        self.pending(root_id, false).await
+    }
+
+    pub async fn recoverable(
+        &self,
+        root_id: &RootId,
+    ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        self.pending(root_id, true).await
+    }
+
+    async fn pending(
+        &self,
+        root_id: &RootId,
+        recoverable_only: bool,
+    ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        let filter = if recoverable_only {
+            " AND (replay_blocked = 0 OR reference_json IS NOT NULL)"
+        } else {
+            ""
+        };
         let root_id = root_id.clone();
         self.run(move |database| {
             database.with(|db| {
                 let mut query = db.prepare_cached(&format!(
                     "SELECT {OPERATION_COLUMNS} FROM pending_operations
-                 WHERE root_id = ?1 AND state IN (0, 1) ORDER BY created_at_ms, op_id"
+                 WHERE root_id = ?1 AND state IN (0, 1){filter} ORDER BY created_at_ms, op_id"
                 ))?;
                 Ok(query
                     .query_map([root_id.as_str()], decode_operation)?
@@ -384,21 +410,17 @@ impl PendingOperationJournal {
     pub(crate) async fn begin(
         &self,
         mut request: OperationRequest,
-        allow_create: bool,
+        create: Option<JournalPayload>,
     ) -> Result<JournalDispatch, RemoteClientError> {
         self.run(move |database| {
             // The digest must survive changes in JSON object insertion order.
             request.params.sort_all_objects();
             let payload_json = serde_json::to_string(&request.params)?;
             let digest = request.digest(&payload_json)?;
-            let receipt_only = cfg!(any(target_os = "ios", test))
-                && request.scope == "ios"
-                && request.endpoint == "settings"
-                && request.method == "updateAssistantPreferences"
-                && request.params["mutation"]["kind"] == "baka_appearance";
-            let stored_payload = if receipt_only { "null" } else { &payload_json };
             let id = request.op_id.to_string();
-            if allow_create && database.with(|db| {
+            if let Some(policy) = create && database.with(|db| {
+                let receipt_only = policy == JournalPayload::ReceiptOnly;
+                let stored_payload = if receipt_only { "null" } else { &payload_json };
                 Ok(db.execute(
                     "INSERT INTO pending_operations
                      (op_id, root_id, scope, endpoint, method, request_digest, payload_json, replay_blocked, state, created_at_ms, updated_at_ms)
@@ -927,7 +949,7 @@ async fn ios_avatar_journal_keeps_request_identity_without_the_photo() {
     };
     let photo = "data:image/png;base64,QUJDRA==";
     assert!(matches!(
-        journal.begin(request(photo), true).await.unwrap(),
+        journal.begin(request(photo), Some(JournalPayload::ReceiptOnly)).await.unwrap(),
         JournalDispatch::Send(params) if params == request(photo).params
     ));
     let pending = journal.get(op_id).await.unwrap().unwrap();
@@ -937,13 +959,21 @@ async fn ios_avatar_journal_keeps_request_identity_without_the_photo() {
 
     let reopened = PendingOperationJournal::open(&path).await.unwrap();
     assert!(matches!(
-        reopened.begin(request(photo), true).await,
+        reopened.begin(request(photo), Some(JournalPayload::ReceiptOnly)).await,
         Err(RemoteClientError::OperationInProgress(id)) if id == op_id
     ));
     assert!(matches!(
-        reopened.begin(request("data:image/png;base64,RUZHSA=="), true).await,
+        reopened.begin(request("data:image/png;base64,RUZHSA=="), Some(JournalPayload::ReceiptOnly)).await,
         Err(RemoteClientError::OperationConflict(id)) if id == op_id
     ));
+    let root = &pending.root_id;
+    assert_eq!(reopened.unresolved(root).await.unwrap().len(), 1);
+    assert!(reopened.recoverable(root).await.unwrap().is_empty());
+    reopened
+        .bind_reference(op_id, &json!({"operation":op_id}))
+        .await
+        .unwrap();
+    assert_eq!(reopened.recoverable(root).await.unwrap()[0].op_id, op_id);
     reopened.close().await.unwrap();
 }
 

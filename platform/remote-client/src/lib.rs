@@ -34,7 +34,7 @@ pub use client::{
     RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription, ServerConnectFailure,
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
-pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
+pub use journal::{JournalPayload, OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PairingDevice, PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use progress::DialStage;
 pub use root::{InvalidRootId, RootId};

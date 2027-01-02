@@ -21,7 +21,7 @@ use crate::{
     Attachments, PendingOperationJournal, PreparedMutation, RemoteCallHandle, RemoteClientError,
     RemoteHostConnection, RootId,
     client::mutation_reply_result,
-    journal::{JournalDispatch, OperationReceipt, OperationRequest, ReceiptSource},
+    journal::{JournalDispatch, JournalPayload, OperationReceipt, OperationRequest, ReceiptSource},
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -249,7 +249,10 @@ impl FleetRouter {
             method: method.to_owned(),
             params,
         };
-        let params = match self.begin(request, transport.is_ok()).await? {
+        let params = match self
+            .begin(request, transport.is_ok().then_some(JournalPayload::Store))
+            .await?
+        {
             JournalDispatch::Send(params) => params,
             JournalDispatch::Cached(receipt) => return receipt.into_result(),
             JournalDispatch::Missing => {
@@ -268,6 +271,34 @@ impl FleetRouter {
         calls: &RemoteCallHandle,
         op_id: Uuid,
         scope: &str,
+        request: (&str, &str, Value),
+        attachments: Attachments,
+        callbacks: (
+            impl FnOnce(String) -> P,
+            impl FnMut(Value) -> F,
+            Option<tokio::time::Instant>,
+        ),
+    ) -> Result<Value, RemoteClientError>
+    where
+        F: Future<Output = ()>,
+        P: Future<Output = Result<(), String>>,
+    {
+        self.call_remote_with_journal(
+            calls,
+            op_id,
+            (scope, JournalPayload::Store),
+            request,
+            attachments,
+            callbacks,
+        )
+        .await
+    }
+
+    pub async fn call_remote_with_journal<F, P>(
+        &self,
+        calls: &RemoteCallHandle,
+        op_id: Uuid,
+        (scope, policy): (&str, JournalPayload),
         (endpoint, method, params): (&str, &str, Value),
         attachments: Attachments,
         (before_confirm, on_progress, deadline): (
@@ -294,7 +325,7 @@ impl FleetRouter {
             method: method.to_owned(),
             params,
         };
-        let params = match self.begin(request, true).await? {
+        let params = match self.begin(request, Some(policy)).await? {
             JournalDispatch::Send(params) => params,
             JournalDispatch::Cached(receipt) => return receipt.into_result(),
             JournalDispatch::Missing => return Err(RemoteClientError::UnknownRoot(root_id)),
@@ -357,14 +388,14 @@ impl FleetRouter {
     async fn begin(
         &self,
         request: OperationRequest,
-        allow_create: bool,
+        create: Option<JournalPayload>,
     ) -> Result<JournalDispatch, RemoteClientError> {
         if request.op_id.is_nil() {
             return Err(RemoteClientError::Protocol(
                 "operation ID must not be nil".into(),
             ));
         }
-        self.journal.begin(request, allow_create).await
+        self.journal.begin(request, create).await
     }
 
     async fn dispatch_mutation(
