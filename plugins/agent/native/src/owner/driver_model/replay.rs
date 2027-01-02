@@ -318,6 +318,11 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         )
                         .await?;
                 }
+                if let Some(directive) =
+                    target.effort_directive(replay.kept_effort, messages.effort_in_force())
+                {
+                    messages.append(directive).await?;
+                }
                 Ok(())
             }),
             Fact::ModelAttemptPrepared { attempt, step } => {

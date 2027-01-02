@@ -652,6 +652,7 @@ pub struct PromptPrefixState {
     count: usize,
     tail: u64,
     last_non_system_stable: Option<bool>,
+    effort_in_force: Option<serde_json::Value>,
     mcp: McpSet,
     prefix: Sha256,
     breakdown: PreparedContextBreakdown,
@@ -695,6 +696,7 @@ pub(crate) struct Builder {
     count: usize,
     tail: u64,
     last_non_system_stable: Option<bool>,
+    effort_in_force: Option<serde_json::Value>,
     mcp: McpSet,
     prefix: Sha256,
     breakdown: PreparedContextBreakdown,
@@ -721,6 +723,7 @@ impl Builder {
             count: 0,
             tail: u64::MAX,
             last_non_system_stable: None,
+            effort_in_force: None,
             mcp: McpSet::default(),
             prefix: logical_prefix(),
             breakdown: PreparedContextBreakdown::default(),
@@ -731,6 +734,9 @@ impl Builder {
     }
     pub fn needs_continuation_cue(&self) -> bool {
         self.last_non_system_stable == Some(false)
+    }
+    pub fn effort_in_force(&self) -> Option<&serde_json::Value> {
+        self.effort_in_force.as_ref()
     }
     pub fn has_media(&self) -> bool {
         self.breakdown.counts.media != 0
@@ -773,6 +779,7 @@ impl Builder {
             count: self.count,
             tail: self.tail,
             last_non_system_stable: self.last_non_system_stable,
+            effort_in_force: self.effort_in_force.clone(),
             mcp: self.mcp,
             prefix: self.prefix.clone(),
             breakdown: self.breakdown.clone(),
@@ -792,6 +799,7 @@ impl Builder {
         builder.count = state.count;
         builder.tail = state.tail;
         builder.last_non_system_stable = state.last_non_system_stable;
+        builder.effort_in_force = state.effort_in_force.clone();
         builder.mcp = state.mcp;
         builder.prefix = state.prefix.clone();
         builder.breakdown = state.breakdown.clone();
@@ -820,6 +828,13 @@ impl Builder {
                 .await;
         }
         self.check()?;
+        if let Message::System {
+            provider_options: Some(directive),
+            ..
+        } = &message
+        {
+            self.effort_in_force = Some(directive.clone());
+        }
         let budget = self.acquire_budget().await?;
         let buffer = budget.allocate(4096).await?;
         // The exact length lets a small message that fits the resident prefix

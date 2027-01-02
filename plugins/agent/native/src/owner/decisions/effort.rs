@@ -315,7 +315,7 @@ pub(super) fn decide_effort_tier(answers: &BTreeMap<String, Answer>) -> Option<E
 /// still recognize an active dynamic-effort turn for failure recovery escalation
 /// (for instance, escalating a `Low`-anchored turn to `High` after a tool error);
 /// `ephemeral_effort_directive` suppresses redundant wire directives when the target
-/// already matches the top-level anchor.
+/// already matches the effort in force.
 pub(super) fn resolve_thinking_level(
     tier: EffortTier,
     anchor: Option<ThinkingLevel>,

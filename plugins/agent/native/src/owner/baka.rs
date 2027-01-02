@@ -10848,22 +10848,32 @@ pub(super) mod prompt_tests {
         }
     }
 
-    async fn register_openai_test_connection(
+    async fn register_test_connection(
         fx: &super::settings_test_support::Boundary,
+        provider: &str,
         base_url: &str,
         slug: &str,
         models: &[&str],
     ) -> String {
         use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+        let model_override = if provider == "anthropic" {
+            serde_json::json!({
+                "codeMode": false,
+                "contextWindow": 1_000_000,
+                "thinkingLevels": ["low", "medium", "high"]
+            })
+        } else {
+            serde_json::json!({ "codeMode": false })
+        };
         let provider = serde_json::json!({
             "packageId": "maka.providers",
             "entryId": "maka.providers",
             "scope": "profile",
-            "name": "openai"
+            "name": provider
         });
         let overrides: serde_json::Map<String, Value> = models
             .iter()
-            .map(|id| ((*id).to_owned(), serde_json::json!({ "codeMode": false })))
+            .map(|id| ((*id).to_owned(), model_override.clone()))
             .collect();
         let rev = fx.config.catalog().await.expect("catalog").revision;
         let maka_agent_facts::configuration::CatalogMutationResult::Committed {
@@ -11015,8 +11025,9 @@ pub(super) mod prompt_tests {
             Some(observe_canonical),
         )
         .await;
-        let conn_id = register_openai_test_connection(
+        let conn_id = register_test_connection(
             &fx,
+            "openai",
             &base_url,
             "responses-effort-fixture",
             &["gpt-5.4", "gpt-5.3-chat-latest", "gpt-5.4-mini"],
@@ -11237,6 +11248,128 @@ pub(super) mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn dynamic_effort_keeps_sent_updates_in_place_on_claude() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply};
+        use maka_mock_ai::{FinishReason, TurnPlan, Usage};
+
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|_| effort_reply("low", 0.92, 0.90, 0.01, 0.20)),
+            barrier: None,
+        });
+        let requests: Arc<std::sync::Mutex<Vec<Vec<Value>>>> = Arc::default();
+        let captured = requests.clone();
+        let mock = mock_ai(Arc::new(Script::default()), move |_script, req, n| {
+            let messages = req.raw_body["messages"].as_array().expect("messages");
+            let plan = if req.tools.is_empty() {
+                reply("They said hello.")
+            } else {
+                captured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(messages.clone());
+                let message = serde_json::json!({
+                    "messageId": format!("m-kept-{n}"),
+                    "messages": [{ "text": format!("ok-{n}") }]
+                });
+                let (tool, input) = if n == 0 {
+                    (SEND_USER, message)
+                } else {
+                    (SLEEP, serde_json::json!({ "reply": message }))
+                };
+                let input_tokens = if n == 2 { 2_000_000 } else { 25 };
+                Some(
+                    TurnPlan::new()
+                        .push_tool_call(format!("call-{n}"), tool, input)
+                        .with_usage(Usage::new(input_tokens, 8))
+                        .finish(FinishReason::ToolCalls),
+                )
+            };
+            async move { plan }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let observe_canonical: crate::model::Observation = |binding, model| {
+            if binding.model == "claude-opus-5-6" {
+                model.ephemeral_effort = true;
+            }
+            None
+        };
+        let fx = Boundary::open_baka_with_decisions_and_observation(
+            mock,
+            Some(decisions),
+            Some(observe_canonical),
+        )
+        .await;
+        let conn_id = register_test_connection(
+            &fx,
+            "anthropic",
+            &base_url,
+            "messages-effort-fixture",
+            &["claude-opus-5-6"],
+        )
+        .await;
+        let baka_id = open_baka_on(&fx).await;
+        for (dynamic, level, message) in [
+            (true, Some("high"), "OK, got it!"),
+            (false, Some("high"), "Thanks!"),
+            (true, Some("high"), "Good night!"),
+            (true, Some("high"), "Bye!"),
+            (false, None, "See you!"),
+        ] {
+            set_dynamic_effort(&fx, dynamic).await;
+            let sent = fx
+                .send(
+                    &baka_id,
+                    serde_json::json!({
+                        "message": message,
+                        "backend": {
+                            "kind": "model",
+                            "connectionId": conn_id,
+                            "modelId": "claude-opus-5-6",
+                            "thinkingLevel": level
+                        }
+                    }),
+                )
+                .await;
+            fx.wait_done(&baka_id, &sent).await;
+        }
+
+        let requests = requests.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let effort_updates: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| message["output_config"]["effort"].as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            effort_updates,
+            [
+                vec!["low"],
+                vec!["low"],
+                vec!["low", "high"],
+                vec!["low"],
+                vec!["low"],
+                vec!["low", "medium"]
+            ]
+        );
+        let (before_compaction, after_compaction) = requests.split_at(3);
+        for pair in before_compaction
+            .windows(2)
+            .chain(after_compaction.windows(2))
+        {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "a request changed messages that Claude had already seen"
+            );
+        }
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn notification_effort_classification_releases_producer_and_goal_gates() {
         use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
         use maka_agent_state::queue::{Placement as QueuePlacement, RequestId};
@@ -11297,8 +11430,9 @@ pub(super) mod prompt_tests {
             Some(observe_canonical),
         )
         .await;
-        let conn_id = register_openai_test_connection(
+        let conn_id = register_test_connection(
             &fx,
+            "openai",
             &base_url,
             "lock-free-effort-fixture",
             &["gpt-5.4"],
@@ -12022,8 +12156,9 @@ pub(super) mod prompt_tests {
             Some(observe_unreadable_on_second),
         )
         .await;
-        let conn_id = register_openai_test_connection(
+        let conn_id = register_test_connection(
             &fx,
+            "openai",
             &base_url,
             "unreadable-wake-fixture",
             &["gpt-5.4"],

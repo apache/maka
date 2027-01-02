@@ -273,6 +273,9 @@ impl PromptBuilder {
     pub fn needs_continuation_cue(&self) -> bool {
         self.builder.needs_continuation_cue()
     }
+    pub fn effort_in_force(&self) -> Option<&serde_json::Value> {
+        self.builder.effort_in_force()
+    }
     pub async fn close(&self) -> std::io::Result<()> {
         let main = self.arena.close().await;
         let media = match self.media_capture.current_arena() {

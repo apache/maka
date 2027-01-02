@@ -429,16 +429,13 @@ impl ApiProvider {
         };
         let ephemeral_effort = is_canonical_endpoint
             && info.capabilities.and_then(|c| c.reasoning) != Some(false)
-            && matches!(
-                (self.id, &route.kind),
-                (
-                    "openai",
-                    maka_agent_ports::model::ProviderKind::OpenaiResponses
-                ) | (
-                    "anthropic",
-                    maka_agent_ports::model::ProviderKind::Anthropic
-                )
-            );
+            && match (self.id, &route.kind) {
+                ("openai", maka_agent_ports::model::ProviderKind::OpenaiResponses) => true,
+                ("anthropic", maka_agent_ports::model::ProviderKind::Anthropic) => {
+                    options::accepts_effort_updates(&info.id)
+                }
+                _ => false,
+            };
         if matches!(
             route.kind,
             maka_agent_ports::model::ProviderKind::OpenaiResponses
