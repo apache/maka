@@ -370,6 +370,34 @@ test('failed storage writes keep in-memory position for the dirty session withou
   assert.deepEqual(await store.loadRoom('room-a'), m1);
 });
 
+for (const operation of ['set', 'clear']) {
+  test(`a failed ${operation} can be retried with the same reading position`, async () => {
+    const storage = createMemoryStorage();
+    const store = createSessionScrollPositionStore(storage);
+    const position = { kind: 'room', messageId: 'm1', offset: 12, nearTail: false };
+    if (operation === 'clear') {
+      store.set('room', position);
+      await store.whenIdle();
+    }
+
+    const write = () => (operation === 'set' ? store.set('room', position) : store.clear('room'));
+    const method = operation === 'set' ? 'setItem' : 'removeItem';
+    const original = storage[method];
+    storage[method] = async () => {
+      throw new Error('temporary storage failure');
+    };
+    write();
+    await store.whenIdle();
+    storage[method] = original;
+    assert.equal(write(), true);
+    assert.equal(write(), false);
+    await store.whenIdle();
+    assert.equal(write(), false);
+    const reopened = createSessionScrollPositionStore(storage);
+    assert.deepEqual(await reopened.loadRoom('room'), operation === 'set' ? position : null);
+  });
+}
+
 test('isMissingHistoryAnchorError and isTransientHistoryReadError separate anchor loss from transport disconnects', () => {
   assert.equal(isMissingHistoryAnchorError(new Error('agent_history_source_missing')), true);
   assert.equal(isMissingHistoryAnchorError(new Error('agent_history_live_source_missing')), true);

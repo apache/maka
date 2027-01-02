@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use maka_agent_facts::durable::RunOwner;
+use maka_agent_facts::durable::{RunOwner, UnixMillis};
 use maka_agent_state::{MIGRATIONS, room::RoomStore};
 use maka_event_log::{
     ROOT_MIGRATIONS, RootStore,
@@ -600,6 +600,352 @@ async fn upgrade_v121_restores_scheduled_baka_workers_and_clears_retired_archive
     // Catalog and room revisions bumped.
     assert_eq!(revisions(&c)?, (before.0 + 1, before.1 + 1, before.2 + 1));
 
+    root.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_v124_records_the_schedule_that_opened_each_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS.iter().chain(MIGRATIONS).copied().collect();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 124)],
+    )
+    .await?;
+    let request = |fire: &str| hex::encode(Sha256::digest(fire.as_bytes()));
+    let session = |fire: &str| format!("ma_a_{}", &request(fire)[..32]);
+    let (queued, failed, starting) = (session("queued"), session("failed"), session("starting"));
+    let worker = session("not a firing");
+    old.create_session("ma_a_baka", "baka", &json!({"title": "Baka"}), 1)
+        .await?;
+    for id in [&queued, &failed, &starting, &worker] {
+        let configuration = json!({"title": "Check", "parentSessionId": "ma_a_baka"});
+        old.create_session(id, id, &configuration, 1).await?;
+    }
+    old.shutdown().await?;
+    drop(old);
+
+    let revision = |c: &Connection| {
+        c.query_row("SELECT revision FROM session_catalog_revision", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let before = {
+        let c = Connection::open(&db)?;
+        // The schedule also woke the worker later. That does not make it a check.
+        for (id, request) in [(&queued, request("queued")), (&worker, request("wake"))] {
+            c.execute(
+                "INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,entry_json)
+                 VALUES(?1,?2,?2,'{}',1,'next_turn','delivered',?3)",
+                params![
+                    id,
+                    request,
+                    json!({"request":{"spec":{"trigger":{"kind":"schedule","schedule_id":"task-queued"}}}})
+                        .to_string()
+                ],
+            )?;
+        }
+        for (key, plan) in [
+            (
+                "ma_a_task:task-failed",
+                json!({"task":{"id":"task-failed","runs":[{"id":"failed","outcome":"blocked"}]},"pending":null}),
+            ),
+            (
+                "ma_a_task:task-starting",
+                json!({"task":{"id":"task-starting","runs":[]},"pending":{"id":"starting"}}),
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO plugin_data(package_id, scope_id, key, revision, value_json)
+                 VALUES ('maka.agent.scheduler', 'profile', ?1, 1, ?2)",
+                params![key, plan.to_string()],
+            )?;
+        }
+        revision(&c)?
+    };
+
+    let root = RootStore::open(owner, &migrations).await?;
+    let c = Connection::open(&db)?;
+    for (id, schedule) in [
+        (queued.as_str(), Some("task-queued")),
+        (&failed, Some("task-failed")),
+        (&starting, Some("task-starting")),
+        (&worker, None),
+        ("ma_a_baka", None),
+    ] {
+        let recorded: Option<String> = c.query_row(
+            "SELECT configuration ->> '$.scheduleId' FROM session_control WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recorded.as_deref(), schedule, "{id}");
+    }
+    assert!(revision(&c)? > before);
+    root.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn checks_of_one_plan_share_a_room_seat_before_and_after_the_upgrade()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS.iter().chain(MIGRATIONS).copied().collect();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 128)],
+    )
+    .await?;
+    let run_owner: RunOwner = serde_json::from_value(json!({
+        "deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]
+    }))?;
+    let check = |n: u32| format!("maka_{n:032x}");
+    for n in 1..=7 {
+        let configuration = json!({"title": "Patrol", "scheduleId": "task-1"});
+        old.create_session(&check(n), &check(n), &configuration, n.into())
+            .await?;
+    }
+    for id in ["room", "worker"] {
+        old.create_session(id, id, &json!({"title": id}), 1).await?;
+    }
+    old.set_session_archived::<serde_json::Value>(&check(4), true, 20)
+        .await?;
+    old.shutdown().await?;
+    drop(old);
+    {
+        let c = Connection::open(&db)?;
+        let owner = serde_json::to_string(&run_owner)?;
+        c.execute(
+            "INSERT INTO agent_rooms(owner,session,default_responder) VALUES(?,'room',?)",
+            params![owner, check(1)],
+        )?;
+        let layout = maka_room_runtime::RoomLayout::chat();
+        c.execute(
+            "INSERT INTO agent_room_spaces(owner,room,primary_space_id,spaces,service_bindings) VALUES(?,'room',?,?,?)",
+            params![
+                owner,
+                layout.primary.as_str(),
+                serde_json::to_string(&layout.spaces)?,
+                serde_json::to_string(&layout.bindings)?
+            ],
+        )?;
+        for (id, at, name) in [
+            (check(1), 11, None),
+            (check(2), 12, Some("Patrol crew")),
+            (check(3), 13, None),
+            (check(4), 13, None),
+            ("worker".to_owned(), 14, None),
+        ] {
+            c.execute(
+                "INSERT INTO agent_room_members(owner,session,member_session,added_at,display_name) VALUES(?,'room',?,?,?)",
+                params![owner, id, at, name],
+            )?;
+        }
+    }
+
+    let root = RootStore::open(owner, &migrations).await?;
+    let data = root.data_writer()?;
+    let rooms = RoomStore::new(data.clone(), run_owner);
+    let roster = async || -> Result<Vec<_>, maka_event_log::StoreError> {
+        Ok(rooms
+            .state("room")
+            .await?
+            .members
+            .into_iter()
+            .map(|m| {
+                (
+                    m.session_id,
+                    m.title,
+                    m.added_at,
+                    m.plan.map(|p| p.checked_at),
+                )
+            })
+            .collect())
+    };
+    let other = ("worker".to_owned(), "worker".to_owned(), Some(14), None);
+    let seat = |n: u32, name: &str| (check(n), name.to_owned(), Some(11), Some(u64::from(n)));
+    assert_eq!(roster().await?, [seat(3, "Patrol crew"), other.clone()]);
+
+    let responder = || rooms.active_default_responder("room");
+    assert_eq!(responder().await?, Some(check(3)));
+
+    let add = |n: u32| rooms.add_members_statement("room".into(), vec![check(n)], UnixMillis(20));
+    let list_revision = || {
+        Connection::open(&db)?.query_row("SELECT revision FROM agent_catalog_revision", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let before = list_revision()?;
+    data.write(add(6)).await?;
+    assert_ne!(list_revision()?, before);
+    assert_eq!(roster().await?, [seat(6, "Patrol crew"), other.clone()]);
+    assert_eq!(responder().await?, Some(check(6)));
+    data.write(add(5)).await?;
+    assert_eq!(roster().await?, [seat(6, "Patrol crew"), other.clone()]);
+
+    // An open check takes the seat of a later one that is archived, and gives it to no archived one.
+    root.set_session_archived::<serde_json::Value>(&check(6), true, 30)
+        .await?;
+    data.write(add(5)).await?;
+    assert_eq!(roster().await?, [seat(5, "Patrol crew"), other.clone()]);
+    data.write(add(6)).await?;
+    assert_eq!(roster().await?, [seat(5, "Patrol crew"), other.clone()]);
+
+    // A window that still shows an earlier check reaches the plan.
+    data.write(rooms.set_default_responder_statement("room".into(), None))
+        .await?;
+    data.write(rooms.set_default_responder_statement("room".into(), Some(check(1))))
+        .await?;
+    assert_eq!(responder().await?, Some(check(5)));
+    assert_eq!(
+        rooms
+            .seats("room", vec![check(1), "worker".into(), check(2)])
+            .await?,
+        [check(5), "worker".to_owned()]
+    );
+
+    // So does an open check when the one that holds the seat is removed.
+    let held = root.get_session::<Value>(&check(5)).await?.unwrap();
+    root.remove_session_family(&check(5), held.revision).await?;
+    data.write(add(2)).await?;
+    assert_eq!(roster().await?, [seat(2, "Patrol crew"), other.clone()]);
+
+    data.write(rooms.rename_member_statement("room".into(), None, check(3), "Night watch".into()))
+        .await?;
+    assert_eq!(roster().await?, [seat(2, "Night watch"), other.clone()]);
+    data.write(rooms.remove_members_statement("room".into(), vec![check(3)]))
+        .await?;
+    assert_eq!(roster().await?, [other]);
+    root.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_only_promotes_workers_with_a_successful_local_detach_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use maka_agent_facts::artifact::content_digest;
+    use maka_agent_state::session_catalog::SessionCatalog;
+    use maka_event_log::content;
+    use maka_plugin_core::operation::OperationResult;
+
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let mut migrations = [ROOT_MIGRATIONS, MIGRATIONS].concat();
+    migrations.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 129)],
+    )
+    .await?;
+    old.create_session("ma_a_baka", "baka", &json!({"title":"Baka"}), 1)
+        .await?;
+    for id in ["ma_a_chat", "ma_a_worker", "ma_a_peer"] {
+        old.create_session(
+            id,
+            id,
+            &json!({"title":id,"parentSessionId":"ma_a_baka"}),
+            2,
+        )
+        .await?;
+    }
+    old.create_session("ma_a_next", "next", &json!({"title":"Baka"}), 3)
+        .await?;
+    for (id, parent) in [
+        ("ma_a_ordinary", "ma_a_baka"),
+        ("ma_a_late_worker_child", "ma_a_worker"),
+        ("ma_a_late_ordinary_child", "ma_a_ordinary"),
+        ("ma_a_current_worker", "ma_a_next"),
+    ] {
+        old.create_session(id, id, &json!({"title":id,"parentSessionId":parent}), 4)
+            .await?;
+    }
+    old.shutdown().await?;
+    drop(old);
+    let run_owner: RunOwner = serde_json::from_value(json!({
+        "deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]
+    }))?;
+    {
+        let c = Connection::open(&db)?;
+        c.execute_batch(
+            "INSERT INTO application_operation_contracts(digest,contract_json) VALUES('digest','{}');
+             INSERT INTO plugin_data VALUES('maka.baka','profile','ma_a_former/ma_a_baka',1,'{}'),
+                ('maka.baka','profile','ma_a_former/ma_a_next',1,'{}'),
+                ('maka.baka','profile','ma_a_baka',2,json_object('sessionId','ma_a_next'));",
+        )?;
+        for (id, domain, kind) in [
+            ("ma_a_chat", "local", "detach_item"),
+            ("ma_a_worker", "local", "set_mode"),
+            ("ma_a_peer", "peer", "detach"),
+        ] {
+            let qualified = format!("maka://root/{domain}/session/{id}");
+            let bytes = serde_json::to_vec(&OperationResult::Success {
+                value: json!({"id":qualified}),
+            })?;
+            let result = content::put(&c, &content_digest(&bytes), &bytes)?;
+            c.execute(
+                "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL),('maka.baka','profile',?2,2,NULL)",
+                params![format!("ma_a_watch/{id}"),format!("ma_a_cursor/{qualified}")],
+            )?;
+            c.execute(
+                r#"INSERT INTO application_operations(
+                    deployment,namespace,operation,source_revision,request_json,request_encoding,
+                    outcome_content_id,outcome_json,cleanup_json,contract_digest)
+                   VALUES(?1,?2,?3,1,?4,0,?5,'{"kind":"returned","result_version":1}','{"kind":"confirmed"}','digest')"#,
+                params![run_owner.deployment.to_string(), serde_json::to_string(&run_owner.namespace)?, Uuid::new_v4().to_string(),
+                    json!({"method":"changeBakaWorkItem","source":{"stateDomain":"local"},"input":{"kind":kind,"id":qualified}}).to_string(), result],
+            )?;
+        }
+    }
+    let root = RootStore::open(owner, &migrations).await?;
+    let catalog = SessionCatalog::new(root.data_writer()?, run_owner, "ma_a_".into())?;
+    for (id, visible) in [
+        ("ma_a_chat", true),
+        ("ma_a_worker", false),
+        ("ma_a_peer", false),
+    ] {
+        let row = catalog.record(id).await?.unwrap();
+        assert_eq!(row.baka_chat, Some(visible), "{id}");
+        assert_eq!(row.ancestor_ids, ["ma_a_baka"]);
+    }
+    for (id, ownership) in [
+        ("ma_a_ordinary", None),
+        ("ma_a_late_ordinary_child", None),
+        ("ma_a_late_worker_child", Some(false)),
+        ("ma_a_current_worker", Some(false)),
+    ] {
+        assert_eq!(
+            catalog.record(id).await?.unwrap().baka_chat,
+            ownership,
+            "{id}"
+        );
+    }
     root.shutdown().await?;
     Ok(())
 }

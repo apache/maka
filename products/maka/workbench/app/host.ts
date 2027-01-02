@@ -21,6 +21,7 @@ import { parseMarkdownLink } from './markdownLink';
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
 import { parseSafeRemoteImageUrl } from './remoteImageUrl';
+
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -464,8 +465,8 @@ export function createHost(application: UiHost) {
     get initialSession() {
       return nativeHost.initialSession;
     },
-    session(sessionId: string) {
-      return nativeHost.session(sessionId);
+    session(sessionId: string, draftSlot: 'composer' | 'voice_relay' = 'composer') {
+      return nativeHost.session(sessionId, draftSlot);
     },
     pathLabel(path: unknown) {
       return nativeHost.pathLabel(path);
@@ -529,15 +530,18 @@ export async function searchSessions(
   kind: AgentSessionKind,
   query: string,
 ) {
-  const page = await host.query('agent', 'list', {
-    kind,
-    filter: 'all',
-    scope: { kind: 'all' },
-    position: { kind: 'start' },
-    titleQuery: query,
-  });
-  return page.sessions;
+  return (
+    await host.query('agent', 'list', {
+      kind,
+      filter: 'all',
+      scope: { kind: 'all' },
+      position: { kind: 'start' },
+      titleQuery: query,
+    })
+  ).sessions;
 }
+
+export { searchRoomAgents } from './roomMembership';
 
 // Independent UI bundles share the context key so embedded plugin views (such as
 // composer's attachment thumbnails/viewer) inherit their enclosing HostProvider.

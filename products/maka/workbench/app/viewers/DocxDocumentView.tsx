@@ -51,22 +51,19 @@ import { formatCount } from '../numberFormat';
 import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import {
-  ActionButton,
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  controlFocusStyle,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  isDark,
-  lineWidth,
-  overlayMotionProps,
-  radius,
-  readingTextStyle,
-  textTooltip,
-} from '../ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  overlayMotionConfig,
+  type ResolvedTheme,
+  resolveButtonRecipe,
+  resolveControlFocusStyle,
+  resolveControlStyle,
+  Tooltip,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { appearance } from '../appearance';
 
 export type DocxFileView = {
   kind: 'docx';
@@ -102,13 +99,25 @@ export function isSafeDocxLinkUrl(url: string): boolean {
   return /^(?:https?:\/\/|mailto:)/i.test(trimmed);
 }
 
-const tableRule = (top: number) => ({
+const tableRule = (theme: ResolvedTheme, top: number) => ({
   paddingHorizontal: 16,
   borderTopWidth: top,
   borderRightWidth: 0,
   borderBottomWidth: 0,
-  borderColor: isDark() ? C.line : C.raised,
+  borderColor: theme.dark ? theme.colors.line : theme.colors.raised,
 });
+
+const docxReadingStyle = (theme: ResolvedTheme) => {
+  const base = theme.terminal
+    ? { fontSize: FONT_SIZES.body, lineHeight: 16 }
+    : {
+        fontSize: FONT_SIZES.body,
+        fontWeight: FONT_WEIGHTS.regular,
+        lineHeight: appearance.chatLineSpacing() === 'compact' ? 20 : 22.4,
+      };
+  const spacing = theme.typography.letterSpacing;
+  return spacing ? { ...base, letterSpacing: spacing } : base;
+};
 
 function hasMatchingLeadingHeading(markdown: string, title: string): boolean {
   const firstLine = markdown.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? '';
@@ -234,26 +243,29 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
   });
   const label = () => tr('Ask about selected text in {source}', { source: ask.source });
   const floatingBounds = () => (platform.idiom !== 'terminal' ? selected()?.pageBounds : null);
-  const button = (floating: boolean) => (
-    <View tooltip={textTooltip(label)}>
-      <ActionButton
-        accessibilityLabel={floating ? label() : tr('Ask about selection')}
-        label={floating ? tr('Ask') : tr('Ask about selection')}
-        icon={floating || available() < 150 ? 'conversation' : undefined}
-        iconOnly={!floating && available() < 150}
-        tone="primary"
-        onPressDown={() => {
-          clearTimeout(clearTimer);
-          pressed = selected();
-        }}
-        onPressUp={() => {
-          clearTimeout(clearTimer);
-          clearTimer = setTimeout(clear, 0);
-        }}
-        onPress={open}
-      />
-    </View>
-  );
+  const button = (floating: boolean) => {
+    const iconOnly = () => !floating && available() < 150;
+    return (
+      <View tooltip={<Tooltip content={label()} />}>
+        <Button
+          emphasis="primary"
+          size="sm"
+          accessibilityLabel={floating ? label() : tr('Ask about selection')}
+          label={iconOnly() ? undefined : floating ? tr('Ask') : tr('Ask about selection')}
+          icon={floating || iconOnly() ? 'conversation' : undefined}
+          onPressDown={() => {
+            clearTimeout(clearTimer);
+            pressed = selected();
+          }}
+          onPressUp={() => {
+            clearTimeout(clearTimer);
+            clearTimer = setTimeout(clear, 0);
+          }}
+          onPress={open}
+        />
+      </View>
+    );
+  };
   const dock = () => {
     const current = selected();
     if (current && !pressed) selected.set({ ...current, bounds: undefined, pageBounds: undefined });
@@ -330,7 +342,7 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
     floating: () => (
       <If when={canOpen() ? floatingBounds() : null}>
         {(bounds) => {
-          const anim = overlayMotionProps('top', 'center');
+          const anim = overlayMotionConfig(useResolvedTheme(), 'top', 'center');
           return (
             <Overlay
               anchor={bounds()}
@@ -341,7 +353,7 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
               onCancel={reset}
               style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
             >
-              <Presence when class={anim.class} startingClass={anim.startingClass}>
+              <Presence when style={anim.style} startingStyle={anim.startingStyle}>
                 {button(true)}
               </Presence>
             </Overlay>
@@ -435,10 +447,17 @@ export function DocxDocumentView(props: {
     return Boolean(doc.title && !hasMatchingLeadingHeading(doc.markdown, doc.title));
   };
 
+  const theme = () => useResolvedTheme();
+  const isTouch = () => platform.idiom === 'phone' || platform.idiom === 'pad';
   const title = () => (showDocumentTitle() ? props.view().title! : '');
   const ask = createDocxAsk(props.ask, props.view, title);
   const hasContent = () => props.view().markdown.trim().length > 0;
   const isCopied = () => copiedVersion() === props.view().version;
+  const readingStyle = () => docxReadingStyle(theme());
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
@@ -461,36 +480,51 @@ export function DocxDocumentView(props: {
         {props.askButton}
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <Button
+            emphasis="quiet"
             accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
-            tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}
+            tooltip={<Tooltip content={isCopied() ? tr('Copied') : tr('Copy document text')} />}
             disabled={!hasContent() || copying()}
             onPress={copyDocument}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(theme(), { touch: isTouch() }),
               minHeight: 28,
               paddingHorizontal: 7,
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={resolveControlFocusStyle(theme())}
           >
-            <Icon name={isCopied() ? 'check' : 'copy'} size={14} color={C.secondary} />
+            <Icon
+              name={isCopied() ? 'check' : 'copy'}
+              size={14}
+              color={
+                resolveButtonRecipe(theme(), {
+                  emphasis: 'quiet',
+                  disabled: !hasContent() || copying(),
+                }).iconColor
+              }
+            />
           </Button>
           <If when={Boolean(props.onRefresh)}>
             <Button
+              emphasis="quiet"
               accessibilityLabel={tr('Refresh current file')}
-              tooltip={textTooltip(() => tr('Refresh current file'))}
+              tooltip={<Tooltip content={tr('Refresh current file')} />}
               onPress={() => props.onRefresh?.()}
               style={{
-                ...controlStyle(),
+                ...resolveControlStyle(theme(), { touch: isTouch() }),
                 minHeight: 28,
                 paddingHorizontal: 7,
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              focusStyle={controlFocusStyle()}
+              focusStyle={resolveControlFocusStyle(theme())}
             >
-              <Icon name="refresh" size={14} color={C.secondary} />
+              <Icon
+                name="refresh"
+                size={14}
+                color={resolveButtonRecipe(theme(), { emphasis: 'quiet' }).iconColor}
+              />
             </Button>
           </If>
           {props.revealButton}
@@ -527,15 +561,24 @@ export function DocxDocumentView(props: {
               gap: 10,
             }}
           >
-            <Icon name="file" size={20} color={C.muted} />
-            <Text style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}>
+            <Icon name="file" size={20} color={theme().surfaces.panel.foregrounds.muted} />
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: theme().terminal ? 16 : 24,
+                color: theme().surfaces.panel.foregrounds.secondary,
+                textAlign: 'center',
+              }}
+            >
               {tr('This Word document has no readable text.')}
             </Text>
           </View>
         }
       >
         <If when={!!ask.editor.error() && !props.ask.question.editing()}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{ask.editor.error()}</Text>
+          <Text style={{ ...captionStyle(), color: theme().surfaces.panel.foregrounds.secondary }}>
+            {ask.editor.error()}
+          </Text>
         </If>
         <View style={{ flex: 1, minHeight: 0 }} onLayout={({ bounds }) => ask.resize(bounds)}>
           <Scroll
@@ -567,10 +610,10 @@ export function DocxDocumentView(props: {
                       classes={{ searchMatch: 'bg-amber-400/30 underline' }}
                       styles={{
                         paragraph: {
-                          ...readingTextStyle(),
-                          fontSize: fontSizes.heading,
-                          fontWeight: fontWeights.semibold,
-                          color: C.text,
+                          ...readingStyle(),
+                          fontSize: FONT_SIZES.heading,
+                          fontWeight: FONT_WEIGHTS.semibold,
+                          color: theme().surfaces.panel.foregrounds.text,
                         },
                       }}
                     />
@@ -601,56 +644,65 @@ export function DocxDocumentView(props: {
                         });
                       });
                     }}
-                    styles={{
-                      root: { ...readingTextStyle(), color: C.text },
-                      paragraph: readingTextStyle(),
-                      heading: {
-                        ...readingTextStyle(),
-                        fontSize: fontSizes.title,
-                        fontWeight: fontWeights.semibold,
-                        color: C.text,
-                      },
-                      heading1: { fontSize: fontSizes.heading },
-                      heading2: { fontSize: fontSizes.title },
-                      heading3: { fontSize: fontSizes.subtitle },
-                      heading4: { fontSize: fontSizes.body },
-                      heading5: { fontSize: fontSizes.body },
-                      heading6: { fontSize: fontSizes.body },
-                      blockquote: { borderLeftColor: C.line, color: C.secondary },
-                      link: { color: C.accentText },
-                      code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
-                      ...codeBlockStyles(C.text, 12),
-                      ...(platform.idiom === 'terminal'
-                        ? {}
-                        : {
-                            tableGrid: {
-                              borderWidth: lineWidth(),
-                              borderColor: C.line,
-                              borderRadius: radius(10),
-                            },
-                          }),
-                      tableCell: {
-                        ...readingTextStyle(),
-                        ...(platform.idiom === 'terminal' ? {} : tableRule(1)),
-                        color: C.text,
-                      },
-                      tableHeaderCell: {
-                        ...readingTextStyle(),
-                        ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
-                        color: C.text,
-                        fontWeight: fontWeights.semibold,
-                      },
-                      tableHead: {
-                        backgroundColor: C.card,
-                        ...(platform.idiom === 'terminal'
+                    styles={(() => {
+                      const t = theme();
+                      const fg = t.surfaces.panel.foregrounds;
+                      const read = readingStyle();
+                      return {
+                        root: { ...read, color: fg.text },
+                        paragraph: read,
+                        heading: {
+                          ...read,
+                          fontSize: FONT_SIZES.title,
+                          fontWeight: FONT_WEIGHTS.semibold,
+                          color: fg.text,
+                        },
+                        heading1: { fontSize: FONT_SIZES.heading },
+                        heading2: { fontSize: FONT_SIZES.title },
+                        heading3: { fontSize: FONT_SIZES.subtitle },
+                        heading4: { fontSize: FONT_SIZES.body },
+                        heading5: { fontSize: FONT_SIZES.body },
+                        heading6: { fontSize: FONT_SIZES.body },
+                        blockquote: { borderLeftColor: t.colors.line, color: fg.secondary },
+                        link: { color: fg.accentText },
+                        code: {
+                          color: t.surfaces.inline.foregrounds.text,
+                          backgroundColor: t.surfaces.inline.background,
+                          borderRadius: t.terminal ? 0 : lookRadius(t.look, 4),
+                        },
+                        ...codeBlockStyles(fg.text, 12),
+                        ...(t.terminal
                           ? {}
                           : {
-                              borderTopLeftRadius: radius(9),
-                              borderTopRightRadius: radius(9),
+                              tableGrid: {
+                                borderWidth: t.geometry.lineWidth,
+                                borderColor: t.colors.line,
+                                borderRadius: lookRadius(t.look, 10),
+                              },
                             }),
-                      },
-                      rule: { backgroundColor: C.line },
-                    }}
+                        tableCell: {
+                          ...read,
+                          ...(t.terminal ? {} : tableRule(t, 1)),
+                          color: fg.text,
+                        },
+                        tableHeaderCell: {
+                          ...read,
+                          ...(t.terminal ? {} : tableRule(t, 0)),
+                          color: t.surfaces.inline.foregrounds.text,
+                          fontWeight: FONT_WEIGHTS.semibold,
+                        },
+                        tableHead: {
+                          backgroundColor: t.surfaces.inline.background,
+                          ...(t.terminal
+                            ? {}
+                            : {
+                                borderTopLeftRadius: lookRadius(t.look, 9),
+                                borderTopRightRadius: lookRadius(t.look, 9),
+                              }),
+                        },
+                        rule: { backgroundColor: t.colors.line },
+                      };
+                    })()}
                   />
                 </View>
               )}
@@ -661,10 +713,10 @@ export function DocxDocumentView(props: {
         </View>
       </If>
       <Text
-        tooltip={textTooltip(metaTooltip)}
+        tooltip={<Tooltip content={metaTooltip()} />}
         style={{
-          ...captionTextStyle,
-          color: C.muted,
+          ...captionStyle(),
+          color: theme().surfaces.panel.foregrounds.muted,
           numberOfLines: 1,
           textOverflow: 'ellipsis',
           userSelect: 'none',

@@ -39,19 +39,22 @@ import { Icon, type IconName } from '../../../../products/maka/workbench/app/Ico
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  C,
-  captionTextStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  fontWeights,
-  lineWidth,
-  menuRowHoverStyle,
-  menuRowStyle,
-  radius,
-  stateLayer,
-  textTooltip,
-  fontSizes,
-} from '../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveDividerColor,
+  resolveFloatingSurfaceStyle,
+  resolveMenuRowStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneForeground,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import type { OutlineHeading } from './markdownCodec';
 import {
   clearNoteFilters,
@@ -393,23 +396,58 @@ async function confirmDelete(title: string) {
   return action === 'delete';
 }
 
-function treeAction(icon: IconName, label: string, select: () => void) {
-  const color = icon === 'trash' ? C.danger : C.text;
+function r(theme: ResolvedTheme, n: number) {
+  return theme.terminal ? 0 : lookRadius(theme.look, n);
+}
+
+function captionText(theme: ResolvedTheme) {
+  return {
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme.terminal ? 16 : 20,
+  };
+}
+
+function treeAction(theme: () => ResolvedTheme, icon: IconName, label: string, select: () => void) {
+  const color = () =>
+    icon === 'trash'
+      ? resolveSurfaceStatusForeground(theme(), 'floating', 'danger')
+      : theme().surfaces.floating.foregrounds.text;
+  const hoverStyle = () => ({
+    backgroundColor: theme().terminal
+      ? theme().colors.raised
+      : theme().surfaces.floating.states.hover,
+  });
   return (
     <MenuItem
       accessibilityLabel={label}
       onSelect={select}
-      style={menuRowStyle()}
-      hoverStyle={menuRowHoverStyle()}
-      focusStyle={menuRowHoverStyle()}
+      style={resolveMenuRowStyle(theme())}
+      hoverStyle={hoverStyle()}
+      focusStyle={hoverStyle()}
     >
-      <Icon name={icon} size={13} color={color} />
-      <Text style={{ ...captionTextStyle, color }}>{label}</Text>
+      <Icon name={icon} size={13} color={color()} />
+      <Text style={{ ...captionText(theme()), color: color() }}>{label}</Text>
     </MenuItem>
   );
 }
 
 export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element }) {
+  const theme = () => useResolvedTheme();
+  const fullscreen = props.children !== undefined;
+  const surface = fullscreen ? ('canvas' as const) : ('floating' as const);
+  const fg = () => theme().surfaces[surface].foregrounds;
+  const surfStates = () => theme().surfaces[surface].states;
+  const borderCol = () => resolveDividerColor(theme(), { surface });
+  const selectedQuietBtn = () =>
+    resolveButtonRecipe(theme(), { emphasis: 'quiet', size: 'sm', surface, selected: true });
+  const selectedRowBg = () =>
+    resolveOpaqueLayer(surfStates().selected, theme().surfaces[surface].background);
+  const selectedHighPriorityFg = () =>
+    resolveReadableToneForeground(fg().accentText, selectedRowBg(), theme());
+  const selectedRowSecondaryFg = () =>
+    resolveReadableToneForeground(fg().secondary, selectedRowBg(), theme());
+  const selectedRowMutedFg = () =>
+    resolveReadableToneForeground(fg().muted, selectedRowBg(), theme());
   const filterState = signal<NoteFilterState>(DEFAULT_NOTE_FILTER_STATE);
   const filtersExpanded = signal(false);
   const showAllTags = signal(false);
@@ -563,13 +601,13 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
           }}
           placeholder={current.initial ? undefined : tr('Folder name (e.g. specs/design)')}
           style={{
-            ...captionTextStyle,
+            ...captionText(theme()),
             height: 26,
             paddingHorizontal: 8,
-            borderRadius: radius(6),
-            borderWidth: lineWidth(),
-            borderColor: C.accent,
-            color: C.text,
+            borderRadius: r(theme(), 6),
+            borderWidth: theme().geometry.lineWidth,
+            borderColor: theme().colors.accent,
+            color: fg().text,
           }}
         />
       </View>
@@ -680,6 +718,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             point: s.point,
             icon: dropSession.icon(),
             targetLabel: s.target?.label,
+            lit: s.target?.rect,
           };
         }}
       />
@@ -717,29 +756,34 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             .filter((item): item is NonNullable<typeof item> => item !== null)
             .map((item) => (
               <Button
+                emphasis="quiet"
+                surface={surface}
+                size="sm"
+                selected={item.selected()}
                 accessibilityLabel={item.ariaLabel}
                 onPress={item.onPress}
                 style={{
                   minHeight: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: item.selected() ? stateLayer('selected') : 'transparent',
+                  paddingVertical: 0,
+                  borderRadius: r(theme(), 6),
                   flexDirection: 'row',
                   alignItems: 'center',
+                  justifyContent: 'flex-start',
                   gap: 6,
                 }}
               >
                 <Icon
                   name={item.icon}
                   size={13}
-                  color={item.selected() ? C.accentText : C.secondary}
+                  color={item.selected() ? selectedQuietBtn().iconColor : fg().secondary}
                 />
                 <Text
                   style={[
                     {
-                      ...captionTextStyle,
-                      color: item.selected() ? C.accentText : C.text,
-                      fontWeight: item.selected() ? fontWeights.medium : fontWeights.regular,
+                      ...captionText(theme()),
+                      color: item.selected() ? selectedQuietBtn().foregroundColor : fg().text,
+                      fontWeight: item.selected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
                       flex: 1,
                     },
                     { numberOfLines: 1 },
@@ -751,7 +795,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   <If
                     when={item.pill}
                     else={
-                      <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+                      <Text style={{ ...captionText(theme()), fontSize: 11, color: fg().muted }}>
                         {item.trailingText()}
                       </Text>
                     }
@@ -761,17 +805,19 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         minWidth: 18,
                         height: 16,
                         paddingHorizontal: 5,
-                        borderRadius: radius(999),
-                        backgroundColor: item.selected() ? stateLayer('selected') : C.card,
+                        borderRadius: r(theme(), PILL),
+                        backgroundColor: item.selected() ? 'transparent' : surfStates().quiet,
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
                     >
                       <Text
                         style={{
-                          ...captionTextStyle,
+                          ...captionText(theme()),
                           fontSize: 10,
-                          color: item.selected() ? C.accentText : C.secondary,
+                          color: item.selected()
+                            ? selectedQuietBtn().foregroundColor
+                            : fg().secondary,
                         }}
                       >
                         {item.trailingText()}
@@ -790,32 +836,43 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
           gap: 6,
           paddingHorizontal: 8,
           height: 28,
-          borderRadius: radius(8),
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
-          backgroundColor: C.card,
+          borderRadius: r(theme(), 8),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: borderCol(),
+          backgroundColor: surfStates().quiet,
         }}
       >
-        <Icon name="search" size={12} color={C.muted} />
+        <Icon name="search" size={12} color={fg().muted} />
         <Input
           value={filterQuery()}
           onChange={({ value }) => setFilterQuery(value)}
           placeholder={tr('Filter notes & Markdown…')}
           style={{
-            ...captionTextStyle,
+            ...captionText(theme()),
             flex: 1,
             minWidth: 0,
             height: 24,
-            color: C.text,
+            color: fg().text,
           }}
         />
         <If when={filterQuery().length > 0}>
           <Button
+            emphasis="quiet"
+            surface={surface}
+            size="sm"
             accessibilityLabel={tr('Clear filter')}
             onPress={() => setFilterQuery('')}
-            style={{ width: 18, height: 18, alignItems: 'center', justifyContent: 'center' }}
+            style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              width: 18,
+              height: 18,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
           >
-            <Icon name="close" size={11} color={C.muted} />
+            <Icon name="close" size={11} color={fg().muted} />
           </Button>
         </If>
       </View>
@@ -832,30 +889,34 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             }}
           >
             <Button
+              emphasis="quiet"
+              surface={surface}
+              size="sm"
+              selected={filtersExpanded() || activeMetaCount() > 0}
               accessibilityLabel={tr('Filters')}
               onPress={() => filtersExpanded.set(!filtersExpanded())}
               style={{
+                minHeight: 0,
                 height: 22,
                 paddingHorizontal: 6,
-                borderRadius: radius(6),
-                backgroundColor:
-                  filtersExpanded() || activeMetaCount() > 0
-                    ? stateLayer('selected')
-                    : 'transparent',
+                paddingVertical: 0,
+                borderRadius: r(theme(), 6),
                 flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'center',
                 gap: 4,
               }}
             >
               <Icon
                 name={filtersExpanded() ? 'down' : 'right'}
                 size={10}
-                color={activeMetaCount() > 0 ? C.accentText : C.muted}
+                color={activeMetaCount() > 0 ? selectedQuietBtn().iconColor : fg().muted}
               />
               <Text
                 style={{
-                  ...captionTextStyle,
-                  color: activeMetaCount() > 0 ? C.accentText : C.secondary,
+                  ...captionText(theme()),
+                  color:
+                    activeMetaCount() > 0 ? selectedQuietBtn().foregroundColor : fg().secondary,
                 }}
               >
                 {tr('Filters')}
@@ -863,9 +924,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               <If when={activeMetaCount() > 0}>
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: C.accentText,
-                    fontWeight: fontWeights.medium,
+                    ...captionText(theme()),
+                    color: selectedQuietBtn().foregroundColor,
+                    fontWeight: FONT_WEIGHTS.medium,
                   }}
                 >
                   {activeMetaCount()}
@@ -876,35 +937,47 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <If when={activeMetaCount() > 0 || filterState().sortBy !== 'updated'}>
                 <Button
+                  emphasis="quiet"
+                  surface={surface}
+                  size="sm"
                   accessibilityLabel={tr('Clear filters')}
                   onPress={resetMetadataFilters}
                   style={{
+                    minHeight: 0,
                     height: 22,
                     paddingHorizontal: 6,
-                    borderRadius: radius(6),
+                    paddingVertical: 0,
+                    borderRadius: r(theme(), 6),
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Reset')}</Text>
+                  <Text style={{ ...captionText(theme()), color: fg().muted }}>{tr('Reset')}</Text>
                 </Button>
               </If>
               <Button
+                emphasis="quiet"
+                surface={surface}
+                size="sm"
+                selected={filterState().sortBy !== 'updated'}
                 accessibilityLabel={tr('Sort')}
-                tooltip={textTooltip(() => tr('Sort'))}
+                tooltip={<Tooltip content={tr('Sort')} />}
                 onPress={cycleSort}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 6,
-                  borderRadius: radius(6),
-                  backgroundColor:
-                    filterState().sortBy !== 'updated' ? stateLayer('selected') : 'transparent',
+                  paddingVertical: 0,
+                  borderRadius: r(theme(), 6),
                   justifyContent: 'center',
                 }}
               >
                 <Text
                   style={{
-                    ...captionTextStyle,
-                    color: filterState().sortBy !== 'updated' ? C.accentText : C.muted,
+                    ...captionText(theme()),
+                    color:
+                      filterState().sortBy !== 'updated'
+                        ? selectedQuietBtn().foregroundColor
+                        : fg().muted,
                   }}
                 >
                   {formatSortLabel(filterState().sortBy)}
@@ -918,15 +991,15 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               style={{
                 padding: 8,
                 gap: 8,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.card,
+                borderRadius: r(theme(), 8),
+                borderWidth: theme().geometry.lineWidth,
+                borderColor: borderCol(),
+                backgroundColor: surfStates().quiet,
               }}
             >
               <If when={facets().statuses.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ fontSize: FONT_SIZES.caption, lineHeight: 16, color: fg().muted }}>
                     {tr('Status')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -935,33 +1008,41 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         const active = () => filterState().status === opt().value;
                         return (
                           <Button
+                            emphasis="quiet"
+                            surface={surface}
+                            size="sm"
+                            selected={active()}
                             accessibilityLabel={formatNoteStatusLabel(opt().value)}
                             onPress={() => toggleStatusFilter(opt().value)}
                             style={{
+                              minHeight: 0,
                               height: 22,
                               paddingHorizontal: 7,
-                              borderRadius: radius(6),
-                              borderWidth: lineWidth(),
-                              borderColor: active() ? C.accent : C.lineSoft,
-                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              paddingVertical: 0,
+                              borderRadius: r(theme(), 6),
+                              borderWidth: theme().geometry.lineWidth,
+                              borderColor: active() ? theme().colors.accent : borderCol(),
                               flexDirection: 'row',
                               alignItems: 'center',
+                              justifyContent: 'center',
                               gap: 4,
                             }}
                           >
                             <Text
                               style={{
-                                ...captionTextStyle,
-                                color: active() ? C.accentText : C.secondary,
+                                ...captionText(theme()),
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {formatNoteStatusLabel(opt().value)}
                             </Text>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 16,
-                                color: C.muted,
+                                color: fg().muted,
                               }}
                             >
                               {opt().count}
@@ -976,7 +1057,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
 
               <If when={facets().priorities.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ fontSize: FONT_SIZES.caption, lineHeight: 16, color: fg().muted }}>
                     {tr('Priority')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -985,33 +1066,41 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         const active = () => filterState().priority === opt().value;
                         return (
                           <Button
+                            emphasis="quiet"
+                            surface={surface}
+                            size="sm"
+                            selected={active()}
                             accessibilityLabel={formatPriorityLabel(opt().value)}
                             onPress={() => togglePriorityFilter(opt().value)}
                             style={{
+                              minHeight: 0,
                               height: 22,
                               paddingHorizontal: 7,
-                              borderRadius: radius(6),
-                              borderWidth: lineWidth(),
-                              borderColor: active() ? C.accent : C.lineSoft,
-                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              paddingVertical: 0,
+                              borderRadius: r(theme(), 6),
+                              borderWidth: theme().geometry.lineWidth,
+                              borderColor: active() ? theme().colors.accent : borderCol(),
                               flexDirection: 'row',
                               alignItems: 'center',
+                              justifyContent: 'center',
                               gap: 4,
                             }}
                           >
                             <Text
                               style={{
-                                ...captionTextStyle,
-                                color: active() ? C.accentText : C.secondary,
+                                ...captionText(theme()),
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {formatPriorityLabel(opt().value)}
                             </Text>
                             <Text
                               style={{
-                                fontSize: fontSizes.caption,
+                                fontSize: FONT_SIZES.caption,
                                 lineHeight: 16,
-                                color: C.muted,
+                                color: fg().muted,
                               }}
                             >
                               {opt().count}
@@ -1026,7 +1115,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
 
               <If when={facets().tags.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ fontSize: FONT_SIZES.caption, lineHeight: 16, color: fg().muted }}>
                     {tr('Tags')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -1036,24 +1125,32 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                           filterState().tag?.toLowerCase() === opt().value.toLowerCase();
                         return (
                           <Button
+                            emphasis="quiet"
+                            surface={surface}
+                            size="sm"
+                            selected={active()}
                             accessibilityLabel={`#${opt().value}`}
                             onPress={() => toggleTagFilter(opt().value)}
                             style={{
+                              minHeight: 0,
                               height: 22,
                               paddingHorizontal: 7,
-                              borderRadius: radius(6),
-                              borderWidth: lineWidth(),
-                              borderColor: active() ? C.accent : C.lineSoft,
-                              backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                              paddingVertical: 0,
+                              borderRadius: r(theme(), 6),
+                              borderWidth: theme().geometry.lineWidth,
+                              borderColor: active() ? theme().colors.accent : borderCol(),
                               flexDirection: 'row',
                               alignItems: 'center',
+                              justifyContent: 'center',
                               gap: 3,
                             }}
                           >
                             <Text
                               style={{
-                                ...captionTextStyle,
-                                color: active() ? C.accentText : C.secondary,
+                                ...captionText(theme()),
+                                color: active()
+                                  ? selectedQuietBtn().foregroundColor
+                                  : fg().secondary,
                               }}
                             >
                               {`#${opt().value}`}
@@ -1064,16 +1161,21 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                     </Each>
                     <If when={facets().tags.length > 10}>
                       <Button
+                        emphasis="quiet"
+                        surface={surface}
+                        size="sm"
                         accessibilityLabel={showAllTags() ? tr('Show less') : tr('Show more')}
                         onPress={() => showAllTags.set(!showAllTags())}
                         style={{
+                          minHeight: 0,
                           height: 22,
                           paddingHorizontal: 6,
-                          borderRadius: radius(6),
+                          paddingVertical: 0,
+                          borderRadius: r(theme(), 6),
                           justifyContent: 'center',
                         }}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        <Text style={{ ...captionText(theme()), color: fg().muted }}>
                           {showAllTags() ? '−' : `+${facets().tags.length - 10}`}
                         </Text>
                       </Button>
@@ -1106,48 +1208,60 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
             justifyContent: 'space-between',
             paddingHorizontal: 8,
             paddingVertical: 4,
-            borderRadius: radius(8),
+            borderRadius: r(theme(), 8),
             borderWidth: 1.5,
-            borderColor: isRootHovered() ? C.accent : 'transparent',
-            backgroundColor: isRootHovered() ? stateLayer('selected') : 'transparent',
+            borderColor: isRootHovered() ? theme().colors.accent : 'transparent',
+            backgroundColor: isRootHovered() ? surfStates().selected : 'transparent',
           }}
         >
           <Text
             style={{
-              ...captionTextStyle,
-              color: isRootHovered() ? C.accentText : C.muted,
-              fontWeight: fontWeights.medium,
+              ...captionText(theme()),
+              color: isRootHovered() ? fg().accentText : fg().muted,
+              fontWeight: FONT_WEIGHTS.medium,
             }}
           >
             {tr('Notes')}
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
             <Button
+              emphasis="quiet"
+              surface={surface}
+              size="sm"
               focusable={false}
               accessibilityLabel={tr('New folder')}
               onPress={() => createFolder()}
               style={{
+                minHeight: 0,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 width: 24,
                 height: 24,
-                borderRadius: radius(6),
+                borderRadius: r(theme(), 6),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Icon name="folder" size={13} color={C.secondary} />
+              <Icon name="folder" size={13} color={fg().secondary} />
             </Button>
             <Button
+              emphasis="quiet"
+              surface={surface}
+              size="sm"
               accessibilityLabel={tr('New note')}
               onPress={() => props.onCreateNew()}
               style={{
+                minHeight: 0,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
                 width: 24,
                 height: 24,
-                borderRadius: radius(6),
+                borderRadius: r(theme(), 6),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Icon name="plus" size={13} color={C.secondary} />
+              <Icon name="plus" size={13} color={fg().secondary} />
             </Button>
           </View>
         </View>
@@ -1173,9 +1287,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                       <ContextMenu
                         disabled={dropSession.isDragging()}
                         offset={4}
-                        {...dropdownMotionProps('bottom', 'start')}
+                        {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                         margin={8}
-                        popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+                        popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 180 }}
                         trigger={
                           <View
                             role="button"
@@ -1188,16 +1302,16 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               { label: name, priority: 10, clip: 'scroll' },
                             )}
                             hoverStyle={
-                              hovered() ? undefined : { backgroundColor: stateLayer('hover') }
+                              hovered() ? undefined : { backgroundColor: surfStates().hover }
                             }
                             style={{
                               minHeight: 28,
                               paddingLeft: 6 + folderRow().depth * 14,
                               paddingRight: 8,
-                              borderRadius: radius(8),
+                              borderRadius: r(theme(), 8),
                               borderWidth: 1.5,
-                              borderColor: hovered() ? C.accent : 'transparent',
-                              backgroundColor: hovered() ? stateLayer('selected') : 'transparent',
+                              borderColor: hovered() ? theme().colors.accent : 'transparent',
+                              backgroundColor: hovered() ? surfStates().selected : 'transparent',
                               flexDirection: 'row',
                               alignItems: 'center',
                               gap: 5,
@@ -1208,19 +1322,19 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                             <Icon
                               name={folderRow().collapsed ? 'right' : 'down'}
                               size={11}
-                              color={hovered() ? C.accentText : C.muted}
+                              color={hovered() ? fg().accentText : fg().muted}
                             />
                             <Icon
                               name={folderRow().collapsed ? 'folder' : 'folderOpen'}
                               size={13}
-                              color={hovered() ? C.accentText : C.secondary}
+                              color={hovered() ? fg().accentText : fg().secondary}
                             />
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  color: hovered() ? C.accentText : C.text,
-                                  fontWeight: fontWeights.medium,
+                                  ...captionText(theme()),
+                                  color: hovered() ? fg().accentText : fg().text,
+                                  fontWeight: FONT_WEIGHTS.medium,
                                   flex: 1,
                                   minWidth: 0,
                                 },
@@ -1230,16 +1344,16 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               {folderRow().name}
                             </Text>
                             <If when={folderRow().noteCount > 0}>
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              <Text style={{ ...captionText(theme()), color: fg().muted }}>
                                 {folderRow().noteCount}
                               </Text>
                             </If>
                           </View>
                         }
                       >
-                        {treeAction('plus', tr('New note here'), () => newNote(path))}
-                        {treeAction('folder', tr('New subfolder'), () => createFolder(path))}
-                        {treeAction('edit', tr('Rename folder'), () =>
+                        {treeAction(theme, 'plus', tr('New note here'), () => newNote(path))}
+                        {treeAction(theme, 'folder', tr('New subfolder'), () => createFolder(path))}
+                        {treeAction(theme, 'edit', tr('Rename folder'), () =>
                           edit.set({
                             key,
                             initial: name,
@@ -1251,6 +1365,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                           }),
                         )}
                         {treeAction(
+                          theme,
                           'trash',
                           tr('Delete folder'),
                           () => void run(() => deleteFolder(path)),
@@ -1321,9 +1436,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   <ContextMenu
                     disabled={dropSession.isDragging()}
                     offset={4}
-                    {...dropdownMotionProps('bottom', 'start')}
+                    {...dropdownMotionConfig(theme(), 'bottom', 'start')}
                     margin={8}
-                    popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+                    popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 180 }}
                     trigger={
                       <View
                         role="button"
@@ -1339,14 +1454,14 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               )
                             : undefined
                         }
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                        hoverStyle={{ backgroundColor: surfStates().hover }}
                         style={{
                           minHeight: 28,
                           paddingLeft: 8 + noteRow().depth * 14,
                           paddingRight: 8,
                           paddingVertical: rowMeta().hasMeta ? 5 : 0,
-                          borderRadius: radius(8),
-                          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                          borderRadius: r(theme(), 8),
+                          backgroundColor: selected() ? surfStates().selected : 'transparent',
                           flexDirection: 'column',
                           justifyContent: 'center',
                           gap: 2,
@@ -1355,12 +1470,16 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         }}
                       >
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Icon name="note" size={13} color={selected() ? C.accentText : C.muted} />
+                          <Icon
+                            name="note"
+                            size={13}
+                            color={selected() ? selectedQuietBtn().iconColor : fg().muted}
+                          />
                           <Text
                             style={[
                               {
-                                ...captionTextStyle,
-                                color: selected() ? C.text : C.secondary,
+                                ...captionText(theme()),
+                                color: selected() ? fg().text : fg().secondary,
                                 flex: 1,
                                 minWidth: 0,
                               },
@@ -1383,9 +1502,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               <Text
                                 style={[
                                   {
-                                    fontSize: fontSizes.caption,
+                                    fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: C.secondary,
+                                    color: selected() ? selectedRowSecondaryFg() : fg().secondary,
                                     flexShrink: 0,
                                   },
                                   { numberOfLines: 1 },
@@ -1398,12 +1517,18 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               <Text
                                 style={[
                                   {
-                                    fontSize: fontSizes.caption,
+                                    fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: rowMeta().isHighPriority ? C.accentText : C.muted,
+                                    color: rowMeta().isHighPriority
+                                      ? selected()
+                                        ? selectedHighPriorityFg()
+                                        : fg().accentText
+                                      : selected()
+                                        ? selectedRowMutedFg()
+                                        : fg().muted,
                                     fontWeight: rowMeta().isHighPriority
-                                      ? fontWeights.medium
-                                      : fontWeights.regular,
+                                      ? FONT_WEIGHTS.medium
+                                      : FONT_WEIGHTS.regular,
                                     flexShrink: 0,
                                   },
                                   { numberOfLines: 1 },
@@ -1416,9 +1541,9 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               <Text
                                 style={[
                                   {
-                                    fontSize: fontSizes.caption,
+                                    fontSize: FONT_SIZES.caption,
                                     lineHeight: 16,
-                                    color: C.muted,
+                                    color: selected() ? selectedRowMutedFg() : fg().muted,
                                     flex: 1,
                                     minWidth: 0,
                                   },
@@ -1436,17 +1561,21 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                       </View>
                     }
                   >
-                    {treeAction('edit', tr('Rename'), () =>
+                    {treeAction(theme, 'edit', tr('Rename'), () =>
                       edit.set({
                         key,
                         initial: title(),
                         submit: (name) => props.onRenameNote(id, name),
                       }),
                     )}
-                    {treeAction('plus', nestedFolder ? tr('New note here') : tr('New note'), () =>
-                      newNote(nestedFolder),
+                    {treeAction(
+                      theme,
+                      'plus',
+                      nestedFolder ? tr('New note here') : tr('New note'),
+                      () => newNote(nestedFolder),
                     )}
                     {treeAction(
+                      theme,
                       'trash',
                       tr('Delete note'),
                       () =>
@@ -1477,19 +1606,26 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               paddingVertical: 4,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No matching notes')}</Text>
+            <Text style={{ ...captionText(theme()), color: fg().muted }}>
+              {tr('No matching notes')}
+            </Text>
             <If when={activeMetaCount() > 0}>
               <Button
+                emphasis="quiet"
+                surface={surface}
+                size="sm"
                 accessibilityLabel={tr('Clear filters')}
                 onPress={resetMetadataFilters}
                 style={{
+                  minHeight: 0,
                   height: 22,
                   paddingHorizontal: 6,
-                  borderRadius: radius(6),
+                  paddingVertical: 0,
+                  borderRadius: r(theme(), 6),
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                <Text style={{ ...captionText(theme()), color: fg().accentText }}>
                   {tr('Clear filters')}
                 </Text>
               </Button>
@@ -1512,10 +1648,16 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               paddingVertical: 4,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.muted, fontWeight: fontWeights.medium }}>
+            <Text
+              style={{
+                ...captionText(theme()),
+                color: fg().muted,
+                fontWeight: FONT_WEIGHTS.medium,
+              }}
+            >
               {tr('Workspace Markdown')}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionText(theme()), color: fg().muted }}>
               {anyFilterActive() ? filteredWorkspaceCount() : props.workspaceDocs().length}
             </Text>
           </View>
@@ -1528,25 +1670,34 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   const selected = () => props.isWorkspaceSelected(fileRow().file.label);
                   return (
                     <Button
+                      emphasis="quiet"
+                      surface={surface}
+                      size="sm"
+                      selected={selected()}
                       accessibilityLabel={fileRow().file.label}
                       onPress={() => props.onOpenWorkspace(fileRow().file)}
                       style={{
                         minHeight: 28,
                         paddingLeft: 8 + fileRow().depth * 14,
                         paddingRight: 8,
-                        borderRadius: radius(8),
-                        backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                        paddingVertical: 0,
+                        borderRadius: r(theme(), 8),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 6,
                       }}
                     >
-                      <Icon name="markdown" size={13} color={selected() ? C.accentText : C.muted} />
+                      <Icon
+                        name="markdown"
+                        size={13}
+                        color={selected() ? selectedQuietBtn().iconColor : fg().muted}
+                      />
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            color: selected() ? C.text : C.secondary,
+                            ...captionText(theme()),
+                            color: selected() ? fg().text : fg().secondary,
                             flex: 1,
                             minWidth: 0,
                           },
@@ -1563,33 +1714,38 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   const folderRow = () => row() as Extract<WorkspaceRow, { kind: 'folder' }>;
                   return (
                     <Button
+                      emphasis="quiet"
+                      surface={surface}
+                      size="sm"
                       accessibilityLabel={folderRow().path}
                       onPress={() => toggleWorkspaceFolder(folderRow().path)}
                       style={{
                         minHeight: 26,
                         paddingLeft: 6 + folderRow().depth * 14,
                         paddingRight: 8,
-                        borderRadius: radius(8),
+                        paddingVertical: 0,
+                        borderRadius: r(theme(), 8),
                         flexDirection: 'row',
                         alignItems: 'center',
+                        justifyContent: 'flex-start',
                         gap: 5,
                       }}
                     >
                       <Icon
                         name={folderRow().collapsed ? 'right' : 'down'}
                         size={11}
-                        color={C.muted}
+                        color={fg().muted}
                       />
                       <Icon
                         name={folderRow().collapsed ? 'folder' : 'folderOpen'}
                         size={13}
-                        color={C.muted}
+                        color={fg().muted}
                       />
                       <Text
                         style={[
                           {
-                            ...captionTextStyle,
-                            color: C.secondary,
+                            ...captionText(theme()),
+                            color: fg().secondary,
                             flex: 1,
                             minWidth: 0,
                           },
@@ -1598,7 +1754,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                       >
                         {folderRow().name}
                       </Text>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      <Text style={{ ...captionText(theme()), color: fg().muted }}>
                         {folderRow().fileCount}
                       </Text>
                     </Button>
@@ -1611,15 +1767,14 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
       </If>
     </View>
   );
-  const fullscreen = props.children !== undefined;
   return (
     <ContextMenu
       disabled={dropSession.isDragging() || !!edit()}
       offset={4}
-      {...dropdownMotionProps('bottom', 'start')}
+      {...dropdownMotionConfig(theme(), 'bottom', 'start')}
       margin={8}
       style={fullscreen ? { flex: 1 } : undefined}
-      popupStyle={{ ...floatingStyle(), minWidth: 170 }}
+      popupStyle={{ ...resolveFloatingSurfaceStyle(theme()), minWidth: 170 }}
       trigger={
         <View style={fullscreen ? { flex: 1 } : undefined}>
           <Scroll
@@ -1634,29 +1789,45 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
         </View>
       }
     >
-      {treeAction('plus', tr('New note'), () => props.onCreateNew())}
-      {treeAction('folder', tr('New folder'), () => createFolder())}
+      {treeAction(theme, 'plus', tr('New note'), () => props.onCreateNew())}
+      {treeAction(theme, 'folder', tr('New folder'), () => createFolder())}
     </ContextMenu>
   );
 }
 
+export interface OutgoingLinkItem {
+  readonly key: string;
+  readonly target: string;
+  readonly displayTitle: string;
+  readonly subtitle?: string;
+  readonly status: 'resolved' | 'ambiguous' | 'missing';
+  readonly canCreate?: boolean;
+  readonly resolvedItem?: CollectionDocSummary;
+  readonly candidates?: readonly CollectionDocSummary[];
+}
+
 export interface NotesFullscreenSidebarProps extends NotesDocListProps {
   outline: () => readonly OutlineHeading[];
-  outgoingLinks: () => readonly string[];
+  outgoingLinks: () => readonly OutgoingLinkItem[];
   backlinks: () => readonly CollectionDocSummary[];
+  expandedAmbiguousKey: () => string | null;
   onJumpToHeading: (heading: OutlineHeading) => void;
-  onOpenWikiLink: (target: string) => void;
+  onOpenOutgoingLink: (item: OutgoingLinkItem) => void;
+  onSelectAmbiguousCandidate: (item: CollectionDocSummary) => void;
   onOpenBacklink: (item: CollectionDocSummary) => void;
 }
 
 export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
+  const theme = () => useResolvedTheme();
+  const fg = () => theme().surfaces.canvas.foregrounds;
+
   return (
     <View
       style={{
         width: 248,
-        borderRightWidth: lineWidth(),
-        borderRightColor: C.lineSoft,
-        backgroundColor: C.chrome,
+        borderRightWidth: theme().geometry.lineWidth,
+        borderRightColor: resolveDividerColor(theme(), { surface: 'canvas' }),
+        backgroundColor: theme().surfaces.canvas.background,
       }}
     >
       <NotesDocList {...props}>
@@ -1664,9 +1835,9 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
           <View style={{ gap: 2 }}>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
-                fontWeight: fontWeights.medium,
+                ...captionText(theme()),
+                color: fg().muted,
+                fontWeight: FONT_WEIGHTS.medium,
                 paddingHorizontal: 8,
                 paddingVertical: 4,
               }}
@@ -1676,18 +1847,28 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
             <Each of={props.outline()} key={(h) => `${h.index}:${h.text}`}>
               {(heading) => (
                 <Button
+                  emphasis="quiet"
+                  surface="canvas"
+                  size="sm"
                   accessibilityLabel={tr('Jump to {heading}', { heading: heading().text })}
                   onPress={() => props.onJumpToHeading(heading())}
                   style={{
                     minHeight: 26,
                     paddingLeft: 8 + Math.max(0, heading().level - 1) * 10,
                     paddingRight: 8,
-                    borderRadius: radius(6),
-                    justifyContent: 'center',
-                    alignItems: 'flex-start',
+                    paddingVertical: 0,
+                    borderRadius: r(theme(), 6),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'flex-start',
                   }}
                 >
-                  <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
+                  <Text
+                    style={[
+                      { ...captionText(theme()), color: fg().secondary },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
                     {heading().text}
                   </Text>
                 </Button>
@@ -1700,34 +1881,129 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
           <View style={{ gap: 2 }}>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
-                fontWeight: fontWeights.medium,
+                ...captionText(theme()),
+                color: fg().muted,
+                fontWeight: FONT_WEIGHTS.medium,
                 paddingHorizontal: 8,
                 paddingVertical: 4,
               }}
             >
               {tr('Linked Pages')}
             </Text>
-            <Each of={props.outgoingLinks()} key={(target) => target}>
-              {(target) => (
-                <Button
-                  accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                  onPress={() => props.onOpenWikiLink(target())}
-                  style={{
-                    minHeight: 26,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(6),
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Icon name="link" size={12} color={C.accentText} />
-                  <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
-                    {target()}
-                  </Text>
-                </Button>
+            <Each of={props.outgoingLinks()} key={(entry) => entry.key}>
+              {(entry) => (
+                <View style={{ gap: 2 }}>
+                  <Button
+                    emphasis="quiet"
+                    surface="canvas"
+                    size="sm"
+                    disabled={entry().status === 'missing' && entry().canCreate === false}
+                    accessibilityLabel={
+                      entry().status === 'missing'
+                        ? entry().canCreate === false
+                          ? tr('Page not found: {title}', { title: entry().displayTitle })
+                          : tr('Create note')
+                        : tr('Open linked page {title}', { title: entry().displayTitle })
+                    }
+                    onPress={() => props.onOpenOutgoingLink(entry())}
+                    style={{
+                      minHeight: 26,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: r(theme(), 6),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-start',
+                      gap: 6,
+                    }}
+                  >
+                    <Icon
+                      name={
+                        entry().status === 'missing'
+                          ? entry().canCreate === false
+                            ? 'info'
+                            : 'plus'
+                          : entry().status === 'ambiguous'
+                            ? 'info'
+                            : 'link'
+                      }
+                      size={12}
+                      color={
+                        entry().status === 'missing'
+                          ? fg().muted
+                          : entry().status === 'ambiguous'
+                            ? resolveSurfaceStatusForeground(theme(), 'canvas', 'warning')
+                            : fg().accentText
+                      }
+                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text
+                        style={[
+                          {
+                            ...captionText(theme()),
+                            color: entry().status === 'missing' ? fg().muted : fg().secondary,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {entry().displayTitle}
+                      </Text>
+                      <If when={Boolean(entry().subtitle)}>
+                        <Text
+                          style={[
+                            { ...captionText(theme()), color: fg().muted },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          {entry().subtitle}
+                        </Text>
+                      </If>
+                    </View>
+                  </Button>
+                  <If
+                    when={
+                      entry().status === 'ambiguous' &&
+                      props.expandedAmbiguousKey() === entry().key &&
+                      (entry().candidates?.length ?? 0) > 0
+                    }
+                  >
+                    <View style={{ paddingLeft: 20, gap: 2 }}>
+                      <Each of={entry().candidates ?? []} key={(c) => c.key}>
+                        {(candidate) => (
+                          <Button
+                            emphasis="quiet"
+                            surface="canvas"
+                            size="sm"
+                            accessibilityLabel={tr('Open linked page {title}', {
+                              title: candidate().title,
+                            })}
+                            onPress={() => props.onSelectAmbiguousCandidate(candidate())}
+                            style={{
+                              minHeight: 24,
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: r(theme(), 6),
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'flex-start',
+                              gap: 6,
+                            }}
+                          >
+                            <Icon name="note" size={10} color={fg().accentText} />
+                            <Text
+                              style={[
+                                { ...captionText(theme()), color: fg().secondary, flex: 1 },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {candidate().personalId ?? candidate().subtitle}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
               )}
             </Each>
           </View>
@@ -1737,9 +2013,9 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
           <View style={{ gap: 2 }}>
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
-                fontWeight: fontWeights.medium,
+                ...captionText(theme()),
+                color: fg().muted,
+                fontWeight: FONT_WEIGHTS.medium,
                 paddingHorizontal: 8,
                 paddingVertical: 4,
               }}
@@ -1749,21 +2025,43 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
             <Each of={props.backlinks()} key={(item) => item.key}>
               {(item) => (
                 <Button
+                  emphasis="quiet"
+                  surface="canvas"
+                  size="sm"
                   accessibilityLabel={tr('Open backlink {title}', { title: item().title })}
                   onPress={() => props.onOpenBacklink(item())}
                   style={{
                     minHeight: 26,
                     paddingHorizontal: 8,
-                    borderRadius: radius(6),
+                    paddingVertical: 3,
+                    borderRadius: r(theme(), 6),
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'flex-start',
                     gap: 6,
                   }}
                 >
-                  <Icon name="note" size={12} color={C.muted} />
-                  <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
-                    {item().title}
-                  </Text>
+                  <Icon name="note" size={12} color={fg().muted} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[
+                        { ...captionText(theme()), color: fg().secondary },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {item().title}
+                    </Text>
+                    <If when={Boolean(item().personalId ?? item().subtitle)}>
+                      <Text
+                        style={[
+                          { ...captionText(theme()), color: fg().muted },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {item().personalId ?? item().subtitle}
+                      </Text>
+                    </If>
+                  </View>
                 </Button>
               )}
             </Each>

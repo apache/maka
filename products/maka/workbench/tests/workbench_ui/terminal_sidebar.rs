@@ -884,3 +884,72 @@ fn live_and_retained_views_have_the_same_cells_geometry_and_cursor() {
     assert_eq!(live.3, MouseTracking::Drag);
     assert!(!live.1.visible);
 }
+
+#[test]
+fn pr8_wave4_selected_shell_tab_single_layer_and_terminal_scroll_pill_radius() {
+    use nsh_core::prelude::point;
+
+    // 1. Selected shell tab paints its selection fill once on the outer container,
+    //    with the inner tab <Button> staying transparent (no double states.selected tint).
+    let mut single = start(1.0);
+    shells(&mut single, 1);
+    single.wait_for("id:shell-tab-term-1").unwrap();
+    let single_outer = single
+        .screen()
+        .view_style("id:shell-tab-term-1")
+        .unwrap()
+        .expect("single selected shell tab outer style");
+    assert!(
+        single_outer.background_color.is_some(),
+        "selected shell tab outer View must have selection background"
+    );
+    let single_inner = single
+        .screen()
+        .view_style("role:button[zsh · maka]")
+        .unwrap()
+        .expect("single selected shell tab inner button style");
+    assert_eq!(
+        single_inner.background_color, None,
+        "selected shell tab inner Button must keep transparent background so states.selected is not double-layered"
+    );
+
+    // 2. Terminal idiom Scroll-to-bottom floating pill must square its borderRadius to 0.
+    let mut term = start_in(Os::Linux, Idiom::Terminal, 1.0);
+    shells(&mut term, 1);
+    term.wait_for("id:terminal-cursor").unwrap();
+    // Emit 60 lines of output so the terminal accumulates scrollback history.
+    let lines_b64 = "bGluZSB0ZXN0IHNjcm9sbGJhY2shIQ0K".repeat(60);
+    term.send_host_event("output", serde_json::json!(lines_b64))
+        .unwrap();
+    // Scroll up into history via wheel so scrollOffset() > 0 mounts id:terminal-scroll-bottom.
+    for _ in 0..5 {
+        let _ = term.wheel("id:terminal-canvas", point(px(0.0), px(120.0)));
+        if term
+            .screen()
+            .matches("id:terminal-scroll-bottom")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        let _ = term.wheel("id:terminal-canvas", point(px(0.0), px(-120.0)));
+        if term
+            .screen()
+            .matches("id:terminal-scroll-bottom")
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+    term.wait_for("id:terminal-scroll-bottom").unwrap();
+    let pill_style = term
+        .screen()
+        .view_style("id:terminal-scroll-bottom")
+        .unwrap()
+        .expect("terminal-scroll-bottom view style");
+    assert_eq!(
+        pill_style.corner_radii,
+        [px(0.0); 4],
+        "Terminal Scroll-to-bottom floating pill must use 0 corner radii in Terminal idiom, got {:?}",
+        pill_style.corner_radii
+    );
+}

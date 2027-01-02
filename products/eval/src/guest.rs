@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod trajectory;
+
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::SeekFrom;
@@ -710,10 +712,18 @@ async fn run_session_with_client(
 
         let (execution, terminal) = fetch_terminal_execution(client, &session_id, run_id).await?;
 
-        let (transcript, failure_diagnostic) = export_history(client, &session_id, run_id).await?;
+        let (pages, through) = export_history(client, &session_id).await?;
         let transcript_file = req.artifacts_dir.join("transcript.json");
-        let transcript_json = serde_json::to_string_pretty(&transcript)
-            .map_err(|e| format!("failed to serialize transcript: {e}"))?;
+        let transcript_session = session_id.clone();
+        let (pages, transcript_json) = tokio::task::spawn_blocking(move || {
+            let transcript =
+                json!({"sessionId": transcript_session, "through": through, "pages": pages});
+            (pages, serde_json::to_string_pretty(&transcript))
+        })
+        .await
+        .map_err(|e| format!("transcript export task failed: {e}"))?;
+        let transcript_json =
+            transcript_json.map_err(|e| format!("failed to serialize transcript: {e}"))?;
         tokio::fs::write(&transcript_file, format!("{transcript_json}\n"))
             .await
             .map_err(|e| format!("failed to write transcript: {e}"))?;
@@ -746,7 +756,7 @@ async fn run_session_with_client(
                     ExecutionState::Failed { reason } => reason.as_ref(),
                     _ => None,
                 };
-                let detail = failure_diagnostic
+                let detail = latest_failure_diagnostic(&pages, run_id)
                     .or_else(|| reason.and_then(|r| serde_json::to_string(r).ok()))
                     .unwrap_or_else(|| "unknown failure".into());
                 Err(format!("execution failed: {detail}"))
@@ -759,34 +769,47 @@ async fn run_session_with_client(
                 Ok(Some(stop_reason))
             }
         };
-        match outcome {
-            Err(infra_error) => Ok(GuestRunResult::InfraFailed {
-                infra_error,
-                evidence: Some(evidence),
-            }),
-            Ok(stop_reason) => match settle_usage(
+        let settled = outcome.and_then(|stop_reason| {
+            settle_usage(
                 &evidence.host_usage.summary.models,
                 &evidence.host_usage.summary.pending,
                 missing_success_usage,
                 stop_reason.is_none(),
-            ) {
-                Err(infra_error) => Ok(GuestRunResult::InfraFailed {
+            )
+            .map(|settlement| (stop_reason, settlement))
+        });
+        let (stop_reason, settlement) = match settled {
+            Ok(settled) => settled,
+            Err(infra_error) => {
+                return Ok(GuestRunResult::InfraFailed {
                     infra_error,
                     evidence: Some(evidence),
-                }),
-                Ok(settlement) => match stop_reason {
-                    None => Ok(GuestRunResult::Completed {
-                        evidence,
-                        settlement,
-                    }),
-                    Some(stop_reason) => Ok(GuestRunResult::SubjectStopped {
-                        stop_reason,
-                        evidence,
-                        settlement,
-                    }),
-                },
-            },
+                });
+            }
+        };
+        let path = req.artifacts_dir.join("trajectory.json");
+        let model_id = req.model_id.clone();
+        let calls = trajectory::model_metrics(evidence.model_calls.as_deref().unwrap_or_default());
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            trajectory::write(&path, &session_id, &model_id, pages, calls, settlement)
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|written| written)
+        {
+            eprintln!("warning: failed to export ATIF trajectory: {err}");
         }
+        Ok(match stop_reason {
+            None => GuestRunResult::Completed {
+                evidence,
+                settlement,
+            },
+            Some(stop_reason) => GuestRunResult::SubjectStopped {
+                stop_reason,
+                evidence,
+                settlement,
+            },
+        })
     }
     .await;
 
@@ -1319,8 +1342,7 @@ fn latest_failure_diagnostic(pages: &[HistoryPage], run_id: RunId) -> Option<Str
 async fn export_history(
     client: &Client,
     session_id: &str,
-    run_id: RunId,
-) -> Result<(Value, Option<String>), String> {
+) -> Result<(Vec<HistoryPage>, Option<u64>), String> {
     let mut through = None;
     let mut position = HistoryPosition::Start;
     let mut pages = Vec::<HistoryPage>::new();
@@ -1349,15 +1371,7 @@ async fn export_history(
         let next_after = after.clone();
         pages.push(page);
         let Some(cursor) = next_after else {
-            let failure_diagnostic = latest_failure_diagnostic(&pages, run_id);
-            return Ok((
-                json!({
-                    "sessionId": session_id,
-                    "through": through,
-                    "pages": pages,
-                }),
-                failure_diagnostic,
-            ));
+            return Ok((pages, through));
         };
         position = HistoryPosition::After { cursor };
     }

@@ -22,7 +22,11 @@ import test from 'node:test';
 import {
   bakaBefore,
   bakaRows,
+  insertWorkerReply,
+  missingWorkerSequence,
+  pendingWorkerReply,
   prependBakaPage,
+  retainedBakaPage,
   visibleBakaRead,
   watchBakaTail,
   type BakaWindow,
@@ -30,9 +34,18 @@ import {
 
 const head = { sessionId: 'baka', readThrough: 1, through: 3 };
 const messages = [
-  { sequence: 2, turnId: 'turn', text: 'First' },
-  { sequence: 3, turnId: 'turn', text: 'Second' },
+  { sequence: 2, at: 120000, turnId: 'turn', text: 'First' },
+  { sequence: 3, at: 180000, turnId: 'turn', text: 'Second' },
 ];
+
+test('publications in one turn keep their individual recording times', () => {
+  assert.deepEqual(
+    bakaRows(7, messages)
+      .get('turn')!
+      .map((row) => row.at),
+    [120000, 180000],
+  );
+});
 
 test('a second publication in a visible turn needs its own visibility event', () => {
   const [first, second] = bakaRows(7, messages).get('turn')!;
@@ -54,10 +67,11 @@ test('reconnect, replacement and the read receipt invalidate old visibility', ()
 
 test('no phantom read row for empty or unanchored publications', () => {
   const rows = bakaRows(7, [
-    { sequence: 1, turnId: null, text: 'No turn' },
-    { sequence: 2, turnId: 'turn', text: ' ' },
+    { sequence: 1, at: 60000, turnId: null, text: 'No turn' },
+    { sequence: 2, at: 120000, turnId: 'turn', text: ' ' },
     {
       sequence: 3,
+      at: 180000,
       turnId: 'turn',
       text: '',
       attachments: [
@@ -138,6 +152,22 @@ test('coalesced watches bridge gaps without removing the old anchor or duplicati
   assert.deepEqual(all.messages, publications(21, 320).messages);
 });
 
+test('loaded Baka publications survive disconnect and only replacement clears them', () => {
+  const loaded = { generation: 7, outbox: publications(1, 3) };
+  assert.equal(retainedBakaPage(loaded, 'baka'), loaded);
+  assert.deepEqual(
+    bakaRows(loaded.generation, retainedBakaPage(loaded, 'baka')!.outbox.messages)
+      .get('t3')
+      ?.map(({ text }) => text),
+    ['message 3'],
+  );
+  const replacement = {
+    ...loaded,
+    outbox: { ...loaded.outbox, sessionId: 'replacement' },
+  };
+  assert.equal(retainedBakaPage(replacement, 'baka'), undefined);
+});
+
 test('a sparse outbox follows the host cursor and rejects a stuck page or replaced Baka', () => {
   const latest = publications(301, 400);
   const sparse = prependBakaPage(latest, 301, publications(1, 12, 400));
@@ -147,4 +177,113 @@ test('a sparse outbox follows the host cursor and rejects a stuck page or replac
   const replacement = { ...publications(1, 2), sessionId: 'replacement' };
   assert.equal(watchBakaTail(latest, replacement, fullHistory), replacement);
   assert.equal(prependBakaPage(latest, 301, replacement), latest);
+});
+
+test('late worker publications keep their title and exact text on the original turn', () => {
+  const outbox = publications(1, 3);
+  const result = {
+    rootId: 'other',
+    sessionId: 'job',
+    runId: 'run',
+    title: 'Tests',
+    dispatchId: 'dispatch',
+    row: { kind: 'live', sequence: 1, fact: 'fact', itemIndex: 0 },
+    through: 2,
+  } as const;
+  const text = '   one\n    two';
+  outbox.messages[1] = {
+    ...outbox.messages[1]!,
+    turnId: 't1',
+    workerResult: result,
+    replyToMessageId: 'request-1',
+    text,
+  };
+  const rows = bakaRows(7, outbox.messages);
+  const delivered = rows.get('t1')![1];
+  assert.equal(delivered.workerTitle, 'Tests');
+  assert.equal(delivered.replyToMessageId, 'request-1');
+  assert.equal(delivered.text, text);
+  assert.equal(pendingWorkerReply(7, outbox)?.workerKey, delivered.key);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, rows.get('t3')!), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, [delivered]), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', outbox, [rows.get('t1')![0]]), 1);
+  assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 1 }, [delivered]), 2);
+  assert.equal(visibleBakaRead(7, 'baka', { ...outbox, readThrough: 2 }, rows.get('t3')!), 3);
+  const tail = { ...publications(2, 101), firstUnreadWorkerSequence: 1, readThrough: 0 };
+  const bottom = bakaRows(7, tail.messages).get('t101')!;
+  assert.equal(visibleBakaRead(7, 'baka', tail, bottom), undefined);
+  assert.equal(missingWorkerSequence(tail), 1);
+  const filled = insertWorkerReply(tail, { ...outbox.messages[0]!, workerResult: result });
+  assert.equal(missingWorkerSequence(filled), undefined);
+  assert.equal(filled.nextBefore, tail.nextBefore);
+  assert.equal(visibleBakaRead(7, 'baka', filled, bottom), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', filled, [rows.get('t1')![0]]), 1);
+  assert.equal(
+    visibleBakaRead(
+      7,
+      'baka',
+      { ...tail, readThrough: 1, firstUnreadWorkerSequence: null },
+      bottom,
+    ),
+    101,
+  );
+  const sparse = insertWorkerReply(
+    { ...publications(6, 105), firstUnreadWorkerSequence: 2 },
+    outbox.messages[1]!,
+  );
+  assert.equal(visibleBakaRead(7, 'baka', sparse, [delivered]), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', { ...sparse, readThrough: 1 }, [delivered]), 2);
+  const reordered = publications(1, 4);
+  reordered.readThrough = 1;
+  reordered.messages[2] = { ...reordered.messages[2]!, turnId: 't1', workerResult: result };
+  const seen = bakaRows(7, reordered.messages);
+  assert.equal(visibleBakaRead(7, 'baka', reordered, seen.get('t1')!), undefined);
+  assert.equal(visibleBakaRead(7, 'baka', reordered, seen.get('t2')!), 2);
+  assert.equal(visibleBakaRead(7, 'baka', { ...reordered, readThrough: 2 }, seen.get('t1')!), 3);
+});
+
+test('Baka preserves distinct artifacts even when their display names match', () => {
+  const pdf = {
+    id: 'a',
+    name: 'report.pdf',
+    kind: 'pdf',
+    bytes: 42,
+    mimeType: 'application/pdf',
+  } as const;
+  const items = [pdf, { ...pdf, id: 'b' }];
+  const [filesOnly, captioned] = bakaRows(2, [
+    { sequence: 1, at: 60000, turnId: 'turn', text: '', attachments: items },
+    { sequence: 2, at: 120000, turnId: 'turn', text: 'Results', attachments: [pdf] },
+  ]).get('turn')!;
+  assert.deepEqual(filesOnly.files, { items, body: '' });
+  assert.deepEqual(captioned.files, { items: [pdf], body: 'Results' });
+  assert.equal(captioned.text, 'Results\nreport.pdf');
+});
+
+test('an isolated first unread worker is a lower bound until the gap is loaded', () => {
+  const workerResult = {
+    rootId: 'root',
+    sessionId: 'job',
+    runId: 'run',
+    title: 'Tests',
+    dispatchId: 'dispatch',
+    row: { kind: 'live', sequence: 1, fact: 'fact', itemIndex: 0 },
+    through: 2,
+  } as const;
+  const older = publications(1, 5, 105);
+  const tail = publications(6, 105);
+  for (const i of [1, 2, 3]) older.messages[i] = { ...older.messages[i]!, workerResult };
+  tail.messages[99] = { ...tail.messages[99]!, workerResult };
+  const sparse = insertWorkerReply(
+    { ...tail, readThrough: 1, firstUnreadWorkerSequence: 2 },
+    older.messages[1]!,
+  );
+  const pending = pendingWorkerReply(7, sparse)!;
+  assert.equal(pending.count, 2);
+  assert.equal(pending.partial, true);
+  const merged = prependBakaPage(sparse, 6, older);
+  const complete = pendingWorkerReply(7, merged)!;
+  assert.equal(complete.count, 4);
+  assert.equal(complete.partial, false);
+  assert.equal(complete.workerKey, pending.workerKey);
 });

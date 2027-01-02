@@ -30,6 +30,7 @@ export function EmptyState(props: {
   tint?: 'primary' | 'success' | 'muted';
   children?: JSX.Element;
   actionTitle?: string;
+  actionDisabled?: boolean;
   onAction?: () => void;
 }) {
   const badgeBg = () => {
@@ -96,6 +97,7 @@ export function EmptyState(props: {
           <ActionButton
             variant={props.compact ? 'quiet' : undefined}
             title={props.actionTitle!}
+            disabled={props.actionDisabled}
             onPress={props.onAction!}
           />
         </View>

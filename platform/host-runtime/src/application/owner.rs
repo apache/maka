@@ -75,6 +75,7 @@ struct Observation {
 }
 struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
+    registration_configuration: Option<Value>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
     dynamic_imports: Option<watch::Sender<Arc<DynamicImportsSnapshot>>>,
     retire_token: CancellationToken,
@@ -651,7 +652,25 @@ impl Owner {
             .filter(|i| !i.disabled)
             .cloned()
             .collect::<Vec<_>>();
-        self.runtime.install(plan);
+        self.runtime.install_with_reconfiguration(plan, |activation, previous, next| {
+            let Some(owned) = self.owned.get_mut(activation.instance()) else {
+                return false;
+            };
+            let Some(owner) = owned.lifecycle.native_owner() else {
+                return false;
+            };
+            match std::panic::catch_unwind(AssertUnwindSafe(|| owner.try_reconfigure(next))) {
+                Ok(true) => {
+                    owned.registration_configuration.get_or_insert_with(|| previous.clone());
+                    true
+                }
+                Ok(false) => false,
+                Err(_) => {
+                    tracing::warn!(target: "maka_host_runtime::application", epoch = %activation.epoch(), "native reconfiguration panicked");
+                    false
+                }
+            }
+        });
         self.pending = instances
             .into_iter()
             .filter(|i| {
@@ -1192,6 +1211,7 @@ impl Owner {
             instance.identity.clone(),
             Owned {
                 exports: Arc::default(),
+                registration_configuration: None,
                 imports: Arc::new(imports),
                 dynamic_imports,
                 retire_token,
@@ -1589,7 +1609,7 @@ impl Owner {
             let mut basis = serde_json::json!({
                 "identity": instance.identity, "parent": instance.parent,
                 "package": instance.package, "disabled": instance.disabled,
-                "configuration": instance.configuration, "entry": instance.entry,
+                "configuration": owned.registration_configuration.as_ref().unwrap_or(&instance.configuration), "entry": instance.entry,
                 "bindings": static_bindings, "exports": instance.exports,
                 "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
                 "native": native,

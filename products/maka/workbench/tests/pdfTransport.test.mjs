@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PdfFindText } from '../app/viewers/pdfFindText.ts';
 import {
   base64ToBytes,
   buildWebPdfShellHtml,
@@ -32,6 +33,30 @@ import {
   parseViewerInboundMessage,
   planByteRangeSlices,
 } from '../app/viewers/pdfTransport.ts';
+
+test('PDF Find separates lines but not adjacent glyph runs, keeping highlight offsets', () => {
+  const page = new PdfFindText();
+  page.append('al');
+  page.append('pha');
+  page.endLine();
+  page.append('');
+  page.endLine();
+  assert.equal(page.append('beta '), 6);
+  page.endLine();
+  assert.equal(page.append('gamma'), 11);
+  page.endLine();
+  page.append(' delta');
+  assert.equal(page.toString(), 'alpha beta gamma delta');
+});
+
+test('PDF Find preserves joins after ideographs, kana and hyphens', () => {
+  const page = new PdfFindText();
+  for (const run of ['跨', '行', 'カ', 'ナ', 're-', 'use']) {
+    page.append(run);
+    page.endLine();
+  }
+  assert.equal(page.toString(), '跨行カナre-use');
+});
 
 test('isPdfFileName detects .pdf case-insensitively and ignores non-pdf names', () => {
   assert.equal(isPdfFileName('report.pdf'), true);

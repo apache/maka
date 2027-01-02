@@ -495,21 +495,31 @@ impl NativeDriver {
             .map_err(|error| RunError::Internal(error.to_string()))?
             .map_err(RunError::Tool)?;
         let catalog = bound.all();
-        let (mut definitions, top_level) = match &self.backend {
-            NativeBackend::Model {
-                cells: Some(cells), ..
-            } => (
-                cells.coordinator.cell_definitions(&bound),
-                bound.direct_only(),
-            ),
-            NativeBackend::Model { cells: None, .. } => (Vec::new(), bound),
+        let language = match &self.backend {
+            NativeBackend::Model { cells, .. } => {
+                cells.as_ref().map(|cells| cells.coordinator.language())
+            }
             NativeBackend::Executor(_) => {
                 return Err(RunError::InvalidInput(
                     "model tools requested for executor".into(),
                 ));
             }
         };
-        definitions.extend(top_level.definitions(!reset_loaded_tools).await?);
+        let mut definitions = maka_tools::CodeCells::initial_definitions(&catalog, language);
+        if !reset_loaded_tools
+            && definitions
+                .last()
+                .is_some_and(|tool| tool.name == maka_tools::availability::SEARCH)
+        {
+            let top_level = if language.is_some() {
+                bound.direct_only()
+            } else {
+                bound
+            };
+            top_level
+                .append_loaded_definitions(&mut definitions)
+                .await?;
+        }
         Ok(BoundStepTools {
             definitions,
             catalog,
@@ -1209,9 +1219,9 @@ impl DriverPorts for NativeDriver {
                 worker.access.live_configuration().await?;
                 use super::driver_model::PrepareStepFor;
                 let target = match mode {
-                    Preparation::Initial | Preparation::ToolContinuation { .. } => {
-                        PrepareStepFor::Dispatch
-                    }
+                    Preparation::Initial
+                    | Preparation::ToolContinuation { .. }
+                    | Preparation::RequiredToolFallback { .. } => PrepareStepFor::Dispatch,
                     _ => PrepareStepFor::Publication,
                 };
                 worker

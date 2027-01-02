@@ -141,6 +141,11 @@ fn collect_inlines(
                 *next_leaf += 1;
                 container.push(code, Some(id), in_link, true);
             }
+            Inline::CodeMarked { content } => {
+                let mut text = String::new();
+                inline_text(content, &mut text);
+                container.push(&text, None, in_link, true);
+            }
             Inline::Keyboard { text } => container.push(text, None, in_link, false),
             Inline::Math { tex } => container.push(tex, None, in_link, false),
             Inline::Mark { content, .. } => {
@@ -675,6 +680,7 @@ mod tests {
                 | Inline::Strikethrough { content }
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
+                | Inline::CodeMarked { content }
                 | Inline::SearchMatch { content, .. }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }

@@ -19,7 +19,7 @@
 
 //! Native intake snapshots files and images; upload observations contain only metadata.
 
-use super::{EDITOR, Owner, Scope, ScopedHost, execute};
+use super::{Owner, Scope, ScopedHost, execute};
 use image::{ImageFormat, codecs::png::PngEncoder};
 use maka_agent_facts::attachment::sniff_mime;
 use maka_app_client::Client;
@@ -458,7 +458,9 @@ impl UploadSubscription {
         drop(updates);
         execute(scope.owner.clone(), async move {
             let client = scope.client.local(&scope.owner).await?;
-            let operations = client.pending_uploads(&scope.session, EDITOR).await?;
+            let operations = client
+                .pending_uploads(&scope.session, scope.draft_slot)
+                .await?;
             serde_json::to_value(operations).map_err(|error| error.to_string())
         })
         .await
@@ -1050,7 +1052,7 @@ async fn upload(
 ) -> Result<(), String> {
     updates.emit(status(id, "uploading", name, None));
     let mutation = client
-        .upload_attachment(id, &scope.session, EDITOR, snapshot)
+        .upload_attachment(id, &scope.session, scope.draft_slot, snapshot)
         .await?;
     mutation.prepare().await?;
     mutation.confirm().await?;

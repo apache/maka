@@ -45,7 +45,7 @@ import {
   type MemoryRecord,
   type MemorySettingsOwner,
 } from './memorySettingsState';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 
 const terminal = platform.idiom === 'terminal';
 const actions = {
@@ -139,6 +139,7 @@ function MemoryEditor(props: { owner: MemorySettingsOwner }) {
 
 function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const item = () => props.item;
   const busy = () => owner.busy() || owner.fetching() || !!owner.draft();
   return (
@@ -151,8 +152,27 @@ function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }
         }}
       >
         <RowLine />
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{memoryMeta(item())}</Text>
-        <Text style={{ ...bodyTextStyle, color: C.text }}>{item().content}</Text>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.secondary,
+            lineHeight: proportionalLineHeight(
+              theme().typography.fontSizes.secondary,
+              theme().terminal,
+            ),
+            color: theme().surfaces.group.foregrounds.muted,
+          }}
+        >
+          {memoryMeta(item())}
+        </Text>
+        <Text
+          style={{
+            fontSize: theme().typography.fontSizes.body,
+            lineHeight: theme().terminal ? 16 : 24,
+            color: theme().surfaces.group.foregrounds.text,
+          }}
+        >
+          {item().content}
+        </Text>
       </View>
       <View style={actions}>
         <SettingsButton
@@ -179,6 +199,7 @@ function MemoryDetails(props: { owner: MemorySettingsOwner; item: MemoryRecord }
 
 export function MemorySettings(props: { owner: MemorySettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
   const disabled = () => owner.busy() || owner.loading();
   const waiting = () => disabled() || owner.fetching();
   const filterChoices = () => {
@@ -219,7 +240,16 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                 label={tr('Baka memories')}
                 line={false}
                 strongLabel
-                leading={<Icon name="pin" color={disabled() ? C.muted : C.secondary} />}
+                leading={
+                  <Icon
+                    name="pin"
+                    color={
+                      disabled()
+                        ? theme().surfaces.group.foregrounds.muted
+                        : theme().surfaces.group.foregrounds.secondary
+                    }
+                  />
+                }
                 trailing={
                   <SettingsButton
                     icon="plus"
@@ -247,7 +277,7 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                 disabled={waiting()}
               />
               <If when={owner.problem()}>
-                <SettingsProblem message={owner.problem()} retry={owner.refresh} />
+                <SettingsProblem message={owner.problem()} retry={owner.refresh} surface="group" />
               </If>
               <If when={owner.draft()}>
                 <MemoryEditor owner={owner} />
@@ -279,7 +309,7 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                         onPress={() => owner.select(row())}
                         trailing={
                           <If when={isSelected()}>
-                            <Icon name="check" color={C.text} />
+                            <Icon name="check" color={theme().surfaces.group.foregrounds.text} />
                           </If>
                         }
                       />
@@ -297,7 +327,17 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
                       disabled={waiting() || owner.pageNumber() === 1}
                       onPress={() => owner.stepPage(false)}
                     />
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text
+                      style={{
+                        fontSize: theme().typography.fontSizes.secondary,
+                        lineHeight: proportionalLineHeight(
+                          theme().typography.fontSizes.secondary,
+                          theme().terminal,
+                        ),
+                        color: theme().surfaces.group.foregrounds.muted,
+                        fontVariant: ['tabular-nums'],
+                      }}
+                    >
                       {tr('Page {page}', { page: owner.pageNumber() })}
                     </Text>
                     <SettingsButton

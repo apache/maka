@@ -412,6 +412,20 @@ mod tests {
     }
 
     #[test]
+    fn cursor_uses_the_monitor_origin_before_scaling() {
+        let screens = Screens::layout(vec![
+            screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+            screen(2, rect(1920, -250, 4320, 1100), 1.25, false),
+        ]);
+        let cursor = rect(2120, -125, 2121, -124);
+        let display = screens.native_screen(cursor).unwrap();
+        assert_eq!(
+            display.bounds(cursor).origin,
+            point(Points(2080.), Points(-150.))
+        );
+    }
+
+    #[test]
     fn a_window_on_a_denser_monitor_keeps_its_points() {
         let screens = Screens::layout(vec![
             screen(1, rect(0, 0, 1920, 1080), 1.0, true),

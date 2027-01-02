@@ -25,12 +25,14 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   roomMemberId,
+  roomSeatId,
   roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
-import { tr } from '../../locale';
+import { currentLocale, tr } from '../../locale';
+import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import type { createConversationController } from '../../state/chat';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { archivableGuestAgent } from '../../state/roomInvite';
@@ -193,6 +195,15 @@ export function RoomInfoSheet(props: {
     )
       await ctrl.changeRoom({ kind: 'set_topic', topic: value.trim() });
   };
+  const toggleMuted = async (checked: boolean) => {
+    if (disabled()) return;
+    issue.set('');
+    try {
+      await ctrl.changeRoom({ kind: 'set_muted', muted: checked });
+    } catch (cause) {
+      report(cause);
+    }
+  };
   const renameOwner = async () => {
     const connection = generation();
     if (disabled()) return;
@@ -321,6 +332,7 @@ export function RoomInfoSheet(props: {
         <Scroll
           contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
           keyboardShouldPersistTaps="handled"
         >
           <Text
@@ -338,7 +350,7 @@ export function RoomInfoSheet(props: {
             sessionId={session().id}
             disabled={disabled()}
             work={invitations}
-            initiallyExpanded
+            standalone
           />
         </Scroll>
       </ConversationSheet>
@@ -349,6 +361,7 @@ export function RoomInfoSheet(props: {
       <Scroll
         contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
         style={{ flex: 1 }}
+        keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
         <Text
@@ -415,6 +428,14 @@ export function RoomInfoSheet(props: {
                   {room().topic || tr('None')}
                 </Text>
               </InsetGroup>
+              <InsetGroup variant="glass" elevated>
+                <SettingSwitch
+                  title={tr('Mute notifications')}
+                  checked={room().muted === true}
+                  disabled={disabled()}
+                  change={(checked) => void toggleMuted(checked)}
+                />
+              </InsetGroup>
               <If when={room().pinned.length}>
                 <InsetGroup variant="glass" elevated header={tr('Pinned messages')}>
                   <Each of={room().pinned} key={(item) => item.id}>
@@ -454,6 +475,7 @@ export function RoomInfoSheet(props: {
                   divider
                   trailing={
                     <MenuButton
+                      title={ownerDisplayName() || tr('You')}
                       accessibilityLabel={tr('More') + ' · ' + (ownerDisplayName() || tr('You'))}
                       disabled={disabled()}
                       items={[
@@ -491,45 +513,43 @@ export function RoomInfoSheet(props: {
                     </MenuButton>
                   }
                 />
-                <Each of={activeMembers()} key={roomMemberId}>
+                <Each of={activeMembers()} key={roomSeatId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
-                    const canRename = () => !member().unavailable;
                     const canRemove = () => removable(member());
                     const target = () => roomAvatarTargetForMember(member(), { guest: false });
-                    const agentActions = () => [
-                      ...(canRename()
-                        ? [{ id: 'rename', label: tr('Rename'), icon: 'pencil' }]
-                        : []),
-                      { id: 'avatar', label: tr('Change avatar'), icon: 'camera' },
-                      ...(member().avatarId
-                        ? [
-                            {
-                              id: 'clear_avatar',
-                              label: tr('Remove avatar'),
-                              icon: 'trash',
-                              destructive: true,
-                            },
-                          ]
-                        : []),
-                      ...(canRemove()
-                        ? [
-                            {
-                              id: 'remove',
-                              label: tr('Remove'),
-                              icon: 'minus.circle',
-                              destructive: true,
-                            },
-                          ]
-                        : []),
-                    ];
+                    const memberActions = (): MenuButtonItem[] => {
+                      const items: MenuButtonItem[] = [
+                        { id: 'rename', label: tr('Rename'), icon: 'pencil' },
+                      ];
+                      if (target()) {
+                        items.push({ id: 'avatar', label: tr('Change avatar'), icon: 'camera' });
+                        if (member().avatarId) {
+                          items.push({
+                            id: 'clear_avatar',
+                            label: tr('Remove avatar'),
+                            icon: 'trash',
+                            destructive: true,
+                          });
+                        }
+                      }
+                      if (canRemove()) {
+                        items.push({
+                          id: 'remove',
+                          label: tr('Remove'),
+                          icon: 'minus.circle',
+                          destructive: true,
+                        });
+                      }
+                      return items;
+                    };
                     return (
                       <GroupRow
                         variant="glass"
-                        accessible={!canRemove() && !canRename() && target() === null}
+                        accessible={false}
                         leading={
                           <RoomAvatar
-                            id={roomMemberId(member())}
+                            id={roomSeatId(member())}
                             name={label()}
                             rootId={rootId}
                             sessionId={session().id}
@@ -544,6 +564,13 @@ export function RoomInfoSheet(props: {
                         }
                         subtitle={[
                           activity(member()),
+                          member().plan
+                            ? tr('Last check {time}', {
+                                time: formatMessageTime(member().plan!.checkedAt, Date.now(), {
+                                  locale: currentLocale(),
+                                }),
+                              })
+                            : null,
                           (member().sharedRooms?.length ?? 0) > 0
                             ? tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
                                 count: member().sharedRooms!.length,
@@ -556,18 +583,21 @@ export function RoomInfoSheet(props: {
                           .join(' · ')}
                         divider
                         trailing={
-                          target() !== null ? (
+                          canRemove() || target() !== null ? (
                             <MenuButton
+                              title={label()}
                               accessibilityLabel={tr('More') + ' · ' + label()}
                               disabled={disabled()}
-                              items={agentActions()}
+                              items={memberActions()}
                               onSelect={({ id }) => {
+                                if (disabled()) return;
                                 const t = target();
                                 if (id === 'rename') void rename(member()).catch(report);
                                 else if (id === 'avatar' && t) void uploadAvatar(t).catch(report);
                                 else if (id === 'clear_avatar' && t)
                                   void clearAvatar(t).catch(report);
-                                else if (id === 'remove') void remove(member()).catch(report);
+                                else if (id === 'remove' && canRemove())
+                                  void remove(member()).catch(report);
                               }}
                             >
                               <View
@@ -581,31 +611,16 @@ export function RoomInfoSheet(props: {
                                 <Icon name="more" size={18} color={token('glass-muted')} />
                               </View>
                             </MenuButton>
-                          ) : !canRemove() && !canRename() ? undefined : (
-                            <View style={{ flexDirection: 'row' }}>
-                              <If when={canRename()}>
-                                <ActionButton
-                                  title={tr('Rename')}
-                                  accessibilityLabel={tr('Rename') + ' · ' + label()}
-                                  compact
-                                  minHeight={44}
-                                  variant="glassQuiet"
-                                  disabled={disabled()}
-                                  onPress={() => void rename(member()).catch(report)}
-                                />
-                              </If>
-                              <If when={canRemove()}>
-                                <ActionButton
-                                  title={tr('Remove')}
-                                  accessibilityLabel={tr('Remove {name}', { name: label() })}
-                                  compact
-                                  minHeight={44}
-                                  variant="glassDestructive"
-                                  disabled={disabled()}
-                                  onPress={() => void remove(member()).catch(report)}
-                                />
-                              </If>
-                            </View>
+                          ) : (
+                            <ActionButton
+                              title={tr('Rename')}
+                              accessibilityLabel={tr('Rename') + ' · ' + label()}
+                              compact
+                              minHeight={44}
+                              variant="glassQuiet"
+                              disabled={disabled()}
+                              onPress={() => void rename(member()).catch(report)}
+                            />
                           )
                         }
                       />
@@ -654,10 +669,10 @@ function RoomInvites(props: {
   sessionId: string;
   disabled: boolean;
   work: ReturnType<typeof settingsWork>;
-  initiallyExpanded?: boolean;
+  standalone?: boolean;
 }) {
   const { rootId, sessionId, work } = props;
-  const expanded = signal(props.initiallyExpanded ?? false);
+  const expanded = signal(props.standalone ?? false);
   const mode = signal<'collaborate' | 'chat_only'>('collaborate');
   const usesPreset = signal<'1' | '10' | 'custom'>('1');
   const customUses = signal('');
@@ -748,16 +763,26 @@ function RoomInvites(props: {
       variant="glass"
       footer={expanded() && links()?.directOnly ? tr('Private network only') : undefined}
     >
-      <GroupRow
-        title={tr('Invite other computers')}
-        variant="glass"
-        chevron={!expanded()}
-        disabled={props.disabled}
-        onPress={() => expanded.update((open) => !open)}
-      />
+      <If when={!props.standalone}>
+        <GroupRow
+          title={tr('Invite other computers')}
+          variant="glass"
+          chevron={!expanded()}
+          disabled={props.disabled}
+          onPress={() => expanded.update((open) => !open)}
+        />
+      </If>
       <If when={expanded()}>
-        <If when={work.error() || links.error()}>
-          <BannerNotice tone="destructive" title={work.error() || String(links.error())} />
+        <If when={work.error()}>
+          <BannerNotice tone="destructive" title={work.error()} />
+        </If>
+        <If when={links.error()}>
+          <BannerNotice
+            tone="destructive"
+            title={String(links.error())}
+            actionLabel={props.disabled || links.loading() ? undefined : tr('Retry')}
+            onAction={() => links.refetch()}
+          />
         </If>
         <MenuButton
           items={modeItems()}
@@ -1091,7 +1116,7 @@ export function JoinedRoomInfoSheet(props: {
         <If when={state()}>
           {() => (
             <InsetGroup elevated header={tr('Room members')}>
-              <Each of={activeMembers()} key={roomMemberId}>
+              <Each of={activeMembers()} key={roomSeatId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
                   const displayTitle = () =>
@@ -1119,7 +1144,7 @@ export function JoinedRoomInfoSheet(props: {
                       accessible={!canEditOwn()}
                       leading={
                         <RoomAvatar
-                          id={roomMemberId(member())}
+                          id={roomSeatId(member())}
                           name={displayTitle()}
                           rootId={rootId}
                           sessionId={sessionId}
@@ -1143,6 +1168,7 @@ export function JoinedRoomInfoSheet(props: {
                       trailing={
                         !canEditOwn() ? undefined : (
                           <MenuButton
+                            title={label()}
                             accessibilityLabel={tr('More') + ' · ' + label()}
                             disabled={!canMutate()}
                             items={ownActions()}

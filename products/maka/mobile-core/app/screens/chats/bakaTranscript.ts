@@ -22,28 +22,55 @@ import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
 export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
 type Message = BakaOutbox['messages'][number];
 
-export type BakaPublication = { key: string; part: string; text: string };
+export type BakaPublication = {
+  key: string;
+  part: string;
+  at: Message['at'];
+  text: string;
+  files?: { items: NonNullable<Message['attachments']>; body: string };
+  workerTitle?: string;
+  replyToMessageId?: string;
+};
+
+export function retainedBakaPage<T extends { outbox: BakaWindow }>(
+  page: T | undefined,
+  sessionId: string,
+) {
+  return page?.outbox.sessionId === sessionId ? page : undefined;
+}
 
 export function bakaRows(
   generation: number,
-  messages: readonly Pick<Message, 'sequence' | 'turnId' | 'text' | 'choices' | 'attachments'>[],
+  messages: readonly Pick<
+    Message,
+    | 'at'
+    | 'sequence'
+    | 'turnId'
+    | 'text'
+    | 'choices'
+    | 'attachments'
+    | 'workerResult'
+    | 'replyToMessageId'
+  >[],
 ) {
   const byTurn = new Map<string, BakaPublication[]>();
   for (const message of messages) {
     if (!message.turnId) continue;
-    const text = [
-      message.text,
-      message.choices?.prompt,
-      ...(message.attachments ?? []).map((item) => item.name),
-    ]
-      .filter(Boolean)
-      .join('\n');
-    if (!text.trim()) continue;
+    const body = [message.text, message.choices?.prompt].filter(Boolean).join('\n');
+    const items = message.attachments;
+    if (!body.trim() && !items?.length) continue;
     const rows = byTurn.get(message.turnId) ?? [];
+    const worker = message.workerResult;
     rows.push({
       key: bakaRowKey(generation, message.sequence),
+      at: message.at,
       part: `baka/${message.sequence}`,
-      text,
+      text: items?.length
+        ? [body, ...items.map((item) => item.name)].filter(Boolean).join('\n')
+        : body,
+      ...(items?.length ? { files: { items, body } } : {}),
+      ...(worker && message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
+      ...(worker ? { workerTitle: worker.title.trim() || worker.sessionId } : {}),
     });
     byTurn.set(message.turnId, rows);
   }
@@ -55,24 +82,77 @@ function bakaRowKey(generation: number, sequence: number) {
   return `baka/${generation}/${sequence}`;
 }
 
+export function pendingWorkerReply(
+  generation: number,
+  outbox: Pick<BakaWindow, 'readThrough' | 'messages' | 'firstUnreadWorkerSequence' | 'nextBefore'>,
+) {
+  const pending = outbox.messages.filter(
+    (m) => m.sequence > outbox.readThrough && m.workerResult && m.turnId,
+  );
+  const message = pending[0];
+  if (
+    outbox.firstUnreadWorkerSequence != null &&
+    message?.sequence !== outbox.firstUnreadWorkerSequence
+  )
+    return;
+  if (message?.turnId)
+    return {
+      count: pending.length,
+      partial: outbox.nextBefore != null && message.sequence + 1 < outbox.nextBefore,
+      turnId: message.turnId,
+      sequence: message.sequence,
+      workerKey: bakaRowKey(generation, message.sequence),
+    };
+}
+
 export function visibleBakaRead(
   generation: number,
   sessionId: string,
-  outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'>,
+  outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'> &
+    Partial<Pick<BakaWindow, 'messages' | 'firstUnreadWorkerSequence'>>,
   visible: readonly { key: string }[],
 ) {
+  const messages = outbox.messages ?? [];
+  const worker = pendingWorkerReply(generation, { ...outbox, messages });
+  if (outbox.firstUnreadWorkerSequence != null && !worker) return;
+  let through = worker?.sequence ?? outbox.through;
+  if (worker && worker.sequence > outbox.readThrough + 1) {
+    let next = outbox.readThrough + 1;
+    for (const m of messages) {
+      if (m.sequence < next) continue;
+      if (m.sequence !== next) return;
+      if (m.sequence === worker.sequence) break;
+      if (m.turnId && (m.text.trim() || m.choices?.prompt || m.attachments?.length)) {
+        through = m.sequence;
+      }
+      next++;
+    }
+  }
   if (
     outbox.sessionId === sessionId &&
-    outbox.through > outbox.readThrough &&
-    visible.some(({ key }) => key === bakaRowKey(generation, outbox.through))
+    through > outbox.readThrough &&
+    visible.some(({ key }) => key === bakaRowKey(generation, through))
   )
-    return outbox.through;
+    return through;
 }
 
 export type BakaWindow = Pick<
   BakaOutbox,
-  'sessionId' | 'through' | 'readThrough' | 'messages' | 'nextBefore'
+  'sessionId' | 'through' | 'readThrough' | 'messages' | 'nextBefore' | 'firstUnreadWorkerSequence'
 >;
+
+// A worker may be earlier than the loaded tail. Fetch one answer independently
+// and keep nextBefore anchored to the continuous history window.
+export function missingWorkerSequence(page: BakaWindow) {
+  const seq = page.firstUnreadWorkerSequence;
+  if (seq != null && seq > page.readThrough && !page.messages.some((m) => m.sequence === seq))
+    return seq;
+}
+
+export function insertWorkerReply(page: BakaWindow, answer: Message): BakaWindow {
+  if (!answer.workerResult || answer.sequence !== missingWorkerSequence(page)) return page;
+  return { ...page, messages: [...page.messages, answer].sort((a, b) => a.sequence - b.sequence) };
+}
 
 type HistoryAnchor = Pick<AgentHistoryChunk, 'timestamp' | 'turnId'> & {
   position: Pick<AgentHistoryChunk['position'], 'kind'>;

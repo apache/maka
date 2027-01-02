@@ -19,6 +19,7 @@
 
 import { iosAttachments } from 'maka/host';
 import {
+  platform,
   computed,
   fontScale,
   Image,
@@ -66,9 +67,7 @@ export function sizeLabel(bytes: number) {
 
 function status(item: DraftAttachment): string {
   if (item.kind === 'captureFailed')
-    return item.tooLarge
-      ? tr('{name} exceeds 16 MiB', { name: item.info.name })
-      : tr('Invalid file');
+    return item.tooLarge ? tr('Exceeds 16 MiB') : tr('Invalid file');
   if ('media' in item)
     return item.kind === 'encodeFailed'
       ? tr('Could not compress video')
@@ -90,7 +89,7 @@ function status(item: DraftAttachment): string {
     case 'memory':
       return tr('Memory full');
     case 'too_large':
-      return tr('{name} exceeds 16 MiB', { name: item.info.name });
+      return tr('Exceeds 16 MiB');
     case 'unconfirmed':
       return tr('Could not confirm upload');
     case 'invalid_file':
@@ -107,8 +106,18 @@ function status(item: DraftAttachment): string {
 export function attachmentPickerItems(composer: AttachmentComposer): MenuButtonItem[] {
   const disabled = !composer.canPick();
   const items: MenuButtonItem[] = [
-    { id: 'photos', label: tr('Photos and videos'), icon: 'photo.on.rectangle', disabled },
-    { id: 'camera', label: tr('Take a photo or video'), icon: 'camera', disabled },
+    {
+      id: 'photos',
+      label: platform.os === 'android' ? tr('Photos') : tr('Photos and videos'),
+      icon: 'photo.on.rectangle',
+      disabled,
+    },
+    {
+      id: 'camera',
+      label: platform.os === 'android' ? tr('Take a photo') : tr('Take a photo or video'),
+      icon: 'camera',
+      disabled,
+    },
     { id: 'files', label: tr('Files'), icon: 'doc', disabled },
   ];
   if (composer.scanAvailable()) {
@@ -141,6 +150,7 @@ function durationLabel(seconds: number) {
 }
 
 export function AttachmentMenu(props: {
+  disabled?: boolean;
   name: string;
   detail?: string;
   identity?: string;
@@ -178,7 +188,12 @@ export function AttachmentMenu(props: {
   let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.key !== identity() || (!props.identity && shown.name !== props.name))
+    if (
+      props.disabled ||
+      !shown ||
+      shown.key !== identity() ||
+      (!props.identity && shown.name !== props.name)
+    )
       return;
     if (id === 'open') return props.open();
     if (!file) return;
@@ -194,6 +209,7 @@ export function AttachmentMenu(props: {
   };
   return (
     <ContextMenu
+      disabled={props.disabled}
       items={items()}
       onSelect={select}
       onOpen={() => {
@@ -246,9 +262,12 @@ function AttachmentRow(props: {
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
-  const memoryFull = () => {
+  const showStatusOnly = () => {
     const entry = item();
-    return entry.kind === 'failed' && entry.reason === 'memory';
+    return (
+      (entry.kind === 'failed' && (entry.reason === 'memory' || entry.reason === 'too_large')) ||
+      (entry.kind === 'captureFailed' && entry.tooLarge)
+    );
   };
   const preview = () =>
     item().video?.thumbnail ??
@@ -353,10 +372,10 @@ function AttachmentRow(props: {
           style={{
             ...type.caption,
             color: token('glass-foreground'),
-            numberOfLines: memoryFull() ? undefined : 1,
+            numberOfLines: showStatusOnly() ? undefined : 1,
           }}
         >
-          {!memoryFull() && size() ? size() + ' · ' : ''}
+          {!showStatusOnly() && size() ? size() + ' · ' : ''}
           {detail()}
         </Text>
       </View>

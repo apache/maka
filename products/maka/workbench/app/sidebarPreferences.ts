@@ -121,7 +121,12 @@ export function createSidebarPreferencesOwner(
         await initialize();
         while (queued) {
           queued = false;
-          await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(values()));
+          try {
+            await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(values()));
+          } catch (reason) {
+            if (!queued) throw reason;
+            console.error('Saving sidebar preferences', reason);
+          }
         }
       } finally {
         saving = null;

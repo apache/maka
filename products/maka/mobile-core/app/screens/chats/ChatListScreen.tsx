@@ -30,7 +30,6 @@ import {
   effect,
   inputModality,
   keymap,
-  nativeComponent,
   type NativeComponentRef,
   type ViewRef,
   platform,
@@ -52,7 +51,19 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import {
+  AlertDialog,
+  ContextMenu,
+  createNavStack,
+  Dialog,
+  Input,
+  MenuButton,
+  NavPage,
+  NavStack,
+  Sheet,
+  Tab,
+  Tabs,
+} from 'nsh/base';
 import { hasAgentEndpoint, type AgentHistoryPage } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
@@ -66,7 +77,6 @@ import {
   hostStatusKind,
   hostStatusText,
   hostConnectionProgress,
-  manualHostConnection,
   retryDisconnectedHosts,
   joinedServer,
   openAddComputerFlow,
@@ -77,7 +87,9 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
+import { mergeHostSyncError, retryHostNotice } from '../../state/hostNotices';
 import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
+import { CatalogSearch } from '../../ui/CatalogSearch';
 import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
@@ -99,6 +111,7 @@ import {
   togglePinSession,
   filteredSessions,
   findRoomAgents,
+  refreshJoinedRooms,
   scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
@@ -122,7 +135,6 @@ import {
 import { motion, spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
-  BannerNotice,
   Button,
   EmptyState,
   glassSurfaceStyle,
@@ -144,6 +156,7 @@ import { interactionBadge, interactionTitle } from '../../approval';
 import { allInboxItems, waitingRoomAgents, hostInboxSync, type InboxItem } from '../../state/inbox';
 import {
   chatTabMembership,
+  isUnreadChat,
   includeRoomAgents,
   roomRemovalPlan,
   type RemovalChoice,
@@ -735,9 +748,18 @@ function SessionRow(props: {
     } else showToast(tr('Refresh and try again.'));
   };
 
+  const muted = () => s().kind === 'room' && s().muted === true;
+  const roomUnreadCount = () => (s().kind === 'room' ? (s().unreadCount ?? 0) : 0);
+  const numericUnread = () =>
+    s().kind === 'room' &&
+    s().activity !== 'waiting' &&
+    unread(props.item) &&
+    !muted() &&
+    roomUnreadCount() > 0;
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item)) return 'unread' as const;
+    if (unread(props.item) && !numericUnread())
+      return s().kind === 'room' ? ('roomUnread' as const) : ('unread' as const);
     return null;
   };
 
@@ -805,7 +827,11 @@ function SessionRow(props: {
         manualMode() && tr('Manual'),
         s().activity === 'waiting' && pendingLabel(),
         prompt(),
-        unread(props.item) && tr('Unread'),
+        unread(props.item) &&
+          (numericUnread()
+            ? tr('{count} unread', { count: formatCount(roomUnreadCount()) })
+            : tr('Unread')),
+        muted() && tr('Muted'),
         selection.editing() && s().kind === 'room' && tr('Room'),
         (selection.editing() || showComputer()) && props.item.hostName,
         unavailable() &&
@@ -916,6 +942,32 @@ function SessionRow(props: {
               {formatRelativeTime(s().updatedAt)}
             </Text>
           </If>
+          <If when={numericUnread()}>
+            <View
+              style={{
+                minWidth: 18,
+                height: 18,
+                paddingHorizontal: 5,
+                borderRadius: 9,
+                backgroundColor: token('glass-destructive'),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{
+                  ...type.caption,
+                  fontSize: 11,
+                  lineHeight: 14,
+                  fontWeight: '600',
+                  color: token('glass-primary-fg'),
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {roomUnreadCount() > 99 ? '99+' : String(roomUnreadCount())}
+              </Text>
+            </View>
+          </If>
         </View>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -955,6 +1007,9 @@ function SessionRow(props: {
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
               {tr('Manual')}
             </Text>
+          </If>
+          <If when={muted()}>
+            <Icon name="mute" color={token('muted-foreground')} size={13} />
           </If>
           <If when={s().kind === 'room' && s().activity === 'idle'}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>
@@ -1206,7 +1261,7 @@ function BakaReadMenu(props: {
 }
 
 function unread(item: ScopedSession) {
-  return !item.session.archived && item.session.hasUnread;
+  return isUnreadChat(item.session);
 }
 
 function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclosure) {
@@ -1339,14 +1394,6 @@ export const canCompose = () =>
       (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
   );
 
-const CatalogSearch = nativeComponent<
-  { initialQuery?: string; placeholder: string },
-  { query: { value: string } }
->('MakaCatalogSearch', {
-  props: ['initialQuery', 'placeholder'],
-  events: ['query'],
-});
-
 function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
   cleanup(() => props.onRef(undefined));
   // UIKit owns marked text. Only seed the field on mount or explicitly clear it.
@@ -1459,25 +1506,53 @@ export function ChatListScreen(props: {
         hosts: scopedHosts().filter(({ rootId }) => hasAgentEndpoint(activeHostInfo(rootId))),
       };
     },
-    async ({ query, hosts }) =>
-      (
-        await Promise.all(
-          hosts.map(async ({ rootId, hostName }) => {
+    async ({ query, hosts }) => {
+      const results = await Promise.all(
+        hosts.map(async ({ rootId, hostName }) => {
+          try {
             const sessions = await findRoomAgents(
               rootId,
               query,
               activeHostInfo(rootId)!.generation,
             );
-            return sessions.map((session) => ({
+            return {
               rootId,
-              hostName,
-              session,
-              key: rootId + '::' + session.id,
-            }));
-          }),
-        )
-      ).flat(),
+              error: undefined,
+              rows: sessions.map((session) => ({
+                rootId,
+                hostName,
+                session,
+                key: rootId + '::' + session.id,
+              })),
+            };
+          } catch (cause) {
+            return {
+              rootId,
+              error: cause instanceof Error ? cause.message : String(cause),
+              rows: [],
+            };
+          }
+        }),
+      );
+      return {
+        rows: results.flatMap(({ rows }) => rows),
+        errors: Object.fromEntries(
+          results.flatMap(({ rootId, error }) => (error === undefined ? [] : [[rootId, error]])),
+        ),
+      };
+    },
   );
+  const noticeErrors = (rootId: string) => {
+    const searchError =
+      sessionSearchQuery().trim() && matches.state() === 'ready'
+        ? matches()!.errors[rootId]
+        : undefined;
+    const room = scopedJoinedRooms().find((group) => group.rootId === rootId);
+    return {
+      joinedRooms: room && 'error' in room ? room.error : undefined,
+      search: searchError,
+    };
+  };
   const filtered = computed(() => {
     const rows = filteredSessions(inbox.rows(), (item) => {
       const group = projects.projectFor(item.session);
@@ -1486,7 +1561,7 @@ export function ChatListScreen(props: {
     if (showingArchivedSessions()) return rows;
     const agents = sessionSearchQuery().trim()
       ? matches.state() === 'ready'
-        ? matches()!
+        ? matches()!.rows
         : []
       : scopedHosts().flatMap(({ rootId, hostName }) =>
           waitingRoomAgents(rootId).map((session) => ({
@@ -1523,7 +1598,12 @@ export function ChatListScreen(props: {
     for (const item of filtered()) {
       const group = grouped || project ? projects.projectFor(item.session) : undefined;
       if (project && group?.key !== project.key) continue;
-      const tabs = chatTabMembership(item.session, searching);
+      const tabs = chatTabMembership(
+        item.session,
+        searching,
+        activeHostBakaSessionId(item.rootId),
+        hostBakaWorkItemForSession(item.rootId, item.session.id),
+      );
       if (tabs.attention) counts.attention++;
       if (tabs.unread) counts.unread++;
       if (!tabs[selected]) continue;
@@ -1565,6 +1645,11 @@ export function ChatListScreen(props: {
       hasRunning: (key) => sections().working.some((item) => item.key === key),
     }),
   );
+  const visibleRoots = computed(() => {
+    const roots = new Set<string>();
+    for (const row of visibleRows()) roots.add(row.rootId);
+    return roots;
+  });
   const visibleKeys = computed(() => Array.from(visibleRows(), ({ key }) => key));
   const choices = (limit?: number) => {
     const generations = new Map(
@@ -1878,7 +1963,8 @@ export function ChatListScreen(props: {
     setSessionSearchQuery('');
   };
   const compactEmpty = () =>
-    (platform.os === 'ios' && hasFilters()) || (searchAvailable() && keyboardFrame().height > 0);
+    (platform.os === 'ios' && hasFilters()) ||
+    ((platform.os === 'android' || searchAvailable()) && keyboardFrame().height > 0);
   const emptyAction = () => {
     if (unreadView() && !sessionSearchQuery().trim() && !projects.selected()) return;
     if (hasFilters()) return { title: tr('Clear'), run: clearFilters };
@@ -1972,9 +2058,10 @@ export function ChatListScreen(props: {
     renamingItem.set(null);
   };
 
+  const renameDisabled = () => renamingBusy() || !renameValue().trim();
   const submitRename = async () => {
     const item = renamingItem();
-    if (!item || renamingBusy()) return;
+    if (!item || renameDisabled()) return;
     renamingBusy.set(true);
     try {
       const ok = await renameSession(item, renameValue());
@@ -1983,6 +2070,139 @@ export function ChatListScreen(props: {
       renamingBusy.set(false);
     }
   };
+
+  function RenameSheet() {
+    const ios = platform.os === 'ios';
+    const form = () => (
+      <Scroll
+        testID="rename-form"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{
+          paddingTop: ios ? 16 : 0,
+          paddingBottom: ios ? 'env(safe-area-inset-bottom)' : renameLayout.bottomPadding(),
+        }}
+        keyboardDismissMode="interactive"
+        keyboardShouldPersistTaps="handled"
+      >
+        <InsetGroup elevated>
+          <View style={{ paddingHorizontal: 16, paddingVertical: ios ? 0 : 10 }}>
+            <Input
+              accessibilityLabel={tr('Conversation title')}
+              value={renameValue()}
+              autoFocus={ios}
+              returnKeyType={ios ? 'done' : undefined}
+              onSubmit={ios ? () => void submitRename() : undefined}
+              disabled={renamingBusy()}
+              placeholder={tr('Conversation title')}
+              onChange={({ value }) => renameValue.set(value)}
+              style={{
+                minHeight: 44,
+                ...type.body,
+                color: token('foreground'),
+                placeholderColor: token('muted-foreground'),
+                backgroundColor: 'transparent',
+              }}
+            />
+          </View>
+        </InsetGroup>
+
+        <If when={!ios}>
+          <View style={{ paddingHorizontal: spacing.pageX }}>
+            <ActionButton
+              title={tr('Save')}
+              variant="glassPrimary"
+              disabled={renameDisabled()}
+              onPress={() => void submitRename()}
+            />
+          </View>
+        </If>
+      </Scroll>
+    );
+    if (ios) {
+      const nav = createNavStack(['rename']);
+      return (
+        <Dialog
+          open={renamingItem() !== null}
+          presentation="pageSheet"
+          detents={['medium', 'large']}
+          animation={reduceMotion() ? 'none' : 'slide'}
+          accessibilityLabel={tr('Rename conversation')}
+          closeOnSwipe={canDismissRename()}
+          closeOnEscape={canDismissRename()}
+          closeOnBackdropPress={canDismissRename()}
+          onCancel={() => {
+            if (!canDismissRename()) void closeRename();
+          }}
+          onOpenChange={({ open }) => {
+            if (!open && canDismissRename()) renamingItem.set(null);
+          }}
+          style={{ flex: 1 }}
+        >
+          <NavStack state={nav} style={{ flex: 1 }}>
+            {() => (
+              <NavPage
+                title={tr('Rename conversation')}
+                style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+                ios={{
+                  headerLeftItems: [
+                    {
+                      key: 'cancel',
+                      systemItem: 'cancel',
+                      label: tr('Cancel'),
+                      disabled: renamingBusy(),
+                      onPress: () => void closeRename(),
+                    },
+                  ],
+                  headerRightItems: [
+                    {
+                      key: 'save',
+                      systemItem: 'save',
+                      label: tr('Save'),
+                      disabled: renameDisabled(),
+                      onPress: () => void submitRename(),
+                    },
+                  ],
+                }}
+              >
+                {form()}
+              </NavPage>
+            )}
+          </NavStack>
+        </Dialog>
+      );
+    }
+    return (
+      <Sheet
+        open={renamingItem() !== null}
+        accessibilityLabel={tr('Rename conversation')}
+        detents={[windowSize().height <= 430 ? 'large' : 'medium']}
+        closeOnSwipe={canDismissRename()}
+        closeOnEscape={canDismissRename()}
+        closeOnBackdropPress={canDismissRename()}
+        onOpenChange={({ open }) => {
+          if (!open && canDismissRename()) renamingItem.set(null);
+        }}
+        backdropStyle={{ backgroundColor: token('scrim') }}
+        popupStyle={{
+          ...renameLayout.extraGutters(),
+          ...renameLayout.keyboardBounds(),
+          backgroundColor: token('grouped-bg'),
+          borderTopLeftRadius: 20,
+          borderTopRightRadius: 20,
+          borderCurve: 'continuous',
+          paddingTop: 4,
+        }}
+      >
+        <SheetHeader
+          title={tr('Rename conversation')}
+          action={tr('Cancel')}
+          disabled={renamingBusy()}
+          onPress={() => void closeRename()}
+        />
+        {form()}
+      </Sheet>
+    );
+  }
 
   const headerLeftItems = computed(() =>
     selection.editingLayout()
@@ -2129,87 +2349,104 @@ export function ChatListScreen(props: {
     ];
   });
 
+  const headerActions = () => (
+    <View style={{ flexDirection: 'row' }}>
+      <If when={selection.editingLayout()}>
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={selection.allLabel()}
+          disabled={selection.busy()}
+          onPress={() => selection.toggle()}
+        />
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={tr('Done')}
+          disabled={selection.busy()}
+          onPress={selection.done}
+        />
+      </If>
+      <If when={platform.os !== 'android' && !selection.editingLayout() && selection.canBegin()}>
+        <ActionButton
+          variant="quiet"
+          compact
+          minHeight={44}
+          title={tr('Select Chats')}
+          onPress={beginSelection}
+        />
+      </If>
+      <If when={!selection.editingLayout() && canCompose()}>
+        <Button
+          accessibilityLabel={tr('New Chat')}
+          onPress={openNewChat}
+          style={{
+            minHeight: 44,
+            minWidth: 44,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="compose" color={token('primary')} size={20} />
+        </Button>
+      </If>
+      <If when={!selection.editing()}>
+        <MenuButton
+          accessibilityLabel={tr('More')}
+          items={
+            platform.os === 'android'
+              ? moreItems()
+              : moreItems().filter((item) => item.id !== 'select')
+          }
+          onSelect={({ id }) => selectMore(id)}
+        >
+          <View
+            style={{
+              minHeight: 44,
+              minWidth: 44,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="more" color={token('primary')} size={20} />
+          </View>
+        </MenuButton>
+      </If>
+    </View>
+  );
+  const selecting = () => platform.os === 'android' && selection.editing();
+
   return (
     <NavPage
       style={{ flex: 1 }}
       title={title()}
       headerLargeTitle={!selection.editingLayout()}
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTransparent={platform.os !== 'android'}
+      headerBackgroundOnScroll={platform.os !== 'android'}
       headerShadowVisible={false}
       ios={{
         headerLeftItems: headerLeftItems(),
         headerRightItems: headerRightItems(),
       }}
+      headerRight={platform.os === 'android' ? headerActions() : undefined}
+      popOnBack={!selecting()}
+      onBackPress={
+        platform.os === 'android'
+          ? () => {
+              if (selection.editing()) selection.done();
+            }
+          : undefined
+      }
       header={
-        <ScreenHeader
-          title={title()}
-          large={!selection.editingLayout()}
-          trailing={
-            <View style={{ flexDirection: 'row' }}>
-              <If when={selection.editingLayout()}>
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={selection.allLabel()}
-                  disabled={selection.busy()}
-                  onPress={() => selection.toggle()}
-                />
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={tr('Done')}
-                  disabled={selection.busy()}
-                  onPress={selection.done}
-                />
-              </If>
-              <If when={!selection.editingLayout() && selection.canBegin()}>
-                <ActionButton
-                  variant="quiet"
-                  compact
-                  minHeight={44}
-                  title={tr('Select Chats')}
-                  onPress={beginSelection}
-                />
-              </If>
-              <If when={!selection.editingLayout() && canCompose()}>
-                <View
-                  role="button"
-                  accessibilityLabel={tr('New Chat')}
-                  onPress={openNewChat}
-                  style={{
-                    minHeight: 44,
-                    minWidth: 44,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Icon name="compose" color={token('primary')} size={20} />
-                </View>
-              </If>
-              <If when={!selection.editing()}>
-                <MenuButton
-                  accessibilityLabel={tr('More')}
-                  items={moreItems().filter((item) => item.id !== 'select')}
-                  onSelect={({ id }) => selectMore(id)}
-                >
-                  <View
-                    style={{
-                      minHeight: 44,
-                      minWidth: 44,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Icon name="more" color={token('primary')} size={20} />
-                  </View>
-                </MenuButton>
-              </If>
-            </View>
-          }
-        />
+        platform.os !== 'android' ? (
+          <ScreenHeader
+            title={title()}
+            large={!selection.editingLayout()}
+            trailing={headerActions()}
+          />
+        ) : undefined
       }
     >
       <CatalogContent />
@@ -2306,6 +2543,8 @@ export function ChatListScreen(props: {
           contentStyle={{
             flexGrow: hasAnySessions() ? 0 : 1,
             paddingTop: 8,
+            paddingLeft: platform.os === 'android' ? insets().left : undefined,
+            paddingRight: platform.os === 'android' ? insets().right : undefined,
             paddingBottom: bottomPadding(),
           }}
         >
@@ -2318,9 +2557,6 @@ export function ChatListScreen(props: {
               />
             </If>
 
-            <If when={matches.error()}>
-              <BannerNotice tone="destructive" title={String(matches.error())} />
-            </If>
             <ChatTabs
               scroll={catalogOffset}
               onHeight={stickyTabsHeight.set}
@@ -2575,40 +2811,39 @@ export function ChatListScreen(props: {
 
           <HostListNotices
             hosts={scopedHosts()}
-            sync={unreadView() ? inbox.sync : hostSessionSync}
-            syncErrorTitle={tr('Could not sync chats')}
-            onRetry={unreadView() ? inbox.retry : retryHostSessions}
-            showSyncProgress={
-              !pullRefreshing() &&
-              (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)
-            }
-          />
-
-          <If
-            when={
+            sync={(rootId) => {
+              if (unreadView()) return inbox.sync(rootId);
+              const sync = hostSessionSync(rootId);
+              const errors = noticeErrors(rootId);
+              return mergeHostSyncError(sync, errors.joinedRooms, errors.search);
+            }}
+            showOffline={
               unreadView() &&
               (hasAnySessions() ||
                 canCompose() ||
                 listStatus() === 'connecting' ||
                 scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId)))
             }
-          >
-            <Each
-              of={scopedHosts().filter(
-                ({ rootId }) => !activeHostInfo(rootId) && !manualHostConnection(rootId),
-              )}
-              key={(host) => host.rootId}
-            >
-              {(host) => (
-                <BannerNotice
-                  title={host().hostName}
-                  detail={hostStatusText(host().rootId)}
-                  actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
-                  onAction={() => void connectSavedHost(host().rootId)}
-                />
-              )}
-            </Each>
-          </If>
+            syncErrorTitle={tr('Could not sync chats')}
+            syncErrorDetail={(rootId) =>
+              !unreadView() && visibleRoots().has(rootId)
+                ? tr('Previously loaded chats remain visible.')
+                : undefined
+            }
+            onRetry={(rootId) => {
+              if (unreadView()) return inbox.retry(rootId);
+              retryHostNotice(rootId, noticeErrors(rootId), {
+                sessions: retryHostSessions,
+                joinedRooms: refreshJoinedRooms,
+                search: () => matches.refetch(),
+              });
+            }}
+            showSyncProgress={
+              !pullRefreshing() &&
+              (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)
+            }
+          />
+
           <SessionSection
             highlighted={highlighted}
             selection={selection}
@@ -2642,21 +2877,6 @@ export function ChatListScreen(props: {
             onDelete={onDelete}
             onRequestRename={openRename}
           />
-          <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
-            {(group) => {
-              const problem = () => {
-                const current = group();
-                return 'error' in current ? current.error : undefined;
-              };
-              return (
-                <If when={problem()}>
-                  {(message) => (
-                    <BannerNotice tone="destructive" title={message()} source={group().hostName} />
-                  )}
-                </If>
-              );
-            }}
-          </Each>
           <If when={joinedRows().length}>
             <InsetGroup header={tr('Joined Rooms')}>
               <Each
@@ -2810,7 +3030,16 @@ export function ChatListScreen(props: {
                     ? tr('{name} is offline', { name: scopedHosts()[0].hostName })
                     : tr('Computer is offline')
                 }
-                actionTitle={scopedHosts().length === 1 ? tr('Retry') : undefined}
+                actionTitle={
+                  scopedHosts().length === 1
+                    ? hostConnectionProgress(scopedHosts()[0].rootId)
+                      ? tr('Reconnecting…')
+                      : tr('Retry')
+                    : undefined
+                }
+                actionDisabled={
+                  scopedHosts().length === 1 && !!hostConnectionProgress(scopedHosts()[0].rootId)
+                }
                 onAction={() => void connectSavedHost(scopedHosts()[0].rootId)}
               />
               <If when={scopedHosts().length > 1}>
@@ -2819,7 +3048,12 @@ export function ChatListScreen(props: {
                     {(host, index) => (
                       <GroupRow
                         title={host().hostName}
-                        value={tr('Connect')}
+                        value={
+                          hostConnectionProgress(host().rootId)
+                            ? tr('Reconnecting…')
+                            : tr('Connect')
+                        }
+                        disabled={!!hostConnectionProgress(host().rootId)}
                         divider={index() + 1 < scopedHosts().length}
                         onPress={() => void connectSavedHost(host().rootId)}
                       />
@@ -2912,67 +3146,7 @@ export function ChatListScreen(props: {
             );
           }}
         </If>
-        {/* Rename Conversation Sheet */}
-        <Sheet
-          open={renamingItem() !== null}
-          accessibilityLabel={tr('Rename conversation')}
-          detents={[windowSize().height <= 430 ? 'large' : 'medium']}
-          closeOnSwipe={canDismissRename()}
-          closeOnEscape={canDismissRename()}
-          closeOnBackdropPress={canDismissRename()}
-          onOpenChange={({ open }) => {
-            if (!open && canDismissRename()) renamingItem.set(null);
-          }}
-          backdropStyle={{ backgroundColor: token('scrim') }}
-          popupStyle={{
-            ...renameLayout.extraGutters(),
-            ...renameLayout.keyboardBounds(),
-            backgroundColor: token('grouped-bg'),
-            borderTopLeftRadius: 20,
-            borderTopRightRadius: 20,
-            borderCurve: 'continuous',
-            paddingTop: 4,
-          }}
-        >
-          <SheetHeader
-            title={tr('Rename conversation')}
-            action={tr('Cancel')}
-            disabled={renamingBusy()}
-            onPress={() => void closeRename()}
-          />
-          <Scroll
-            testID="rename-form"
-            style={{ flex: 1, minHeight: 0 }}
-            contentStyle={{ paddingBottom: renameLayout.bottomPadding() }}
-            keyboardShouldPersistTaps="handled"
-          >
-            <InsetGroup elevated>
-              <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-                <Input
-                  accessibilityLabel={tr('Conversation title')}
-                  value={renameValue()}
-                  placeholder={tr('Conversation title')}
-                  onChange={({ value }) => renameValue.set(value)}
-                  style={{
-                    minHeight: 44,
-                    ...type.body,
-                    color: token('foreground'),
-                    placeholderColor: token('muted-foreground'),
-                    backgroundColor: 'transparent',
-                  }}
-                />
-              </View>
-            </InsetGroup>
-            <View style={{ paddingHorizontal: spacing.pageX }}>
-              <ActionButton
-                title={tr('Save')}
-                variant="glassPrimary"
-                disabled={renamingBusy() || !renameValue().trim()}
-                onPress={() => void submitRename()}
-              />
-            </View>
-          </Scroll>
-        </Sheet>
+        <RenameSheet />
       </View>
     );
   }

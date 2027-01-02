@@ -44,6 +44,7 @@ import {
   updateQuickToolsAgentBridge,
 } from './quickToolsSettingsBus.ts';
 import {
+  interceptGlobalShortcut,
   MAX_ALIAS_LENGTH,
   migrateChoices,
   normalAlias,
@@ -166,6 +167,7 @@ export function sanitizeCommandCatalog(
 }
 
 export interface StorageBackend {
+  removeItem(key: string): Promise<void>;
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
 }
@@ -303,54 +305,67 @@ export async function writeQuickToolsPreferences(
   next: QuickToolsPreferences,
   changedFields: ReadonlySet<string>,
 ): Promise<void> {
-  const writes: Promise<void>[] = [];
-  if (changedFields.has('toolsEnabled')) {
-    writes.push(storage.setItem(QUICK_TOOLS_STORAGE_KEYS.toolsEnabled, String(next.toolsEnabled)));
-  }
-  if (changedFields.has('launcherShortcut')) {
-    writes.push(storage.setItem(QUICK_TOOLS_STORAGE_KEYS.launcherShortcut, next.launcherShortcut));
-  }
+  const keys = QUICK_TOOLS_STORAGE_KEYS;
+  const writes = new Map<string, string>();
+  if (changedFields.has('toolsEnabled')) writes.set(keys.toolsEnabled, String(next.toolsEnabled));
+  if (changedFields.has('launcherShortcut'))
+    writes.set(keys.launcherShortcut, next.launcherShortcut);
   if (changedFields.has('defaultInputSource')) {
-    writes.push(
-      storage.setItem(
-        QUICK_TOOLS_STORAGE_KEYS.defaultInputSource,
-        normalizeInputSourceId(next.defaultInputSource) ?? KEEP_INPUT_SOURCE_VALUE,
-      ),
+    writes.set(
+      keys.defaultInputSource,
+      normalizeInputSourceId(next.defaultInputSource) ?? KEEP_INPUT_SOURCE_VALUE,
     );
   }
   if ([...changedFields].some((field) => field.startsWith('commands.'))) {
-    writes.push(
-      storage.setItem(QUICK_TOOLS_STORAGE_KEYS.commands, JSON.stringify(next.commands ?? {})),
-    );
+    writes.set(keys.commands, JSON.stringify(next.commands ?? {}));
   }
   if (changedFields.has('clipboardHistoryLimit')) {
-    writes.push(
-      storage.setItem(
-        QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit,
-        String(next.clipboardHistoryLimit),
-      ),
-    );
+    writes.set(keys.clipboardHistoryLimit, String(next.clipboardHistoryLimit));
   }
   if (changedFields.has('quickQaSyncQuestions')) {
-    writes.push(
-      storage.setItem(
-        QUICK_TOOLS_STORAGE_KEYS.quickQaSyncQuestions,
-        String(next.quickQaSyncQuestions),
-      ),
-    );
+    writes.set(keys.quickQaSyncQuestions, String(next.quickQaSyncQuestions));
   }
+  const batch = await Promise.all(
+    Array.from(writes, async ([key, value]) => ({
+      key,
+      value,
+      before: await storage.getItem(key),
+    })),
+  );
   if ([...changedFields].some((field) => field.startsWith('screenshot.'))) {
-    // Shallow-merge onto the parsed on-disk object so excluded and future plugin fields survive writes.
-    const existing = parseRawJsonObject(await storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot));
-    const merged: Record<string, unknown> = {
-      ...existing,
+    const key = keys.screenshot;
+    const before = await storage.getItem(key);
+    const value = JSON.stringify({
+      ...parseRawJsonObject(before),
       color: next.screenshot.color,
       size: next.screenshot.size,
       pictureBoxes: next.screenshot.pictureBoxes,
-    };
-    writes.push(storage.setItem(QUICK_TOOLS_STORAGE_KEYS.screenshot, JSON.stringify(merged)));
+    });
+    batch.push({ key, value, before });
   }
-  await Promise.all(writes);
+
+  const results = await Promise.allSettled(
+    batch.map(async ({ key, value }) => storage.setItem(key, value)),
+  );
+  const failure = results.find((entry) => entry.status === 'rejected');
+  if (!failure) return;
+
+  // NSH can expose an in-memory change even when its disk write rejected.
+  const restored = await Promise.allSettled(
+    batch.map(async ({ key, value, before }) => {
+      if (before === value || (await storage.getItem(key)) !== value) return;
+      if (before === null) await storage.removeItem(key);
+      else await storage.setItem(key, before);
+    }),
+  );
+  const errors = restored.filter((entry) => entry.status === 'rejected');
+  if (errors.length) {
+    throw new AggregateError(
+      [failure.reason, ...errors.map((entry) => entry.reason)],
+      'Quick Tools preference write and rollback failed',
+    );
+  }
+  throw failure.reason;
 }
 
 function valueAtField(settings: QuickToolsPreferences, field: string): unknown {
@@ -502,6 +517,11 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
   const sameTarget = (a: ShortcutBindingTarget, b: ShortcutBindingTarget) =>
     a.shortcut === b.shortcut && a.ownerId === b.ownerId;
 
+  const dispatch = (target: ShortcutBindingTarget) => () => {
+    if (interceptGlobalShortcut(target.shortcut)) return;
+    target.onPress();
+  };
+
   return {
     activeShortcuts(): ReadonlyMap<string, ShortcutBindingTarget> {
       return new Map(active);
@@ -526,7 +546,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
         for (const [shortcut, next] of desired.entries()) {
           if (active.has(shortcut)) continue;
           try {
-            const ok = await adapter.register(shortcut, next.onPress);
+            const ok = await adapter.register(shortcut, dispatch(next));
             if (ok) {
               active.set(shortcut, next);
               onStatus?.(shortcut, null);
@@ -571,7 +591,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
           if (active.has(shortcut)) continue;
           const isRequired = !requiredFields || requiredFields.has(next.field);
           try {
-            const ok = await adapter.register(shortcut, next.onPress);
+            const ok = await adapter.register(shortcut, dispatch(next));
             if (ok) {
               active.set(shortcut, next);
               added.push(next);
@@ -605,7 +625,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
           }
           for (const item of removed) {
             try {
-              const ok = await adapter.register(item.shortcut, item.onPress);
+              const ok = await adapter.register(item.shortcut, dispatch(item));
               if (ok) {
                 active.set(item.shortcut, item);
               } else {

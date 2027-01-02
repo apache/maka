@@ -32,6 +32,7 @@ import {
   computed,
   createMotion,
   effect,
+  fontScale,
   keyboardFrame,
   lifecycle,
   nativeComponent,
@@ -62,14 +63,15 @@ import {
   type TabBarItem,
   type TabAccessoryPlacement,
 } from 'nsh/mobile';
-import { formatCount, tr } from './locale';
+import { tr } from './locale';
+import { pendingBadge, pendingStatus } from './screens/inbox/pendingLabel';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
 import { canCompose, type ChatListRows, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
-import { BakaHome } from './screens/chats/BakaHome';
+import { BakaHome, bakaRoot, createBakaFeedback } from './screens/chats/BakaHome';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -82,6 +84,7 @@ import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
 import { NotesScreen } from './screens/NotesScreen';
+import { AutomationsScreen, type AutomationScope } from './screens/AutomationsScreen';
 import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
@@ -128,6 +131,7 @@ import {
 } from './screens/settings/ConnectionFormScreen';
 import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen';
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
+import { NetworkLogScreen } from './screens/ConnectionDiagnostics';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
 import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
@@ -173,10 +177,11 @@ import {
   type SessionLink,
 } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
-import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
+import { startInboxStore, pendingSummary, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
   activeHostBakaSessionId,
+  watchBakaAppearance,
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
@@ -187,15 +192,17 @@ import {
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
 import { replaceMemberRoutes } from './state/bakaWorkItems';
-import { ActionButton, BannerNotice, ScreenHeader } from './ui';
+import { ActionButton, BannerNotice, Button, ScreenHeader } from './ui';
 
 type OnboardingRoute =
+  | { name: 'networkLog'; volume?: string }
   | { name: 'welcome' }
   | { name: 'scan'; purpose: 'pair' | 'server' }
   | { name: 'confirm' }
   | { name: 'server'; invitation?: ServerInvite };
 type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
+  | { name: 'automations'; scope: AutomationScope }
   | { name: 'baka'; rootId?: string }
   | InboxRoute
   | { name: 'list' }
@@ -204,6 +211,7 @@ type ChatsRoute =
   | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
+  | ({ name: 'notes'; backLabel?: string } & NotesTarget)
   | {
       name: 'chat';
       item: ScopedSession;
@@ -216,6 +224,8 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'pending' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
+  | { name: 'automations'; scope: AutomationScope }
+  | { name: 'networkLog'; volume?: string }
   | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
@@ -294,6 +304,14 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
     <View style={{ flex: 1, backgroundColor: token('canvas') }}>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => {
+          if (route.name === 'networkLog')
+            return (
+              <NetworkLogScreen
+                volume={route.volume}
+                onOpen={(volume) => nav.push({ name: 'networkLog', volume })}
+                onBack={() => nav.pop()}
+              />
+            );
           if (route.name === 'server') {
             return (
               <ServerEnrollmentScreen
@@ -312,6 +330,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             if (route.purpose === 'server') {
               return (
                 <ScanScreen
+                  onOpenLog={() => nav.push({ name: 'networkLog' })}
                   mode="server"
                   onBack={() => nav.pop()}
                   onPasteInvitation={() => nav.pop()}
@@ -323,6 +342,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
             }
             return (
               <ScanScreen
+                onOpenLog={() => nav.push({ name: 'networkLog' })}
                 mode="pair"
                 onBack={() => nav.pop()}
                 onTicketReady={pushConfirm}
@@ -340,6 +360,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
           }
           return (
             <WelcomeScreen
+              onOpenLog={() => nav.push({ name: 'networkLog' })}
               onStartScan={() => nav.push({ name: 'scan', purpose: 'pair' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
@@ -376,6 +397,13 @@ function MainTabShell() {
   const homeNav = createNavStack<ChatsRoute>([
     nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
   ]);
+  const homeRoot = computed(() => {
+    const page = homeNav.routes()[0];
+    if (page?.name === 'baka') return bakaRoot(page.rootId);
+    if (page?.name === 'chat') return page.item.rootId;
+  });
+  if (nativeTabs) watchBakaAppearance(homeRoot);
+  const feedback = createBakaFeedback(homeRoot);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
     const routes = homeNav.routes().slice();
     if (routes.at(-1)?.name === 'review') routes.pop();
@@ -464,12 +492,17 @@ function MainTabShell() {
 
   const insets = safeAreaInsets();
 
-  // Large-title scroll views already adjust for the bar and its accessory.
+  const tabHeight = () =>
+    Math.max(spacing.tabBarHeight, type.footnote.lineHeight * fontScale() + 16);
   const rootBottomPadding = () =>
-    nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
+    nativeTabs
+      ? 16
+      : insets().bottom +
+        (selectingChats() || keyboardFrame().height ? 0 : tabHeight()) +
+        spacing.pageX;
 
-  const tabItems = (): TabBarItem[] => {
-    const pending = nativeTabs ? 0 : totalPendingCount();
+  const tabItems = (): (TabBarItem & { badgeLabel?: string })[] => {
+    const pending = nativeTabs ? 0 : pendingSummary().count;
     const chats = {
       title: tr('Chats'),
       icon: 'bubble.left.and.bubble.right',
@@ -491,13 +524,14 @@ function MainTabShell() {
               title: tr('Pending'),
               icon: pending > 0 ? 'tray.full' : 'tray',
               selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-              badge: pending > 0 ? formatCount(pending) : undefined,
+              badge: pendingBadge(),
+              badgeLabel: pendingStatus(),
             },
           ]),
       {
-        title: nativeTabs ? tr('Me') : tr('Settings'),
-        icon: nativeTabs ? 'person.crop.circle' : 'gearshape',
-        selectedIcon: nativeTabs ? 'person.crop.circle.fill' : 'gearshape.fill',
+        title: tr('Settings'),
+        icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };
@@ -924,9 +958,45 @@ function MainTabShell() {
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
+    if (route.name === 'automations') {
+      const active = () =>
+        activeTab() === tab &&
+        nav.routes().at(-1) === route &&
+        !chatsCovered() &&
+        !currentDeepLink();
+      const openRoom = async (sessionId: string) => {
+        const { rootId } = route.scope;
+        const generation = activeHostInfo(rootId)?.generation;
+        if (!active() || generation === undefined) return;
+        const request = ++openRequest;
+        const current = () =>
+          request === openRequest && active() && activeHostInfo(rootId)?.generation === generation;
+        try {
+          const item = await observeSession(
+            rootId,
+            sessionId,
+            hostById(rootId)?.hostName ?? rootId,
+          );
+          if (!current()) return;
+          if (item.session.kind !== 'room') return showToast(tr('Unavailable'));
+          nav.push({ name: 'chat', item });
+        } catch (cause) {
+          if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+        }
+      };
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={openRoom}
+          onBack={() => nav.pop()}
+        />
+      );
+    }
     if (route.name === 'baka')
       return (
         <BakaHome
+          feedback={feedback()}
           rootId={route.rootId}
           active={() =>
             activeTab() === homeTab &&
@@ -937,6 +1007,7 @@ function MainTabShell() {
           chats={() => openRootLink('chats')}
           settings={() => handleTabChange(2)}
           choose={switchComputer}
+          onOpenAutomations={(rootId) => nav.push({ name: 'automations', scope: { rootId } })}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
         />
@@ -1000,6 +1071,14 @@ function MainTabShell() {
           item={request.main}
           active={() => nav.routes().at(-1) === route}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: request.main.rootId,
+              noteId,
+              backLabel: tr('Side Question'),
+            })
+          }
           pendingSide={{
             request,
             onConnectionChanged: () => nav.remove(route),
@@ -1038,15 +1117,42 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'notes')
+      return (
+        <NotesScreen
+          target={route}
+          backLabel={route.backLabel}
+          active={() => activeTab() === tab && nav.routes().at(-1) === route}
+          onOpen={(noteId) => nav.push({ name: 'notes', rootId: route.rootId, noteId })}
+          onOpenAllNotes={
+            route.noteId ? () => nav.push({ name: 'notes', rootId: route.rootId }) : undefined
+          }
+          onBack={() => nav.pop()}
+        />
+      );
     if (route.name === 'chat') {
       return (
         <ChatScreen
           covered={chatsCovered()}
+          onOpenAutomations={(scope) =>
+            nav.push({
+              name: 'automations',
+              scope:
+                scope.sessionId && !scope.room
+                  ? { ...scope, executor: route.item.session.backend?.kind === 'executor' }
+                  : scope,
+            })
+          }
           onNewChat={compose}
           onShowChats={() => openRootLink('chats')}
           bakaHome={
             home && nav.routes()[0] === route
-              ? { switchComputer, pending: () => showPending(), settings: () => handleTabChange(2) }
+              ? {
+                  feedback,
+                  switchComputer,
+                  pending: () => showPending(),
+                  settings: () => handleTabChange(2),
+                }
               : undefined
           }
           onStepChat={(step) => {
@@ -1060,6 +1166,14 @@ function MainTabShell() {
           mainChat={route.main}
           zoomSource={route.zoomSource}
           onBack={() => nav.pop()}
+          onOpenNote={(noteId) =>
+            nav.push({
+              name: 'notes',
+              rootId: route.item.rootId,
+              noteId,
+              backLabel: tr('Chat'),
+            })
+          }
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
@@ -1235,6 +1349,7 @@ function MainTabShell() {
     if (route.name === 'scan')
       return (
         <ScanScreen
+          onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
           mode={route.purpose}
           onBack={() => settingsNav.pop()}
           onPasteInvitation={() => settingsNav.pop()}
@@ -1244,6 +1359,14 @@ function MainTabShell() {
               { name: 'server', invitation },
             ])
           }
+        />
+      );
+    if (route.name === 'networkLog')
+      return (
+        <NetworkLogScreen
+          volume={route.volume}
+          onOpen={(volume) => settingsNav.push({ name: 'networkLog', volume })}
+          onBack={() => settingsNav.pop()}
         />
       );
     if (route.name === 'notifications')
@@ -1265,10 +1388,27 @@ function MainTabShell() {
         />
       );
 
+    const active = () =>
+      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
+    if (route.name === 'automations')
+      return (
+        <AutomationsScreen
+          scope={route.scope}
+          active={active}
+          onOpenRoom={(sessionId) => {
+            const { rootId } = route.scope;
+            openConversation(rootId, sessionId, hostById(rootId)?.hostName ?? rootId, undefined, {
+              stillSelected: active,
+            });
+          }}
+          onBack={() => settingsNav.pop()}
+        />
+      );
     if (route.name === 'notes')
       return (
         <NotesScreen
           target={route}
+          active={() => activeTab() === 2 && settingsNav.routes().at(-1) === route}
           onOpen={(noteId) => settingsNav.push({ ...route, noteId })}
           onBack={() => settingsNav.pop()}
         />
@@ -1278,6 +1418,11 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
+          onOpenAutomations={
+            nativeTabs
+              ? undefined
+              : (rootId) => settingsNav.push({ name: 'automations', scope: { rootId } })
+          }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
             settingsNav.push({
@@ -1290,8 +1435,6 @@ function MainTabShell() {
         />
       );
     }
-    const active = () =>
-      !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
     const back = () => settingsNav.pop();
     if (route.name === 'providers') {
       return (
@@ -1530,6 +1673,7 @@ function MainTabShell() {
       <SettingsRootScreen
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
+        onOpenLog={() => settingsNav.push({ name: 'networkLog' })}
         onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
@@ -1639,7 +1783,11 @@ function MainTabShell() {
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
       </NavStack>
-      <If when={!selectingChats() && stacks[activeTab()].routes().length === 1}>
+      <If
+        when={
+          !selectingChats() && !keyboardFrame().height && stacks[activeTab()].routes().length === 1
+        }
+      >
         <View
           testID="main-tab-bar"
           style={{
@@ -1647,7 +1795,10 @@ function MainTabShell() {
             left: 0,
             right: 0,
             bottom: 0,
-            height: 54,
+            height: tabHeight() + insets().bottom,
+            paddingBottom: insets().bottom,
+            paddingLeft: insets().left,
+            paddingRight: insets().right,
             backgroundColor: token('surface'),
             borderTopWidth: 0.5,
             borderTopColor: token('separator'),
@@ -1658,13 +1809,15 @@ function MainTabShell() {
         >
           <Each of={tabItems()} key={(item) => item.title}>
             {(item, index) => (
-              <View
-                role="button"
-                accessibilityLabel={item().title}
+              <Button
+                accessibilityState={{ selected: activeTab() === index() }}
+                accessibilityLabel={[item().title, item().badgeLabel ?? item().badge]
+                  .filter(Boolean)
+                  .join(', ')}
                 onPress={() => handleTabChange(index())}
                 style={{
                   flex: 1,
-                  minHeight: 44,
+                  height: tabHeight(),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexDirection: 'row',
@@ -1675,7 +1828,8 @@ function MainTabShell() {
                   style={{
                     ...type.footnote,
                     fontWeight: activeTab() === index() ? '600' : '400',
-                    color: activeTab() === index() ? token('primary') : token('muted-foreground'),
+                    color:
+                      activeTab() === index() ? token('glass-accent') : token('muted-foreground'),
                   }}
                 >
                   {item().title}
@@ -1685,13 +1839,13 @@ function MainTabShell() {
                     style={{
                       ...type.caption,
                       fontWeight: '700',
-                      color: token('primary'),
+                      color: token('glass-accent'),
                     }}
                   >
                     {item().badge}
                   </Text>
                 </If>
-              </View>
+              </Button>
             )}
           </Each>
         </View>
@@ -1861,10 +2015,12 @@ function ToastOverlay() {
         top: 0,
         alignItems: 'center',
         paddingTop: insets().top + 8,
+        paddingLeft: Math.max(insets().left, spacing.pageX),
+        paddingRight: Math.max(insets().right, spacing.pageX),
         pointerEvents: 'box-none',
       }}
     >
-      <ToastStack placement="topCenter" style={{ width: 320 }}>
+      <ToastStack placement="topCenter" style={{ width: 320, maxWidth: '100%' }}>
         <If when={currentToastMessage()}>
           <Toast
             onDismissRequest={dismissToast}

@@ -358,24 +358,33 @@ export function createStorageSettings(
     sessionsLoading.set(true);
     if (!silent) sessionsError.set('');
     try {
-      const result = await host.query('settings', 'storageSessions', {
-        filter: sessionFilter(),
-        query: sessionQuery(),
-        offset,
-        limit: SESSIONS_PAGE_SIZE,
-      });
+      const readPage = (start: number) =>
+        host.query('settings', 'storageSessions', {
+          filter: sessionFilter(),
+          query: sessionQuery(),
+          offset: start,
+          limit: SESSIONS_PAGE_SIZE,
+        });
+      let result = await readPage(offset);
       if (!alive || seq !== sessionsSeq) return;
-      const mergedItems = prev
-        ? [
-            ...prev.items,
-            ...result.items.filter(
-              (item) => !prev.items.some((existing) => existing.sessionId === item.sessionId),
-            ),
-          ]
-        : result.items;
+      const rows = new Map(prev?.items.map((item) => [item.sessionId, item]));
+      if (prev && result.items.some((item) => rows.has(item.sessionId))) {
+        // New activity can move a row above the offset between Host queries.
+        rows.clear();
+        for (let start = 0; start <= offset; start += SESSIONS_PAGE_SIZE) {
+          result = await readPage(start);
+          if (!alive || seq !== sessionsSeq) return;
+          for (const item of result.items) rows.set(item.sessionId, item);
+          if (!result.hasMore) break;
+        }
+      } else {
+        for (const item of result.items) rows.set(item.sessionId, item);
+      }
+      const mergedItems = [...rows.values()];
       const nextPage: StorageSessionsPage = {
         ...result,
         items: mergedItems,
+        hasMore: result.hasMore || rows.size < result.filteredCount,
       };
       batch(() => {
         sessionsPage.set(nextPage);

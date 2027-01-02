@@ -51,14 +51,13 @@ import {
 import { WorkbenchInput as BaseInput } from './WorkbenchInput';
 import brandMark from './assets/tray-bold.svg';
 import {
-  C,
-  dropdownMotionProps,
-  insetPanelShadow,
-  lineWidth,
-  motion,
-  radius,
-  SidebarToggle,
-} from './ui';
+  MOTION_TOKENS,
+  dropdownMotionConfig,
+  resolveInsetPanelShadow,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { SidebarToggle } from './WorkbenchHeader';
 import { tr, isRtlLayout } from './locale';
 import {
   dialogTop,
@@ -90,6 +89,7 @@ import {
   computeFloatingSideCardWidth,
   createSideCardDragController,
   DEFAULT_SIDEBAR_WIDTH,
+  edgeGive,
   MOBILE_BREAKPOINT,
   PREVIEW_MIN,
   SIDE_CARD_EDGE_INSET,
@@ -102,11 +102,14 @@ import {
 import { sidebarPreferences } from './sidebarPreferences';
 import { sideCardDragContext, type SideCardDragHandle } from './SideQuestionCard';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import { createHoldRegistry, createSidebarHoverCore } from './sidebarHoverCore';
 import {
-  createHoldRegistry,
-  createSidebarHoverCore,
-  supportsSidebarHoverPeek,
-} from './sidebarHoverCore';
+  acquireSidebarHoverHold,
+  holdSidebarHover,
+  sidebarHoverHoldContext,
+  sidebarHoverSupported,
+  type SidebarHoverAcquireHold,
+} from './sidebarHoverHold';
 
 const CELL = WORKBENCH_CELL;
 const terminal = platform.idiom === 'terminal';
@@ -125,7 +128,7 @@ export const sidebarTitleButtonStyle = () =>
     flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: radius(8),
+    borderRadius: resolveThemeNominalRadius(useResolvedTheme(), 8),
   }) as const;
 const titleStart = () =>
   inlineSidebarTitle() ? inlineToggleStart() : topChromeEdgePadding(controlsLeft(true), 16);
@@ -171,42 +174,12 @@ export function createPreviewDialog(props: { shown(): boolean; suppressed(): boo
   return () => props.shown() && !canDockPreview() && !props.suppressed();
 }
 
-type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
-type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
-const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
-type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
-  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
-};
-// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
-// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
-// across bundles without reusing a disposed instance's reactive graph.
-const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
-  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
-  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
-  let current = contexts.get(context);
-  if (!current) {
-    current = context<SidebarHoverAcquireHold | null>(null);
-    contexts.set(context, current);
-  }
-  return current;
-};
-
-const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
-
-/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
-export function holdSidebarHover(active: () => boolean) {
-  if (!sidebarHoverSupported) return;
-  const acquire = sidebarHoverHoldContext()();
-  if (!acquire) return;
-  effect(() => {
-    if (!active()) return;
-    acquire(cleanup);
-  });
-}
+export { acquireSidebarHoverHold, holdSidebarHover };
 
 /** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
 export function Popover(props: Parameters<typeof BasePopover>[0]) {
-  const motion = () => dropdownMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  const motion = () =>
+    dropdownMotionConfig(useResolvedTheme(), props.placement ?? 'bottom', props.align ?? 'start');
   if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
     return <BasePopover {...motion()} {...props} />;
   }
@@ -227,7 +200,8 @@ export function Popover(props: Parameters<typeof BasePopover>[0]) {
 
 /** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
 export function Menu(props: Parameters<typeof BaseMenu>[0]) {
-  const motion = () => dropdownMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  const motion = () =>
+    dropdownMotionConfig(useResolvedTheme(), props.placement ?? 'bottom', props.align ?? 'start');
   if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
     return <BaseMenu {...motion()} {...props} />;
   }
@@ -248,7 +222,7 @@ export function Menu(props: Parameters<typeof BaseMenu>[0]) {
 
 /** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
 export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
-  const motion = () => dropdownMotionProps('bottom', 'start');
+  const motion = () => dropdownMotionConfig(useResolvedTheme(), 'bottom', 'start');
   if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
     return <BaseContextMenu {...motion()} {...props} />;
   }
@@ -332,6 +306,7 @@ export function createSidebarHover(available: () => boolean): SidebarHover | nul
 export function WorkbenchTitleBar(props: {
   showToggle: boolean;
   expanded: boolean;
+  peeking?: boolean;
   toggle(): void;
   hover?: SidebarHover['hover'];
   buttonRef?: (node: ViewRef) => void;
@@ -357,7 +332,9 @@ export function WorkbenchTitleBar(props: {
           ? 0
           : topChromeEdgePadding(controlsRight(true)) + safeArea().right,
         gap: titleGap,
-        backgroundColor: props.showToggle ? 'transparent' : C.chrome,
+        backgroundColor: props.showToggle
+          ? 'transparent'
+          : useResolvedTheme().surfaces.canvas.background,
       }}
     >
       <If when={!inlineSidebarTitle()}>
@@ -371,13 +348,14 @@ export function WorkbenchTitleBar(props: {
               objectFit: 'contain',
               flexShrink: 0,
               pointerEvents: 'none',
-              tintColor: C.text,
+              tintColor: useResolvedTheme().surfaces.canvas.foregrounds.text,
             }}
           />
         </View>
       </If>
       <If when={props.showToggle}>
         <SidebarToggle
+          surface={!inlineSidebarTitle() || props.expanded || props.peeking ? 'canvas' : 'panel'}
           buttonRef={props.buttonRef}
           menu={isCompactViewport()}
           expanded={props.expanded}
@@ -522,12 +500,12 @@ export function Workbench(props: {
       : {
           minHeight: 0,
           direction: contentDirection(),
-          borderRadius: radius(PAGE_RADIUS),
+          borderRadius: resolveThemeNominalRadius(useResolvedTheme(), PAGE_RADIUS),
           borderWidth: 1,
-          boxShadow: insetPanelShadow(),
-          borderColor: C.lineSoft,
+          boxShadow: resolveInsetPanelShadow(useResolvedTheme()),
+          borderColor: useResolvedTheme().colors.lineSoft,
           overflow: 'hidden' as const,
-          backgroundColor: C.panel,
+          backgroundColor: useResolvedTheme().surfaces.panel.background,
         };
   const overlayWidth = () => Math.min(SECOND_WIDTH, available());
   const floatingWidth = () => (props.compactPreview?.() ? overlayWidth() : available());
@@ -542,7 +520,7 @@ export function Workbench(props: {
       class={
         terminal
           ? undefined
-          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          : `transition-[opacity,transform] duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
       }
       startingClass={
         terminal
@@ -555,8 +533,8 @@ export function Workbench(props: {
         terminal
           ? undefined
           : isCompactViewport()
-            ? `opacity-0 translate-y-[10px] duration-${motion.overlayExit}`
-            : `opacity-0 translate-x-[12px] scale-[0.98] duration-${motion.overlayExit}`
+            ? `opacity-0 translate-y-[10px] duration-${MOTION_TOKENS.overlayExit}`
+            : `opacity-0 translate-x-[12px] scale-[0.98] duration-${MOTION_TOKENS.overlayExit}`
       }
       style={[
         {
@@ -637,7 +615,7 @@ export function Workbench(props: {
                   right: 0,
                   bottom: 0,
                   left: 0,
-                  backgroundColor: C.panel,
+                  backgroundColor: useResolvedTheme().surfaces.panel.background,
                   padding: SIDE_CARD_EDGE_INSET,
                 },
                 { pointerEvents: card() !== null ? ('auto' as const) : ('none' as const) },
@@ -703,7 +681,7 @@ export function Workbench(props: {
             left: 0,
             right: 0,
             pointerEvents: previewOverlay() ? 'auto' : 'none',
-            backgroundColor: C.scrim,
+            backgroundColor: useResolvedTheme().colors.scrim,
             opacity: stageOpacity.mul(0.5),
           }}
         />
@@ -719,7 +697,7 @@ export function Workbench(props: {
             bottom: 0,
             left: 0,
             right: 0,
-            backgroundColor: C.scrim,
+            backgroundColor: useResolvedTheme().colors.scrim,
             opacity: 0.5,
           }}
         />
@@ -753,7 +731,7 @@ export function Workbench(props: {
                     bottom: 0,
                     [rtl() ? 'right' : 'left']: Math.max(
                       0,
-                      paneWidth() + 2 * lineWidth() - overlayWidth(),
+                      paneWidth() + 2 * useResolvedTheme().geometry.lineWidth - overlayWidth(),
                     ),
                     width: overlayWidth(),
                     zIndex: 10,
@@ -782,8 +760,8 @@ export function Workbench(props: {
                     left: 0,
                     pointerEvents: 'none',
                     borderWidth: 1,
-                    borderRadius: radius(PAGE_RADIUS),
-                    borderColor: C.line,
+                    borderRadius: resolveThemeNominalRadius(useResolvedTheme(), PAGE_RADIUS),
+                    borderColor: useResolvedTheme().colors.line,
                   }}
                 />
               </If>
@@ -902,6 +880,18 @@ export function Workbench(props: {
   const menuSettled = signal(previous === 'menu');
   // NSH reports onResize only on release. Its child gets the live frame throughout the drag.
   const navigationWidth = signal<number | null>(null);
+  // Past its limit the edge still follows the hand a little, and springs back when let go.
+  const give = signal(0);
+  let navigationFrame: ViewRef | undefined;
+  const pullEdge = (by: number) => {
+    if (motionless()) return;
+    if (by === 0) {
+      const settle = { type: 'spring', ...MOTION_TOKENS.toss } as const;
+      pageFrame?.animateLayout(settle);
+      navigationFrame?.animateLayout(settle);
+    }
+    give.set(edgeGive(by));
+  };
   const presentation = signal(previous);
   const floating = () => presentation() === 'peek';
   const opacity = createAnimatedValue(previous === 'closed' ? 0 : 1);
@@ -916,7 +906,7 @@ export function Workbench(props: {
   let lastLayout = untracked(paneLayout);
   const stageMounted = signal(lastLayout.preview);
   const stageOpacity = createAnimatedValue(lastLayout.preview ? 1 : 0);
-  const stageCurve = Easing.bezier(...motion.easeCurve);
+  const stageCurve = Easing.bezier(...MOTION_TOKENS.easeCurve);
   const stageDocked = computed(() => fullscreen() || canDockPreview());
   const stageInRow = () =>
     stageDocked() && !fullscreen() && (!motionless() || props.previewShown());
@@ -933,15 +923,15 @@ export function Workbench(props: {
     const reduced = motionless();
     const duration = stageDocked()
       ? to.preview
-        ? motion.panelEnter
-        : motion.panelExit
+        ? MOTION_TOKENS.panelEnter
+        : MOTION_TOKENS.panelExit
       : to.preview
-        ? motion.sheetEnter
-        : motion.sheetExit;
+        ? MOTION_TOKENS.sheetEnter
+        : MOTION_TOKENS.sheetExit;
     if (!direct && !reduced && ((toggleStage && stageDocked()) || toggleSidebar)) {
       pageFrame?.animateLayout({
         type: 'bezier',
-        bezier: toggleStage ? [...motion.easeCurve] : [0.32, 0.72, 0, 1],
+        bezier: toggleStage ? [...MOTION_TOKENS.easeCurve] : [0.32, 0.72, 0, 1],
         duration: toggleStage ? duration : dockDuration,
       });
     }
@@ -991,9 +981,9 @@ export function Workbench(props: {
       : compact
         ? 680
         : to === 'peek'
-          ? motion.overlayEnter
+          ? MOTION_TOKENS.overlayEnter
           : from === 'peek'
-            ? motion.overlayExit
+            ? MOTION_TOKENS.overlayExit
             : dockDuration / 2;
     void opacity.timing(opening ? 1 : 0, { duration, easing: curve }).then(({ finished }) => {
       if (finished && !opening && mode() === 'closed') presentation.set('closed');
@@ -1006,6 +996,7 @@ export function Workbench(props: {
       minSize={sidebarMin()}
       maxSize={Math.max(sidebarMin(), layout().maxSidebar)}
       onResize={({ size }) => props.setSidebarWidth(size)}
+      onOverdrag={({ by }) => pullEdge(by)}
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
       {terminal ? (
@@ -1040,7 +1031,7 @@ export function Workbench(props: {
             direction: contentDirection(),
             margin: inset(),
             marginTop: panelTopInset(),
-            marginStart: browser() ? 0 : inset(),
+            marginStart: browser() ? give() : inset(),
           }}
         >
           <ResizablePanelGroup
@@ -1112,12 +1103,15 @@ export function Workbench(props: {
             start: 0,
             end: 0,
             zIndex: 19,
-            backgroundColor: C.scrim,
+            backgroundColor: useResolvedTheme().colors.scrim,
           }}
         />
       </If>
       <If when={presentation() !== 'closed'}>
         <View
+          ref={(node) => {
+            navigationFrame = node;
+          }}
           web={{ element: 'nav' }}
           role="navigation"
           accessibilityLabel={props.navigationLabel ?? tr('Conversations')}
@@ -1130,7 +1124,7 @@ export function Workbench(props: {
             if (hoverPeekShown()) props.sidebarHover?.hoverOverlay(false);
           }}
           style={{
-            backgroundColor: C.chrome,
+            backgroundColor: useResolvedTheme().surfaces.canvas.background,
             zIndex: floating() ? 20 : 0,
             opacity,
             transform: motionless()
@@ -1146,7 +1140,7 @@ export function Workbench(props: {
             start: isRtlLayout() ? insets().right : insets().left,
             width: isCompactViewport()
               ? usableWidth()
-              : (navigationWidth() ?? layout().navigationWidth),
+              : (navigationWidth() ?? layout().navigationWidth) + give(),
             overflow: 'hidden',
             pointerEvents: mode() === 'closed' ? 'none' : 'auto',
           }}
@@ -1162,7 +1156,7 @@ export function Workbench(props: {
                 bottom: 0,
                 end: 0,
                 width: 1,
-                backgroundColor: C.lineSoft,
+                backgroundColor: useResolvedTheme().colors.lineSoft,
                 pointerEvents: 'none',
               }}
             />
@@ -1188,7 +1182,10 @@ export function Workbench(props: {
         <ResizablePanelGroup
           axis="horizontal"
           handleAccessibilityLabel={tr('Resize workspace panels')}
-          handleStyle={{ backgroundColor: platform.idiom === 'terminal' ? C.line : 'transparent' }}
+          handleStyle={{
+            backgroundColor:
+              platform.idiom === 'terminal' ? useResolvedTheme().colors.line : 'transparent',
+          }}
           style={{
             ...splitDirection,
             flex: 1,
@@ -1215,13 +1212,16 @@ export function Workbench(props: {
           <View
             style={{
               width: Math.min(320, Math.max(260, Math.floor(windowSize().width * 0.84))),
-              backgroundColor: C.chrome,
+              backgroundColor: useResolvedTheme().surfaces.canvas.background,
               overflow: 'hidden',
             }}
           >
             {props.navigation(hoverPeekShown)}
           </View>
-          <View onPress={props.closeDrawer} style={{ flex: 1, backgroundColor: C.scrim }} />
+          <View
+            onPress={props.closeDrawer}
+            style={{ flex: 1, backgroundColor: useResolvedTheme().colors.scrim }}
+          />
         </View>
       </If>
       <WindowDialog
@@ -1238,7 +1238,7 @@ export function Workbench(props: {
           paddingLeft: 8 + insets().left,
           paddingRight: 8 + insets().right,
           paddingBottom: 8 + bottomInset(),
-          backgroundColor: C.scrim,
+          backgroundColor: useResolvedTheme().colors.scrim,
         }}
       >
         {props.preview(() => false)}

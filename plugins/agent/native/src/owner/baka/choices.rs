@@ -1229,6 +1229,10 @@ impl<T: Serialize> Serialize for ChoiceMutationValue<T> {
 /// head inside the transaction) and CAS-updates the target outbox message's `choices.resolution`
 /// plus outbox head ring buffer in a single SQLite transaction.
 struct CommitBakaChoice {
+    voice: Option<(
+        maka_agent_facts::durable::RunOwner,
+        maka_agent_facts::durable::FactId,
+    )>,
     baka: Arc<Baka>,
     writer: DataWriter,
     session: String,
@@ -1348,6 +1352,15 @@ impl Statement for CommitBakaChoice {
                 "baka_choice_id_mismatch".into(),
             ));
         }
+        if let Some((owner, id)) = &self.voice {
+            maka_agent_state::Store::check_voice_choice_in_tx(
+                db,
+                owner,
+                &self.session,
+                *id,
+                message.at,
+            )?;
+        }
         let head_k = head_key(&self.session);
         let (head_revision, mut head): (u64, Head) = read_required_in_tx(
             &self.baka.storage,
@@ -1390,6 +1403,7 @@ impl Statement for CommitBakaChoice {
                 .flatten()
         {
             let resolution = BakaChoiceResolution {
+                utterance_id: None,
                 selected_option_ids: Vec::new(),
                 selected_labels: Vec::new(),
                 note: Some(expired_reason),
@@ -1445,6 +1459,7 @@ impl Statement for CommitBakaChoice {
         // Always record stable `message_id`; record `turn_id` only when delivered as a
         // standalone Followup/new Turn (never a nonexistent turn_id when steered into a live Run).
         let resolution = BakaChoiceResolution {
+            utterance_id: self.voice.as_ref().map(|(_, id)| *id),
             selected_option_ids: self.selected_option_ids.clone(),
             selected_labels: self.selected_labels.clone(),
             note: self.note.clone(),
@@ -1552,6 +1567,9 @@ impl Owner {
             return Err("baka_choice_id_mismatch".into());
         }
 
+        if parent.identity.agent().is_some() && input.utterance_id.is_none() {
+            return Err("baka_choice_user_evidence_required".into());
+        }
         if let Some(existing) = prompt.resolution.clone() {
             let current_rev = self
                 .baka
@@ -1631,6 +1649,7 @@ impl Owner {
             text: quote_text,
             label: Some("Maka".to_owned()),
             source_turn_id: message.turn_id.clone(),
+            source_snapshot: None,
             source: None,
             note: None,
             is_reply: false,
@@ -1673,10 +1692,12 @@ impl Owner {
                 let sequence = input.sequence;
                 let choice_id = prompt.id.clone();
                 let message_id = value.message_id;
+                let voice = input.utterance_id.map(|id| (self.run_owner(), id));
                 let change = self
                     .message_writer(parent)?
                     .prepare_result(move |writer| {
                         Ok(CommitBakaChoice {
+                            voice,
                             baka,
                             writer,
                             session,
@@ -1885,6 +1906,7 @@ impl Statement for DismissBakaChoice {
             head.through,
         )?;
         let resolution = BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: Vec::new(),
             selected_labels: Vec::new(),
             note: self.reason.clone(),
@@ -2141,6 +2163,7 @@ impl Statement for DismissExpiredBakaChoicesBatch {
                 continue;
             }
             let resolution = BakaChoiceResolution {
+                utterance_id: None,
                 selected_option_ids: Vec::new(),
                 selected_labels: Vec::new(),
                 note: Some(self.reason.clone()),
@@ -2509,6 +2532,7 @@ mod tests {
             .unwrap()
             .into_prompt(4);
         let mk_req = |ids: &[&str], note: Option<&str>| BakaChoiceRespond {
+            utterance_id: None,
             session_id: "baka".into(),
             sequence: 4,
             choice_id: "D4".into(),
@@ -2616,6 +2640,7 @@ mod tests {
         // Resolved single-choice card with note renders Selected/Note and omits reply hint.
         let mut resolved_single = single.clone();
         resolved_single.resolution = Some(BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: vec!["staging".into()],
             selected_labels: vec!["Staging first".into()],
             note: Some("Check p99 latency".into()),
@@ -2644,6 +2669,7 @@ mod tests {
             .unwrap()
             .into_prompt(5);
         resolved_multi.resolution = Some(BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: vec!["staging".into(), "prod".into()],
             selected_labels: vec!["Staging first".into(), "Direct to production".into()],
             note: None,
@@ -2770,6 +2796,7 @@ mod tests {
             r#"Invalid choice for D12 (1-2). Reply "D12 1" to choose."#
         );
         let zh_res = BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: vec!["sichuan".into()],
             selected_labels: vec!["川菜".into()],
             note: Some("少辣".into()),
@@ -2783,6 +2810,7 @@ mod tests {
             "选择项 D3285 已完成（川菜；备注：少辣）。"
         );
         let zh_dismissed = BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: vec![],
             selected_labels: vec![],
             note: Some("已过期".into()),
@@ -2796,6 +2824,7 @@ mod tests {
             "选择项 D3285 已关闭（已过期）。"
         );
         let en_res = BakaChoiceResolution {
+            utterance_id: None,
             selected_option_ids: vec!["staging".into()],
             selected_labels: vec!["Staging first".into()],
             note: Some("Check p99 latency".into()),
@@ -3438,6 +3467,7 @@ mod tests {
             .unwrap()
             .into_prompt(7);
         let choice_only = BakaMessage {
+            worker_result: None,
             discovery: None,
             sequence: 7,
             message_id: "m-choice".into(),

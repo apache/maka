@@ -27,6 +27,7 @@ import {
   View,
   Scroll,
   platform,
+  windowSize,
 } from 'nsh';
 import type { ViewRef } from 'nsh';
 import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -39,7 +40,7 @@ import { currentLocale, tr, type MessageKey } from './locale';
 import { SettingsEditor, SettingsField } from './SettingsField';
 import { LoadingIndicator, LoadingState } from './Loading';
 import { Icon } from './Icon';
-import { C, compact, bodyTextStyle, captionTextStyle } from './ui';
+import { FONT_SIZES, resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 export const goalStatusLabel = (status: GoalStatus): MessageKey =>
   (
@@ -169,6 +170,16 @@ export function createGoalContent(props: {
   // platform matches to a binding just replaced is lost.
   const cancellable = computed(() => creating() || form() !== null);
   const render = () => {
+    const theme = () => useResolvedTheme();
+    const surface = () => (props.close ? 'modal' : 'panel');
+    const fg = () => theme().surfaces[surface()].foregrounds;
+    const compact = () => windowSize().height < 480;
+    const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+    const captionStyle = () => ({
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: theme().terminal ? 16 : 20,
+    });
+    const dangerColor = () => resolveSurfaceStatusForeground(theme(), surface(), 'danger');
     const focused = signal(false);
     effect(() => {
       if (focused() && cancellable())
@@ -202,7 +213,7 @@ export function createGoalContent(props: {
                   height: platform.idiom === 'terminal' ? 96 : compact() ? 120 : 160,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Objective')}</Text>
+                <Text style={{ ...captionStyle(), color: fg().secondary }}>{tr('Objective')}</Text>
                 <SettingsEditor
                   label={tr('Objective')}
                   placeholder={tr('What should the Agent accomplish?')}
@@ -214,19 +225,19 @@ export function createGoalContent(props: {
               </View>
             </If>
             <If when={!!editing() && current()?.pending}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text style={{ ...captionStyle(), color: fg().secondary }}>
                 {tr('The updated objective applies from the next turn.')}
               </Text>
             </If>
             <If when={stale() && !props.goal.pending() && !props.goal.error()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>
+              <Text style={{ ...captionStyle(), color: dangerColor() }}>
                 {tr('The Goal changed. Review it and try again.')}
               </Text>
             </If>
             <If when={!!current() && !creating() && !editing()}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If when={current()?.status === 'active'}>
-                  <LoadingIndicator color={C.secondary} />
+                  <LoadingIndicator color={fg().secondary} />
                 </If>
                 <If when={current()?.status !== 'active'}>
                   <Icon
@@ -237,15 +248,15 @@ export function createGoalContent(props: {
                           ? 'statusUnknown'
                           : 'statusStopped'
                     }
-                    color={C.secondary}
+                    color={fg().secondary}
                   />
                 </If>
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Text style={{ ...captionStyle(), color: fg().secondary }}>
                   {tr(goalStatusLabel(current()!.status))} ·{' '}
                   {tr('Iteration {count}', { count: current()!.iterations })}
                 </Text>
               </View>
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{current()!.objective}</Text>
+              <Text style={{ ...bodyStyle(), color: fg().text }}>{current()!.objective}</Text>
               <If
                 when={
                   current()?.status === 'active' &&
@@ -253,18 +264,18 @@ export function createGoalContent(props: {
                   current()!.retryAt! > Date.now()
                 }
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                <Text style={{ ...captionStyle(), color: fg().secondary }}>
                   {tr('Retrying at {time}', {
                     time: new Date(current()!.retryAt!).toLocaleString(currentLocale()),
                   })}
                 </Text>
               </If>
               <If when={current()?.note}>
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{current()!.note}</Text>
+                <Text style={{ ...captionStyle(), color: fg().secondary }}>{current()!.note}</Text>
               </If>
               <View style={{ flexDirection: 'row', gap: 24, flexWrap: 'wrap' }}>
                 <View style={{ gap: 4, alignItems: 'flex-start' }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Known tokens')}</Text>
+                  <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Known tokens')}</Text>
                   <TokenCount
                     label={tr('Known tokens')}
                     value={current()!.consumed.known}
@@ -273,13 +284,13 @@ export function createGoalContent(props: {
                 </View>
                 <If when={current()?.tokenBudget !== null}>
                   <View style={{ gap: 4, alignItems: 'flex-start' }}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    <Text style={{ ...captionStyle(), color: fg().muted }}>
                       {tr('Remaining tokens')}
                     </Text>
                     <If
                       when={current()!.remainingTokens != null}
                       else={
-                        <Text style={{ ...bodyTextStyle, color: C.text }}>
+                        <Text style={{ ...bodyStyle(), color: fg().text }}>
                           {tr('Usage incomplete')}
                         </Text>
                       }
@@ -292,8 +303,8 @@ export function createGoalContent(props: {
                   </View>
                 </If>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Elapsed time')}</Text>
-                  <Text style={{ ...bodyTextStyle, color: C.text }}>
+                  <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Elapsed time')}</Text>
+                  <Text style={{ ...bodyStyle(), color: fg().text }}>
                     {formatDuration(current()!.elapsedSeconds * 1000)}
                   </Text>
                 </View>
@@ -323,7 +334,7 @@ export function createGoalContent(props: {
               </View>
             </If>
             <If when={props.goal.error()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{props.goal.error()}</Text>
+              <Text style={{ ...captionStyle(), color: dangerColor() }}>{props.goal.error()}</Text>
             </If>
           </View>
         </Scroll>

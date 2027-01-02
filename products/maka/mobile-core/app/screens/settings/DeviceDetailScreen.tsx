@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import { effect, platform, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -31,15 +31,15 @@ import {
   hostById,
   hostCheckMessage,
   hostConnectionState,
-  hostConnectionErrorDetail,
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
-  manualHostConnection,
   removeSavedHost,
   hostConnectionProgress,
   retryDisconnectedHosts,
   renameSavedHost,
+  savedHosts,
+  joinedServer,
 } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
@@ -54,20 +54,20 @@ import {
   StatusDot,
 } from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
-import { hostSourceLabels } from './hostDisplay';
+import { duplicateHostIds } from './hostDisplay';
 
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
-  onOpenNotes: (rootId: string) => void;
-  settings?: JSX.Element;
+  settings: JSX.Element;
 }) {
   const insets = safeAreaInsets();
   const showRelayAuth = signal(false);
   const relayToken = signal('');
   const relayUrl = signal('');
   const showDiagnostics = signal(false);
-  const operation = signal<'connection' | 'rename' | null>(null);
+  type Operation = 'check' | 'reconnect' | 'disconnect' | 'unpair' | 'rename';
+  const operation = signal<Operation | null>(null);
   const busy = () => operation() !== null;
   const editedName = signal<string | null>(null);
   const savingName = () => operation() === 'rename';
@@ -75,40 +75,53 @@ export function DeviceDetailScreen(props: {
   const host = () => hostById(props.rootId);
   const relays = () => host()?.relays ?? [];
   const computerName = () => editedName() ?? host()?.hostName ?? '';
-  const canRename = () => {
+  const editableHost = () => {
     const current = host();
     return current !== undefined && !current.ephemeral && !current.mirrored;
   };
   const canUnpair = () => host()?.paired && !host()?.ephemeral;
   const hasNameEdit = () => {
     const draft = editedName();
-    return canRename() && draft !== null && draft.trim() !== host()!.hostName.trim();
-  };
-  const back = async () => {
-    if (savingName()) return;
-    if (!hasNameEdit() || (await confirmDiscard())) props.onBack();
+    return editableHost() && draft !== null && draft.trim() !== host()!.hostName.trim();
   };
   const conn = () => activeHostInfo(props.rootId);
-  const connState = () => hostConnectionState(props.rootId);
-  const reconnecting = () => hostReconnectNotice(props.rootId);
-  const connectionError = () => {
-    const state = connState();
-    return state.status === 'error' && !reconnecting()
-      ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
-      : undefined;
+  const canUseRelay = () => editableHost() && !conn();
+  effect(() => {
+    if (canUseRelay()) return;
+    relayUrl.set('');
+    relayToken.set('');
+    showRelayAuth.set(false);
+  });
+  const dirty = () =>
+    hasNameEdit() || (canUseRelay() && (!!relayUrl().trim() || !!relayToken().trim()));
+  const back = async () => {
+    if (savingName()) return;
+    if (!dirty() || (await confirmDiscard())) props.onBack();
+  };
+  const reconnectLabel = () =>
+    operation() === 'reconnect' || hostConnectionProgress(props.rootId)
+      ? tr('Reconnecting…')
+      : tr('Reconnect');
+  const connectionDetail = () => {
+    const state = hostConnectionState(props.rootId);
+    if (state.status === 'connected') return host()?.platform;
+    const retry = hostReconnectNotice(props.rootId);
+    if (retry) return retry.error;
+    return state.status === 'error' && !state.serverConnectFailure ? state.error : undefined;
   };
 
-  const subtitle = () => {
+  const connectionTitle = () => {
     const info = conn();
-    if (info) return tr('Connected') + ' · ' + pathLabel(hostPath(info.rootId), info.transport);
-    return hostStatusText(props.rootId);
+    return info
+      ? pathLabel(hostPath(info.rootId), info.transport)
+      : host()?.platform || tr('Connection');
   };
 
   const copy = createTextCopy();
   const copyText = (value: string, label: string) =>
     void copy(value, tr('{label} copied', { label }));
 
-  const run = async (kind: 'connection' | 'rename', action: () => Promise<unknown>) => {
+  const run = async (kind: Operation, action: () => Promise<unknown>) => {
     if (busy()) return;
     operation.set(kind);
     try {
@@ -119,20 +132,14 @@ export function DeviceDetailScreen(props: {
   };
 
   const handleConnect = (withRelayToken = false) =>
-    run('connection', async () => {
+    run('reconnect', async () => {
       if (hostConnectionProgress(props.rootId)) return;
-      if (!withRelayToken && host()?.mirrored && !conn() && !manualHostConnection(props.rootId))
-        return retryDisconnectedHosts(props.rootId);
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
-      const ok = await connectSavedHost(
+      await connectSavedHost(
         props.rootId,
         withRelayToken ? resolvedRelayUrl : undefined,
         withRelayToken ? relayToken() : undefined,
       );
-      if (ok && withRelayToken) {
-        relayToken.set('');
-        showRelayAuth.set(false);
-      }
     });
 
   const handleRename = () => {
@@ -147,22 +154,39 @@ export function DeviceDetailScreen(props: {
     const unpair = kind === 'unpair';
     if (!current || (unpair && !canUnpair())) return;
     const name = current.hostName;
+    const directLabel = unpair && current.mirrored ? tr('Remove direct pairing') : undefined;
     const { action } = await AlertDialog.show({
-      title: unpair ? tr('Unpair {name}?', { name }) : tr('Disconnect from {name}?', { name }),
+      title: directLabel
+        ? [directLabel, name].join(' · ')
+        : unpair
+          ? tr('Unpair {name}?', { name })
+          : tr('Disconnect from {name}?', { name }),
       description: unpair
-        ? tr(
-            'This iPhone will disconnect from this computer and forget its pairing credentials. You can pair it again anytime.',
-          )
+        ? current.mirrored
+          ? tr('Only the direct pairing will be removed. Access through Maka Server will remain.')
+          : tr(
+              'This iPhone will disconnect from this computer and forget its pairing credentials. You can pair it again anytime.',
+            )
         : undefined,
       actions: [
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        { id: kind, label: unpair ? tr('Unpair') : tr('Disconnect'), role: 'destructive' },
+        {
+          id: kind,
+          label: directLabel ?? (unpair ? tr('Unpair') : tr('Disconnect')),
+          role: 'destructive',
+        },
       ],
     });
-    if (action !== kind || host()?.peerId !== current.peerId) return;
-    await run('connection', async () => {
+    const latest = host();
+    if (action !== kind || !latest || latest.peerId !== current.peerId) return;
+    if (unpair && (latest.pairingId !== current.pairingId || latest.mirrored !== current.mirrored))
+      return;
+    await run(kind, async () => {
       if (unpair) {
-        if (canUnpair() && (await removeSavedHost(current.rootId))) props.onBack();
+        if (!canUnpair() || !(await removeSavedHost(current.rootId))) return;
+        const remaining = host();
+        if (!remaining?.mirrored || remaining.peerId !== current.peerId) props.onBack();
+        else if (!conn()) retryDisconnectedHosts(current.rootId);
       } else if ((await disconnectSavedHost(current.rootId)) && current.ephemeral) {
         props.onBack();
       }
@@ -176,15 +200,16 @@ export function DeviceDetailScreen(props: {
       headerBackTitle={host()?.hostName}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      popOnBack={!hasNameEdit() && !savingName()}
+      popOnBack={!dirty() && !savingName()}
       onBackPress={() => {
-        if (hasNameEdit()) void back();
+        if (dirty()) void back();
       }}
       ios={{
         headerRightItems: hasNameEdit()
           ? [
               {
                 key: 'save',
+                systemItem: 'save',
                 label: tr('Save'),
                 disabled: busy(),
                 onPress: () => void handleRename(),
@@ -222,115 +247,112 @@ export function DeviceDetailScreen(props: {
           >
             <InsetGroup>
               <GroupRow
-                title={subtitle()}
-                subtitle={
-                  connectionError() ?? reconnecting()?.error ?? host()?.platform ?? undefined
-                }
+                title={connectionTitle()}
+                accessible
+                multiline
+                subtitle={[
+                  duplicateHostIds(savedHosts()).get(props.rootId),
+                  hostStatusText(props.rootId),
+                  connectionDetail(),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
                 leading={<StatusDot kind={hostStatusKind(props.rootId)} />}
-                divider={!host()?.ephemeral}
+                divider={host()?.mirrored || (!host()?.ephemeral && !conn())}
                 dividerInset={16}
               />
-              <If when={!host()?.ephemeral}>
+              <If when={host()?.mirrored}>
                 <GroupRow
-                  title={tr('Source')}
-                  subtitle={hostSourceLabels(host()!)
-                    .map((label) => tr(label))
-                    .join(' · ')}
+                  title={tr('Maka Server')}
+                  subtitle={joinedServer()?.origin}
                   multiline
-                  divider={!conn()}
+                  value={!conn() ? reconnectLabel() : undefined}
+                  disabled={!conn() && (busy() || !!hostConnectionProgress(props.rootId))}
+                  onPress={!conn() ? () => void handleConnect() : undefined}
                 />
               </If>
-              <If when={!conn() && !host()?.ephemeral}>
+              <If when={canUseRelay()}>
                 <GroupRow
-                  title={tr('Reconnect')}
+                  title={reconnectLabel()}
                   tone="primary"
                   disabled={busy() || !!hostConnectionProgress(props.rootId)}
-                  divider={!host()?.mirrored}
+                  divider
                   onPress={() => void handleConnect()}
                 />
-                <If when={!host()?.mirrored}>
-                  <GroupRow
-                    title={tr('Reconnect with relay token')}
-                    accessibilityLabel={tr('Relay Bearer for {name}', {
-                      name: host()!.hostName,
-                    })}
-                    chevron={!showRelayAuth()}
-                    onPress={() => {
-                      hapticSelection();
-                      showRelayAuth.update((v) => !v);
-                    }}
-                  />
-                  <If when={showRelayAuth()}>
-                    <GroupDivider inset={16} />
-                    <View style={{ padding: 16, gap: 12 }}>
-                      <View style={{ gap: 4 }}>
-                        <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                          {tr('Relay URL (optional)')}
-                        </Text>
-                        <Input
-                          accessibilityLabel={tr('Saved Host relay URL')}
-                          value={relayUrl()}
-                          placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
-                          onChange={({ value }) => relayUrl.set(value)}
-                          style={{
-                            minHeight: 44,
-                            paddingHorizontal: 10,
-                            borderRadius: 8,
-                            backgroundColor: token('grouped-bg'),
-                            ...type.body,
-                            color: token('foreground'),
-                          }}
-                        />
-                      </View>
-                      <View style={{ gap: 4 }}>
-                        <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                          {tr('Relay Bearer token')}
-                        </Text>
-                        <Input
-                          accessibilityLabel={tr('Saved Host relay Bearer token')}
-                          value={relayToken()}
-                          placeholder={tr('Paste relay token')}
-                          masked
-                          onChange={({ value }) => relayToken.set(value)}
-                          style={{
-                            minHeight: 44,
-                            paddingHorizontal: 10,
-                            borderRadius: 8,
-                            backgroundColor: token('grouped-bg'),
-                            ...type.body,
-                            color: token('foreground'),
-                          }}
-                        />
-                      </View>
-                      <ActionButton
-                        title={tr('Connect with Bearer token')}
-                        accessibilityLabel={tr('Connect with Bearer token')}
-                        disabled={
-                          busy() || !!hostConnectionProgress(props.rootId) || !relayToken().trim()
-                        }
-                        compact
-                        onPress={() => void handleConnect(true)}
+                <GroupRow
+                  title={tr('Reconnect with relay token')}
+                  multiline
+                  accessibilityLabel={tr('Relay Bearer for {name}', {
+                    name: host()!.hostName,
+                  })}
+                  chevron={!showRelayAuth()}
+                  onPress={() => {
+                    hapticSelection();
+                    showRelayAuth.update((v) => !v);
+                  }}
+                />
+                <If when={showRelayAuth()}>
+                  <GroupDivider inset={16} />
+                  <View style={{ padding: 16, gap: 12 }}>
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                        {tr('Relay URL (optional)')}
+                      </Text>
+                      <Input
+                        accessibilityLabel={tr('Saved Host relay URL')}
+                        value={relayUrl()}
+                        disabled={busy()}
+                        placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
+                        onChange={({ value }) => relayUrl.set(value)}
+                        style={{
+                          minHeight: 44,
+                          paddingHorizontal: 10,
+                          borderRadius: 8,
+                          backgroundColor: token('grouped-bg'),
+                          ...type.body,
+                          color: token('foreground'),
+                        }}
                       />
                     </View>
-                  </If>
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                        {tr('Relay Bearer token')}
+                      </Text>
+                      <Input
+                        accessibilityLabel={tr('Saved Host relay Bearer token')}
+                        value={relayToken()}
+                        disabled={busy()}
+                        placeholder={tr('Paste relay token')}
+                        masked
+                        autoComplete="off"
+                        autoCorrect={false}
+                        autoCapitalize="none"
+                        onChange={({ value }) => relayToken.set(value)}
+                        style={{
+                          minHeight: 44,
+                          paddingHorizontal: 10,
+                          borderRadius: 8,
+                          backgroundColor: token('grouped-bg'),
+                          ...type.body,
+                          color: token('foreground'),
+                        }}
+                      />
+                    </View>
+                    <ActionButton
+                      title={tr('Connect with Bearer token')}
+                      accessibilityLabel={tr('Connect with Bearer token')}
+                      disabled={
+                        busy() || !!hostConnectionProgress(props.rootId) || !relayToken().trim()
+                      }
+                      compact
+                      onPress={() => void handleConnect(true)}
+                    />
+                  </View>
                 </If>
               </If>
             </InsetGroup>
-            <If when={conn()?.endpoints.includes('notes')}>
-              <InsetGroup>
-                <GroupRow
-                  title={tr('Notes')}
-                  value={tr('Read-only')}
-                  chevron
-                  onPress={() => {
-                    const current = conn();
-                    if (current) props.onOpenNotes(current.rootId);
-                  }}
-                />
-              </InsetGroup>
-            </If>
             {props.settings}
-            <If when={canRename()}>
+            <If when={editableHost()}>
               <InsetGroup header={tr('Computer name')}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 }}>
                   <Input
@@ -369,14 +391,15 @@ export function DeviceDetailScreen(props: {
               <InsetGroup header={tr('Connection')}>
                 <GroupRow
                   title={tr('Check connection')}
+                  multiline
                   tone="primary"
                   disabled={busy()}
                   divider
-                  onPress={() => void run('connection', () => checkHostConnection(props.rootId))}
+                  onPress={() => void run('check', () => checkHostConnection(props.rootId))}
                 />
-                <If when={props.settings && !host()?.ephemeral && !host()?.mirrored}>
+                <If when={!host()?.ephemeral && !host()?.mirrored}>
                   <GroupRow
-                    title={tr('Reconnect')}
+                    title={operation() === 'reconnect' ? tr('Reconnecting…') : tr('Reconnect')}
                     tone="primary"
                     disabled={busy()}
                     divider
@@ -390,9 +413,10 @@ export function DeviceDetailScreen(props: {
                 />
               </InsetGroup>
             </If>
-            <InsetGroup header={tr('Diagnostics')}>
+            <InsetGroup>
               <GroupRow
                 title={tr('Connection details')}
+                multiline
                 value={showDiagnostics() ? tr('Hide') : tr('Show')}
                 divider={showDiagnostics()}
                 onPress={() => {
@@ -456,7 +480,8 @@ export function DeviceDetailScreen(props: {
             <If when={canUnpair()}>
               <InsetGroup>
                 <GroupRow
-                  title={tr('Unpair')}
+                  title={host()?.mirrored ? tr('Remove direct pairing') : tr('Unpair')}
+                  multiline
                   tone="destructive"
                   disabled={busy()}
                   onPress={() => void confirmDisconnect('unpair')}

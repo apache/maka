@@ -18,33 +18,37 @@
  */
 
 import {
-  Button,
-  textTooltip,
-  fontSizes,
-  fontWeights,
-  captionTextStyle,
-  menuDetailTextStyle,
-  radius,
-} from './ui';
-import { createText, errorText, message, UiError } from './text';
-import { tr } from './locale';
-import {
   batch,
   cleanup,
   computed,
   effect,
+  host as shell,
   inputAction,
+  keymap,
+  List,
   platform,
   signal,
   Text,
   untracked,
   View,
-  List,
+  windowSize,
+  type ListRef,
+  type Signal,
 } from 'nsh';
-import type { ListRef, Signal } from 'nsh';
-import { keymap } from 'nsh';
-import { windowSize } from 'nsh';
-import { host as shell } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveMenuDetailTextStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { createText, errorText, message, UiError } from './text';
+import { tr } from './locale';
 import { useHost } from './host';
 import type { RootClient } from './rootClient';
 import type {
@@ -52,7 +56,8 @@ import type {
   AgentDirectoryPage,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { C, controlDisabledStyle, shortcut, stateLayer } from './ui';
+
+const shortcutLabel = (label: string, keystroke: string) => `${label} · ${keymap.label(keystroke)}`;
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { ownTitleBar } from './chrome';
@@ -270,6 +275,30 @@ export function WorkspacePicker(props: {
   cleanup(() => {
     alive = false;
   });
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const rowFg = (role: 'text' | 'secondary' | 'muted', selected: boolean) => {
+    const t = theme();
+    const bg = t.surfaces.modal.background;
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'panel',
+      selected,
+    });
+    return resolveReadableToneAcross(
+      t.surfaces.modal.foregrounds[role],
+      [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
   void load();
   return (
     <ModalDialog
@@ -292,12 +321,16 @@ export function WorkspacePicker(props: {
               else={
                 <View style={{ gap: 8, paddingVertical: 12, paddingHorizontal: 4 }}>
                   <If when={loading()}>
-                    <Text style={{ color: C.muted, ...captionTextStyle }}>
+                    <Text
+                      style={{ color: theme().surfaces.modal.foregrounds.muted, ...captionStyle() }}
+                    >
                       {tr('Loading folders…')}
                     </Text>
                   </If>
                   <If when={!loading() && !error() && !matches().length}>
-                    <Text style={{ color: C.muted, ...captionTextStyle }}>
+                    <Text
+                      style={{ color: theme().surfaces.modal.foregrounds.muted, ...captionStyle() }}
+                    >
                       {query()
                         ? tr('No matching folders.')
                         : read.trail.length
@@ -336,7 +369,7 @@ export function WorkspacePicker(props: {
               style={{ flex: 1, minHeight: 0, gap: 12 }}
             >
               <DialogHeader
-                icon={<Icon name="folder" color={C.secondary} />}
+                icon={<Icon name="folder" color={theme().surfaces.modal.foregrounds.secondary} />}
                 title={
                   props.purpose === 'project'
                     ? tr('Add project')
@@ -353,7 +386,7 @@ export function WorkspacePicker(props: {
                   tone="quiet"
                   disabled={!read.trail.length}
                   accessibilityLabel={tr('Parent workspace folder')}
-                  tooltip={textTooltip(() => shortcut(tr('Parent folder'), 'alt+up'))}
+                  tooltip={<Tooltip content={shortcutLabel(tr('Parent folder'), 'alt+up')} />}
                   onPress={inputAction(back, { location: read.id })}
                 />
                 <SettingsButton
@@ -398,14 +431,24 @@ export function WorkspacePicker(props: {
                 header={() => (
                   <View style={{ gap: 2, paddingHorizontal: 4, paddingBottom: 8 }}>
                     <Text
-                      style={{ color: C.text, ...captionTextStyle, fontWeight: fontWeights.medium }}
+                      style={{
+                        color: theme().surfaces.modal.foregrounds.text,
+                        ...captionStyle(),
+                        fontWeight: FONT_WEIGHTS.medium,
+                      }}
                     >
                       {read.trail.length
                         ? tr('Folder · {name}', { name: read.trail.at(-1)!.name })
                         : tr('Workspace locations')}
                     </Text>
                     <Text
-                      style={[{ color: C.muted, ...menuDetailTextStyle }, { userSelect: 'text' }]}
+                      style={[
+                        {
+                          color: theme().surfaces.modal.foregrounds.muted,
+                          ...resolveMenuDetailTextStyle(theme()),
+                        },
+                        { userSelect: 'text' },
+                      ]}
                     >
                       {currentDirectory(read)?.path ??
                         read.trail.at(-1)?.path ??
@@ -439,9 +482,12 @@ export function WorkspacePicker(props: {
               >
                 {(entry) => (
                   <Button
+                    emphasis="quiet"
+                    size="sm"
+                    surface="panel"
                     disabled={!!error()}
                     accessibilityLabel={tr('Browse folder {name}', { name: entry().name })}
-                    tooltip={textTooltip(() => entry().path)}
+                    tooltip={<Tooltip content={entry().path} />}
                     selected={isSelected(entry())}
                     onPress={inputAction(browse, {
                       location: read.id,
@@ -449,26 +495,30 @@ export function WorkspacePicker(props: {
                     })}
                     style={{
                       height: 32,
+                      minHeight: 32,
                       paddingHorizontal: 10,
-                      borderRadius: radius(8),
+                      paddingVertical: 0,
+                      borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 10,
-                      backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
-                    focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
-                    disabledStyle={controlDisabledStyle}
+                    focusVisibleStyle={{ backgroundColor: theme().surfaces.panel.states.hover }}
                   >
-                    <Icon name="folder" size={14} color={C.secondary} />
+                    <Icon name="folder" size={14} color={rowFg('secondary', isSelected(entry()))} />
                     <Text
                       style={[
-                        { flex: 1, color: C.text, fontSize: fontSizes.secondary },
+                        {
+                          flex: 1,
+                          color: rowFg('text', isSelected(entry())),
+                          fontSize: FONT_SIZES.secondary,
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
                       {entry().name}
                     </Text>
-                    <Icon name="right" size={14} color={C.muted} />
+                    <Icon name="right" size={14} color={rowFg('muted', isSelected(entry()))} />
                   </Button>
                 )}
               </List>
@@ -483,12 +533,14 @@ export function WorkspacePicker(props: {
                       ? tr('Add this project folder')
                       : tr('Use this workspace folder')
                   }
-                  tooltip={textTooltip(() =>
-                    shortcut(
-                      props.purpose === 'project' ? tr('Add project') : tr('Use this folder'),
-                      'mod+enter',
-                    ),
-                  )}
+                  tooltip={
+                    <Tooltip
+                      content={shortcutLabel(
+                        props.purpose === 'project' ? tr('Add project') : tr('Use this folder'),
+                        'mod+enter',
+                      )}
+                    />
+                  }
                   onPress={() => {
                     const dir = currentDirectory(read);
                     if (dir) choose({ location: read.id, path: dir.path });

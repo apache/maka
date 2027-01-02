@@ -23,12 +23,12 @@ import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  lineWidth,
-  radius,
-  textTooltip,
-} from '../../../../../products/maka/workbench/app/ui';
+  FONT_SIZES,
+  Tooltip,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 const TONES = ['info', 'warning', 'success'] as const;
 
@@ -38,6 +38,8 @@ export interface CalloutBlockCallbacks {
 
 export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
   return function CalloutBlockViewInner(props: RichNodeViewProps) {
+    const theme = () => useResolvedTheme();
+    const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
     const tone = () => {
       const raw = props.node.attrs.tone;
       return raw === 'warning' || raw === 'success' ? raw : 'info';
@@ -52,11 +54,11 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
     const accentColor = () => {
       switch (tone()) {
         case 'warning':
-          return C.warning;
+          return resolveSurfaceStatusForeground(theme(), 'group', 'warning');
         case 'success':
-          return C.success;
+          return resolveSurfaceStatusForeground(theme(), 'group', 'success');
         default:
-          return C.accentText;
+          return theme().surfaces.group.foregrounds.accentText;
       }
     };
 
@@ -77,24 +79,30 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
           marginVertical: 6,
           paddingHorizontal: 12,
           paddingVertical: 10,
-          borderRadius: radius(10),
-          borderWidth: lineWidth(),
-          borderColor: props.selected ? C.accent : C.lineSoft,
+          borderRadius: r(10),
+          borderWidth: theme().geometry.lineWidth,
+          borderColor: props.selected ? theme().colors.accent : theme().colors.lineSoft,
           borderLeftWidth: 3,
           borderLeftColor: accentColor(),
-          backgroundColor: C.card,
+          backgroundColor: theme().surfaces.group.background,
           flexDirection: 'row',
           alignItems: 'flex-start',
           gap: 8,
         }}
       >
         <Button
+          emphasis="quiet"
+          surface="group"
+          size="sm"
           accessibilityLabel={tr('Change callout tone')}
           onPress={cycleTone}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 24,
             height: 24,
-            borderRadius: radius(6),
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -107,40 +115,53 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
           onChange={({ value }) => props.updateAttributes({ text: value })}
           placeholder={tr('Callout…')}
           style={{
-            ...bodyTextStyle,
+            fontSize: FONT_SIZES.body,
+            lineHeight: theme().terminal ? 16 : 24,
             flex: 1,
             minWidth: 0,
-            color: C.text,
+            color: theme().surfaces.group.foregrounds.text,
           }}
         />
         <If when={Boolean(callbacks?.quoteCallout) && text().trim().length > 0}>
           <Button
+            emphasis="quiet"
+            surface="group"
+            size="sm"
             accessibilityLabel={tr('Quote to Session')}
-            tooltip={textTooltip(() => tr('Quote'))}
+            tooltip={<Tooltip content={tr('Quote')} />}
             onPress={() => callbacks?.quoteCallout?.({ tone: tone(), text: text().trim() })}
             style={{
+              minHeight: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
               width: 24,
               height: 24,
-              borderRadius: radius(6),
+              borderRadius: r(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
-            <Icon name="ask" size={13} color={C.accentText} />
+            <Icon name="ask" size={13} color={theme().surfaces.group.foregrounds.accentText} />
           </Button>
         </If>
         <Button
+          emphasis="quiet"
+          surface="group"
+          size="sm"
           accessibilityLabel={tr('Remove callout')}
           onPress={() => props.deleteNode()}
           style={{
+            minHeight: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
             width: 24,
             height: 24,
-            borderRadius: radius(6),
+            borderRadius: r(6),
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          <Icon name="trash" size={13} color={C.muted} />
+          <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
         </Button>
       </View>
     );

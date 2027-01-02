@@ -28,14 +28,16 @@ import { messageBytes } from './history';
 import { Icon } from './Icon';
 import {
   Button,
-  C,
-  captionTextStyle,
-  codeTextStyle,
-  controlStyle,
-  quietFocusStyle,
-  stateLayer,
-  textTooltip,
-} from './ui';
+  FONT_SIZES,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveSurfaceStatusForeground,
+  Tooltip,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 export type ToolSourceRef = {
   key: string;
@@ -163,17 +165,24 @@ export function createToolSource(
 export type ToolSource = ReturnType<typeof createToolSource>;
 
 export function ToolFieldDivider() {
+  const theme = () => useResolvedTheme();
   return (
-    <If when={platform.idiom !== 'terminal'}>
+    <If when={!theme().terminal}>
       <View
         accessibilityElementsHidden
-        style={[{ height: 1, backgroundColor: C.lineSoft }, { pointerEvents: 'none' }]}
+        style={[{ height: 1, backgroundColor: theme().colors.lineSoft }, { pointerEvents: 'none' }]}
       />
     </If>
   );
 }
 
 export function ToolCopyButton(props: { text(): string; label: string; source: ToolSource }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const feedback = signal<{ text: string; error: string } | null>(null);
   let alive = true;
   let pending = false;
@@ -201,28 +210,57 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
       }
     }, null);
   });
+  const copyIconFg = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.secondary,
+      [
+        sheetBg,
+        resolveOpaqueLayer(t.states.hover, sheetBg),
+        panelBg,
+        resolveOpaqueLayer(t.states.hover, panelBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   const current = () => (feedback()?.text === props.text() ? feedback() : null);
   const copied = () => current() !== null && !current()!.error;
   return (
     <View style={{ alignItems: 'flex-end', minWidth: 32, flexShrink: 1 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+        <Text style={[{ ...captionStyle(), color: theme().colors.muted }, { userSelect: 'none' }]}>
           {copied() ? tr('Copied') : ''}
         </Text>
         <Button
+          emphasis="quiet"
           accessibilityLabel={props.label}
-          tooltip={textTooltip(() => (copied() ? tr('Copied') : props.label))}
+          tooltip={<Tooltip content={copied() ? tr('Copied') : props.label} />}
           onPress={action()}
-          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          style={{
+            ...resolveControlStyle(theme(), { touch: shared.isTouchIdiom() }),
+            width: 32,
+            paddingHorizontal: 8,
+            alignItems: 'center',
+          }}
+          hoverStyle={{ backgroundColor: theme().states.hover }}
           activeStyle={{ opacity: 0.72 }}
-          focusStyle={quietFocusStyle()}
+          focusStyle={resolveFocusRingStyle(theme())}
         >
-          <Icon name={copied() ? 'check' : 'copy'} color={C.secondary} />
+          <Icon name={copied() ? 'check' : 'copy'} color={copyIconFg()} />
         </Button>
       </View>
       <If when={current()?.error}>
-        <Text style={[{ ...captionTextStyle, color: C.danger }, { userSelect: 'text' }]}>
+        <Text
+          style={[
+            {
+              ...captionStyle(),
+              color: resolveSurfaceStatusForeground(theme(), 'sheet', 'danger'),
+            },
+            { userSelect: 'text' },
+          ]}
+        >
           {current()!.error}
         </Text>
       </If>
@@ -231,15 +269,43 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
 }
 
 export function OriginalToolSource(props: { source: ToolSource; label: string; tone?: 'output' }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const source = props.source;
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const codeStyle = () => ({
+    fontFamily: 'monospace',
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const textColor = () =>
-    props.tone === 'output' && platform.idiom !== 'terminal' ? C.secondary : C.text;
+    props.tone === 'output' && !theme().terminal ? theme().colors.secondary : theme().colors.text;
+  const retryMutedFg = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    return resolveReadableToneAcross(
+      t.colors.muted,
+      [
+        sheetBg,
+        resolveOpaqueLayer(t.surfaces.sheet.states.hover, sheetBg),
+        resolveOpaqueLayer(t.surfaces.sheet.states.press, sheetBg),
+        panelBg,
+        resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+        resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+      ],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+  };
   return (
     <View style={{ minWidth: 0 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Text
           style={[
-            { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
+            { ...captionStyle(), color: theme().colors.muted, flex: 1, minWidth: 0 },
             { numberOfLines: 1, textOverflow: 'ellipsis', userSelect: 'none' },
           ]}
         >
@@ -253,24 +319,27 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
           />
         </If>
       </View>
-      <Text style={[{ color: textColor(), ...codeTextStyle }, { userSelect: 'text' }]}>
+      <Text style={[{ color: textColor(), ...codeStyle() }, { userSelect: 'text' }]}>
         {source.content()}
       </Text>
       <If when={source.error()}>
-        <Text style={{ color: C.danger }}>{source.error()}</Text>
+        <Text style={{ color: resolveSurfaceStatusForeground(theme(), 'sheet', 'danger') }}>
+          {source.error()}
+        </Text>
       </If>
       <If when={!source.complete()}>
         <Button
+          emphasis="quiet"
           disabled={!source.error()}
-          style={controlStyle()}
-          focusStyle={quietFocusStyle()}
+          style={resolveControlStyle(theme(), { touch: shared.isTouchIdiom() })}
+          focusStyle={resolveFocusRingStyle(theme())}
           onPress={inputAction(source.read, {
             sessionId: source.original.sessionId,
             key: source.original.key,
             through: source.original.through,
           })}
         >
-          <Text style={{ color: C.muted }}>
+          <Text style={{ color: retryMutedFg(), fontVariant: ['tabular-nums'] }}>
             {source.error() ? tr('Retry original source') : tr('Reading…')} · {source.bytes()}/
             {source.total() ?? '?'} {tr('bytes')}
           </Text>

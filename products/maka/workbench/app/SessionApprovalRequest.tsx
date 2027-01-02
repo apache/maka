@@ -25,7 +25,12 @@ import type {
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { CapabilityRequest } from './CapabilityRequest';
 import { tr } from './locale';
-import { bodyTextStyle, C, captionTextStyle, radius } from './ui';
+import {
+  FONT_SIZES,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 export function interactionPermissions(value: Permissions): string {
   const paths = value.filesystem.map(
@@ -61,22 +66,64 @@ function decisionSummary(answer: SessionApprovalAnswer): string {
   }
 }
 
+/**
+ * Returns true when a parent `session_approval` interaction is eligible for approval:
+ * the child request must exist, remain open (no `outcome`), and (for `service_approval`)
+ * have complete validated arguments.
+ */
+export function isSessionApprovalReady(
+  child: InteractionRecord | null | undefined,
+  serviceApprovalReady = true,
+): boolean {
+  return (
+    !!child && !child.outcome && (child.request.kind !== 'service_approval' || serviceApprovalReady)
+  );
+}
+
 export function SessionApprovalRequest(props: {
   child: InteractionRecord;
   answer: SessionApprovalAnswer;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
 }) {
+  const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const request = props.child.request;
   const answer = props.answer;
   const capability = request.kind === 'client_capability' ? request : null;
   return (
     <View style={{ gap: 16 }}>
-      <View style={{ gap: 8, padding: 12, backgroundColor: C.panel, borderRadius: radius(8) }}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Proposed child decision')}</Text>
-        <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+      <View
+        style={{
+          gap: 8,
+          padding: 12,
+          backgroundColor: theme().surfaces.group.background,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+        }}
+      >
+        <Text style={{ ...captionStyle(), color: theme().surfaces.group.foregrounds.muted }}>
+          {tr('Proposed child decision')}
+        </Text>
+        <Text
+          style={[
+            { ...bodyStyle(), color: theme().surfaces.group.foregrounds.text },
+            { userSelect: 'text' },
+          ]}
+        >
           {decisionSummary(answer)}
         </Text>
         <If when={answer.kind === 'permissions'}>
-          <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              { ...bodyStyle(), color: theme().surfaces.group.foregrounds.text },
+              { userSelect: 'text' },
+            ]}
+          >
             {answer.kind === 'permissions'
               ? interactionPermissions(answer.decision.permissions)
               : ''}
@@ -88,10 +135,16 @@ export function SessionApprovalRequest(props: {
           request={capability!}
           sessionId={props.child.execution.sessionId}
           showSessionId={false}
+          surface={surface()}
         />
       </If>
       <If when={props.child.outcome}>
-        <Text style={{ ...bodyTextStyle, color: C.warning }}>
+        <Text
+          style={{
+            ...bodyStyle(),
+            color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
+          }}
+        >
           {tr('The child request is already closed. Refresh the parent request.')}
         </Text>
       </If>

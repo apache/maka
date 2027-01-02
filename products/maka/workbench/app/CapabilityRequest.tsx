@@ -21,7 +21,13 @@ import { Text, View } from 'nsh';
 import type { InteractionRequest } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { bodyTextStyle, C, captionTextStyle, codeTextStyle, radius, fontWeights } from './ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 
 type Request = Extract<InteractionRequest, { kind: 'client_capability' }>;
 // The Agent's response gate accepts these exact producer-owned Computer capabilities.
@@ -55,7 +61,22 @@ export function CapabilityRequest(props: {
   request: Request;
   sessionId: string;
   showSessionId?: boolean;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
 }) {
+  const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const fg = () => theme().surfaces[surface()].foregrounds;
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const codeStyle = () => ({
+    fontFamily: 'monospace' as const,
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   return (
     <View style={{ gap: 16 }}>
       <View
@@ -64,13 +85,19 @@ export function CapabilityRequest(props: {
           alignItems: 'flex-start',
           gap: 12,
           padding: 16,
-          backgroundColor: C.cardRaised,
-          borderRadius: radius(12),
+          backgroundColor: theme().surfaces.inline.background,
+          borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 12),
         }}
       >
-        <Icon name="shield" color={C.warning} />
+        <Icon name="shield" color={resolveSurfaceStatusForeground(theme(), 'inline', 'warning')} />
         <View style={{ flex: 1, minWidth: 0, gap: 8 }}>
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+          <Text
+            style={{
+              ...bodyStyle(),
+              color: theme().surfaces.inline.foregrounds.text,
+              fontWeight: FONT_WEIGHTS.medium,
+            }}
+          >
             {computerCapability(props.request)
               ? props.request.target.capability === 'computer_audio'
                 ? tr('Computer output audio for this session')
@@ -83,7 +110,12 @@ export function CapabilityRequest(props: {
                       : tr('Browser access for this session')
               : tr('Requested client capability')}
           </Text>
-          <Text style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              { ...codeStyle(), color: theme().surfaces.inline.foregrounds.secondary },
+              { userSelect: 'text' },
+            ]}
+          >
             {tr('{tool} · Permission boundary: {revision}', {
               tool: props.request.target.toolName,
               revision:
@@ -93,7 +125,12 @@ export function CapabilityRequest(props: {
             })}
           </Text>
           <If when={computerCapability(props.request)}>
-            <Text style={[{ ...bodyTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+            <Text
+              style={[
+                { ...bodyStyle(), color: theme().surfaces.inline.foregrounds.secondary },
+                { userSelect: 'text' },
+              ]}
+            >
               {props.request.target.capability === 'computer_audio'
                 ? tr(
                     "This allows the requesting tool to record audio played by the computer. The grant lasts for this session's current permission boundary.",
@@ -118,8 +155,8 @@ export function CapabilityRequest(props: {
         </View>
       </View>
       <View style={{ gap: 8 }}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Scope')}</Text>
-        <Text style={[{ ...bodyTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+        <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Scope')}</Text>
+        <Text style={[{ ...bodyStyle(), color: fg().secondary }, { userSelect: 'text' }]}>
           {props.request.target.scope.kind === 'browser_profile'
             ? tr('Browser profile: {browser}', {
                 browser: props.request.target.scope.browserId,
@@ -137,7 +174,12 @@ export function CapabilityRequest(props: {
         </Text>
       </View>
       <If when={!computerCapability(props.request)}>
-        <Text style={{ ...bodyTextStyle, color: C.warning }}>
+        <Text
+          style={{
+            ...bodyStyle(),
+            color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
+          }}
+        >
           {tr(
             'This Host cannot answer the requested capability. The original request remains pending.',
           )}
@@ -147,11 +189,11 @@ export function CapabilityRequest(props: {
         style={{
           gap: 8,
           borderTopWidth: 1,
-          borderTopColor: C.line,
+          borderTopColor: theme().colors.line,
           paddingTop: 16,
         }}
       >
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Request details')}</Text>
+        <Text style={{ ...captionStyle(), color: fg().muted }}>{tr('Request details')}</Text>
         <Each
           of={[
             ...(props.showSessionId === false ? [] : [[tr('Session'), props.sessionId]]),
@@ -168,7 +210,7 @@ export function CapabilityRequest(props: {
           ]}
         >
           {(detail) => (
-            <Text style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+            <Text style={[{ ...codeStyle(), color: fg().secondary }, { userSelect: 'text' }]}>
               {`${detail()[0]}: ${detail()[1]}`}
             </Text>
           )}

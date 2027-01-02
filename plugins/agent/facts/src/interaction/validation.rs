@@ -129,6 +129,12 @@ impl InteractionRequest {
             } => {
                 use crate::durable::AuthorizationObligation;
                 let disclosed = match target {
+                    AuthorizationObligation::Call { operation_id } => {
+                        if operation_id.is_empty() || operation_id.contains('\0') {
+                            return Err("Invalid permission call operation");
+                        }
+                        true
+                    }
                     AuthorizationObligation::Tool { tool } => {
                         if tool.call.is_empty() || tool.call.contains('\0') {
                             return Err("Invalid permission tool obligation");
@@ -366,17 +372,7 @@ impl InteractionRecord {
             ..
         } = &self.request
         {
-            use crate::durable::AuthorizationObligation;
-            let expected = match target {
-                AuthorizationObligation::Tool { tool } => Some(crate::tool_call::tool_use_id(
-                    self.execution.run_id,
-                    &format!("{}:{}", tool.attempt, tool.call),
-                )),
-                AuthorizationObligation::Cell { .. } => None,
-                AuthorizationObligation::External { operation, .. } => Some(
-                    crate::tool_call::tool_use_id(self.execution.run_id, &operation.to_string()),
-                ),
-            };
+            let expected = target.permission_tool_use_id(self.execution.run_id);
             if tool_use_id.as_deref() != expected.as_deref() {
                 return Err(
                     "Permission display identity differs from its original execution obligation",

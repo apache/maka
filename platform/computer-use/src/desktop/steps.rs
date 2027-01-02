@@ -248,7 +248,27 @@ impl Desktop {
     pub(super) fn emergency_stopped(&self) -> bool {
         self.input.as_ref().is_some_and(DesktopInput::stopped)
     }
+
+    #[cfg(test)]
+    pub(super) fn seed_observed_window_for_test(&mut self, window: u32, app: &str, obs: &str) {
+        self.source = Some(Source::for_target(Identity {
+            target: FrameTarget::Window(window),
+            pid: 42,
+            generation: None,
+            app: app.into(),
+        }));
+        self.observation = Some(obs.into());
+    }
 }
+fn visible_window_summaries() -> Vec<maka_workspace_api::computer::ComputerWindowSummary> {
+    compact::summarize_windows(
+        windows::visible_windows()
+            .into_iter()
+            .filter(|w| w.layer == 0 && w.bounds.width > 0. && w.bounds.height > 0.)
+            .map(|w| (u64::from(w.window_id), w.app_name, w.title)),
+    )
+}
+
 fn inventory(apps: bool) -> Value {
     if apps {
         let apps = platform_macos::apps::list_running_apps();
@@ -329,18 +349,14 @@ impl Desktop {
         // SAFETY: focused_element_of_pid returns an owned AXUIElementRef released by FocusedGuard.
         let focused_el = FocusedGuard(unsafe { ax::focused_element_of_pid(tree_pid) });
         let snapshot = AxSnapshot::from_nodes(&tree.nodes);
-        let mut elements = Vec::new();
-        let mut readonly_text = 0usize;
-        for node in tree.nodes {
-            let Some([x, y, w, h]) = node.frame else {
-                continue;
-            };
+        let raw = tree.nodes.into_iter().filter_map(|node| {
+            let [x, y, w, h] = node.frame?;
             if node.enabled == Some(false) || w <= 0. || h <= 0. {
-                continue;
+                return None;
             }
             let point = [x + w / 2. - g.bounds.x, y + h / 2. - g.bounds.y];
             if g.screen_point(point).is_err() {
-                continue;
+                return None;
             }
             let bounds = [
                 (x - g.bounds.x).round() as i32,
@@ -359,13 +375,8 @@ impl Desktop {
                 .or(node.value_state)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
-            if let Some(index) = node.element_index {
-                self.next += 1;
-                self.refs.insert(
-                    self.next,
-                    snapshot.retain(index).expect("AX snapshot index"),
-                );
-                let checked = match node.role.as_str() {
+            let checked = if node.element_index.is_some() {
+                match node.role.as_str() {
                     "AXCheckBox" | "AXRadioButton" | "AXSwitch" => raw_val
                         .as_deref()
                         .and_then(|v| match v {
@@ -375,54 +386,49 @@ impl Desktop {
                         })
                         .or(node.selected),
                     _ => None,
-                };
-                let value = if checked.is_some() {
-                    None
-                } else {
-                    raw_val.filter(|v| v != &name)
-                };
-                let mut entry = serde_json::Map::new();
-                entry.insert("id".into(), json!(format!("@{}", self.next)));
-                entry.insert("role".into(), json!(node.role));
-                entry.insert("name".into(), json!(name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = value {
-                    entry.insert("value".into(), json!(v));
                 }
-                if let Some(c) = checked {
-                    entry.insert("checked".into(), json!(c));
-                }
-                if let Some(focused) = focused_el.0
-                    && node.element_ptr != 0
-                    // SAFETY: focused is retained by FocusedGuard and node.element_ptr is retained by snapshot.
-                    && unsafe {
-                        core_foundation::base::CFEqual(
-                            focused as core_foundation::base::CFTypeRef,
-                            node.element_ptr as core_foundation::base::CFTypeRef,
-                        )
-                    } != 0
-                {
-                    entry.insert("focused".into(), json!(true));
-                }
-                entry.insert("bounds".into(), json!(bounds));
-                elements.push(Value::Object(entry));
-            } else if readonly_text < 40
-                && matches!(node.role.as_str(), "AXStaticText" | "AXHeading")
-                && (raw_val.is_some() || !name.is_empty())
-            {
-                readonly_text += 1;
-                let mut entry = serde_json::Map::new();
-                entry.insert("role".into(), json!(node.role));
-                entry.insert("name".into(), json!(name));
-                entry.insert("point".into(), json!(point));
-                if let Some(v) = raw_val.filter(|v| v != &name) {
-                    entry.insert("value".into(), json!(v));
-                }
-                entry.insert("bounds".into(), json!(bounds));
-                elements.push(Value::Object(entry));
-            }
-        }
-        elements
+            } else {
+                None
+            };
+            let value = if checked.is_some() { None } else { raw_val };
+            let focused = node.element_index.is_some()
+                && focused_el.0.is_some_and(|focused| {
+                    node.element_ptr != 0
+                        // SAFETY: focused is retained by FocusedGuard and node.element_ptr is retained by snapshot.
+                        && unsafe {
+                            core_foundation::base::CFEqual(
+                                focused as core_foundation::base::CFTypeRef,
+                                node.element_ptr as core_foundation::base::CFTypeRef,
+                            )
+                        } != 0
+                });
+            // Only AXShowMenu is passive context-menu chrome; any other standard
+            // action (including AXScroll* and AXPress) or custom action makes even
+            // an unnamed container genuinely interactive and must be preserved.
+            let has_interactive_action = compact::macos_has_interactive_action(
+                &node.actions,
+                !node.custom_actions.is_empty(),
+            );
+            Some(compact::RawElement {
+                handle: node.element_index,
+                role: node.role,
+                name,
+                point,
+                value,
+                checked,
+                focused,
+                has_interactive_action,
+                bounds,
+            })
+        });
+        compact::compact_elements(raw, |index| {
+            self.next += 1;
+            self.refs.insert(
+                self.next,
+                snapshot.retain(index).expect("AX snapshot index"),
+            );
+            format!("@{}", self.next)
+        })
     }
 }
 struct Hit<'a> {
@@ -776,9 +782,11 @@ impl Desktop {
                         Ok(w) => w,
                         Err(e) => {
                             results.push(json!({"pid":pid,"app":info.name}));
-                            return Ok(
-                                json!({"executed":results.len(),"stop":{"reason":"window_unavailable","nextStep":results.len()},"results":results,"elements":[],"error":e.to_string()}),
-                            );
+                            return Ok(compact::window_unavailable_reply(
+                                results,
+                                e.to_string(),
+                                visible_window_summaries(),
+                            ));
                         }
                     };
                     let target_key = window_id.map(|w| format!("w{w}"));
@@ -811,14 +819,39 @@ impl Desktop {
         let mut id = match Identity::resolve(request.target, self.source.as_ref().map(|s| &s.id)) {
             Ok(id) => id,
             Err(e) => {
-                return Ok(
-                    json!({"executed":results.len(),"stop":{"reason":"window_unavailable","nextStep":results.len()},"results":results,"elements":[],"error":e.to_string()}),
-                );
+                return Ok(compact::window_unavailable_reply(
+                    results,
+                    e.to_string(),
+                    visible_window_summaries(),
+                ));
             }
         };
         let mut key = id.key();
+        let same_target = self.source.as_ref().is_some_and(|s| s.id == id);
+        if stop.is_none()
+            && super::is_stale_observation(
+                request.observation.as_deref(),
+                same_target,
+                self.observation.as_deref(),
+                request.steps.iter(),
+            )
+        {
+            let executed = results.len();
+            let current_observation = same_target.then(|| self.observation.clone()).flatten();
+            return Ok(json!({
+                "target": key,
+                "executed": executed,
+                "results": results,
+                "stop": { "reason": "stale_observation", "nextStep": executed },
+                "unknownStep": Value::Null,
+                "observation": current_observation,
+                "frame": Value::Null,
+                "elements": [],
+                "error": Value::Null,
+            }));
+        }
         let mut source = Source::for_target(id.clone());
-        if self.source.as_ref().is_none_or(|s| s.id != id) {
+        if !same_target {
             self.refs.clear();
             self.observation = None;
             self.geometry = None
@@ -831,9 +864,6 @@ impl Desktop {
             id.app.clone(),
             Arc::new(frame::Window(source.clone())),
         );
-        if request.observation.is_some() && request.observation != self.observation {
-            stop = Some("stale_observation")
-        }
         let pixels = !matches!(include, Include::Ax | Include::None)
             || request.steps.iter().any(|s| {
                 matches!(
@@ -986,7 +1016,9 @@ impl Desktop {
                         held.clear();
                         let input = match &mut self.input {
                             Some(i) => i,
-                            None => self.input.insert(DesktopInput::listen()?),
+                            None => self.input.insert(DesktopInput::listen().context(
+                                "macOS desktop input requires Input Monitoring or Accessibility permission",
+                            )?),
                         };
                         let Some(_device) = rt.block_on(async {
                             tokio::select! {biased;_=cancel.cancelled()=>None,g=DEVICE.lock()=>Some(g)}
@@ -1202,5 +1234,243 @@ impl Desktop {
         Ok(
             json!({"target":key,"executed":executed,"results":results,"stop":stop.map(|reason|json!({"reason":reason,"nextStep":executed+usize::from(unknown.is_some())})),"unknownStep":unknown,"observation":observation,"frame":frame,"elements":elements,"error":error}),
         )
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive macOS desktop with Input Monitoring and Accessibility"]
+fn background_input_survives_the_same_motion_that_stops_drive() -> Result<()> {
+    use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
+
+    let window = windows::visible_windows()
+        .into_iter()
+        .find(|w| w.layer == 0)
+        .context("requires a visible window")?;
+    let mut input = DesktopInput::listen()?;
+    let mut exercise = |target: FrameTarget, expected| {
+        let geometry = FrameGeometry {
+            bounds: target.bounds()?,
+            display_scale: 1.,
+        };
+        input.batch(target, &geometry, TargetedDelivery::Auto, |batch| {
+            assert_eq!(batch.route()?, expected);
+            for _ in 0..4 {
+                let point = CGEvent::location(CGEvent::new(None).as_deref());
+                let event = CGEvent::new_mouse_event(
+                    None,
+                    CGEventType::MouseMoved,
+                    point,
+                    CGMouseButton::Left,
+                )
+                .context("create mouse motion")?;
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+                batch.wait(Duration::from_millis(35))?;
+            }
+            batch.wait(Duration::from_millis(100))
+        })
+    };
+    exercise(
+        FrameTarget::Window(window.window_id),
+        Route::Background(window.pid),
+    )?;
+    // SAFETY: CoreGraphics returns the main display ID by value.
+    let display = FrameTarget::Display(unsafe { CGMainDisplayID() });
+    let stop = exercise(display, Route::Drive).unwrap_err();
+    assert_eq!(stop.downcast_ref::<Stop>(), Some(&Stop::UserInput));
+    assert!(!input.stopped());
+    Ok(())
+}
+
+#[cfg(test)]
+mod stale_observation_tests {
+    use super::*;
+    use maka_workspace_api::computer::DesktopRequest as Request;
+
+    struct DenySafety;
+    impl Safety for DenySafety {
+        fn assess<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<Decision, ToolError>> {
+            Box::pin(async { Ok(Decision::Deny) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _evidence: &'a Evidence,
+        ) -> futures_util::future::BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_observation_does_not_rotate_and_read_only_observe_always_passes() {
+        tokio::task::spawn_blocking(|| {
+            let mut desktop = Desktop::default();
+            let preview = PreviewRegistry::default();
+            let epoch = NativeEpochId::new();
+            let cursor = crate::cursor::Spec::default();
+
+            let safety: Arc<dyn Safety> = Arc::new(DenySafety);
+            let initial_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observe": "ax"
+            }))
+            .unwrap();
+            let initial = desktop
+                .run(
+                    initial_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                initial["stop"].is_null(),
+                "initial observe failed: {initial}"
+            );
+            let obs_1 = initial["observation"]
+                .as_str()
+                .expect("initial observation ID")
+                .to_string();
+            assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+
+            // Repeated stale mutating calls must reject without rotating self.observation.
+            for stale in ["obs-stale-1", "obs-stale-2"] {
+                let stale_click: Request = serde_json::from_value(json!({
+                    "target": "screen",
+                    "observation": stale,
+                    "steps": [{"op": "click", "target": [10, 20]}]
+                }))
+                .unwrap();
+                let reply = desktop
+                    .run(
+                        stale_click,
+                        safety.clone(),
+                        CancellationToken::new(),
+                        preview.clone(),
+                        epoch,
+                        &cursor,
+                    )
+                    .unwrap();
+                assert_eq!(reply["executed"], 0);
+                assert_eq!(reply["stop"]["reason"], "stale_observation");
+                assert_eq!(reply["stop"]["nextStep"], 0);
+                assert_eq!(reply["observation"], obs_1);
+                assert!(reply["frame"].is_null());
+                assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+            }
+
+            // Mixed [observe, click] with a stale observation still aborts before any step runs.
+            let mixed_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-mixed",
+                "steps": [
+                    {"op": "observe", "include": "ax"},
+                    {"op": "click", "target": [10, 20]}
+                ]
+            }))
+            .unwrap();
+            let mixed_reply = desktop
+                .run(
+                    mixed_req,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(mixed_reply["executed"], 0);
+            assert_eq!(mixed_reply["stop"]["reason"], "stale_observation");
+            assert_eq!(desktop.observation.as_deref(), Some(obs_1.as_str()));
+
+            // Pure read-only requests with a stale observation must never be blocked.
+            let bare_observe: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-bare",
+                "observe": "ax"
+            }))
+            .unwrap();
+            let bare_reply = desktop
+                .run(
+                    bare_observe,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                bare_reply["stop"].is_null(),
+                "bare observe blocked: {bare_reply}"
+            );
+            let obs_2 = bare_reply["observation"]
+                .as_str()
+                .expect("fresh observation from bare observe")
+                .to_string();
+            assert_ne!(obs_2, obs_1);
+
+            let explicit_observe: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": "obs-stale-explicit",
+                "steps": [{"op": "windows"}, {"op": "observe", "include": "ax"}]
+            }))
+            .unwrap();
+            let explicit_reply = desktop
+                .run(
+                    explicit_observe,
+                    safety.clone(),
+                    CancellationToken::new(),
+                    preview.clone(),
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert!(
+                explicit_reply["stop"].is_null(),
+                "windows+observe blocked: {explicit_reply}"
+            );
+            assert_eq!(explicit_reply["executed"], 2);
+            let obs_3 = explicit_reply["observation"]
+                .as_str()
+                .expect("fresh observation from explicit observe")
+                .to_string();
+            assert_ne!(obs_3, obs_2);
+
+            // Cross-target stale click must not clobber the active source or observation.
+            let other_id = Identity {
+                target: FrameTarget::Window(999_999),
+                pid: 42,
+                generation: None,
+                app: "Other".into(),
+            };
+            desktop.source = Some(Source::for_target(other_id.clone()));
+            let cross_target_req: Request = serde_json::from_value(json!({
+                "target": "screen",
+                "observation": obs_3,
+                "steps": [{"op": "click", "target": [10, 20]}]
+            }))
+            .unwrap();
+            let cross_reply = desktop
+                .run(
+                    cross_target_req,
+                    safety,
+                    CancellationToken::new(),
+                    preview,
+                    epoch,
+                    &cursor,
+                )
+                .unwrap();
+            assert_eq!(cross_reply["executed"], 0);
+            assert_eq!(cross_reply["stop"]["reason"], "stale_observation");
+            assert!(cross_reply["observation"].is_null());
+            assert!(desktop.source.as_ref().is_some_and(|s| s.id == other_id));
+            assert_eq!(desktop.observation.as_deref(), Some(obs_3.as_str()));
+        })
+        .await
+        .unwrap();
     }
 }

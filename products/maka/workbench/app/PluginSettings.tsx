@@ -28,7 +28,12 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
-import { C, captionTextStyle, fontWeights } from './ui';
+import {
+  FONT_WEIGHTS,
+  proportionalLineHeight,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { entryLabel, groupEnabledState, visibleDetailFieldSections } from './pluginGrouping';
 import {
@@ -259,6 +264,11 @@ function PluginGroup(props: {
 
 function PluginDetail(props: { owner: PluginSettingsOwner }) {
   const owner = props.owner;
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: theme().typography.fontSizes.secondary,
+    lineHeight: proportionalLineHeight(theme().typography.fontSizes.secondary, theme().terminal),
+  });
   const group = () => owner.selectedGroup()!;
   const plugin = () => group().primary;
   const members = () => group().members;
@@ -386,7 +396,12 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       <LoadingIndicator size={14} label={tr('Checking…')} />
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: theme().surfaces.group.foregrounds.secondary,
+                        }}
+                      >
                         {tr('Checking…')}
                       </Text>
                     </View>
@@ -395,7 +410,14 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <LoadingIndicator size={14} label={tr('Updating…')} />
-                  <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Updating…')}</Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: theme().surfaces.group.foregrounds.secondary,
+                    }}
+                  >
+                    {tr('Updating…')}
+                  </Text>
                 </View>
               </If>
             }
@@ -418,7 +440,12 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
                   description={tr(capabilityDescriptionKey(entry().cap))}
                   detail={
                     <If when={activeLease()}>
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      <Text
+                        style={{
+                          ...captionStyle(),
+                          color: theme().surfaces.group.foregrounds.secondary,
+                        }}
+                      >
                         {activeLease()!.summary}
                       </Text>
                     </If>
@@ -427,9 +454,11 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
                     <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
                       <Text
                         style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
-                          color: activeLease() ? C.success : C.muted,
+                          ...captionStyle(),
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: activeLease()
+                            ? resolveSurfaceStatusForeground(theme(), 'group', 'success')
+                            : theme().surfaces.group.foregrounds.muted,
                         }}
                       >
                         {activeLease() ? tr('Active') : tr('desktopLeases.inactive')}

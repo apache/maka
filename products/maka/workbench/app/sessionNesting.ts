@@ -21,8 +21,15 @@ import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js'
 
 type RoomMember = Partial<Pick<AgentSession, 'homeRoom' | 'pinned'>>;
 
-export function hiddenInConversations(session: RoomMember): boolean {
-  return !session.pinned && session.homeRoom != null;
+export function hiddenInConversations(
+  session: { id: string } & RoomMember & ChatLineage,
+  nativeWorkers?: ReadonlySet<string>,
+  baka?: string | null,
+): boolean {
+  return (
+    (!session.pinned && session.homeRoom != null) ||
+    hiddenBakaWorker(session, baka, nativeWorkers?.has(session.id))
+  );
 }
 
 /**
@@ -70,18 +77,33 @@ export function descendsFrom(
   return false;
 }
 
-export function workspaceSessions<T extends { id: string } & RoomMember>(
+export type ChatLineage = {
+  parentSessionId?: string | null;
+  ancestorIds?: readonly string[];
+  bakaChat?: boolean | null;
+};
+
+export function hiddenBakaWorker(
+  session: ChatLineage,
+  baka: string | null | undefined,
+  native = false,
+): boolean {
+  if (native) return true;
+  if (session.bakaChat != null) return !session.bakaChat;
+  return Boolean(baka && (session.parentSessionId === baka || session.ancestorIds?.includes(baka)));
+}
+
+export function workspaceSessions<T extends ChatLineage & RoomMember & { id: string }>(
   sessions: readonly T[],
   baka: string | null,
   filter: 'all' | 'archived' | 'needs_you',
   desktop: boolean,
   nativeWorkers?: ReadonlySet<string>,
 ): T[] {
-  const hidden = desktop && filter === 'all' ? nativeWorkers : undefined;
+  const hidden = desktop ? nativeWorkers : undefined;
   return sessions.filter(
     (session) =>
       session.id !== baka &&
-      !hidden?.has(session.id) &&
-      (filter !== 'all' || !hiddenInConversations(session)),
+      (filter !== 'all' || !hiddenInConversations(session, hidden, desktop ? baka : null)),
   );
 }

@@ -98,6 +98,7 @@ impl BoundCall {
     }
     async fn original(&self, reference: &RecoveryRef) -> Result<(), ToolError> {
         let operation_id = match &self.target {
+            AuthorizationObligation::Call { operation_id } => operation_id.clone(),
             AuthorizationObligation::Tool { tool } => format!("{}:{}", tool.attempt, tool.call),
             AuthorizationObligation::Cell { cell, operation } => format!("cell:{cell}:{operation}"),
             AuthorizationObligation::External { task, operation } => {
@@ -329,42 +330,47 @@ impl NativeCallAccess for BoundCall {
             }
             self.original(&reference).await?;
             let fact = match &self.target {
-                AuthorizationObligation::Tool { tool } => Fact::ToolOriginalBound {
+                AuthorizationObligation::Call { .. } => None,
+                AuthorizationObligation::Tool { tool } => Some(Fact::ToolOriginalBound {
                     tool: tool.clone(),
                     reference: reference.clone(),
-                },
-                AuthorizationObligation::Cell { cell, operation } => Fact::Cell {
+                }),
+                AuthorizationObligation::Cell { cell, operation } => Some(Fact::Cell {
                     event: maka_agent_facts::cells::CellEvent::ChildBound {
                         cell: *cell,
                         operation: *operation,
                         reference: reference.clone(),
                     },
-                },
-                AuthorizationObligation::External { task, operation } => Fact::ExternalEffect {
-                    event: maka_agent_facts::external_effects::ExternalEffectEvent::Bound {
-                        key: maka_agent_facts::external_effects::ExternalEffectKey {
-                            task: *task,
-                            operation: *operation,
+                }),
+                AuthorizationObligation::External { task, operation } => {
+                    Some(Fact::ExternalEffect {
+                        event: maka_agent_facts::external_effects::ExternalEffectEvent::Bound {
+                            key: maka_agent_facts::external_effects::ExternalEffectKey {
+                                task: *task,
+                                operation: *operation,
+                            },
+                            reference: reference.clone(),
                         },
-                        reference: reference.clone(),
-                    },
-                },
+                    })
+                }
             };
-            self.access
-                .owner()
-                .map_err(ToolError::Failed)?
-                .durable
-                .observe(
-                    self.call.execution.run_id,
-                    vec![maka_agent_state::Change {
-                        id: self.id("native_original", &self.call.operation_id),
-                        at: Self::time(),
-                        fact,
-                    }],
-                    vec![],
-                )
-                .await
-                .map_err(|e| ToolError::Persistence(e.to_string()))?;
+            if let Some(fact) = fact {
+                self.access
+                    .owner()
+                    .map_err(ToolError::Failed)?
+                    .durable
+                    .observe(
+                        self.call.execution.run_id,
+                        vec![maka_agent_state::Change {
+                            id: self.id("native_original", &self.call.operation_id),
+                            at: Self::time(),
+                            fact,
+                        }],
+                        vec![],
+                    )
+                    .await
+                    .map_err(|e| ToolError::Persistence(e.to_string()))?;
+            }
             if self.host_original.get_or_init(|| reference.clone()) != &reference {
                 return Err(ToolError::Failed(
                     "Native Host source changed its original reference".into(),
@@ -399,12 +405,28 @@ impl NativeCallAccess for BoundCall {
         through: Option<u64>,
         before: Option<&'a str>,
         context: &'a Context,
-    ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
+    ) -> BoxFuture<'a, Result<maka_agent_authority::computer::RenderedSessionResource, ToolError>>
+    {
         Box::pin(async move {
             self.current().await?;
             let owner = self.access.owner().map_err(ToolError::Failed)?;
             owner
-                .render_session_markdown(session_id, through, before, None, context.scope())
+                .render_session_resource_snapshot(session_id, through, before, context.scope())
+                .await
+                .map_err(ToolError::Failed)
+        })
+    }
+    fn claim_session_read_completion<'a>(
+        &'a self,
+        session_id: &'a str,
+        run: maka_agent_facts::durable::RunId,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.current().await?;
+            let owner = self.access.owner().map_err(ToolError::Failed)?;
+            owner
+                .claim_completion_on_resource_read(session_id, run, context.scope())
                 .await
                 .map_err(ToolError::Failed)
         })
@@ -486,27 +508,27 @@ impl BoundCall {
             self.access.spec().owner.clone(),
             self.call.execution.session_id.clone(),
         );
-        let exclude_memory_tools = self.access.spec().memory_admission
-            == maka_agent_facts::memory::MemoryAdmission::Excluded;
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
         let resume = snapshot.select_resume(request);
         let mut active_stream = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
+                snapshot.record_read_error();
                 return Err(ToolError::Failed("agent_history_cancelled".into()));
             }
             guard = snapshot.active_stream().lock() => guard,
         };
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
-        let output = crate::service::history::readable_context_page(
+        let output = match crate::service::history::readable_context_page(
             &history,
             &snapshot.cut,
             snapshot.after_run,
-            exclude_memory_tools,
             request,
             budget,
             &snapshot.digest,
@@ -515,9 +537,16 @@ impl BoundCall {
             cancellation,
         )
         .await
-        .map_err(ToolError::Failed)?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                snapshot.record_read_error();
+                return Err(ToolError::Failed(error));
+            }
+        };
         drop(active_stream);
         if cancellation.is_cancelled() {
+            snapshot.record_read_error();
             return Err(ToolError::Failed("agent_history_cancelled".into()));
         }
         snapshot.record_progress(

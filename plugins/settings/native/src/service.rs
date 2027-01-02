@@ -901,7 +901,7 @@ async fn dispatch_voice_asset_rpc(
             if !has_operation {
                 return Err("settings_mutation_required".into());
             }
-            super::connections::voice_asset_remove(voice_assets, input).await
+            super::connections::voice_asset_remove(store, voice_assets, input).await
         }
         _ => Err("settings_method_unknown".into()),
     }

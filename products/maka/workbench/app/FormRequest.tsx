@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
+import { Text, View, windowSize } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { FormField } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { FormDraft, FormRequest as Request } from './interaction-form';
@@ -26,19 +26,17 @@ import { tr } from './locale';
 import { renderText, type UiText } from './text';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  compact,
-  controlDisabledStyle,
-  controlStyle,
-  inputBorderRadius,
-  inputTextStyle,
-  layered,
-  lineWidth,
-  fontWeights,
-  quietFocusStyle,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  layeredColor,
+  lookRadius,
+  PILL,
+  resolveDisabledStyle,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+} from '@maka-agent/ui';
 
 type Change = Partial<FormDraft>;
 function Choice(props: {
@@ -49,30 +47,54 @@ function Choice(props: {
   text?: string;
   kind?: 'checkbox' | 'radio' | 'switch';
 }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
+  const baseFill = () => theme().surfaces.sheet.background;
+  const layer = (state: 'hover' | 'selected' | 'press') => {
+    const t = theme();
+    return t.terminal
+      ? state === 'press'
+        ? t.colors.pressed
+        : t.colors.raised
+      : layeredColor(baseFill(), t.colors.text, state, t.dark, t.highContrast);
+  };
   return (
     <Button
+      emphasis="bare"
       disabled={props.disabled}
       selected={props.selected}
       accessibilityLabel={props.label}
       onPress={props.onPress}
       style={{
-        ...controlStyle(),
+        minHeight: shared.isTouchIdiom() ? 36 : 32,
+        paddingHorizontal: 10,
+        paddingVertical: theme().terminal ? 8 : 6,
+        borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
         minWidth: 0,
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'flex-start',
         gap: 8,
-        backgroundColor: props.selected ? layered(C.card, 'selected') : C.card,
+        backgroundColor: props.selected ? layer('selected') : baseFill(),
       }}
-      hoverStyle={{ backgroundColor: layered(C.card, props.selected ? 'selected' : 'hover') }}
-      activeStyle={{ backgroundColor: layered(C.card, 'press') }}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      hoverStyle={{ backgroundColor: layer(props.selected ? 'selected' : 'hover') }}
+      activeStyle={{ backgroundColor: layer('press') }}
+      focusStyle={resolveFocusRingStyle(theme())}
+      disabledStyle={resolveDisabledStyle(theme())}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind={props.kind!} checked={!!props.selected} disabled={props.disabled} />
       </If>
-      <Text style={{ ...bodyTextStyle, flexShrink: 1, color: props.disabled ? C.muted : C.text }}>
+      <Text
+        style={{
+          fontSize: FONT_SIZES.body,
+          lineHeight: theme().terminal ? 16 : 24,
+          flexShrink: 1,
+          color: props.disabled
+            ? theme().surfaces.sheet.foregrounds.muted
+            : theme().surfaces.sheet.foregrounds.text,
+        }}
+      >
         {props.text ?? props.label}
       </Text>
     </Button>
@@ -83,30 +105,46 @@ export function FormRequest(props: {
   drafts: FormDraft[];
   problems: Array<UiText | null>;
   blocked: boolean;
+  /** Backing host surface (defaults to `'sheet'` inside InteractionComposer; pass `'modal'` inside ModalDialog). */
+  surface?: 'sheet' | 'modal' | 'panel';
   action: (index: number, change: Change) => () => void;
   edit: (index: number, original: string, value: string) => void;
 }) {
   // Native edit callbacks keep the original form identity, just as presented
   // button actions do. Refreshing another request never retargets a field edit.
+  const theme = () => useResolvedTheme();
+  const surface = () => props.surface ?? 'sheet';
+  const fg = () => theme().surfaces[surface()].foregrounds;
+  const shared = useUiShared();
+  const compact = () => windowSize().height < 480;
+  const bodyStyle = () => ({ fontSize: FONT_SIZES.body, lineHeight: theme().terminal ? 16 : 24 });
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
   const original = JSON.stringify(props.request);
   return (
     <View style={{ gap: 16 }}>
       <View style={{ gap: 4 }}>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
+            {
+              ...bodyStyle(),
+              color: fg().secondary,
+              fontWeight: FONT_WEIGHTS.medium,
+            },
             { userSelect: 'text' },
           ]}
         >
           {props.request.requester.name}
         </Text>
         <If when={props.request.requester.source}>
-          <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+          <Text style={[{ ...captionStyle(), color: fg().muted }, { userSelect: 'text' }]}>
             {props.request.requester.source}
           </Text>
         </If>
       </View>
-      <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
+      <Text style={[{ ...bodyStyle(), color: fg().text }, { userSelect: 'text' }]}>
         {props.request.message}
       </Text>
       <Each<FormField> of={props.request.fields} key="index">
@@ -128,13 +166,26 @@ export function FormRequest(props: {
               : [];
           };
           return (
-            <View style={{ gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+            <View
+              style={{
+                gap: 8,
+                paddingTop: 16,
+                borderTopWidth: 1,
+                borderTopColor: theme().colors.lineSoft,
+              }}
+            >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+                  <Text
+                    style={{
+                      ...bodyStyle(),
+                      color: fg().text,
+                      fontWeight: FONT_WEIGHTS.medium,
+                    }}
+                  >
                     {field().label}
                   </Text>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  <Text style={{ ...captionStyle(), color: fg().muted }}>
                     {field().required ? tr('Required') : tr('Optional')}
                   </Text>
                 </View>
@@ -154,7 +205,7 @@ export function FormRequest(props: {
                 </If>
               </View>
               <If when={field().description}>
-                <Text style={[{ ...bodyTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+                <Text style={[{ ...bodyStyle(), color: fg().muted }, { userSelect: 'text' }]}>
                   {field().description}
                 </Text>
               </If>
@@ -169,18 +220,19 @@ export function FormRequest(props: {
                     placeholder={placeholder()}
                     onChange={({ value }) => props.edit(index(), original, value)}
                     style={{
-                      ...inputTextStyle,
+                      fontSize: shared.isTouchIdiom() ? 16 : FONT_SIZES.body,
+                      lineHeight: theme().terminal ? 16 : 24,
                       height: compact() ? 32 : 40,
                       paddingHorizontal: 12,
                       paddingVertical: compact() ? 4 : 8,
-                      color: C.text,
-                      backgroundColor: C.panel,
-                      borderRadius: inputBorderRadius(),
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
-                      placeholderColor: C.muted,
+                      color: theme().surfaces.group.foregrounds.text,
+                      backgroundColor: theme().surfaces.group.background,
+                      borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 8),
+                      borderWidth: theme().geometry.lineWidth,
+                      borderColor: theme().colors.line,
+                      placeholderColor: theme().surfaces.group.foregrounds.muted,
                     }}
-                    focusStyle={{ borderColor: C.accent }}
+                    focusStyle={{ borderColor: theme().colors.accent }}
                   />
                   <If when={field().kind === 'string'}>
                     <View style={{ alignItems: 'flex-end' }}>
@@ -248,7 +300,12 @@ export function FormRequest(props: {
                   </Each>
                 </If>
                 <If when={props.problems[index()]}>
-                  <Text style={{ ...bodyTextStyle, color: C.warning }}>
+                  <Text
+                    style={{
+                      ...bodyStyle(),
+                      color: resolveSurfaceStatusForeground(theme(), surface(), 'warning'),
+                    }}
+                  >
                     {renderText(props.problems[index()]!)}
                   </Text>
                 </If>

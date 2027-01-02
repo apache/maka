@@ -305,7 +305,12 @@ impl Owner {
             .as_ref()
             .is_some_and(|names| names.iter().any(|name| name.starts_with("mcp__")))
         {
-            let floor = self.capture_sandbox(&parent, scope.sandbox_floor()).await?;
+            let fork_floor = if parent.backend.as_ref().is_some_and(is_external_backend) {
+                &maka_sandbox::Sandbox::Disabled
+            } else {
+                scope.sandbox_floor()
+            };
+            let floor = self.capture_sandbox(&parent, fork_floor).await?;
             self.mcp_projects.capture(&parent.workspace, &floor).await?
         } else {
             self.mcp_projects.base_ready().await
@@ -333,19 +338,22 @@ impl Owner {
         } else {
             parent.host_capability_ceiling
         };
-        let (incognito, parent_session_id, tools, permissions, caller_fence) = match caller {
+        let parent_native_access = Self::native_access_ceiling(&parent);
+        let mut parent_native_permissions = parent.permissions;
+        parent_native_permissions.access = parent_native_access;
+        let (incognito, parent_session_id, tools, mut permissions, caller_fence) = match caller {
             None => (
                 parent.incognito,
                 None,
                 parent.tools,
-                parent.permissions,
+                parent_native_permissions,
                 None,
             ),
             Some(caller) => (
                 parent.incognito || caller.incognito,
                 Some(caller.session_id),
                 intersect_tools(parent.tools, caller.tools),
-                cap_permissions(parent.permissions, &caller.permissions),
+                cap_permissions(parent_native_permissions, &caller.permissions),
                 Some(caller.fence),
             ),
         };
@@ -362,20 +370,24 @@ impl Owner {
             .map_err(fork_failure)?;
         let workspace = candidate.reference();
         let stamp = candidate.stamp();
-        let native_access_before_external = parent_session_id
-            .is_none()
-            .then_some(parent.native_access_before_external)
-            .flatten();
         let backend = match parent.backend {
             Some(backend) => Some(backend),
             None => {
                 resolve_inherited_backend(None, self.remembered_backend(&input.session_id).await)?
             }
         };
+        let native_access_before_external = if backend.as_ref().is_some_and(is_external_backend) {
+            let native_effective = permissions.access;
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+            (native_effective != WorkspaceAccess::DangerFullAccess).then_some(native_effective)
+        } else {
+            None
+        };
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id,
             home_room: None,
+            schedule_id: None,
             backend,
             applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,

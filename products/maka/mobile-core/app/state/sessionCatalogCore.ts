@@ -17,7 +17,15 @@
  * under the License.
  */
 
+import { isNativeWorker } from '../../../workbench/app/bakaWorkbenchCore.ts';
+import type { CatalogSession } from '../../../workbench/app/scopedRoots';
+import {
+  type ChatLineage,
+  hiddenBakaWorker,
+  hiddenInConversations,
+} from '../../../workbench/app/sessionNesting.ts';
 import type { AgentSession, AgentSessionPage, ServiceMethods } from '../bridge';
+import type { BakaWorkSessionMatch } from './bakaWorkItems';
 
 type List = ServiceMethods['agent']['list']['input'];
 export type CatalogFilter = List['filter'];
@@ -39,19 +47,46 @@ export function catalogInput(
   } satisfies List;
 }
 
-export function agentLookupInput(titleQuery: string) {
-  return { ...catalogInput('all'), kind: 'agent', rootsOnly: false, titleQuery } satisfies List;
+export function lookupInput(kind: 'agent' | 'room', titleQuery: string) {
+  return { ...catalogInput('all'), kind, rootsOnly: false, titleQuery } satisfies List;
+}
+
+/** Conversations to mention or to bring into a Room: the checks of a plan are not offered. */
+export async function searchConversations(
+  list: (input: List) => Promise<AgentSessionPage>,
+  kind: 'agent' | 'room',
+  titleQuery: string,
+) {
+  const input = lookupInput(kind, titleQuery);
+  try {
+    return await list({ ...input, excludeScheduled: true });
+  } catch (reason) {
+    // A Host on an earlier version rejects the option.
+    if (!/excludeScheduled|agent_input_invalid/.test(String(reason))) throw reason;
+    return list(input);
+  }
+}
+
+export function isHiddenWorker(work: BakaWorkSessionMatch | undefined) {
+  return !!work && isNativeWorker(work.item, work.member);
 }
 
 export function chatTabMembership(
-  session: Pick<AgentSession, 'kind' | 'activity' | 'archived' | 'homeRoom' | 'hasUnread'>,
+  session: Pick<
+    AgentSession,
+    'id' | 'kind' | 'activity' | 'archived' | 'pinned' | 'homeRoom' | 'hasUnread'
+  > &
+    ChatLineage,
   searching: boolean,
+  baka?: string | null,
+  work?: BakaWorkSessionMatch,
 ) {
-  const hidden = !session.archived && !!session.homeRoom;
+  const worker = !session.archived && hiddenBakaWorker(session, baka, isHiddenWorker(work));
+  const hidden = !session.archived && hiddenInConversations(session);
   return {
-    all: searching || !hidden,
+    all: !worker && (searching || !hidden),
     attention: session.kind === 'agent' && session.activity === 'waiting',
-    unread: !hidden && session.hasUnread,
+    unread: !worker && isUnreadChat(session),
     room: session.kind === 'room',
   };
 }
@@ -69,12 +104,11 @@ export function mergeUnreadRows<
   return [...rows.values()];
 }
 
-export function isUnreadProjectSession(session: {
-  hasUnread?: boolean;
-  archived?: boolean;
-  homeRoom?: unknown;
-}) {
-  return Boolean(session.hasUnread && !session.archived && !session.homeRoom);
+export function isUnreadChat(
+  session: Pick<CatalogSession, 'id' | 'hasUnread' | 'archived' | 'homeRoom' | 'pinned'> &
+    ChatLineage,
+) {
+  return !!session.hasUnread && !session.archived && !hiddenInConversations(session);
 }
 
 export function unreadCatalogReady(

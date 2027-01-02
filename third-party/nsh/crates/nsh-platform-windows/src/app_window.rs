@@ -1105,6 +1105,10 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
         });
     if clear {
         Color::TRANSPARENT
+    } else if let fill = window.view.state().background()
+        && fill.0 & 0xff == 0xff
+    {
+        fill
     } else if crate::shell::dark(surface, window.hwnd) {
         Color(0x0a0a_0aff)
     } else {
@@ -1172,8 +1176,12 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
         crate::gpu_view::scale_changed(surface);
         surface.scale_changed_in(&window.view, scale);
     }
-    if window.reported.replace(Some(size)) != Some(size) {
+    let resized = window.reported.replace(Some(size)) != Some(size);
+    if resized {
         surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
+    }
+    surface.window_environment();
+    if resized {
         // Drawn at the new size rather than the last layout clipped or
         // short of the edge, as the main window's.
         surface.await_layout(window.id, size);
@@ -1181,8 +1189,6 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
         crate::navigation::surface_resized(surface, size.width.0, size.height.0);
         crate::system::window_resized(surface, window.id, size.width.0, size.height.0);
     }
-    // The primary window's size and scale are the app's `windowSize()`.
-    surface.window_environment();
     invalidate(window);
 }
 

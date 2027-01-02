@@ -23,20 +23,14 @@ import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
 import { currentLocale, tr } from './locale';
 import {
-  actionFocusStyle,
   Button,
-  C,
-  captionTextStyle,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
+  floatingSurfaceStyle,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  lookRadius,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-} from './ui';
+  useResolvedTheme,
+} from '@maka-agent/ui';
 import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
 import { openReleaseNotesUrl } from './whatsNewState';
 
@@ -93,12 +87,18 @@ export function UpdateCountdownBanner() {
     void appUpdater.installAndRestart().finally(() => busy.set(false));
   };
 
+  const theme = () => useResolvedTheme();
+  const captionStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+
   return (
     <If when={activeCountdown() !== null}>
       <View
         style={[
           {
-            ...floatingStyle(),
+            ...floatingSurfaceStyle(theme()),
             position: 'absolute',
             bottom: PANEL_INSET + 12,
             left: PANEL_INSET + 12,
@@ -115,20 +115,20 @@ export function UpdateCountdownBanner() {
             style={{
               width: 26,
               height: 26,
-              borderRadius: radius(13),
+              borderRadius: theme().terminal ? 0 : lookRadius(theme().look, 13),
               flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: C.action,
+              backgroundColor: theme().colors.action,
             }}
           >
-            <Icon name="download" size={14} color={C.onAction} />
+            <Icon name="download" size={14} color={theme().colors.onAction} />
           </View>
           <Text
             style={{
-              fontSize: fontSizes.secondary,
+              fontSize: FONT_SIZES.secondary,
               lineHeight: 18,
-              color: C.text,
+              color: theme().surfaces.floating.foregrounds.text,
               flex: 1,
               minWidth: 0,
             }}
@@ -140,42 +140,48 @@ export function UpdateCountdownBanner() {
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <Button
+              emphasis="quiet"
+              size="sm"
               accessibilityLabel={tr('Skip this time')}
               disabled={busy()}
               onPress={skipThisTime}
               style={{
+                minHeight: 26,
                 height: 26,
                 paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              <Text
+                style={{
+                  ...captionStyle(),
+                  color: theme().surfaces.floating.foregrounds.secondary,
+                }}
+              >
                 {tr('Skip this time')}
               </Text>
             </Button>
             <Button
+              emphasis="primary"
+              size="sm"
               accessibilityLabel={tr('Restart now')}
               disabled={busy()}
               onPress={restartNow}
               style={{
+                minHeight: 26,
                 height: 26,
                 paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.action,
+                paddingVertical: 0,
+                borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
               }}
-              hoverStyle={{ backgroundColor: C.actionHover }}
-              focusStyle={actionFocusStyle()}
-              activeStyle={{ opacity: 0.85 }}
             >
               <Text
-                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+                style={{
+                  ...captionStyle(),
+                  fontWeight: FONT_WEIGHTS.medium,
+                  color: theme().colors.onAction,
+                }}
               >
                 {tr('Restart now')}
               </Text>
@@ -187,18 +193,30 @@ export function UpdateCountdownBanner() {
             style={{
               marginTop: 8,
               paddingTop: 8,
-              borderTopWidth: lineWidth(),
-              borderTopColor: C.lineSoft,
+              borderTopWidth: theme().geometry.lineWidth,
+              borderTopColor: theme().colors.lineSoft,
               gap: 4,
             }}
           >
             <Each of={highlights()} key={(item) => item.id}>
               {(item) => (
                 <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: theme().surfaces.floating.foregrounds.muted,
+                    }}
+                  >
+                    ·
+                  </Text>
                   <Text
                     style={[
-                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      {
+                        ...captionStyle(),
+                        color: theme().surfaces.floating.foregrounds.secondary,
+                        flex: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >
@@ -210,24 +228,32 @@ export function UpdateCountdownBanner() {
             <If when={releaseUrl() !== null}>
               <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                 <Button
+                  emphasis="quiet"
+                  size="sm"
                   accessibilityLabel={tr('Full release notes')}
                   onPress={openReleaseNotes}
                   style={{
+                    minHeight: 22,
                     height: 22,
                     paddingHorizontal: 6,
-                    borderRadius: radius(PILL),
-                    flexDirection: 'row',
-                    alignItems: 'center',
+                    paddingVertical: 0,
+                    borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
                     gap: 3,
                   }}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                  <Text
+                    style={{
+                      ...captionStyle(),
+                      color: theme().surfaces.floating.foregrounds.accentText,
+                    }}
+                  >
                     {tr('Full release notes')}
                   </Text>
-                  <Icon name="arrow" size={11} color={C.accentText} />
+                  <Icon
+                    name="arrow"
+                    size={11}
+                    color={theme().surfaces.floating.foregrounds.accentText}
+                  />
                 </Button>
               </View>
             </If>

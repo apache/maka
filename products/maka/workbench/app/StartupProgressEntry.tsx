@@ -24,14 +24,15 @@ import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
 import {
   Button,
-  C,
-  controlStyle,
-  fontSizes,
-  fontWeights,
-  lineWidth,
-  motion,
-  quietFocusStyle,
-} from './ui';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  MakaUiProvider,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { workbenchUiRuntime } from './uiRuntime';
 
 interface StartupProgressPayload {
   upgrading: boolean;
@@ -73,6 +74,7 @@ function formatElapsed(seconds: number): string {
 }
 
 function BrandMark(props: { pulsing: boolean }) {
+  const theme = () => useResolvedTheme();
   const size = 40;
   return (
     <View
@@ -82,7 +84,7 @@ function BrandMark(props: { pulsing: boolean }) {
         alignItems: 'center',
         justifyContent: 'center',
         animationName: props.pulsing && !reduceMotion() ? 'pulse' : 'none',
-        animationDuration: motion.pulse,
+        animationDuration: theme().motion.pulse,
         animationTimingFunction: 'ease-in-out',
         animationIterationCount: 'infinite',
         animationFrameRate: 24,
@@ -93,7 +95,7 @@ function BrandMark(props: { pulsing: boolean }) {
         style={[{ width: size, height: size }, { pointerEvents: 'none' }]}
         draw={(cx) => {
           cx.scale(size / 18, size / 18);
-          cx.strokeStyle = C.secondary;
+          cx.strokeStyle = theme().surfaces.panel.foregrounds.secondary;
           cx.lineWidth = 1.75;
           cx.lineCap = 'round';
           cx.lineJoin = 'round';
@@ -121,6 +123,7 @@ function StartupProgressEntry() {
   });
   shell.post('startup.ready');
 
+  const theme = () => useResolvedTheme();
   const barWidth = 220;
   const fillWidth = () => {
     const s = state();
@@ -147,7 +150,7 @@ function StartupProgressEntry() {
       restoreBounds
     >
       <View
-        windowDrag
+        desktop={{ windowDrag: true }}
         style={{
           flex: 1,
           minHeight: 0,
@@ -155,16 +158,16 @@ function StartupProgressEntry() {
           alignItems: 'center',
           gap: 14,
           padding: 24,
-          backgroundColor: C.background,
+          backgroundColor: theme().surfaces.panel.background,
         }}
       >
         <BrandMark pulsing={!state().error} />
         <If when={Boolean(state().error) || state().upgrading}>
           <Text
             style={{
-              fontSize: fontSizes.title,
-              fontWeight: fontWeights.medium,
-              color: C.text,
+              fontSize: FONT_SIZES.title,
+              fontWeight: FONT_WEIGHTS.medium,
+              color: theme().surfaces.panel.foregrounds.text,
             }}
           >
             {state().error ? tr('startup.failed') : tr('startup.upgradingDatabase')}
@@ -176,7 +179,7 @@ function StartupProgressEntry() {
               width: barWidth,
               height: 4,
               borderRadius: 2,
-              backgroundColor: C.line,
+              backgroundColor: theme().colors.line,
               overflow: 'hidden',
             }}
           >
@@ -185,14 +188,14 @@ function StartupProgressEntry() {
                 width: fillWidth(),
                 height: 4,
                 borderRadius: 2,
-                backgroundColor: C.accent,
+                backgroundColor: theme().colors.accent,
               }}
             />
           </View>
           <Text
             style={{
-              fontSize: fontSizes.caption,
-              color: C.secondary,
+              fontSize: FONT_SIZES.caption,
+              color: theme().surfaces.panel.foregrounds.secondary,
             }}
           >
             {stepLine()}
@@ -201,21 +204,26 @@ function StartupProgressEntry() {
         <If when={Boolean(state().error)}>
           <Text
             style={{
-              fontSize: fontSizes.caption,
+              fontSize: FONT_SIZES.caption,
               lineHeight: 18,
-              color: C.danger,
+              color: resolveSurfaceStatusForeground(theme(), 'panel', 'danger'),
               maxWidth: 440,
             }}
           >
             {state().error ?? ''}
           </Text>
           <Button
+            emphasis="default"
             accessibilityLabel={tr('Close')}
             onPress={() => shell.post('desktop.quit')}
-            style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-            focusStyle={quietFocusStyle()}
+            style={{
+              ...resolveControlStyle(theme()),
+              borderWidth: theme().geometry.lineWidth,
+              borderColor: theme().colors.line,
+            }}
+            focusStyle={resolveFocusRingStyle(theme())}
           >
-            <Text style={{ color: C.text }}>{tr('Close')}</Text>
+            <Text style={{ color: theme().surfaces.panel.foregrounds.text }}>{tr('Close')}</Text>
           </Button>
         </If>
       </View>
@@ -223,4 +231,8 @@ function StartupProgressEntry() {
   );
 }
 
-mount(() => <StartupProgressEntry />);
+mount(() => (
+  <MakaUiProvider runtime={workbenchUiRuntime}>
+    <StartupProgressEntry />
+  </MakaUiProvider>
+));

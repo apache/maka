@@ -434,7 +434,7 @@ impl Owner {
             });
         let _cancel = cancellation.clone().drop_guard();
         let title = match &first.spec.backend {
-            BackendSpec::Historical {} => return Ok(()),
+            BackendSpec::Realtime { .. } | BackendSpec::Historical {} => return Ok(()),
             BackendSpec::Executor { .. } => {
                 let Some(title) = maka_session_title::normalize(text) else {
                     return Ok(());

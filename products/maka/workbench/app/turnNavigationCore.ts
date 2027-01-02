@@ -19,6 +19,7 @@
 
 import type {
   AgentHistoryLandmark,
+  AgentStarredReply,
   HistoryField,
   HistoryOrder,
   HistoryRowAddress,
@@ -47,6 +48,7 @@ export type TurnNavigationItem = {
    */
   bakaReply?: boolean;
   anchor:
+    | { kind: 'starred'; position: HistoryRowAddress; field?: never }
     | { kind: 'loaded'; position: HistoryRowAddress; field?: HistoryField }
     | {
         kind: 'landmark';
@@ -83,6 +85,7 @@ export type BuildTurnNavigationItemsInput = {
     items: readonly NavigationLandmarkInput[];
   };
   userRows: Iterable<NavigationRowInput>;
+  starred?: ReadonlyMap<string, AgentStarredReply>;
   /** Loaded rows grouped by `historyTurnKey`, used in Baka view to place non-human SendUser turns. */
   rowsByTurn?: ReadonlyMap<string, readonly NavigationRowInput[]>;
   /** Active reading surface (`'chat'` omits Room-only reply landmarks skipped by Baka Chat). */
@@ -220,6 +223,18 @@ export function buildTurnNavigationItems(
       });
     else if (sameHistoryRow(previous.anchor.position, row.position) && label)
       items.set(turnKey, { ...previous, label });
+  }
+
+  if (input.bakaView === 'ordinary' && input.starred) {
+    for (const [turnKey, reply] of input.starred) {
+      if (items.has(turnKey)) continue;
+      items.set(turnKey, {
+        turnKey,
+        order: reply.order,
+        label: normalizeNavigationLabel(reply.label),
+        anchor: { kind: 'starred', position: reply.position },
+      });
+    }
   }
 
   if (isBakaView && input.bakaMessagesForTurn && input.rowsByTurn) {

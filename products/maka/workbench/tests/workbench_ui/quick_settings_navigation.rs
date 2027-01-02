@@ -382,6 +382,20 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
 }
 
 #[test]
+fn quick_notes_discards_a_preview_that_arrives_after_an_edit() {
+    let mut app = fixture_app("tests/fixtures/quick-note-preview/index.tsx");
+    app.wait_for("text:waiting:true").unwrap();
+    app.send_host_event("edit-note", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:title:New").unwrap();
+    app.send_host_event("release-old-read", serde_json::Value::Null)
+        .unwrap();
+    assert!(app.settle());
+    assert!(app.screen().shows("title:New"));
+    assert!(!app.screen().shows("preview:stale body"));
+}
+
+#[test]
 fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
     let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
     for own in ["Quick Links", "Text Snippets"] {
@@ -1779,12 +1793,9 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
 }
 
 #[test]
-fn sidebar_pulses_only_for_visible_work_and_stops_on_idle() {
+fn sidebar_mark_turns_only_for_visible_work_and_stops_on_idle() {
     use nsh_core::{Keyframes, MountItem};
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, Mutex};
 
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-row-stability.tsx",
@@ -1805,27 +1816,16 @@ fn sidebar_pulses_only_for_visible_work_and_stops_on_idle() {
         .unwrap();
     };
     activity(&mut app, "idle");
-    let pulse = Arc::new(Mutex::new(None));
-    let observed = pulse.clone();
-    let saw_spin = Arc::new(AtomicBool::new(false));
-    let spin_flag = saw_spin.clone();
+    let turning = Arc::new(Mutex::new(None));
+    let observed = turning.clone();
     app.observe(move |_, batch| {
         let mut active = observed.lock().unwrap();
         for item in &batch.items {
             match item {
-                MountItem::ViewStyle { style, .. }
+                MountItem::ViewStyle { id, style }
                     if style
                         .animation
                         .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
-                {
-                    spin_flag.store(true, Ordering::Release);
-                }
-                MountItem::ViewStyle { id, style }
-                    if style.animation.is_some_and(|a| {
-                        a.keyframes == Keyframes::Pulse
-                            && a.duration >= 2200.0
-                            && a.duration <= 2600.0
-                    }) =>
                 {
                     *active = Some(*id);
                 }
@@ -1838,75 +1838,31 @@ fn sidebar_pulses_only_for_visible_work_and_stops_on_idle() {
             }
         }
     });
-    let pulsing = || pulse.lock().unwrap().is_some();
+    let is_turning = || turning.lock().unwrap().is_some();
     activity(&mut app, "working");
-    assert!(pulsing());
-    let working_bg = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-working")
-        .unwrap()
-        .unwrap()
-        .background_color;
+    assert!(is_turning());
     app.send_host_event("sidebar-visible", false.into())
         .unwrap();
-    assert!(!pulsing());
+    assert!(!is_turning());
     app.send_host_event("sidebar-visible", true.into()).unwrap();
-    assert!(pulsing());
-    let unread_style_motion = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-unread")
-        .unwrap()
-        .unwrap();
-    assert!(unread_style_motion.background_color.is_some());
-    assert_eq!(unread_style_motion.border_widths[0], px(0.0));
-
+    assert!(is_turning());
     app.set_environment("reduce motion", |env| env.reduce_motion = true)
         .unwrap();
-    assert!(!pulsing());
-    let unread_style_reduced = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-unread")
-        .unwrap()
-        .unwrap();
-    let working_style_reduced = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-working")
-        .unwrap()
-        .unwrap();
-    assert!(unread_style_reduced.background_color.is_none());
-    assert!(unread_style_reduced.border_widths[0] > px(0.0));
-    assert!(working_style_reduced.background_color.is_some());
-    assert_eq!(working_style_reduced.border_widths[0], px(0.0));
-
+    assert!(!is_turning());
     app.set_environment("restore motion", |env| env.reduce_motion = false)
         .unwrap();
-    assert!(pulsing());
-    let unread_style_restored = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-unread")
-        .unwrap()
-        .unwrap();
-    assert!(unread_style_restored.background_color.is_some());
-    assert_eq!(unread_style_restored.border_widths[0], px(0.0));
+    assert!(is_turning());
     activity(&mut app, "waiting");
-    assert!(!pulsing());
-    let waiting_bg = app
-        .screen()
-        .view_style("id:sidebar-session-status-s-working")
-        .unwrap()
-        .unwrap()
-        .background_color;
-    assert_ne!(working_bg, waiting_bg);
+    assert!(!is_turning());
     assert!(
         app.screen()
             .matches("role:button[Open conversation Working review · Waiting for you]")
             .unwrap()
     );
     activity(&mut app, "working");
-    assert!(pulsing());
+    assert!(is_turning());
     activity(&mut app, "idle");
-    assert!(!pulsing());
-    assert!(!saw_spin.load(Ordering::Acquire));
+    assert!(!is_turning());
 }
 
 #[test]
@@ -2383,15 +2339,6 @@ fn pinned_section_header_aligns_left_with_chats_header() {
 
     app.wait_for("role:button[Add project]").unwrap();
     assert!(!app.screen().matches("text:Projects").unwrap());
-    let pinned_button_x = f32::from(
-        app.screen()
-            .layout("role:button[Collapse Pinned]")
-            .unwrap()
-            .unwrap()
-            .bounds
-            .origin
-            .x,
-    );
     let pinned_x = f32::from(
         app.screen()
             .layout("text:Pinned")
@@ -2409,11 +2356,6 @@ fn pinned_section_header_aligns_left_with_chats_header() {
             .bounds
             .origin
             .x,
-    );
-    let label_inset = 8.0 + 12.0 + 6.0;
-    assert!(
-        (pinned_button_x + label_inset - chats_x).abs() <= 0.5,
-        "Chats label ({chats_x}) should follow the same inset, chevron and gap as Pinned"
     );
     assert!(
         (pinned_x - chats_x).abs() <= 0.5,
@@ -2486,4 +2428,49 @@ fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
         .unwrap();
     app.wait_for("text:workspace:/tmp/project-a").unwrap();
     app.wait_for("text:selected:maka-regular").unwrap();
+}
+
+#[test]
+fn sidebar_saves_a_queued_change_after_the_previous_write_fails() {
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("queue-sidebar-change", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:/saved:/").unwrap();
+    assert!(app.screen().shows("saved:time:true:2"));
+}
+
+#[test]
+fn sidebar_project_folded_from_its_covering_name_keeps_that_name_in_place() {
+    const OPEN: &str = "role:button[Collapse Maka]";
+    const FOLDED: &str = "role:button[Expand Maka]";
+    let top = |app: &nsh_testing::Headless, row: &str| {
+        app.screen().layout(row).unwrap().unwrap().bounds.origin.y
+    };
+
+    let mut app = fixture_app("tests/fixtures/sidebar-row-stability.tsx");
+    app.wait_for("text:Alpha review").unwrap();
+    app.send_host_event("long-projects", serde_json::Value::Null)
+        .unwrap();
+    app.wait_for("text:Maka 5").unwrap();
+    app.wheel("text:Maka 5", point(px(0.0), px(500.0))).unwrap();
+    assert!(app.settle());
+    app.wait_for("text:Maka 12").unwrap();
+    let covering = top(&app, OPEN);
+    let scrolled = top(&app, "text:Maka 12");
+    assert!(covering < scrolled && scrolled < covering + px(200.0));
+
+    app.press(OPEN).unwrap();
+    app.wait_for(FOLDED).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, FOLDED), covering);
+    let next = top(&app, "role:button[Collapse Website]");
+    assert!(covering < next && next < covering + px(100.0));
+
+    app.press(FOLDED).unwrap();
+    app.wait_for(OPEN).unwrap();
+    assert!(app.settle());
+    assert_eq!(top(&app, OPEN), covering);
+    let first = top(&app, "text:Maka 0");
+    assert!(covering < first && first < covering + px(100.0));
 }

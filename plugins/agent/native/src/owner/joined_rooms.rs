@@ -1310,6 +1310,9 @@ impl Owner {
         let binding = self.joined_room(&input.session_id, scope).await?;
         let attach = matches!(input.action, RoomManageAction::AttachGuestAgent { .. });
         match input.action {
+            RoomManageAction::SetMuted { .. } => {
+                return Err("Joined Room notifications cannot be muted from this computer".into());
+            }
             RoomManageAction::ReadCore => {
                 let core = self.network()?.core(&binding.id, CoreRequest::Read).await?;
                 Ok(NativeMutation::Returned(map(RoomManageResult::Core {
@@ -1618,8 +1621,10 @@ impl Owner {
         Ok(RoomStateView {
             session_id,
             topic: page.topic,
+            default_responder: page.default_responder,
             owner_display_name,
             owner_avatar_id,
+            muted: false,
             pinned: projected_messages(
                 &binding.root,
                 page.pinned,

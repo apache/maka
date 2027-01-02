@@ -96,6 +96,7 @@ impl CallerFence {
 }
 
 mod admission;
+mod calls;
 mod content;
 pub(crate) mod fallback;
 mod local;
@@ -1208,19 +1209,48 @@ impl Store {
         if !matches!(view.spec.origin, RunOrigin::Local) || view.terminal.is_some() {
             return Err(invalid("Run is not locally claimable"));
         }
+        self.install_claim(run, view.spec.session_id, None).await
+    }
+
+    pub async fn admit_call(
+        &self,
+        spec: RunSpec,
+        at: UnixMillis,
+        contents: Vec<ContentBlob>,
+    ) -> Result<(DriverClaim, Head), StoreError> {
+        if !matches!(spec.origin, RunOrigin::Local)
+            || !matches!(spec.backend, BackendSpec::Realtime { .. })
+        {
+            return Err(invalid("expected local realtime run"));
+        }
+        let run = RunId::new();
+        let claim = self
+            .install_claim(run, spec.session_id.clone(), Some(DriverPurpose::Business))
+            .await?;
+        let commit = self
+            .admit(Admission::with_identity(run, spec, at, contents))
+            .await?;
+        Ok((claim, commit.head))
+    }
+
+    async fn install_claim(
+        &self,
+        run: RunId,
+        session: String,
+        check: Option<DriverPurpose>,
+    ) -> Result<DriverClaim, StoreError> {
         let slot = self.domain.inner.slot(run)?;
         let ticket = Arc::new(Ticket {
             run,
-            session: view.spec.session_id,
+            session,
             slot: slot.clone(),
             purpose: DriverPurpose::Business,
             retirement: tokio_util::sync::CancellationToken::new(),
             active: std::sync::atomic::AtomicBool::new(true),
         });
-        Ok(slot
-            .install(&ticket, None)
+        slot.install(&ticket, check)
             .await
-            .expect("unconditional claim install always succeeds"))
+            .ok_or(StoreError::SessionBusy)
     }
     pub async fn reserve_driver(
         &self,
@@ -1375,7 +1405,7 @@ impl Store {
         head: Head,
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
-        consume: crate::queue::Consume,
+        consume: impl Into<crate::queue::SteeringAdmission>,
     ) -> Result<Commit, StoreError> {
         if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
             return Err(invalid("foreign driver claim"));
@@ -1390,7 +1420,7 @@ impl Store {
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
-                steering: Some(consume),
+                steering: Some(consume.into()),
                 artifacts: Default::default(),
             })
             .await
@@ -1890,7 +1920,7 @@ struct Append {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     precomputed_facts: Vec<(u64, ContentBlob)>,
-    steering: Option<crate::queue::Consume>,
+    steering: Option<crate::queue::SteeringAdmission>,
     mode: Mode,
     artifacts: crate::artifacts::ArtifactBatch,
 }
@@ -1949,7 +1979,13 @@ impl Statement for Append {
             }
             _ => None,
         };
-        let steering = self.steering.is_some();
+        use crate::queue::SteeringAdmission;
+        let (cut, update) = match &self.steering {
+            Some(SteeringAdmission::Model { cut, update }) => (Some(cut), update.as_ref()),
+            Some(SteeringAdmission::External(update)) => (None, Some(update)),
+            None => (None, None),
+        };
+        let updated = update.map(|update| update.apply(connection)).transpose()?;
         let Prepared {
             value,
             changed,
@@ -1965,8 +2001,11 @@ impl Statement for Append {
                 artifacts: &self.artifacts,
             },
             &self.mode,
-            self.steering.as_ref(),
+            cut,
         )?;
+        if let Some(updated) = updated {
+            notification = notification.combine(updated);
+        }
         if changed {
             let finished = value.facts.iter().any(|fact| {
                 matches!(
@@ -1978,7 +2017,7 @@ impl Statement for Append {
                 notification = notification.with_topic(CommitTopic::RunFinished);
             }
             if finished
-                || steering
+                || cut.is_some()
                 || value
                     .facts
                     .iter()

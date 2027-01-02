@@ -81,6 +81,7 @@ struct TestHarness {
     owner: RunOwner,
     dummy: ContentBlob,
     resources: ModelPreparationResources,
+    tool_discovery: bool,
     ts: i64,
 }
 
@@ -113,6 +114,7 @@ impl TestHarness {
             owner,
             dummy,
             resources,
+            tool_discovery: false,
             ts: 100,
         }
     }
@@ -186,6 +188,15 @@ impl TestHarness {
         delta: Option<ContentBlob>,
     ) -> (RunId, Head) {
         let content: MessageInput = text.into();
+        let tool_selection = tool_selection_blob.unwrap_or_else(|| {
+            ContentBlob::json(&crate::tools::SelectionSnapshot {
+                definitions: Vec::new(),
+                direct_only: Default::default(),
+                services: Vec::new(),
+                internal_bindings: Default::default(),
+            })
+            .unwrap()
+        });
         let msg_id = format!("msg-{}", self.ts);
         let source_messages = custom_source_messages.unwrap_or_else(|| {
             vec![RootSourceMessage {
@@ -246,7 +257,7 @@ impl TestHarness {
             },
             collaboration: CollaborationMode::Agent,
             language: Language::EN,
-            tool_discovery: false,
+            tool_discovery: self.tool_discovery,
             allowed_tools: None,
             mcp_revision: None,
             compaction_prompt: None,
@@ -254,11 +265,8 @@ impl TestHarness {
             work_facts_delta: delta.as_ref().map(|blob| blob.reference().clone()),
             memory_admission,
             automatic_memory_epoch: None,
-            system_prompt: dummy_ref.clone(),
-            tool_selection: tool_selection_blob
-                .as_ref()
-                .map(|blob| blob.reference().clone())
-                .unwrap_or(dummy_ref),
+            system_prompt: dummy_ref,
+            tool_selection: tool_selection.reference().clone(),
             input: input.reference().clone(),
             budget: Budget {
                 tokens: None,
@@ -269,11 +277,8 @@ impl TestHarness {
         };
         let run = RunId::new();
         self.ts += 10;
-        let mut blobs = vec![self.dummy.clone(), input];
+        let mut blobs = vec![self.dummy.clone(), input, tool_selection];
         blobs.extend(delta);
-        if let Some(blob) = tool_selection_blob {
-            blobs.push(blob);
-        }
         let head = self
             .store
             .admit(Admission::with_identity(
@@ -707,6 +712,8 @@ async fn exact_path_paginates_chunks_returns_descriptors_and_redacts_secrets() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: source_capture_blob.reference().clone(),
         source_digest: cut_before.digest.clone(),
         effective_source_digest: cut_before.digest.clone(),
@@ -1090,6 +1097,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r1_source.reference().clone(),
         source_digest: cut1_init.digest.clone(),
         effective_source_digest: cut1_init.digest.clone(),
@@ -1364,6 +1373,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r2_source.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2_start.digest.clone(),
@@ -1402,6 +1413,8 @@ async fn reconstructed_path_recovers_after_ephemeral_prompt_reclamation() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: r2_source.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2_start.digest.clone(),
@@ -1742,6 +1755,8 @@ async fn enforces_through_fence_cross_session_boundary_and_snapshot_access() {
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: src.reference().clone(),
             source_digest: cut.digest.clone(),
             effective_source_digest: cut.digest.clone(),
@@ -1995,7 +2010,7 @@ async fn enforces_through_fence_cross_session_boundary_and_snapshot_access() {
 }
 
 #[tokio::test]
-async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_excluded() {
+async fn reconstructed_filters_manage_memory_and_recall_facts_for_non_baka_sessions() {
     use maka_agent_facts::memory::MemoryAdmission;
 
     let mut h = TestHarness::open().await;
@@ -2048,6 +2063,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src1.reference().clone(),
         source_digest: cut1_init.digest.clone(),
         effective_source_digest: cut1_init.digest.clone(),
@@ -2258,10 +2275,10 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         )
         .await;
 
-    // Run 2: Room-triggered request on Baka with MemoryAdmission::Excluded (reconstructed path).
+    // Run 2: Non-Baka (e.g. forked ordinary session) reads reconstructed context.
     let cut_before_run2 = h.history(session).capture().await.unwrap();
     let (run2, head2) = h
-        .admit_message_with_options(session, "room mention", None, MemoryAdmission::Excluded)
+        .admit_message_with_options(session, "follow up", None, MemoryAdmission::Disabled)
         .await;
     let claim2 = h.store.claim(run2).await.unwrap();
     let cut_run2 = h.history(session).capture().await.unwrap();
@@ -2285,6 +2302,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src2.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_run2.digest.clone(),
@@ -2342,7 +2361,7 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
             attempt2,
             ui::HistoryRequestContextSection::Messages,
             None,
-            true,
+            false,
         )
         .await
         .unwrap();
@@ -2380,6 +2399,8 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src3.reference().clone(),
         source_digest: cut_before_run3.digest.clone(),
         effective_source_digest: cut_run3.digest.clone(),
@@ -2449,19 +2470,60 @@ async fn reconstructed_filters_manage_memory_and_recall_facts_when_memory_exclud
 #[tokio::test]
 async fn reconstructed_includes_target_step_steering_notifications_and_source_message_origins() {
     use maka_agent_facts::{
+        artifact::{Artifact, ArtifactKind, ArtifactSource, content_digest, upload_artifact_id},
+        attachment::{AttachmentKind, AttachmentRef, StorageRef},
         cells::{
             CELL_NOTIFICATION_SCHEMA_VERSION, CellEvent, CellId, CellNotification,
             CellNotificationBody, CellOwner,
         },
+        execution::CodeLanguage,
         message::MessageOrigin,
         room::RoomAuthor,
     };
+    use maka_agent_state::artifacts::Upload;
 
-    let mut h = TestHarness::open().await;
+    let mut h = TestHarness {
+        tool_discovery: true,
+        ..TestHarness::open().await
+    };
     let session = "ctx-steering-notif-origins";
+    let video = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
+    let video_id = upload_artifact_id(session, "clip-upload");
+    let upload = Upload::new(
+        SessionScope {
+            owner: h.owner.clone(),
+            session: session.into(),
+        },
+        "clip-upload".into(),
+        "clip-upload".into(),
+        Artifact {
+            id: video_id.clone(),
+            session_id: session.into(),
+            turn_id: "clip-upload".into(),
+            created_at: 99,
+            name: "clip.mp4".into(),
+            kind: ArtifactKind::Video,
+            size_bytes: video.len() as u64,
+            mime_type: Some("video/mp4".into()),
+            source: ArtifactSource::UserUpload,
+            summary: Some(content_digest(video)),
+        },
+        video.to_vec(),
+    );
+    let artifact = h.store.artifacts().upload(upload).await.unwrap().artifact;
 
     // Opening run has two distinct source_messages: one ordinary, one from a Room.
-    let first_input: MessageInput = "first-source-msg-body".into();
+    let mut first_input: MessageInput = "first-source-msg-body".into();
+    first_input.attachments = Some(vec![AttachmentRef {
+        kind: AttachmentKind::Video,
+        name: artifact.name,
+        mime_type: artifact.mime_type.unwrap(),
+        bytes: artifact.size_bytes,
+        storage_ref: StorageRef::SessionFile {
+            session_id: session.into(),
+            relative_path: artifact.id,
+        },
+    }]);
     let room_input: MessageInput = "room-source-msg-body".into();
     let source_messages = vec![
         RootSourceMessage {
@@ -2507,12 +2569,24 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
             from_channel: false,
         },
     ];
+    let catalog = maka_tools::ToolCatalog::new([video_view::declaration()])
+        .unwrap()
+        .with_discovery();
+    let selection = ContentBlob::json(&crate::tools::SelectionSnapshot {
+        definitions: catalog.definitions().cloned().collect(),
+        direct_only: catalog.direct_only().names().into_iter().collect(),
+        services: Vec::new(),
+        internal_bindings: Default::default(),
+    })
+    .unwrap();
     let (run, head) = h
-        .admit_message_with_options(
+        .admit_message_with_tool_selection(
             session,
             "aggregated-should-not-replace-source-messages",
             Some(source_messages),
             Default::default(),
+            Some(selection),
+            None,
         )
         .await;
     let claim = h.store.claim(run).await.unwrap();
@@ -2527,15 +2601,22 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
         .revision;
     let step0 = StepId::new();
     let attempt0 = ModelAttemptId::new();
-    let surface0 = ContentBlob::json(&CompositionSurface {
+    let tools =
+        maka_tools::CodeCells::initial_definitions(&catalog, Some(CodeLanguage::JavaScript));
+    assert!(tools.iter().any(|tool| tool.name == "tool_search"));
+    assert!(tools.iter().all(|tool| tool.name != video_view::NAME));
+    let surface = ContentBlob::json(&CompositionSurface {
         system_prompt: Some("System".into()),
-        tools: Vec::new(),
+        tools: tools.into_iter().map(Arc::new).collect(),
         sources: Vec::new(),
     })
     .unwrap();
-    let prov0 = ContentBlob::json(&json!({
+    let prov = ContentBlob::json(&json!({
+        "modelInputPolicy": {
+            "modalities": InputModalities { image: true, ..Default::default() }
+        },
         "breakdown": PreparedContextBreakdown::default(),
-        "estimatedInputTokens": 60,
+        "estimatedInputTokens": 80,
         "modelContext": ModelRequestContext {
             operation: ModelOperation::Inference,
             provider_id: "openai".into(),
@@ -2557,18 +2638,20 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
         schema_version: SCHEMA_VERSION,
         step: step0,
         composition: RequestComposition {
-            surface: surface0.reference().clone(),
+            surface: surface.reference().clone(),
             dynamic_context: Vec::new(),
-            tool_catalog_digest: surface0.reference().digest.clone(),
+            tool_catalog_digest: surface.reference().digest.clone(),
             provider_options: None,
             max_output_tokens: Some(1024),
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src0.reference().clone(),
         source_digest: cut_step0.digest.clone(),
         effective_source_digest: cut_step0.digest.clone(),
-        provenance: prov0.reference().clone(),
+        provenance: prov.reference().clone(),
         tool_contracts: None,
         projection: None,
         adjudications: Vec::new(),
@@ -2674,7 +2757,7 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
                     tool: exec_key.clone(),
                 },
             ],
-            vec![surface0, prov0, src0, spec0, exec_input],
+            vec![surface.clone(), prov.clone(), src0, spec0, exec_input],
         )
         .await;
 
@@ -2780,26 +2863,6 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
 
     let step = StepId::new();
     let attempt = ModelAttemptId::new();
-    let surface = ContentBlob::json(&CompositionSurface {
-        system_prompt: Some("System".into()),
-        tools: Vec::new(),
-        sources: Vec::new(),
-    })
-    .unwrap();
-    let prov = ContentBlob::json(&json!({
-        "breakdown": PreparedContextBreakdown::default(),
-        "estimatedInputTokens": 80,
-        "modelContext": ModelRequestContext {
-            operation: ModelOperation::Inference,
-            provider_id: "openai".into(),
-            codex: None,
-            context_window: Some(128_000),
-            model_context_window: Some(128_000),
-            declared_window: None,
-        },
-        "previousCheckpointId": null
-    }))
-    .unwrap();
     let src = ContentBlob::json(&RequestSource {
         cut: cut_before_step.clone(),
         current: cut_before_step.clone(),
@@ -2857,6 +2920,8 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src.reference().clone(),
         source_digest: cut_before_step.digest.clone(),
         effective_source_digest: cut_before_step.digest.clone(),
@@ -2921,10 +2986,13 @@ async fn reconstructed_includes_target_step_steering_notifications_and_source_me
     assert_eq!(fidelity, ui::HistoryRequestContextFidelity::Reconstructed);
     // System + 2 distinct source_messages + step0 assistant/tool + target step steering + target step cell notification = 7
     assert_eq!(messages.len(), 7, "got messages: {:?}", messages);
+    let first_msg_json = serde_json::to_string(&messages[1]).unwrap();
+    assert!(first_msg_json.contains("first-source-msg-body"));
     assert!(
-        serde_json::to_string(&messages[1])
-            .unwrap()
-            .contains("first-source-msg-body")
+        first_msg_json.contains(&format!(
+            "Reference: maka://runtime/attachments/{video_id}. Use VideoView"
+        )),
+        "reconstructed video hint must include the reference and the deferred tool: {first_msg_json}"
     );
     let room_msg_json = serde_json::to_string(&messages[2]).unwrap();
     assert!(room_msg_json.contains("room-source-msg-body"));
@@ -2995,6 +3063,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
             },
             summary_repair_of: None,
             compaction_recovery,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: source_ref,
             source_digest: cut_init.digest.clone(),
             effective_source_digest: cut_init.digest.clone(),
@@ -3389,6 +3459,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: base_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_r0.digest.clone(),
@@ -3494,6 +3566,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: base_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_r0.digest.clone(),
@@ -3723,6 +3797,8 @@ async fn reconstructed_preserves_same_run_compaction_tail_and_request_baseline()
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: follow_src.reference().clone(),
         source_digest: cut_r0.digest.clone(),
         effective_source_digest: cut_after_replan.digest.clone(),
@@ -3842,6 +3918,8 @@ async fn reconstructed_pre_turn_summary_uses_outer_cut_for_target_run() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: src1.reference().clone(),
         source_digest: cut_r1.digest.clone(),
         effective_source_digest: cut_r1.digest.clone(),
@@ -3941,6 +4019,8 @@ async fn reconstructed_pre_turn_summary_uses_outer_cut_for_target_run() {
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: sum_src.reference().clone(),
         source_digest: cut_before_run2.digest.clone(),
         effective_source_digest: cut_before_run2.digest.clone(),
@@ -4304,6 +4384,8 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: src.reference().clone(),
             source_digest: cut_start.digest.clone(),
             effective_source_digest: cut_start.digest.clone(),

@@ -24,9 +24,10 @@ import type {
   ComputerStageSnapshot,
   ComputerStageTarget,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
+import { clamp01, type ComputerCorner } from './computerStageGeometry';
 
+export type { ComputerCorner };
 export type ComputerTarget = ComputerStageTarget;
-export type ComputerCorner = 'top left' | 'top right' | 'bottom left' | 'bottom right';
 export type ComputerSnapshot = Omit<Required<ComputerStageSnapshot>, 'targets' | 'phase' | 'mode'> &
   Pick<ComputerStageSnapshot, 'phase' | 'mode'> & {
     targets: Readonly<ComputerStageSnapshot['targets']>;
@@ -65,6 +66,7 @@ export function createComputerStage(props: {
     () => display() === 'hidden' || (finished() && display() === 'auto' && !pinned()),
   );
   const corner = signal<ComputerCorner>('top right');
+  const tuckYRatio = signal<number | null>(null);
   const fault = signal<unknown | null>(null);
   const selected = computed(() => {
     const value = currentStage();
@@ -93,6 +95,7 @@ export function createComputerStage(props: {
       pinned.set(false);
       display.set('auto');
       corner.set('top right');
+      tuckYRatio.set(null);
       snapshot.set(null);
       slots.set([]);
       fault.set(null);
@@ -181,6 +184,18 @@ export function createComputerStage(props: {
       props.report(reason);
     });
   });
+  const tuck = (options?: { corner?: ComputerCorner; yRatio?: number }) => {
+    if (options?.corner !== undefined) corner.set(options.corner);
+    if (options?.yRatio !== undefined) tuckYRatio.set(clamp01(options.yRatio));
+    if (finished()) {
+      pinned.set(false);
+      display.set('auto');
+    } else display.set('hidden');
+  };
+  const untuck = (nextCorner?: ComputerCorner) => {
+    if (nextCorner !== undefined) corner.set(nextCorner);
+    display.set(finished() ? 'review' : 'auto');
+  };
   return {
     retry() {
       retry.set(retry() + 1);
@@ -193,14 +208,17 @@ export function createComputerStage(props: {
     finished,
     live: computed(() => currentStage() !== null && !finished()),
     following: computed(() => chosen() === null),
+    tuck,
+    untuck,
+    setTuckYRatio(ratio: number) {
+      tuckYRatio.set(clamp01(ratio));
+    },
     toggleHidden() {
-      if (hidden()) display.set(finished() ? 'review' : 'auto');
-      else if (finished()) {
-        pinned.set(false);
-        display.set('auto');
-      } else display.set('hidden');
+      if (hidden()) untuck();
+      else tuck();
     },
     corner,
+    tuckYRatio,
     fault,
     select(id: string) {
       chosen.set(id);

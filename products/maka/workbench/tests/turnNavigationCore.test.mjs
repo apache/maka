@@ -102,6 +102,51 @@ function makeLandmark({ sequence, turnId, label, origin }) {
   };
 }
 
+test('stars survive paging past 64 sampled turns, including SessionSend, without duplicate marks', () => {
+  const landmark = (n, origin) =>
+    makeLandmark({ sequence: n * 10, turnId: 't' + n, label: 'Question ' + n, origin });
+  const reply = (n) => ({
+    ...landmark(n),
+    position: livePos(n * 10 + 1),
+    order: orderOf(n * 10 + 1),
+    label: 'Answer ' + n,
+  });
+  const source = { kind: 'session_send' };
+  const items = Array.from({ length: 64 }, (_, i) =>
+    landmark(i * 2 + 1, i === 1 ? source : undefined),
+  );
+  const input = {
+    landmarks: { through: 1300, items },
+    starred: new Map([1, 2, 3].map((n) => ['t' + n, reply(n)])),
+    userRows: [],
+    bakaView: 'ordinary',
+  };
+  for (const reading of ['chat', 'trajectory']) {
+    const rail = buildTurnNavigationItems({ ...input, reading });
+    assert.equal(rail.length, 65);
+    assert.deepEqual(
+      rail.slice(0, 4).map((item) => item.turnKey),
+      ['t1', 't2', 't3', 't5'],
+    );
+    assert.equal(rail[0].label, 'Question 1');
+    assert.deepEqual(navigationHistoryPosition(rail[1]).position, reply(2).position);
+    assert.equal(resolveNavigationPreviewSync(rail[2]), 'Answer 3');
+  }
+  const loaded = buildTurnNavigationItems({
+    ...input,
+    userRows: [makeRow({ sequence: 20, turnId: 't2', text: 'Question 2' })],
+  });
+  assert.equal(loaded.length, 65);
+  assert.equal(loaded[1].label, 'Question 2');
+  for (const bakaView of ['baka', 'unknown']) {
+    const rail = buildTurnNavigationItems({ ...input, bakaView });
+    assert.equal(
+      rail.some((item) => item.turnKey === 't2'),
+      false,
+    );
+  }
+});
+
 test('Latest hides before scrolling back into the automatic follow range', () => {
   assert.equal(historyEndZone(240), 'showLatest');
   assert.equal(historyEndZone(140), 'showLatest');
@@ -122,6 +167,27 @@ test('only contiguous, complete UTF-8 history windows can supply a whole message
     const row = { text: parts.map((part) => part.text).join(''), totalBytes: 8, fragments: parts };
     assert.equal(hasCompleteBody(row), mask === 7);
   }
+});
+
+test('a turn accepts ordered pages without rescanning its prefix and still handles gaps and edits', () => {
+  const history = new HistoryRows();
+  const row = (sequence) => makeRow({ sequence, turnId: 't', role: 'assistant' });
+  let reads = 0;
+  const rows = Array.from({ length: 256 }, (_, i) => {
+    const item = row(2 * i);
+    return {
+      ...item,
+      get order() {
+        reads++;
+        return item.order;
+      },
+    };
+  });
+  for (let i = 0; i < rows.length; i += 8) history.put(rows.slice(i, i + 8));
+  assert.ok(reads < rows.length * 32, `ordered pages read row order ${reads} times`);
+  const edited = { ...row(2), text: 'edited' };
+  history.put([row(1), edited]);
+  assert.deepEqual(history.byTurn.get('t'), [rows[0], row(1), edited, ...rows.slice(2)]);
 });
 
 test('synchronous human turn with SendUser reply produces a single non-duplicate item', () => {

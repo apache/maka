@@ -20,11 +20,91 @@
 use super::*;
 use maka_agent_facts::durable::RunId;
 use maka_agent_state::{
-    cross_root::{PublishWork, WorkRoute, WorkRoutes, WorkTarget},
+    cross_root::{PendingAnswers, PublishWork, WorkRoute, WorkRoutes, WorkTarget},
     session_catalog::SessionProgress,
 };
 
+pub(super) fn validate_interactions(snapshot: &WorkSnapshot) -> Result<(), String> {
+    let Some(interaction) = &snapshot.interaction else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    if snapshot.run.is_none()
+        || snapshot.terminal.is_some()
+        || !snapshot.member.waiting
+        || matches!(interaction, WorkInteraction::Parallel(ids) if ids.len() < 2)
+        || interaction
+            .requests()
+            .iter()
+            .any(|id| entity_id(id).is_err() || !seen.insert(id))
+    {
+        return Err("cross_root_invalid_work_interactions".into());
+    }
+    Ok(())
+}
+
+// Older Hosts reject this unit action in their JSON Schema validator before dispatch.
+const UNKNOWN_INTERACTION_PROBE: &str = r#"{"kind":"work_interaction_support"} is not valid under any of the schemas listed in the 'oneOf' keyword"#;
+
+fn parallel_interactions_supported(
+    response: Result<bool, RootCallError>,
+) -> Result<bool, RootCallError> {
+    match response {
+        Err(RootCallError::Rejected(reason)) if reason == UNKNOWN_INTERACTION_PROBE => Ok(false),
+        other => other,
+    }
+}
+
 impl Owner {
+    async fn downgrade_interactions_if_needed(
+        &self,
+        root: &str,
+        snapshot: &mut WorkSnapshot,
+    ) -> Result<bool, RootCallError> {
+        let Some(WorkInteraction::Parallel(requests)) = &mut snapshot.interaction else {
+            return Ok(false);
+        };
+        let op_id = Uuid::new_v4();
+        let probe = Operation {
+            op_id,
+            source_root: self.data_source.state_domain.clone(),
+            target_root: root.to_owned(),
+            hop_count: 0,
+            action: Action::WorkInteractionSupport,
+        };
+        if parallel_interactions_supported(self.call_root(op_id, probe).await)? {
+            return Ok(false);
+        }
+        snapshot.interaction = Some(WorkInteraction::One(requests.remove(0)));
+        Ok(true)
+    }
+
+    pub(super) async fn work_update_payload(
+        &self,
+        root: &str,
+        request: Value,
+        mut update: WorkUpdate,
+    ) -> Result<Value, RootCallError> {
+        if !self
+            .downgrade_interactions_if_needed(root, &mut update.snapshot)
+            .await?
+        {
+            return Ok(request);
+        }
+        // A receipt can be lost across a peer upgrade. Different digests must never share an Inbox id.
+        let original = update_id(update.binding_id, root, update.version);
+        payload(Operation {
+            op_id: related_id(original, &["single-interaction"]),
+            source_root: self.data_source.state_domain.clone(),
+            target_root: root.to_owned(),
+            hop_count: 0,
+            action: Action::WorkUpdate {
+                update: Box::new(update),
+            },
+        })
+        .map_err(RootCallError::Rejected)
+    }
+
     fn work_operation(
         &self,
         member: &WorkMemberRef,
@@ -48,6 +128,22 @@ impl Owner {
                 binding,
             },
         })
+    }
+
+    pub(super) async fn supports_worker_delivery(
+        &self,
+        member: &WorkMemberRef,
+        manager: &str,
+        dispatch: Uuid,
+    ) -> Result<bool, String> {
+        // Probe without submitting work. Retrying a timed-out Send with another policy is unsafe.
+        let op = related_id(dispatch, &["delivery-support"]);
+        let request = self.work_operation(member, manager, op, WorkBinding::DeliverySupport)?;
+        match self.call_root::<bool>(op, request).await {
+            Ok(flag) => Ok(flag),
+            Err(RootCallError::Rejected(_)) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub(in crate::owner) async fn bind_remote_worker(
@@ -74,6 +170,7 @@ impl Owner {
         {
             return Err("cross_root_wrong_worker".into());
         }
+        validate_interactions(&snapshot)?;
         Ok(snapshot)
     }
 
@@ -123,7 +220,7 @@ impl Owner {
             owner: self.run_owner(),
             root: inbox.source_root.clone(),
             binding_id: match binding {
-                WorkBinding::Bind => inbox.op_id,
+                WorkBinding::Bind | WorkBinding::DeliverySupport => inbox.op_id,
                 WorkBinding::Unbind { binding_id } | WorkBinding::MarkRead { binding_id, .. } => {
                     binding_id
                 }
@@ -135,6 +232,7 @@ impl Owner {
             return Err("cross_root_invalid_work_binding".into());
         }
         let baseline = match binding {
+            WorkBinding::DeliverySupport => return Ok(NativeMutation::Returned(Value::Bool(true))),
             WorkBinding::Bind => {
                 let progress = self
                     .worker_progress(&target.session)
@@ -147,7 +245,10 @@ impl Owner {
                     return Err("baka_ordinary_session_required".into());
                 }
                 let queue_revision = progress.queue_revision;
-                let snapshot = self.worker_snapshot(progress, true).await?;
+                let mut snapshot = self.worker_snapshot(progress, true).await?;
+                self.downgrade_interactions_if_needed(&target.root, &mut snapshot)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 Some((snapshot, queue_revision))
             }
             WorkBinding::Unbind { binding_id } => {
@@ -309,6 +410,7 @@ fn work_update(
     route: &WorkRoute,
     snapshot: WorkSnapshot,
     user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+    answers: Vec<WorkerAnswer>,
 ) -> Result<Outgoing, String> {
     outgoing(Operation {
         op_id: update_id(route.binding_id, &route.root, route.version),
@@ -317,6 +419,7 @@ fn work_update(
         hop_count: 0,
         action: Action::WorkUpdate {
             update: Box::new(WorkUpdate {
+                answers,
                 manager_session_id: route.manager.clone(),
                 binding_id: route.binding_id,
                 version: route.version,
@@ -359,7 +462,7 @@ pub(in crate::owner) fn bind_created(
     let snapshot = created_snapshot(session);
     let route = baseline(inbox, manager, &snapshot, 0)?;
     route.bind(db, owner, &session.id, unbind_id(route.binding_id))?;
-    work_update(&route, snapshot, None)
+    work_update(&route, snapshot, None, Vec::new())
         .map_err(StoreError::InvalidTransition)?
         .insert(db, owner, None)
 }
@@ -397,7 +500,11 @@ impl Owner {
                 .await
                 .map_err(|e| e.to_string())?
                 .remove(&run)
-                .and_then(|ids| ids.into_iter().next())
+                .and_then(|mut requests| match requests.len() {
+                    0 => None,
+                    1 => requests.pop().map(WorkInteraction::One),
+                    _ => Some(WorkInteraction::Parallel(requests)),
+                })
         } else {
             None
         };
@@ -477,6 +584,82 @@ impl Owner {
         }
     }
 
+    async fn worker_answers(
+        &self,
+        writer: &DataWriter,
+        session: &str,
+        route: &WorkRoute,
+        snapshot: &WorkSnapshot,
+    ) -> Result<(Vec<Uuid>, Vec<WorkerAnswer>), String> {
+        let pending = writer
+            .query(PendingAnswers {
+                owner: self.run_owner(),
+                session: session.to_owned(),
+                binding_id: route.binding_id,
+                limit: super::MAX_WORKER_ANSWERS,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut settled = Vec::new();
+        if pending.is_empty() {
+            return Ok((settled, Vec::new()));
+        }
+        let mut dispatches = Vec::new();
+        for (dispatch, resolution) in pending {
+            match resolution {
+                MessageResolution::Delivered { run, shared } => {
+                    dispatches.push((run, shared, dispatch))
+                }
+                MessageResolution::Cancelled | MessageResolution::Missing => {
+                    settled.push(dispatch.op_id)
+                }
+                MessageResolution::Pending => {}
+            }
+        }
+        let runs = dispatches.iter().map(|(run, _, _)| *run).collect();
+        let states = self
+            .durable
+            .notification_states(self.run_owner(), runs)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut answers = Vec::new();
+        for (run, shared, dispatch) in dispatches {
+            let Some(end) = states.get(&run).and_then(|s| s.terminal.as_ref()) else {
+                continue;
+            };
+            // The run can finish between the progress read and notification lookup.
+            if snapshot.run == Some(run) && snapshot.terminal.is_none() {
+                continue;
+            }
+            settled.push(dispatch.op_id);
+            if snapshot.member.archived {
+                continue;
+            }
+            let outcome = if *end == Terminal::Completed
+                && !shared
+                && let Some(answer) = self
+                    .final_worker_answer(session, run, &dispatch.message)
+                    .await?
+            {
+                WorkerOutcome::Deliver {
+                    text: answer.text,
+                    through: answer.through,
+                    row: answer.row,
+                }
+            } else {
+                WorkerOutcome::Review {
+                    terminal: end.clone(),
+                }
+            };
+            answers.push(WorkerAnswer {
+                original_op_id: dispatch.op_id,
+                run_id: run,
+                outcome,
+            });
+        }
+        Ok((settled, answers))
+    }
+
     async fn publish_worker(
         &self,
         writer: &DataWriter,
@@ -492,7 +675,8 @@ impl Owner {
             let Some(progress) = self.worker_progress(&session).await? else {
                 return Ok(PublicationEnd::Stopped);
             };
-            let user_preview = if progress.queue_revision > route.queue_revision {
+            let queue_revision = progress.queue_revision;
+            let user_preview = if queue_revision > route.queue_revision {
                 let mut updates = self
                     .canonical_catalog()?
                     .updates(BTreeMap::from([(session.clone(), route.queue_revision)]))
@@ -504,14 +688,27 @@ impl Owner {
                 if update.queue_revision != progress.queue_revision {
                     continue;
                 }
-                route.queue_revision = update.queue_revision;
                 update.user_preview
             } else {
                 None
             };
             let mut snapshot = self.worker_snapshot(progress, route.adopted).await?;
+            let (settled, answers) = self
+                .worker_answers(writer, &session, &route, &snapshot)
+                .await?;
+            if !answers.is_empty() && changes.has_changed().map_err(|e| e.to_string())? {
+                continue;
+            }
+            route.queue_revision = queue_revision;
+            let drain = settled.len() >= super::MAX_WORKER_ANSWERS;
+            if drain && snapshot.terminal.is_some() {
+                snapshot.run = None;
+                snapshot.terminal = None;
+                snapshot.member.working = true;
+                snapshot.member.failed = false;
+            }
             let digest = content_digest(&serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?);
-            if digest != route.snapshot_digest || user_preview.is_some() {
+            if digest != route.snapshot_digest || user_preview.is_some() || !settled.is_empty() {
                 if let (Some(run), Some(terminal)) = (snapshot.run, &snapshot.terminal)
                     && route.finished != Some(run)
                 {
@@ -525,10 +722,11 @@ impl Owner {
                 route.snapshot_digest = digest;
                 route.version += 1;
                 let publish = PublishWork {
+                    settled,
                     owner: self.run_owner(),
                     session: session.clone(),
                     previous: update_id(route.binding_id, &route.root, route.version - 1),
-                    outgoing: work_update(&route, snapshot, user_preview)?,
+                    outgoing: work_update(&route, snapshot, user_preview, answers)?,
                     route: route.clone(),
                 };
                 let Some(_producer) = self.producer().await else {
@@ -537,6 +735,9 @@ impl Owner {
                 if !writer.write(publish).await.map_err(|e| e.to_string())? {
                     return Ok(PublicationEnd::Stale);
                 }
+            }
+            if drain {
+                continue;
             }
             changes.changed().await.map_err(|e| e.to_string())?;
         }
@@ -547,6 +748,29 @@ impl Owner {
 enum PublicationEnd {
     Stopped,
     Stale,
+}
+
+#[test]
+fn parallel_questions_preserve_peer_failures_except_the_legacy_probe_rejection() {
+    use RootCallError::{Rejected, Unavailable};
+
+    let support = parallel_interactions_supported;
+    assert!(support(Ok(true)).unwrap());
+    assert!(!support(Ok(false)).unwrap());
+    assert!(!support(Err(Rejected(UNKNOWN_INTERACTION_PROBE.into()))).unwrap());
+    for reason in [
+        "cross_root_wrong_destination",
+        "agent_input_invalid",
+        "request aborted",
+    ] {
+        assert!(
+            matches!(support(Err(Rejected(reason.into()))), Err(Rejected(message)) if message == reason)
+        );
+    }
+    assert!(matches!(
+        support(Err(Unavailable(UNKNOWN_INTERACTION_PROBE.into()))),
+        Err(Unavailable(message)) if message == UNKNOWN_INTERACTION_PROBE
+    ));
 }
 
 #[cfg(test)]

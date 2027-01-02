@@ -87,6 +87,8 @@ import {
   type ConversationPreviewHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
+import { BakaRealtimeSettings, realtimeSearch } from './BakaRealtimeSettings';
+import { realtime, supportsRealtime } from './bakaRealtime';
 import { QuickLauncher } from './QuickLauncher';
 import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
@@ -102,7 +104,11 @@ import {
   type QuickTools,
 } from './QuickTools';
 import { initializeInputSourcePreferences, inputSourcePreferences } from './inputSourcePreferences';
-import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
+import {
+  registerTrayActions,
+  type TrayFloatingCapsuleControl,
+  type TrayLauncherToggleOptions,
+} from './trayMenuPreferences';
 import {
   headerInsets,
   createTopChromeSidebar,
@@ -131,7 +137,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
-import { HoldDictationOverlay } from './holdDictation';
+import { BakaCapsuleWindow } from './floating/BakaCapsuleWindow';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -145,23 +151,25 @@ import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './lo
 import { toast } from './toastStore';
 import {
   Button,
-  bodyTextStyle,
-  C,
-  controlHoverStyle,
-  controlStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-  radius,
-  sidebarLabelStyle,
-  textTooltip,
-  SidebarToggle,
-  fontSizes,
-  menuDetailTextStyle,
-  fontWeights,
-  BakaNavigationProvider,
-  isTouchIdiom,
-} from './ui';
-import { createHost, HostProvider, uiHost, type Output } from './host';
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  Tooltip,
+  resolveControlStyle,
+  resolveFocusRingStyle,
+  resolveInteractiveSurfaceTextColors,
+  resolveMenuDetailTextStyle,
+  resolveSidebarLabelStyle,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+import { BakaNavigationProvider } from './bakaNavigation';
+import { SidebarToggle } from './WorkbenchHeader';
+import { createHost, HostProvider, searchRoomAgents, uiHost, type Output } from './host';
+
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: useResolvedTheme().terminal ? 16 : 24,
+});
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
@@ -513,6 +521,7 @@ function App(
       pageId === 'system-permissions' ||
       pageId === 'tray-menu' ||
       pageId === 'dictation' ||
+      pageId === 'bakaRealtime' ||
       pageId === quickToolsSettings
     );
   };
@@ -619,15 +628,25 @@ function App(
             else={
               <If when={rootsLoaded() && !work.online(ref.rootId)} else={<ConversationSkeleton />}>
                 <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                  <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.secondary }}>
                     {tr('{computer} is offline', { computer: work.computerName(ref.rootId) })}
                   </Text>
                   <Button
+                    emphasis="subtle"
+                    surface="panel"
                     accessibilityLabel={tr('Close')}
                     onPress={() => paneShell(pane).closePane!()}
-                    style={controlStyle()}
+                    style={resolveControlStyle(useResolvedTheme())}
                   >
-                    <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Close')}</Text>
+                    <Text
+                      style={{
+                        ...bodyTextStyle(),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel')
+                          .text,
+                      }}
+                    >
+                      {tr('Close')}
+                    </Text>
                   </Button>
                 </View>
               </If>
@@ -1322,7 +1341,6 @@ function App(
     launcherClosed();
     return true;
   };
-  // A conversation is open in one pane at a time, and the popup is one of them.
   const inAssistant = (ref: ScopedSessionRef) => sameSession(assistant()?.ref ?? null, ref);
   const releaseAssistant = (ref: ScopedSessionRef | null, current?: () => boolean) =>
     ref && inAssistant(ref) ? closeLauncher(ref, current) : Promise.resolve(true);
@@ -1801,6 +1819,13 @@ function App(
     pendingOpenBaka.set(targetRootId, task);
     return task;
   };
+
+  if (supportsRealtime()) {
+    void realtime.initialize(() => ensureBakaSession(localRootId));
+    cleanup(() => {
+      void realtime.stop();
+    });
+  }
 
   effect(() => {
     const targetAutomations = pendingAutomations();
@@ -2434,12 +2459,13 @@ function App(
       cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
   });
   const vacate = (id: string) => {
-    const side = sideFor(agentRef(id));
+    const ref = agentRef(id, localRootId);
+    const side = sideFor(ref);
     if (side) return openSide(side, null);
-    return selected() === id ? openSession(null) : Promise.resolve(true);
+    return sameSession(scopedSelection(), ref) ? openSession(null) : Promise.resolve(true);
   };
   const showSession = async (id: string) => {
-    if (!(await openSession(id))) return false;
+    if (!(await openSessionOn(localRootId, id))) return false;
     mainWindow?.focus();
     return true;
   };
@@ -2582,16 +2608,8 @@ function App(
     rootId,
     roots,
     mentionWindow: rootCatalog.mentionWindow,
-    async searchAgents(rootId, query) {
-      const page = await rootClient(rootId).query('agent', 'list', {
-        kind: 'agent',
-        filter: 'all',
-        scope: { kind: 'all' },
-        position: { kind: 'start' },
-        titleQuery: query,
-      });
-      return page.sessions;
-    },
+    searchAgents: (rootId, query, picker) =>
+      searchRoomAgents((input) => rootClient(rootId).query('agent', 'list', input), query, picker),
     async sessionMetadata(rootId, sessionIds) {
       if (sessionIds.length === 0) return [];
       const sessions = [];
@@ -2769,6 +2787,7 @@ function App(
     sessionId: selected,
     visible: () => workspaceSurface() === 'conversations' && !settingsOpened(),
     paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
+    roomViewing: (id) => activeRooms()?.viewing?.(id) ?? false,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2850,6 +2869,7 @@ function App(
     toggle(options?: TrayLauncherToggleOptions): void;
     launch(key: string): void;
   } | null = null;
+  const floatingCapsuleTray = signal<TrayFloatingCapsuleControl | null>(null);
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2905,6 +2925,7 @@ function App(
       launchQuickTool: (key) => {
         trayLauncherControls?.launch(key);
       },
+      floatingCapsule: () => floatingCapsuleTray(),
     }),
   );
   const workCatalog = createBakaWorkCatalog({
@@ -2992,7 +3013,9 @@ function App(
     if (root !== null) managerRootId.set(root);
   });
   const taskRoot = () => computerFilter() ?? rootId();
+  const desktopCapsule = signal(false);
   const work: BakaWorkbench = {
+    desktopCapsule,
     ...workCatalog,
     panel,
     openBakaOn,
@@ -3100,21 +3123,27 @@ function App(
       <>
         <If when={work.enabled() && work.sessionId() && canOpenBeside(bakaRef())}>
           <Button
+            emphasis="subtle"
+            surface="panel"
             accessibilityLabel={tr('Open Baka alongside')}
-            tooltip={textTooltip(() => tr('Open Baka alongside'))}
+            tooltip={<Tooltip content={tr('Open Baka alongside')} />}
             onPress={() => work.openBeside(bakaRef())}
             style={{
-              ...controlStyle(),
+              ...resolveControlStyle(useResolvedTheme()),
               width: 28,
+              minHeight: 28,
               height: 28,
               paddingHorizontal: 0,
+              paddingVertical: 0,
               alignItems: 'center',
             }}
-            hoverStyle={controlHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Icon name="baka" size={16} color={C.secondary} />
+            <Icon
+              name="baka"
+              size={16}
+              color={resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel').secondary}
+            />
           </Button>
         </If>
         <If when={work.active() && work.isBakaSelected()}>
@@ -3235,12 +3264,19 @@ function App(
       },
     };
   }
-  const openAssistant = (id: string, message?: string): boolean => {
+  const openLauncherComposer = (id: string, message?: string): boolean => {
+    const ref = agentRef(id, localRootId);
     // Navigation or dismissal may have won while the launcher was preparing the draft.
-    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(agentRef(id)))
+    if (
+      !alive ||
+      blocked() ||
+      !launcherOpened() ||
+      sameSession(scopedSelection(), ref) ||
+      sideFor(ref)
+    )
       return false;
     assistant.set(
-      createSide(agentRef(id), assistantShell, message, {
+      createSide(ref, assistantShell, message, {
         expand: () => void expandAssistant(),
         close: () => void closeLauncher(),
       }),
@@ -3296,6 +3332,7 @@ function App(
         >
           <If when={terminal}>
             <SidebarToggle
+              surface="panel"
               expanded={fallbackSidebarVisible()}
               toggle={toggleFallbackSidebar}
               hover={sidebarHover?.hover}
@@ -3304,7 +3341,12 @@ function App(
           <If when={Boolean(title)}>
             <Text
               style={[
-                { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.semibold },
+                {
+                  color: useResolvedTheme().colors.text,
+                  flex: 1,
+                  minWidth: 0,
+                  fontWeight: FONT_WEIGHTS.semibold,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -3502,7 +3544,6 @@ function App(
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
             ).query('agent', 'list', {
-              kind: 'agent' as const,
               filter: 'active_or_unread' as const,
               rootsOnly: false,
               includeArchived: false,
@@ -3513,12 +3554,16 @@ function App(
             });
             if (!alive) break;
             if (revision === undefined) revision = page.revision;
-            const eligible = collectUnread(page.sessions, {
-              isBaka: false,
-              sessionId: bakaId,
-              through: 0,
-              readThrough: 0,
-            }).sessions;
+            const eligible = collectUnread(
+              page.sessions,
+              {
+                isBaka: false,
+                sessionId: bakaId,
+                through: 0,
+                readThrough: 0,
+              },
+              desktopWorkbench ? workForRoot(targetRootId)?.native : undefined,
+            ).sessions;
             for (const session of eligible) {
               if (!session.tailMessageId || seenSessionIds.has(session.id)) continue;
               seenSessionIds.add(session.id);
@@ -3720,7 +3765,9 @@ function App(
       style={{
         flex: 1,
         minHeight: 0,
-        backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+        backgroundColor: useResolvedTheme().terminal
+          ? useResolvedTheme().colors.background
+          : useResolvedTheme().surfaces.canvas.background,
       }}
     >
       <If when={!terminal && (topChromeBar || !settingsOpened())}>
@@ -3730,6 +3777,7 @@ function App(
             sidebarButton = node;
           }}
           expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
+          peeking={Boolean(sidebarHover?.shown()) || menuOpen()}
           toggle={toggleSidebar}
           hover={sidebarHover ? topChromeSidebar.hover : undefined}
         />
@@ -3752,7 +3800,7 @@ function App(
           }}
           prepareUsage={ensureLegacyNotesMigrated}
           vacate={vacate}
-          open={openAssistant}
+          open={openLauncherComposer}
           opened={launcherOpened}
           conversing={() => assistant() !== null}
           conversation={() => assistant()!.render()}
@@ -3885,12 +3933,19 @@ function App(
                   justifyContent: 'center',
                   paddingHorizontal: 12,
                   paddingVertical: 6,
-                  backgroundColor: C.raised,
+                  backgroundColor: useResolvedTheme().colors.raised,
                   borderBottomWidth: 1,
-                  borderBottomColor: C.lineSoft,
+                  borderBottomColor: useResolvedTheme().colors.lineSoft,
                 }}
               >
-                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
+                >
                   {tr('Reconnecting…')}
                 </Text>
               </View>
@@ -4016,12 +4071,19 @@ function App(
                   justifyContent: 'center',
                   paddingHorizontal: 12,
                   paddingVertical: 6,
-                  backgroundColor: C.raised,
+                  backgroundColor: useResolvedTheme().colors.raised,
                   borderBottomWidth: 1,
-                  borderBottomColor: C.lineSoft,
+                  borderBottomColor: useResolvedTheme().colors.lineSoft,
                 }}
               >
-                <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                <Text
+                  style={{
+                    fontSize: FONT_SIZES.small,
+                    color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'panel', {
+                      backdrop: useResolvedTheme().colors.raised,
+                    }).warning,
+                  }}
+                >
                   {tr('Reconnecting…')}
                 </Text>
               </View>
@@ -4117,7 +4179,9 @@ function App(
                 style={{
                   flex: 1,
                   minHeight: 0,
-                  backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                  backgroundColor: useResolvedTheme().terminal
+                    ? useResolvedTheme().colors.background
+                    : useResolvedTheme().surfaces.canvas.background,
                 }}
               >
                 <View
@@ -4136,12 +4200,13 @@ function App(
                   }}
                 >
                   <Button
-                    surface="subtle"
+                    emphasis="subtle"
+                    surface="canvas"
                     accessibilityLabel={tr('Back to app')}
                     onPress={closeSettings}
                     style={{
-                      ...controlStyle(),
-                      ...(platform.idiom === 'terminal'
+                      ...resolveControlStyle(useResolvedTheme()),
+                      ...(useResolvedTheme().terminal
                         ? {
                             minHeight: 16,
                             paddingHorizontal: 8,
@@ -4153,15 +4218,31 @@ function App(
                             height: sidebarRowHeight(),
                             paddingHorizontal: 8,
                             paddingVertical: 0,
-                            borderRadius: radius(CONTROL_RADIUS),
+                            borderRadius: resolveThemeNominalRadius(
+                              useResolvedTheme(),
+                              CONTROL_RADIUS,
+                            ),
                           }),
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'flex-start',
                       gap: 8,
                     }}
                   >
-                    <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
-                    <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
+                    <Icon
+                      name="back"
+                      size={sidebarIconSize()}
+                      color={
+                        resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').secondary
+                      }
+                    />
+                    <Text
+                      style={{
+                        ...resolveSidebarLabelStyle(useResolvedTheme()),
+                        color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                          .secondary,
+                      }}
+                    >
                       {tr('Back to app')}
                     </Text>
                   </Button>
@@ -4186,9 +4267,10 @@ function App(
                     >
                       <Text
                         style={{
-                          fontSize: fontSizes.body,
-                          fontWeight: fontWeights.medium,
-                          color: C.text,
+                          fontSize: FONT_SIZES.body,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .text,
                         }}
                       >
                         {(() => {
@@ -4200,7 +4282,13 @@ function App(
                             : tr('Settings');
                         })()}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <Text
+                        style={{
+                          ...resolveMenuDetailTextStyle(useResolvedTheme()),
+                          color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas')
+                            .muted,
+                        }}
+                      >
                         {(() => {
                           const err = settingsPendingError();
                           if (err != null) {
@@ -4216,14 +4304,22 @@ function App(
                       </Text>
                       <If when={settingsPendingError() != null}>
                         <Button
+                          emphasis="subtle"
+                          surface="canvas"
                           accessibilityLabel={tr('Retry')}
                           onPress={() => settingsPendingRuntime()?.retryUpdates()}
-                          style={controlStyle()}
-                          hoverStyle={controlHoverStyle()}
-                          focusStyle={quietFocusStyle()}
-                          activeStyle={quietActiveStyle()}
+                          style={resolveControlStyle(useResolvedTheme())}
+                          focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
                         >
-                          <Text style={{ ...bodyTextStyle, color: C.accentText }}>
+                          <Text
+                            style={{
+                              ...bodyTextStyle(),
+                              color: resolveInteractiveSurfaceTextColors(
+                                useResolvedTheme(),
+                                'canvas',
+                              ).accent,
+                            }}
+                          >
                             {tr('Retry')}
                           </Text>
                         </Button>
@@ -4308,32 +4404,55 @@ function App(
             gap: 8,
             paddingHorizontal: 16,
             paddingVertical: 4,
-            backgroundColor: C.chrome,
+            backgroundColor: useResolvedTheme().surfaces.canvas.background,
           }}
         >
-          <Text style={[{ ...bodyTextStyle, flex: 1, color: C.warning }, { userSelect: 'text' }]}>
+          <Text
+            style={[
+              {
+                ...bodyTextStyle(),
+                flex: 1,
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').warning,
+              },
+              { userSelect: 'text' },
+            ]}
+          >
             {tr('Connection interrupted. Reconnect to continue; your draft is kept.')}
             {connectionDetails() ? `\n${connectionDiagnostic()}` : ''}
           </Text>
           <Button
+            emphasis="subtle"
+            surface="canvas"
             accessibilityLabel={tr('Details')}
             onPress={() => connectionDetails.set(!connectionDetails())}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
+            style={resolveControlStyle(useResolvedTheme())}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Details')}</Text>
+            <Text
+              style={{
+                ...bodyTextStyle(),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').secondary,
+              }}
+            >
+              {tr('Details')}
+            </Text>
           </Button>
           <Button
+            emphasis="subtle"
+            surface="canvas"
             accessibilityLabel={tr('Retry')}
             onPress={runtime.retryUpdates}
-            style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={quietFocusStyle()}
-            activeStyle={quietActiveStyle()}
+            style={resolveControlStyle(useResolvedTheme())}
+            focusVisibleStyle={resolveFocusRingStyle(useResolvedTheme())}
           >
-            <Text style={{ ...bodyTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+            <Text
+              style={{
+                ...bodyTextStyle(),
+                color: resolveInteractiveSurfaceTextColors(useResolvedTheme(), 'canvas').accent,
+              }}
+            >
+              {tr('Retry')}
+            </Text>
           </Button>
         </View>
       </If>
@@ -4436,7 +4555,26 @@ function App(
         />
       </HostProvider>
       <Toaster />
-      <HoldDictationOverlay />
+      <If
+        when={
+          desktopAvailable &&
+          (platform.os === 'macos' || platform.os === 'windows') &&
+          nativeShell.available()
+        }
+      >
+        <HostProvider value={appHost}>
+          <BakaNavigationProvider value={bakaNavigation}>
+            <BakaCapsuleWindow
+              work={work}
+              visible={desktopCapsule.set}
+              tray={floatingCapsuleTray.set}
+              conversation={(input) =>
+                runtime.renderView(configuration.session, conversationSessionView, input)
+              }
+            />
+          </BakaNavigationProvider>
+        </HostProvider>
+      </If>
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
@@ -4506,6 +4644,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   );
   return {
     exports: {
+      bakaRealtime: {
+        kind: 'settings',
+        search: realtimeSearch,
+        render: ({ input }) => (
+          <BakaRealtimeSettings quick={quick} input={input as SettingsPageInput | undefined} />
+        ),
+      },
       quickTools: {
         kind: 'settings',
         search: () => quickSettingsItems(quick),
@@ -4530,7 +4675,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
     },
     prepareReload: async () => {
-      await quick.whenIdle();
+      await Promise.all([quick.whenIdle(), realtime.stop()]);
       return prepare();
     },
   };

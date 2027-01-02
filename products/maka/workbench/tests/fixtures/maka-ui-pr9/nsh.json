@@ -1,0 +1,5 @@
+{
+  "resolve": {
+    "conditions": ["worker"]
+  }
+}

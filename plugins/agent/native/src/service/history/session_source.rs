@@ -32,21 +32,30 @@ use serde::{Deserialize, Serialize};
 struct SourceCursor {
     session_id: String,
     through: u64,
-    position: wire::HistoryRowAddress,
+    position: SourcePosition,
     offset: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum SourcePosition {
+    Row(wire::HistoryRowAddress),
+    Delivered { message_id: String },
 }
 
 impl SourceCursor {
     fn resolve(input: SessionReadInput) -> Result<Self, String> {
-        if input.position.is_some()
-            || input.message_id.is_some()
-            || input.anchor.is_some()
-            || input.search_query.is_some()
-        {
-            return Err("Source view accepts only sessionId and row, or the returned next".into());
+        if input.position.is_some() || input.anchor.is_some() || input.search_query.is_some() {
+            return Err("Source view accepts sessionId and row or delivered messageId, or the returned next".into());
         }
-        match (input.session_id, input.row, input.cursor) {
-            (Some(session_id), Some(row), None) if !session_id.trim().is_empty() => {
+        match (input.session_id, input.row, input.cursor, input.message_id) {
+            (Some(session_id), None, None, Some(message_id)) => Ok(Self {
+                session_id,
+                through: 0,
+                position: SourcePosition::Delivered { message_id },
+                offset: 0,
+            }),
+            (Some(session_id), Some(row), None, None) if !session_id.trim().is_empty() => {
                 if row.field != wire::HistoryField::Body {
                     return Err("agent_history_field_invalid".into());
                 }
@@ -56,17 +65,17 @@ impl SourceCursor {
                         .through
                         .filter(|n| *n > 0)
                         .ok_or("Source view requires row.through")?,
-                    position: row.position,
+                    position: SourcePosition::Row(row.position),
                     offset: 0,
                 })
             }
-            (None, None, Some(token)) if token.len() <= MAX_PAGE_CHARS => {
+            (None, None, Some(token), None) if token.len() <= MAX_PAGE_CHARS => {
                 let bytes = URL_SAFE_NO_PAD
                     .decode(token)
                     .map_err(|_| "agent_cursor_invalid")?;
                 serde_json::from_slice(&bytes).map_err(|_| "agent_cursor_invalid".into())
             }
-            _ => Err("Source view requires sessionId and row, or the returned next".into()),
+            _ => Err("Source view requires sessionId and row or delivered messageId, or the returned next".into()),
         }
     }
 
@@ -85,22 +94,42 @@ pub(crate) async fn session_source(
 ) -> Result<SessionSourcePage, String> {
     let input = SourceCursor::resolve(input)?;
     let history = open(owner, scope, &input.session_id).await?;
+    let position = match &input.position {
+        SourcePosition::Row(position) => position,
+        SourcePosition::Delivered { message_id } => {
+            let body = owner
+                .delivered_worker_text(scope, &input.session_id, message_id)
+                .await?;
+            let text = body
+                .get(usize::try_from(input.offset).map_err(|_| "agent_cursor_invalid")?..)
+                .ok_or("agent_cursor_invalid")?
+                .to_owned();
+            check_cancelled(scope)?;
+            let excerpt = source::RenderedExcerpt {
+                offset: input.offset,
+                total: body.len() as u64,
+                text,
+                format: wire::SourceFormat::Text,
+            };
+            return page(input, SessionSourceRole::Assistant, excerpt);
+        }
+    };
     let cut = cut(&history, Some(input.through)).await?;
     let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     check_cancelled(scope)?;
     let (item, order) = tree
-        .item_with_order(&input.position)
+        .item_with_order(position)
         .await
         .map_err(|e| e.to_string())?;
     let data = tree
-        .source_for_path(input.position.path(), source::snapshot_id(&input.position))
+        .source_for_path(position.path(), source::snapshot_id(position))
         .await
         .map_err(|e| e.to_string())?;
     let row = match &item {
         SourceItem::Canonical(fact) => {
-            projection::message_row(&data, fact, &input.position, &scope.cancellation)
+            projection::message_row(&data, fact, position, &scope.cancellation)
                 .await?
                 .ok_or("agent_history_field_invalid")?
         }
@@ -117,7 +146,7 @@ pub(crate) async fn session_source(
                 message,
                 *message_ordinal,
                 *part_ordinal,
-                input.position.clone(),
+                position.clone(),
                 order,
                 &scope.cancellation,
             )

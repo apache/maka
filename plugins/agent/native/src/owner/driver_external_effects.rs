@@ -3208,8 +3208,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn external_history_resource_paginates_scrubs_excluded_memory_and_enforces_task_isolation()
-     {
+    async fn external_history_resource_paginates_and_enforces_task_isolation() {
         use crate::executor::external::{Inputs as _, PreparedHistory};
         use maka_agent_facts::{
             durable::Terminal,
@@ -3395,7 +3394,7 @@ mod tests {
             .expect("finish seed run")
             .head;
 
-        // Admit Run 2 under MemoryAdmission::Excluded with an active external task.
+        // Admit Run 2 with an active external task.
         let input_blob = message_input_blob("continue after recovery");
         let session = host.owner.session(&session_id).await.expect("load session");
         let spec: RunSpec = serde_json::from_value(json!({
@@ -3422,7 +3421,7 @@ mod tests {
             "collaboration": "agent",
             "language": "en",
             "toolDiscovery": false,
-            "memoryAdmission": "excluded",
+            "memoryAdmission": "disabled",
             "automaticMemoryEpoch": null,
             "systemPrompt": empty.reference(),
             "toolSelection": empty.reference(),
@@ -3506,9 +3505,10 @@ mod tests {
             .prepare_inline_or_resource(task, None, 32 * 1024)
             .await
             .expect("prepare resource");
-        let PreparedHistory::Resource(fully_read) = prepared else {
+        let PreparedHistory::Resource(delivery) = prepared else {
             panic!("expected PreparedHistory::Resource");
         };
+        let fully_read = delivery.fully_read;
         assert!(!fully_read.load(std::sync::atomic::Ordering::Acquire));
 
         // Record an active external Read effect for this task so native_call authenticates it.
@@ -3685,10 +3685,6 @@ mod tests {
         assert!(combined.contains("SEED_START_MARKER"));
         assert!(combined.contains("SEED_END_MARKER"));
         assert!(combined.contains("TOOL_OUTPUT_PRESERVED_MARKER"));
-        assert!(
-            !combined.contains("PRIVATE_LIST_RESULT_SECRET_TOKEN"),
-            "MemoryAdmission::Excluded must scrub ManageMemory results across all resource pages"
-        );
 
         // Wrong task ID must be rejected even from an authenticated active external call.
         let other_task = ExternalTaskId::new();
@@ -3850,7 +3846,6 @@ mod tests {
                 &history,
                 &snapshot.cut,
                 snapshot.after_run,
-                true,
                 &mut full_bytes,
                 &stop,
             )
@@ -3885,7 +3880,6 @@ mod tests {
                     &history,
                     &snapshot.cut,
                     snapshot.after_run,
-                    true,
                     &req,
                     MAX_PAGE_CHARS,
                     &snapshot.digest,
@@ -3968,7 +3962,7 @@ mod tests {
             tool_output::ToolOutput,
         };
 
-        async fn measure_single_large_row(scale: usize) -> (usize, usize, usize, usize, bool) {
+        async fn measure_single_large_row(scale: usize) -> (usize, usize, usize, bool) {
             let host = TestHost::open(NativeRegistry::default()).await;
             let (session_id, _) = host.create_session("Single Large Tool Result").await;
             let empty = ContentBlob::json(&json!({})).expect("empty blob");
@@ -4162,7 +4156,6 @@ mod tests {
                 &history,
                 &snapshot.cut,
                 snapshot.after_run,
-                true,
                 &mut full_bytes,
                 &stop,
             )
@@ -4171,7 +4164,6 @@ mod tests {
             let full_text = String::from_utf8(full_bytes).expect("utf8 full text");
             assert!(full_text.contains("TOOL_RESULT_HEAD"));
             assert!(full_text.contains("TOOL_RESULT_TAIL"));
-            assert!(!full_text.contains("STREAMED_SECRET_FACT_MUST_BE_STRIPPED"));
 
             let uri = ResourceAddress::ExternalHistory(task.to_string())
                 .canonical_path()
@@ -4179,7 +4171,6 @@ mod tests {
             let mut next_path = Some(uri);
             let mut pages = 0usize;
             let mut total_bytes_processed = 0usize;
-            let mut max_classify_budget_bytes = 0usize;
             let mut reconstructed = String::new();
             let mut prev_end_line: Option<usize> = None;
             let mut prev_partial_line = false;
@@ -4202,7 +4193,6 @@ mod tests {
                     &history,
                     &snapshot.cut,
                     snapshot.after_run,
-                    true,
                     &req,
                     MAX_PAGE_CHARS,
                     &snapshot.digest,
@@ -4214,8 +4204,6 @@ mod tests {
                 .expect("incremental page");
                 drop(active_stream);
                 total_bytes_processed += out.stats.bytes_processed;
-                max_classify_budget_bytes =
-                    max_classify_budget_bytes.max(out.stats.max_classify_budget_bytes);
                 snapshot.record_progress(
                     out.next_resume,
                     out.result.start_utf16,
@@ -4245,28 +4233,17 @@ mod tests {
                 pages,
                 full_text.len(),
                 total_bytes_processed,
-                max_classify_budget_bytes,
                 saw_midline_to_newline,
             )
         }
 
-        let (small_pages, small_len, small_bytes, small_classify_peak, small_midline_nl) =
+        let (small_pages, small_len, small_bytes, small_midline_nl) =
             measure_single_large_row(1).await;
-        let (large_pages, large_len, large_bytes, large_classify_peak, large_midline_nl) =
+        let (large_pages, large_len, large_bytes, large_midline_nl) =
             measure_single_large_row(4).await;
         assert!(small_midline_nl && large_midline_nl);
         assert!(small_pages >= 12, "small_pages={small_pages}");
         assert!(large_pages >= 45, "large_pages={large_pages}");
-        // Upstream classification must stay O(1) bounded via pull-JSON SourceBudget regardless
-        // of single-result growth (1x ~85 KiB vs 4x ~340 KiB).
-        assert!(
-            small_classify_peak > 0 && large_classify_peak <= 128 * 1024,
-            "classification budget peak must stay O(1) bounded: small={small_classify_peak}, large={large_classify_peak}"
-        );
-        assert_eq!(
-            large_classify_peak, small_classify_peak,
-            "classification peak allocation must not grow with single tool-result size"
-        );
         // Single-row pagination across P pages must stay ~1x O(P), never O(P^2).
         assert!(
             large_bytes <= large_len + 64 * 1024,
@@ -4371,7 +4348,6 @@ mod tests {
             &history,
             &snapshot.cut,
             snapshot.after_run,
-            true,
             &mut full_bytes,
             &stop,
         )
@@ -4400,7 +4376,6 @@ mod tests {
             &history,
             &snapshot.cut,
             snapshot.after_run,
-            true,
             &req,
             MAX_PAGE_CHARS,
             &snapshot.digest,
@@ -4419,316 +4394,6 @@ mod tests {
             "cold seek must prune preceding spans instead of retaining all traversed rows: retained={}",
             out.stats.max_retained_chunks
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn external_history_text_fallback_exclusion_is_consistent_across_64kib_boundary() {
-        use crate::executor::external::{Inputs as _, PreparedHistory};
-        use maka_agent_facts::{
-            durable::Terminal,
-            external_effects::StoredExternalReturn,
-            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
-            tool_output::ToolOutput,
-        };
-
-        let host = TestHost::open(NativeRegistry::default()).await;
-        let (session_id, _) = host.create_session("Consistent 64 KiB Exclusion").await;
-        let empty = ContentBlob::json(&json!({})).expect("empty blob");
-
-        // Build the exact same ManageMemory JSON text shape (including escaped quotes and
-        // multibyte UTF-8) on BOTH sides of the 64 KiB threshold, plus a malformed truncated
-        // > 64 KiB JSON text payload that must NOT be falsely suppressed.
-        let small_entries: Vec<serde_json::Value> = (0..5)
-            .map(|i| {
-                json!({
-                    "id": format!("mem-small-{i}"),
-                    "text": format!("条目 \"quoted\" 🚀 SMALL_SECRET_{i}")
-                })
-            })
-            .collect();
-        let small_manage_memory_text = serde_json::to_string(&json!({
-            "ok": true,
-            "counts": { "maxPinned": 12, "pinned": 5 },
-            "entries": small_entries,
-        }))
-        .expect("serialize small manage memory text");
-        assert!(small_manage_memory_text.len() < 4 * 1024);
-
-        let large_entries: Vec<serde_json::Value> = (0..1_400)
-            .map(|i| {
-                json!({
-                    "id": format!("mem-large-{i:04}"),
-                    "text": format!("条目 \"quoted\" 🚀 LARGE_SECRET_{i:04} 0123456789abcdef")
-                })
-            })
-            .collect();
-        let large_manage_memory_text = serde_json::to_string(&json!({
-            "ok": true,
-            "counts": { "maxPinned": 12, "pinned": 1400 },
-            "entries": large_entries,
-        }))
-        .expect("serialize large manage memory text");
-        assert!(
-            large_manage_memory_text.len() > 80 * 1024,
-            "expected > 80 KiB payload, got {}",
-            large_manage_memory_text.len()
-        );
-
-        let malformed_large_text = format!(
-            "{{\"ok\":true,\"counts\":{{\"maxPinned\":12}},\"entries\":[\"MALFORMED_KEEP_MARKER_{}\"]",
-            "x".repeat(70 * 1024)
-        );
-        assert!(serde_json::from_str::<serde_json::Value>(&malformed_large_text).is_err());
-
-        let payloads = [
-            ("small_mm", small_manage_memory_text),
-            ("large_mm", large_manage_memory_text),
-            ("malformed_large", malformed_large_text),
-        ];
-
-        for (idx, (tag, text_payload)) in payloads.into_iter().enumerate() {
-            let base_ts = 1_000 + (idx as i64) * 100;
-            let (seed_run, seed_spec, seed_claim, seed_head, seed_task, seed_act, _) = host
-                .admit_external_task(&session_id, &format!("TURN_{tag}"), &empty, base_ts)
-                .await;
-            let op = Uuid::new_v4();
-            let key = ExternalEffectKey {
-                task: seed_task,
-                operation: op,
-            };
-            let tool_def = ToolDefinition {
-                name: "tool_wrapper".into(),
-                description: "text fallback wrapper".into(),
-                input_schema: json!({ "type": "object" }),
-                output_schema: None,
-                provider: None,
-                freeform: None,
-            };
-            let def_blob = ContentBlob::json(&tool_def).expect("def blob");
-            let descriptor = ExternalEffectDescriptor {
-                schema_version: SCHEMA_VERSION,
-                protocol: PROTOCOL.into(),
-                execution: ExecutionIdentity {
-                    session_id: session_id.clone(),
-                    turn_id: seed_spec.turn_id.clone(),
-                    run_id: seed_run,
-                },
-                key,
-                origin: ToolOrigin::External {
-                    task: seed_task,
-                    operation: op,
-                    package_id: "maka.agent.agent".into(),
-                    entry_id: "external".into(),
-                    activation: seed_act,
-                },
-                operation_id: format!("external:{seed_task}:{op}"),
-                name: "tool_wrapper".into(),
-                input: json!({ "tag": tag }),
-                definition: tool_def,
-                catalog_digest: empty.reference().digest.clone(),
-                resources: vec![],
-            };
-            let stored_desc = StoredExternalEffectDescriptor::with_definition_ref(
-                &descriptor,
-                def_blob.reference().clone(),
-            );
-            let desc_blob = ContentBlob::json(&stored_desc).expect("desc blob");
-            let output = ToolOutput::Text(text_payload.clone());
-            let projection = DurableToolProjection::Text { text: text_payload };
-            let ret_blob = ContentBlob::json(&StoredExternalReturn::from_output(
-                &output,
-                false,
-                &projection,
-                vec![],
-                None,
-            ))
-            .expect("return blob");
-            let _ = host
-                .state
-                .append(
-                    &seed_claim,
-                    seed_head,
-                    vec![
-                        Change::new(
-                            Fact::ExternalEffect {
-                                event: ExternalEffectEvent::Prepared {
-                                    key,
-                                    descriptor: desc_blob.reference().clone(),
-                                },
-                            },
-                            UnixMillis(base_ts + 10),
-                        ),
-                        Change::new(
-                            Fact::ExternalEffect {
-                                event: ExternalEffectEvent::Admitted {
-                                    key,
-                                    approval: None,
-                                },
-                            },
-                            UnixMillis(base_ts + 20),
-                        ),
-                        Change::new(
-                            Fact::ExternalEffect {
-                                event: ExternalEffectEvent::CleanupObserved {
-                                    key,
-                                    cleanup:
-                                        maka_plugin_core::operation::OperationCleanup::Confirmed,
-                                },
-                            },
-                            UnixMillis(base_ts + 25),
-                        ),
-                        Change::new(
-                            Fact::ExternalEffect {
-                                event: ExternalEffectEvent::Returned {
-                                    key,
-                                    output: ret_blob.reference().clone(),
-                                    finish_turn: false,
-                                },
-                            },
-                            UnixMillis(base_ts + 30),
-                        ),
-                        Change::new(
-                            Fact::ExternalTaskClosed {
-                                task: seed_task,
-                                outcome: Terminal::Completed,
-                                diagnostic: None,
-                                final_message: None,
-                            },
-                            UnixMillis(base_ts + 40),
-                        ),
-                        Change::new(
-                            Fact::ExternalTaskCleanupObserved {
-                                task: seed_task,
-                                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-                            },
-                            UnixMillis(base_ts + 45),
-                        ),
-                        Change::new(
-                            Fact::RunTerminated {
-                                terminal: Terminal::Completed,
-                                diagnostic: None,
-                            },
-                            UnixMillis(base_ts + 50),
-                        ),
-                    ],
-                    vec![def_blob, desc_blob, ret_blob],
-                )
-                .await
-                .expect("append text fallback run");
-        }
-
-        let (_run, spec, claim, _head, task, _, _) = host
-            .admit_external_task(&session_id, "inspect 64k consistency", &empty, 10_000)
-            .await;
-        let session = host.owner.session(&session_id).await.expect("load session");
-        let lease = host
-            .owner
-            .current_work_scope(&session_id, &session.configuration)
-            .await
-            .expect("work scope")
-            .accept(CancellationToken::new())
-            .0;
-        let access = host
-            .owner
-            .run_access(spec, claim.clone(), &lease)
-            .expect("run access");
-        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
-            host.owner.clone(),
-            access.clone(),
-            claim,
-        )
-        .expect("native inputs");
-        let prepared = inputs
-            .prepare_inline_or_resource(task, None, 32 * 1024)
-            .await
-            .expect("prepare resource");
-        assert!(matches!(prepared, PreparedHistory::Resource(_)));
-        let snapshot = access
-            .external_history_snapshot(task)
-            .expect("bound snapshot");
-        let history = host
-            .state
-            .session_history(host.owner.run_owner(), session_id.clone());
-        let stop = CancellationToken::new();
-
-        // Check both readable_context_into AND paginated readable_context_page.
-        let mut full_bytes = Vec::new();
-        crate::service::history::readable_context_into(
-            &history,
-            &snapshot.cut,
-            snapshot.after_run,
-            true,
-            &mut full_bytes,
-            &stop,
-        )
-        .await
-        .expect("full readable_context_into");
-        let full_text = String::from_utf8(full_bytes).expect("utf8");
-        assert!(
-            !full_text.contains("SMALL_SECRET_"),
-            "small ManageMemory JSON text fallback must be excluded"
-        );
-        assert!(
-            !full_text.contains("LARGE_SECRET_"),
-            "large (> 64 KiB) ManageMemory JSON text fallback must be excluded identically"
-        );
-        assert!(
-            full_text.contains("MALFORMED_KEEP_MARKER_"),
-            "malformed non-JSON text must not be falsely excluded"
-        );
-
-        let uri = ResourceAddress::ExternalHistory(task.to_string())
-            .canonical_path()
-            .expect("uri");
-        let mut next_path = Some(uri);
-        let mut reconstructed = String::new();
-        let mut prev_end_line: Option<usize> = None;
-        while let Some(path) = next_path.take() {
-            let mut req = ReadInput {
-                path,
-                offset: None,
-                limit: None,
-            }
-            .resolve()
-            .expect("resolve");
-            if !req.is_continuation() {
-                req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
-                    .expect("bind");
-            }
-            let resume = snapshot.select_resume(&req);
-            let mut active_stream = snapshot.active_stream().lock().await;
-            let out = crate::service::history::readable_context_page(
-                &history,
-                &snapshot.cut,
-                snapshot.after_run,
-                true,
-                &req,
-                MAX_PAGE_CHARS,
-                &snapshot.digest,
-                &resume,
-                &mut active_stream,
-                &stop,
-            )
-            .await
-            .expect("page");
-            drop(active_stream);
-            snapshot.record_progress(
-                out.next_resume,
-                out.result.start_utf16,
-                out.result.end_utf16,
-                out.result.reached_eof,
-            );
-            if let Some(end_line) = prev_end_line
-                && out.result.page.offset > end_line
-            {
-                reconstructed.push('\n');
-            }
-            reconstructed.push_str(&out.result.page.content);
-            prev_end_line =
-                Some(out.result.page.offset + out.result.page.content.matches('\n').count());
-            next_path = out.result.page.next.map(|next| next.path);
-        }
-        assert_eq!(reconstructed, full_text);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4818,7 +4483,9 @@ mod tests {
             .prepare_inline_or_resource(task, None, 2 * 1024)
             .await
             .expect("prepare resource");
-        assert!(matches!(prepared, PreparedHistory::Resource(_)));
+        let PreparedHistory::Resource(delivery) = prepared else {
+            panic!("expected PreparedHistory::Resource");
+        };
         let snapshot = access
             .external_history_snapshot(task)
             .expect("bound snapshot");
@@ -4972,6 +4639,10 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "cancelled read of buffered final page must leave delivery unconfirmed"
         );
+        assert!(
+            delivery.has_read_error() && !delivery.should_confirm_on_completion(),
+            "single cancelled Read must hold delivery cursor so normal turn completion does not swallow unread tail"
+        );
 
         // 3. Also test cancellation while blocked waiting for the active_stream lock.
         let held_guard = snapshot.active_stream().lock().await;
@@ -5003,6 +4674,10 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "lock-wait cancellation must leave delivery unconfirmed"
         );
+        assert!(
+            delivery.has_read_error() && !delivery.should_confirm_on_completion(),
+            "lock-wait cancellation must keep delivery cursor held"
+        );
 
         // 4. A subsequent live read of page 2 must still succeed and confirm delivery.
         let page2 = bound
@@ -5018,257 +4693,10 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "live read to EOF must confirm delivery"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn external_history_native_acp_tool_result_streams_field_text_classification() {
-        use crate::executor::external::{Inputs as _, PreparedHistory};
-        use maka_agent_facts::{
-            durable::Terminal,
-            executor::Output,
-            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
-        };
-
-        let host = TestHost::open(NativeRegistry::default()).await;
-        let (session_id, _) = host
-            .create_session("Native ACP Field::Text Classification")
-            .await;
-        let empty = ContentBlob::json(&json!({})).expect("empty blob");
-
-        // 1. Large (> 80 KiB) native ACP Output::ToolResult carrying ManageMemory JSON
-        //    with escaped quotes and multibyte UTF-8 (projected to Field::Text).
-        let mm_entries: Vec<serde_json::Value> = (0..1_400)
-            .map(|i| {
-                json!({
-                    "id": format!("mem-native-{i:04}"),
-                    "text": format!("原生条目 \"quoted\" 🚀 NATIVE_ACP_MM_SECRET_{i:04} 0123456789abcdef")
-                })
-            })
-            .collect();
-        let large_native_mm = serde_json::to_string(&json!({
-            "ok": true,
-            "counts": { "maxPinned": 12, "pinned": 1400 },
-            "entries": mm_entries,
-        }))
-        .expect("serialize native ManageMemory JSON");
-        assert!(large_native_mm.len() > 80 * 1024);
-
-        // 2. Large (> 80 KiB) ordinary native ACP Output::ToolResult with a Recall memory
-        //    fact line past 64 KiB (projected to Field::Text -> preserved minus Recall line).
-        let mut large_native_ordinary = String::from("NATIVE_ACP_KEEP_HEAD\n");
-        for i in 0..1_600 {
-            large_native_ordinary.push_str(&format!(
-                "native-output-line-{i:04}: abcdef0123456789abcdef0123456789\n"
-            ));
-        }
-        large_native_ordinary.push_str(
-            "Memory fact: {\"id\":\"m_native\",\"content\":\"NATIVE_ACP_RECALL_SECRET\"}\n",
-        );
-        large_native_ordinary.push_str("NATIVE_ACP_KEEP_TAIL\n");
-        assert!(large_native_ordinary.len() > 80 * 1024);
-
-        let (_, _, seed_claim, seed_head, seed_task, _, _) = host
-            .admit_external_task(&session_id, "native acp tool turn", &empty, 1_000)
-            .await;
-        let _ = host
-            .state
-            .append(
-                &seed_claim,
-                seed_head,
-                vec![
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task: seed_task,
-                            index: 0,
-                            output: Output::ToolStart {
-                                tool_call_id: "native-mm".into(),
-                                name: "native_tool".into(),
-                                input: json!({}),
-                            },
-                            model_time_ms: None,
-                        },
-                        UnixMillis(1_010),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task: seed_task,
-                            index: 1,
-                            output: Output::ToolResult {
-                                tool_call_id: "native-mm".into(),
-                                text: large_native_mm,
-                                is_error: false,
-                                details: None,
-                            },
-                            model_time_ms: None,
-                        },
-                        UnixMillis(1_015),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task: seed_task,
-                            index: 2,
-                            output: Output::ToolStart {
-                                tool_call_id: "native-ord".into(),
-                                name: "native_tool".into(),
-                                input: json!({}),
-                            },
-                            model_time_ms: None,
-                        },
-                        UnixMillis(1_020),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task: seed_task,
-                            index: 3,
-                            output: Output::ToolResult {
-                                tool_call_id: "native-ord".into(),
-                                text: large_native_ordinary,
-                                is_error: false,
-                                details: None,
-                            },
-                            model_time_ms: None,
-                        },
-                        UnixMillis(1_025),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskClosed {
-                            task: seed_task,
-                            outcome: Terminal::Completed,
-                            diagnostic: None,
-                            final_message: None,
-                        },
-                        UnixMillis(1_030),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskCleanupObserved {
-                            task: seed_task,
-                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-                        },
-                        UnixMillis(1_035),
-                    ),
-                    Change::new(
-                        Fact::RunTerminated {
-                            terminal: Terminal::Completed,
-                            diagnostic: None,
-                        },
-                        UnixMillis(1_040),
-                    ),
-                ],
-                vec![],
-            )
-            .await
-            .expect("append native ACP tool outputs");
-
-        let (_run, spec, claim, _head, task, _, _) = host
-            .admit_external_task(&session_id, "inspect native acp history", &empty, 2_000)
-            .await;
-        let session = host.owner.session(&session_id).await.expect("load session");
-        let lease = host
-            .owner
-            .current_work_scope(&session_id, &session.configuration)
-            .await
-            .expect("work scope")
-            .accept(CancellationToken::new())
-            .0;
-        let access = host
-            .owner
-            .run_access(spec, claim.clone(), &lease)
-            .expect("run access");
-        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
-            host.owner.clone(),
-            access.clone(),
-            claim,
-        )
-        .expect("native inputs");
-        let prepared = inputs
-            .prepare_inline_or_resource(task, None, 32 * 1024)
-            .await
-            .expect("prepare resource");
-        assert!(matches!(prepared, PreparedHistory::Resource(_)));
-        let snapshot = access
-            .external_history_snapshot(task)
-            .expect("bound snapshot");
-        let history = host
-            .state
-            .session_history(host.owner.run_owner(), session_id.clone());
-        let stop = CancellationToken::new();
-
-        let mut full_bytes = Vec::new();
-        crate::service::history::readable_context_into(
-            &history,
-            &snapshot.cut,
-            snapshot.after_run,
-            true,
-            &mut full_bytes,
-            &stop,
-        )
-        .await
-        .expect("full readable_context_into");
-        let full_text = String::from_utf8(full_bytes).expect("utf8");
         assert!(
-            !full_text.contains("NATIVE_ACP_MM_SECRET_"),
-            "large native ACP ManageMemory Output::ToolResult must be excluded"
+            !delivery.has_read_error() && delivery.should_confirm_on_completion(),
+            "live read to EOF after cancellation must clear read_error and confirm delivery"
         );
-        assert!(
-            !full_text.contains("NATIVE_ACP_RECALL_SECRET"),
-            "Recall memory fact inside large native ACP Output::ToolResult must be stripped"
-        );
-        assert!(full_text.contains("NATIVE_ACP_KEEP_HEAD"));
-        assert!(full_text.contains("NATIVE_ACP_KEEP_TAIL"));
-
-        // Verify incremental pagination matches readable_context_into byte-for-byte.
-        let uri = ResourceAddress::ExternalHistory(task.to_string())
-            .canonical_path()
-            .expect("uri");
-        let mut next_path = Some(uri);
-        let mut reconstructed = String::new();
-        let mut prev_end_line: Option<usize> = None;
-        while let Some(path) = next_path.take() {
-            let mut req = ReadInput {
-                path,
-                offset: None,
-                limit: None,
-            }
-            .resolve()
-            .expect("resolve");
-            if !req.is_continuation() {
-                req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
-                    .expect("bind");
-            }
-            let resume = snapshot.select_resume(&req);
-            let mut active_stream = snapshot.active_stream().lock().await;
-            let out = crate::service::history::readable_context_page(
-                &history,
-                &snapshot.cut,
-                snapshot.after_run,
-                true,
-                &req,
-                MAX_PAGE_CHARS,
-                &snapshot.digest,
-                &resume,
-                &mut active_stream,
-                &stop,
-            )
-            .await
-            .expect("page");
-            drop(active_stream);
-            snapshot.record_progress(
-                out.next_resume,
-                out.result.start_utf16,
-                out.result.end_utf16,
-                out.result.reached_eof,
-            );
-            if let Some(end_line) = prev_end_line
-                && out.result.page.offset > end_line
-            {
-                reconstructed.push('\n');
-            }
-            reconstructed.push_str(&out.result.page.content);
-            prev_end_line =
-                Some(out.result.page.offset + out.result.page.content.matches('\n').count());
-            next_path = out.result.page.next.map(|next| next.path);
-        }
-        assert_eq!(reconstructed, full_text);
     }
 
     async fn assert_external_archive_reads(
@@ -5438,5 +4866,86 @@ mod tests {
             read = next;
         }
         reconstructed
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_premature_producer_exit_errors_instead_of_faking_eof() {
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session, _) = host.create_session("Premature Producer Exit").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let (run, _, _, _, task, _, _) = host
+            .admit_external_task(&session, "seed", &empty, 1_000)
+            .await;
+        let history = host.state.session_history(host.owner.run_owner(), session);
+        let cut = history.capture_before(run).await.expect("capture cut");
+        let mut req = maka_agent_facts::read::ReadInput {
+            path: maka_agent_facts::read::ResourceAddress::ExternalHistory(task.to_string())
+                .canonical_path()
+                .unwrap(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        req.bind_resource(&maka_agent_facts::read::ResourceAddress::ExternalHistory(
+            task.to_string(),
+        ))
+        .unwrap();
+        let mut active_stream = Some(
+            crate::service::history::ActiveExternalHistoryStream::closed_without_eof_for_test(
+                b"partial chunk before producer crashed
+",
+            ),
+        );
+        let err = match crate::service::history::readable_context_page(
+            &history,
+            &cut,
+            None,
+            &req,
+            maka_agent_facts::read::MAX_PAGE_CHARS,
+            &hex::encode(uuid::Uuid::new_v4().as_bytes()),
+            &crate::service::history::ExternalHistoryResume::default(),
+            &mut active_stream,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(out) => panic!(
+                "producer exit without Eof frame must fail, got page with reached_eof={}",
+                out.result.reached_eof
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("before EOF"),
+            "expected premature EOF error message, got: {err}"
+        );
+        assert!(
+            active_stream.is_none(),
+            "failed stream must be dropped from cache"
+        );
+    }
+
+    #[test]
+    fn external_history_delivery_confirmation_advances_clean_turns_and_holds_read_errors() {
+        let delivery = crate::executor::external::ExternalHistoryDelivery::default();
+        assert!(
+            delivery.should_confirm_on_completion(),
+            "clean turn completion without full read must advance cursor instead of replaying stale history"
+        );
+        delivery
+            .read_error
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            !delivery.should_confirm_on_completion(),
+            "stream read error without recovery must hold cursor so next turn can retry"
+        );
+        delivery
+            .fully_read
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            delivery.should_confirm_on_completion(),
+            "reaching full read after an earlier error confirms delivery"
+        );
     }
 }

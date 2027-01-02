@@ -333,3 +333,129 @@ test('live footer identity survives its history handoff but not a steer in the s
   assert.equal(liveHistoryTurn([user, work, followup], run), undefined);
   assert.notEqual(liveActivitySegment([user], { ...run, turnId: 'next' }), before);
 });
+
+test('Baka history isolates internal control origins while keeping worker receipts, session/cross_root messages, and tools', () => {
+  const triggerText =
+    'Check PR review\n\n[Trigger context]\nSummary: [[9263,"review",["PRR_1:2027-01-01T01:12:13Z"]]]\nData: {"pr":9263}';
+  const receipt = {
+    key: 'receipt',
+    first: {
+      role: 'user',
+      field: 'body',
+      origin: { kind: 'session_completion', sessionId: 'worker-1', messageId: 'm-1' },
+    },
+    text: '<worker_result>\nPR merged\n</worker_result>',
+  } as HistoryRow;
+  const peerSession = {
+    key: 'peer-session',
+    first: {
+      role: 'user',
+      field: 'body',
+      origin: {
+        kind: 'session',
+        execution: { sessionId: 'peer-1', turnId: 'pt-1', runId: 'pr-1' },
+      },
+    },
+    text: 'Peer agent message',
+  } as HistoryRow;
+  const crossRoot = {
+    key: 'cross-root',
+    first: {
+      role: 'user',
+      field: 'body',
+      origin: { kind: 'cross_root', rootId: 'r-1', sessionId: 's-1', hopCount: 1 },
+    },
+    text: 'Remote host update',
+  } as HistoryRow;
+  const rows = [
+    {
+      key: 'auto',
+      first: {
+        role: 'user',
+        field: 'body',
+        position: {
+          kind: 'snapshot',
+          path: [],
+          snapshot: 'snap-1',
+          sequence: 1,
+          fact: 'f',
+          itemIndex: 0,
+        },
+        origin: { kind: 'automation', automationId: 'a-1', title: 'PR watch' },
+      },
+      text: triggerText,
+    },
+    {
+      key: 'disc',
+      first: {
+        role: 'user',
+        field: 'body',
+        origin: { kind: 'discovery', taskId: 'd-1', title: 'Nightly scan' },
+      },
+      text: triggerText,
+    },
+    {
+      key: 'worker-wake',
+      first: {
+        role: 'user',
+        field: 'body',
+        origin: { kind: 'baka_worker', sessionId: 'worker-2' },
+      },
+      text: 'Internal worker wake',
+    },
+    {
+      key: 'disc-report',
+      first: {
+        role: 'user',
+        field: 'body',
+        origin: { kind: 'discovery_report', sessionId: 'worker-3' },
+      },
+      text: 'Internal discovery report',
+    },
+    {
+      key: 'delta',
+      first: {
+        role: 'user',
+        field: 'body',
+        origin: { kind: 'work_facts_delta' },
+      },
+      text: '<work_facts_delta/>',
+    },
+    {
+      key: 'goal',
+      first: {
+        role: 'user',
+        field: 'body',
+        origin: { kind: 'goal', goalId: 'g-1', objective: 'Ship release' },
+      },
+      text: 'Internal goal wake',
+    },
+    receipt,
+    peerSession,
+    crossRoot,
+    {
+      key: 'send-user',
+      first: {
+        tool: { toolUseId: 'send-1', call: { name: 'SendUser' } },
+      },
+      text: '',
+    },
+    {
+      key: 'sleep',
+      first: {
+        tool: { toolUseId: 'sleep-1', call: { name: 'sleep' } },
+      },
+      text: '',
+    },
+  ] as unknown as HistoryRow[];
+  assert.deepEqual(
+    bakaHistorySteps(rows, (key) => key),
+    [
+      { kind: 'body', key: 'body:receipt', row: receipt, projected: false },
+      { kind: 'body', key: 'body:peer-session', row: peerSession, projected: false },
+      { kind: 'body', key: 'body:cross-root', row: crossRoot, projected: false },
+      { kind: 'tool', key: 'tool:send-1', label: 'Send a message to the user', isError: false },
+      { kind: 'tool', key: 'tool:sleep-1', label: 'Wait for a new event', isError: false },
+    ],
+  );
+});

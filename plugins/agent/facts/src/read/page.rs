@@ -164,6 +164,19 @@ pub struct ReadPage {
     pub metadata: Option<super::ReadMetadata>,
 }
 
+impl ReadPage {
+    pub fn reached_source_end(&self, request: &ReadRequest) -> bool {
+        self.next.is_none()
+            && self.returned_lines > 0
+            && request.limit.is_none()
+            && request.started_at_head()
+            && self
+                .total_lines
+                .is_some_and(|total| self.offset.saturating_add(self.returned_lines) == total)
+            && (request.is_continuation() || (!self.content.is_empty() && !self.partial_line))
+    }
+}
+
 /// Serializes a ReadPage with continuation metadata before content without changing ReadPage's
 /// default wire order for non-compact consumers under workspace serde_json/preserve_order.
 pub(crate) struct CompactPage<'a>(pub(crate) &'a ReadPage);
@@ -346,9 +359,19 @@ pub struct TextPageScan<'a> {
 
 impl ReadRequest {
     fn cursor(&self, position: usize, digest: &str) -> String {
+        let head = if self.complete_from_start
+            && self.compact_body_bytes.is_none()
+            && matches!(
+                super::ResourceAddress::parse(&self.path),
+                Ok(Some(super::ResourceAddress::Session { .. }))
+            ) {
+            "&head=1"
+        } else {
+            ""
+        };
         let suffix = self.compact_body_bytes.map_or("", |_| "&compact=1");
         format!(
-            "{PREFIX}{}?at={position}&sha={digest}{suffix}",
+            "{PREFIX}{}?at={position}&sha={digest}{head}{suffix}",
             URL_SAFE_NO_PAD.encode(&self.path)
         )
     }
@@ -1112,5 +1135,66 @@ mod incremental_tests {
             .unwrap();
         scan.push("short text\n");
         assert_eq!(scan.finish(true).unwrap_err(), ReadError::InvalidPosition);
+    }
+
+    #[test]
+    fn head_cursor_marker_is_scoped_to_local_session_resources() {
+        let content = "line 0 payload\nline 1 payload\nline 2 payload\n".repeat(4);
+
+        let file_req = ReadInput {
+            path: "notes.md".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let file_next = file_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("file read should paginate");
+        assert!(
+            !file_next.path.contains("&head=1"),
+            "ordinary file cursor must stay free of session-only head marker: {}",
+            file_next.path
+        );
+
+        let misplaced = ReadInput {
+            path: format!("{}&head=1", file_next.path),
+            offset: None,
+            limit: None,
+        }
+        .resolve();
+        assert_eq!(misplaced.err(), Some(ReadError::InvalidContinuation));
+
+        let session_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_next = session_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("session read should paginate");
+        assert!(session_next.path.contains("&head=1"));
+        assert!(session_next.resolve().unwrap().started_at_head());
+
+        let session_offset_req = ReadInput {
+            path: "maka://session/w1".into(),
+            offset: Some(1),
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let session_offset_next = session_offset_req
+            .page_with_budget(&content, 120)
+            .unwrap()
+            .next
+            .expect("offset session read should paginate");
+        assert!(!session_offset_next.path.contains("&head=1"));
+        assert!(!session_offset_next.resolve().unwrap().started_at_head());
     }
 }

@@ -23,7 +23,10 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.MutableContextWrapper;
 import android.net.Uri;
+import android.os.Build;
 import android.view.MotionEvent;
+import android.view.RoundedCorner;
+import android.view.WindowInsets;
 
 /**
  * Package-private bridge inside {@code com.longbridge.nsh} that lets
@@ -44,6 +47,54 @@ public final class MakaHostBridge {
         this.handle = handle;
         this.view = view;
         this.shares = shares;
+        if (Build.VERSION.SDK_INT >= 31) {
+            view.setOnApplyWindowInsetsListener((v, insets) -> {
+                updateCornerInsets(insets);
+                return v.onApplyWindowInsets(insets);
+            });
+            view.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (r - l != oldR - oldL || b - t != oldB - oldT) {
+                    updateCornerInsets(v.getRootWindowInsets());
+                }
+            });
+        }
+    }
+
+    private int cornerTop;
+    private int cornerBottom;
+
+    @android.annotation.TargetApi(31)
+    private void updateCornerInsets(WindowInsets insets) {
+        if (insets == null || view.getWidth() == 0 || view.getHeight() == 0) return;
+        int[] bars = SafeInsets.from(view, insets);
+        int gutter = Math.round(16 * view.getResources().getDisplayMetrics().density);
+        int left = Math.max(gutter, bars[3]);
+        int right = view.getWidth() - Math.max(gutter, bars[1]);
+        int top = Math.max(0, Math.max(
+                clearance(insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT), left, 0),
+                clearance(insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT), right, 0)) - bars[0]);
+        int bottom = Math.max(0, Math.max(
+                clearance(insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT), left, view.getHeight()),
+                clearance(insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT), right, view.getHeight())) - bars[2]);
+        if (cornerTop != top || cornerBottom != bottom) {
+            cornerTop = top;
+            cornerBottom = bottom;
+            view.setAdditionalSafeAreaInsets(0, top, 0, bottom);
+        }
+    }
+
+    @android.annotation.TargetApi(31)
+    private static int clearance(RoundedCorner corner, int x, int edge) {
+        if (corner == null) return 0;
+        android.graphics.Point center = corner.getCenter();
+        int dx = x - center.x;
+        boolean left = corner.getPosition() == RoundedCorner.POSITION_TOP_LEFT ||
+                corner.getPosition() == RoundedCorner.POSITION_BOTTOM_LEFT;
+        if (left ? dx >= 0 : dx <= 0) return 0;
+        double radius = corner.getRadius();
+        // At the content gutter the safe edge follows the screen corner arc.
+        double dy = Math.sqrt(Math.max(0, radius * radius - (double) dx * dx));
+        return Math.max(0, (int) Math.ceil(Math.abs(edge - center.y) - dy));
     }
 
     public static void edgeToEdge(Activity activity) {

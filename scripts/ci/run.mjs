@@ -398,6 +398,7 @@ export function executor(
         '-p',
         'packages/plugin-sdk/tsconfig.acceptance.json',
       ]);
+      await node(['node_modules/typescript/bin/tsc', '-p', 'packages/maka-ui/tsconfig.json']);
       await node(['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json']);
       await node([
         'node_modules/typescript/bin/tsc',

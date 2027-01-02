@@ -17,10 +17,30 @@
  * under the License.
  */
 
-import { Button, dropdownMotionProps, PILL, radius, textTooltip } from './ui';
-import { inputAction, platform, Scroll, signal, Text, View } from 'nsh';
+import { inputAction, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Popover } from 'nsh/base';
-import { windowSize } from 'nsh';
+import {
+  Button,
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  PILL,
+  Tooltip,
+  dropdownMotionConfig,
+  lookRadius,
+  resolveButtonRecipe,
+  resolveComposerToolbarControlStyle,
+  resolveFloatingSurfaceStyle,
+  resolveMenuLabelStyle,
+  resolveMenuRowStyle,
+  resolveMenuSeparatorStyle,
+  resolveOpaqueLayer,
+  resolveReadableToneAcross,
+  resolveReadableToneForeground,
+  resolveSurfaceStatusForeground,
+  useResolvedTheme,
+  useUiShared,
+  type ResolvedTheme,
+} from '@maka-agent/ui';
 import type {
   AgentSession,
   AgentWorkspaceAccess,
@@ -34,32 +54,17 @@ import { useToolbarCompact } from './composerToolbar';
 import { delayed } from './delayed';
 import { Icon } from './Icon';
 import { displayText, tr } from './locale';
-import {
-  C,
-  captionTextStyle,
-  composerIconSlot,
-  composerToolbarChevronSize,
-  composerToolbarControlStyle,
-  composerToolbarIconSize,
-  controlDisabledStyle,
-  floatingStyle,
-  fontSizes,
-  fontWeights,
-  menuLabelStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  menuSeparatorStyle,
-} from './ui';
-const optionRowStyle = () => ({
-  ...menuRowStyle(),
+
+const optionRowStyle = (t: ResolvedTheme) => ({
+  ...resolveMenuRowStyle(t),
   alignItems: 'flex-start' as const,
-  paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
-  borderRadius: radius(8),
+  paddingVertical: t.terminal ? 8 : 6,
+  borderRadius: t.terminal ? 0 : lookRadius(t.look, 8),
 });
-const optionDescStyle = {
-  fontSize: fontSizes.caption,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
-};
+const optionDescStyle = (t: ResolvedTheme) => ({
+  fontSize: FONT_SIZES.caption,
+  lineHeight: t.terminal ? 16 : 15,
+});
 
 const accessChoices: AgentWorkspaceAccess[] = [
   'read_only',
@@ -75,7 +80,7 @@ export const accessLabel = (access: AgentWorkspaceAccess) =>
 const accessDetail = (access: AgentWorkspaceAccess) =>
   ({
     read_only: tr('Read files without changing the workspace.'),
-    workspace_write: tr('Read and write within the workspace.'),
+    workspace_write: tr('Read and write within the workspace, with network access.'),
     danger_full_access: tr('No sandbox; reads and writes any file.'),
   })[access];
 const accessIcon = {
@@ -113,13 +118,25 @@ export function SessionPermissionsSelect(props: {
     <View style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1 }}>
       <If when={props.owner === null && !props.pending}>
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="sheet"
           disabled
           accessibilityLabel={tr('Sandbox and approvals')}
-          tooltip={textTooltip(() => tr('Choose a conversation to change sandbox settings.'))}
-          style={composerToolbarControlStyle()}
-          disabledStyle={controlDisabledStyle}
+          tooltip={<Tooltip content={tr('Choose a conversation to change sandbox settings.')} />}
+          style={resolveComposerToolbarControlStyle(useResolvedTheme(), {
+            touch: useUiShared().isTouchIdiom(),
+          })}
         >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Sandbox')}</Text>
+          <Text
+            style={{
+              fontSize: FONT_SIZES.secondary,
+              lineHeight: useResolvedTheme().terminal ? 16 : 20,
+              color: useResolvedTheme().colors.muted,
+            }}
+          >
+            {tr('Sandbox')}
+          </Text>
         </Button>
       </If>
       <Each<SessionPermissions>
@@ -194,6 +211,8 @@ export function SessionPermissionsSelect(props: {
 }
 
 function PermissionsMenu(props: { owner: MenuOwner }) {
+  const theme = () => useResolvedTheme();
+  const shared = useUiShared();
   const owner = props.owner;
   const open = signal(false);
   // A save that settles quickly keeps the menu as it is. Choices made while
@@ -207,8 +226,77 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
     if (!owner.pending()) open.set(next);
   };
   const access = () => owner.snapshot()?.permissions.access ?? null;
-  const tone = () => (access() === 'danger_full_access' ? C.warning : C.secondary);
+  const triggerBackdrops = () => {
+    const t = theme();
+    const sheetBg = t.surfaces.sheet.background;
+    const panelBg = t.surfaces.panel.background;
+    const btn = resolveButtonRecipe(t, { emphasis: 'quiet', size: 'sm', surface: 'sheet' });
+    return [
+      sheetBg,
+      resolveOpaqueLayer(btn.hoverBackgroundColor, sheetBg),
+      resolveOpaqueLayer(btn.pressBackgroundColor, sheetBg),
+      panelBg,
+      resolveOpaqueLayer(t.surfaces.panel.states.hover, panelBg),
+      resolveOpaqueLayer(t.surfaces.panel.states.press, panelBg),
+    ];
+  };
+  const triggerFg = (role: 'warning' | 'secondary' | 'muted') => {
+    const t = theme();
+    return resolveReadableToneAcross(t.colors[role], triggerBackdrops(), t);
+  };
+  const tone = () =>
+    access() === 'danger_full_access' ? triggerFg('warning') : triggerFg('secondary');
+  const menuRowFg = (
+    role: 'text' | 'secondary' | 'muted' | 'accentText' | 'warning',
+    selected: boolean,
+  ) => {
+    const t = theme();
+    const bg = t.surfaces.floating.background;
+    const btn = resolveButtonRecipe(t, {
+      emphasis: 'quiet',
+      size: 'sm',
+      surface: 'floating',
+      selected,
+    });
+    const base = role === 'warning' ? t.colors.warning : t.surfaces.floating.foregrounds[role];
+    return resolveReadableToneAcross(
+      base,
+      [
+        resolveOpaqueLayer(btn.backgroundColor, bg),
+        resolveOpaqueLayer(btn.hoverBackgroundColor, bg),
+        resolveOpaqueLayer(btn.pressBackgroundColor, bg),
+      ],
+      t,
+    );
+  };
+  const noteStyle = () => {
+    const t = theme();
+    return {
+      fontSize: FONT_SIZES.caption,
+      lineHeight: t.terminal ? 16 : 15,
+      color: resolveReadableToneForeground(
+        t.surfaces.floating.foregrounds.muted,
+        t.surfaces.floating.background,
+        t,
+      ),
+      paddingHorizontal: 8,
+      paddingTop: 4,
+      paddingBottom: 6,
+    };
+  };
   const iconOnly = () => useToolbarCompact() && access() !== null;
+  const toolbarIconSize = () => (theme().terminal || shared.isTouchIdiom() ? 16 : 14);
+  const toolbarChevronSize = () => (theme().terminal ? 16 : 12);
+  const iconSlotSize = () => (theme().terminal ? 32 : shared.isTouchIdiom() ? 34 : 28);
+  const triggerTooltip = () =>
+    open()
+      ? undefined
+      : owner.snapshot()
+        ? access()
+          ? `${accessLabel(access()!)} · ${tr('Sandbox and approvals')}`
+          : tr('Sandbox and approvals')
+        : tr('Loading sandbox settings…');
+
   return (
     <Popover
       open={open()}
@@ -219,32 +307,37 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       align="start"
       offset={8}
       margin={8}
-      {...dropdownMotionProps('top', 'start')}
+      {...dropdownMotionConfig(theme(), 'top', 'start')}
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
-        ...floatingStyle(),
+        ...resolveFloatingSurfaceStyle(theme()),
         width: 340,
         maxHeight: Math.max(0, windowSize().height - 16),
       }}
       trigger={
         <Button
+          emphasis="quiet"
+          size="sm"
+          surface="sheet"
           disabled={disabled()}
           accessibilityLabel={tr('Sandbox and approvals')}
           // The open menu names itself; its trigger's tooltip would cover the menu.
-          tooltip={textTooltip(() =>
-            open()
-              ? undefined
-              : owner.snapshot()
-                ? access()
-                  ? `${accessLabel(access()!)} · ${tr('Sandbox and approvals')}`
-                  : tr('Sandbox and approvals')
-                : tr('Loading sandbox settings…'),
-          )}
+          tooltip={<Tooltip content={triggerTooltip()} />}
           style={
             iconOnly()
-              ? { ...composerIconSlot, borderRadius: radius(PILL) }
+              ? {
+                  width: iconSlotSize(),
+                  height: iconSlotSize(),
+                  minHeight: iconSlotSize(),
+                  paddingHorizontal: 0,
+                  paddingVertical: 0,
+                  flexShrink: 0,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: theme().terminal ? 0 : lookRadius(theme().look, PILL),
+                }
               : {
-                  ...composerToolbarControlStyle(),
+                  ...resolveComposerToolbarControlStyle(theme(), { touch: shared.isTouchIdiom() }),
                   maxWidth: '100%',
                   minWidth: 0,
                   flexDirection: 'row',
@@ -252,15 +345,20 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   gap: 4,
                 }
           }
-          disabledStyle={controlDisabledStyle}
         >
           <If when={access()}>
-            <Icon name={accessIcon[access()!]} size={composerToolbarIconSize} color={tone()} />
+            <Icon name={accessIcon[access()!]} size={toolbarIconSize()} color={tone()} />
           </If>
           <If when={!iconOnly()}>
             <Text
               style={[
-                { ...captionTextStyle, color: tone(), minWidth: 0, flexShrink: 1 },
+                {
+                  fontSize: FONT_SIZES.secondary,
+                  lineHeight: theme().terminal ? 16 : 20,
+                  color: tone(),
+                  minWidth: 0,
+                  flexShrink: 1,
+                },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -268,7 +366,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
             </Text>
           </If>
           <If when={!iconOnly()}>
-            <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+            <Icon name="down" size={toolbarChevronSize()} color={triggerFg('muted')} />
           </If>
         </Button>
       }
@@ -276,70 +374,88 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       <If when={owner.snapshot() !== null}>
         <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
           <View style={{ gap: 1 }}>
-            <Text style={menuLabelStyle()}>{tr('Sandbox')}</Text>
+            <Text style={resolveMenuLabelStyle(theme())}>{tr('Sandbox')}</Text>
             <Each<AgentWorkspaceAccess>
               of={accessChoices}
               key={(access: AgentWorkspaceAccess) => access}
             >
               {(access) => {
                 const checked = () => owner.snapshot()?.permissions.access === access();
-                const tone = () => (access() === 'danger_full_access' ? C.warning : undefined);
+                const isDanger = () => access() === 'danger_full_access';
                 return (
                   <Button
+                    emphasis="quiet"
+                    size="sm"
+                    surface="floating"
                     disabled={disabled()}
                     selected={checked()}
                     accessibilityLabel={
-                      access() === 'danger_full_access'
-                        ? tr('Full access · Sandbox off')
-                        : accessLabel(access())
+                      isDanger() ? tr('Full access · Sandbox off') : accessLabel(access())
                     }
                     onPress={inputAction(owner.select, {
                       snapshot: owner.snapshot()!,
                       change: { kind: 'access', value: access() },
                     })}
-                    style={optionRowStyle()}
-                    focusVisibleStyle={menuRowHoverStyle()}
-                    disabledStyle={controlDisabledStyle}
+                    style={optionRowStyle(theme())}
+                    focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                   >
-                    <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                    <View style={{ paddingTop: theme().terminal ? 0 : 2 }}>
                       <Icon
                         name={accessIcon[access()]}
                         size={14}
-                        color={tone() ?? (checked() ? C.accentText : C.secondary)}
+                        color={
+                          isDanger()
+                            ? menuRowFg('warning', checked())
+                            : checked()
+                              ? menuRowFg('accentText', true)
+                              : menuRowFg('secondary', false)
+                        }
                       />
                     </View>
                     <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
                       <Text
                         style={{
-                          fontSize: fontSizes.small,
-                          lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                          fontWeight: fontWeights.medium,
-                          color: tone() ?? C.text,
+                          fontSize: FONT_SIZES.small,
+                          lineHeight: theme().terminal ? 16 : 18,
+                          fontWeight: FONT_WEIGHTS.medium,
+                          color: isDanger()
+                            ? menuRowFg('warning', checked())
+                            : menuRowFg('text', checked()),
                         }}
                       >
                         {accessLabel(access())}
                       </Text>
-                      <Text style={{ ...optionDescStyle, color: tone() ?? C.muted }}>
+                      <Text
+                        style={{
+                          ...optionDescStyle(theme()),
+                          color: isDanger()
+                            ? menuRowFg('warning', checked())
+                            : menuRowFg('muted', checked()),
+                        }}
+                      >
                         {accessDetail(access())}
                       </Text>
                     </View>
                     <View
                       style={{
                         width: 16,
-                        paddingTop: platform.idiom === 'terminal' ? 0 : 2,
+                        paddingTop: theme().terminal ? 0 : 2,
                         alignItems: 'center',
                       }}
                     >
                       <If when={checked()}>
-                        <Icon name="check" size={14} color={C.accentText} />
+                        <Icon name="check" size={14} color={menuRowFg('accentText', true)} />
                       </If>
                     </View>
                   </Button>
                 );
               }}
             </Each>
-            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
             <Button
+              emphasis="quiet"
+              size="sm"
+              surface="floating"
               disabled={disabled()}
               selected={asking()}
               accessibilityLabel={tr('{label}: {state}', {
@@ -350,25 +466,24 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 snapshot: owner.snapshot()!,
                 change: { kind: 'requests', value: !asking() },
               })}
-              style={optionRowStyle()}
-              focusVisibleStyle={menuRowHoverStyle()}
-              disabledStyle={controlDisabledStyle}
+              style={optionRowStyle(theme())}
+              focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
             >
-              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
-                <Icon name="approval" size={14} color={C.secondary} />
+              <View style={{ paddingTop: theme().terminal ? 0 : 2 }}>
+                <Icon name="approval" size={14} color={menuRowFg('secondary', asking())} />
               </View>
               <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
                 <Text
                   style={{
-                    fontSize: fontSizes.small,
-                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                    fontWeight: fontWeights.medium,
-                    color: C.text,
+                    fontSize: FONT_SIZES.small,
+                    lineHeight: theme().terminal ? 16 : 18,
+                    fontWeight: FONT_WEIGHTS.medium,
+                    color: menuRowFg('text', asking()),
                   }}
                 >
                   {tr('Ask for approval')}
                 </Text>
-                <Text style={{ ...optionDescStyle, color: C.muted }}>
+                <Text style={{ ...optionDescStyle(theme()), color: menuRowFg('muted', asking()) }}>
                   {displayText({
                     fallback: 'Allow requests for additional workspace permissions.',
                     translations: {
@@ -378,17 +493,21 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   })}
                 </Text>
               </View>
-              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+              <View style={{ paddingTop: theme().terminal ? 0 : 2 }}>
                 <If
                   when={inherited()}
                   else={<ChoiceIndicator kind="switch" checked={asking()} disabled={disabled()} />}
                 >
-                  <Text style={{ ...optionDescStyle, color: C.muted }}>{tr('Default')}</Text>
+                  <Text
+                    style={{ ...optionDescStyle(theme()), color: menuRowFg('muted', asking()) }}
+                  >
+                    {tr('Default')}
+                  </Text>
                 </If>
               </View>
             </Button>
             <If when={owner.snapshot()?.host}>
-              <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+              <View style={[resolveMenuSeparatorStyle(theme()), { pointerEvents: 'none' }]} />
               <Each<'desktop' | 'browser'> of={['desktop', 'browser']} key={(name) => name}>
                 {(name) => {
                   const checked = () => owner.snapshot()?.host?.hostCapabilities?.[name()] === true;
@@ -411,6 +530,9 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                         });
                   return (
                     <Button
+                      emphasis="quiet"
+                      size="sm"
+                      surface="floating"
                       selected={checked()}
                       disabled={locked()}
                       accessibilityLabel={tr('{label}: {state}', {
@@ -425,22 +547,28 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                           value: !checked(),
                         },
                       })}
-                      style={optionRowStyle()}
-                      focusVisibleStyle={menuRowHoverStyle()}
-                      disabledStyle={controlDisabledStyle}
+                      style={optionRowStyle(theme())}
+                      focusVisibleStyle={{
+                        backgroundColor: theme().surfaces.floating.states.hover,
+                      }}
                     >
                       <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
                         <Text
                           style={{
-                            fontSize: fontSizes.small,
-                            lineHeight: platform.idiom === 'terminal' ? 16 : 18,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
+                            fontSize: FONT_SIZES.small,
+                            lineHeight: theme().terminal ? 16 : 18,
+                            fontWeight: FONT_WEIGHTS.medium,
+                            color: menuRowFg('text', checked()),
                           }}
                         >
                           {label()}
                         </Text>
-                        <Text style={{ ...optionDescStyle, color: C.muted }}>
+                        <Text
+                          style={{
+                            ...optionDescStyle(theme()),
+                            color: menuRowFg('muted', checked()),
+                          }}
+                        >
                           {name() === 'desktop'
                             ? displayText({
                                 fallback:
@@ -459,7 +587,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                               })}
                         </Text>
                       </View>
-                      <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                      <View style={{ paddingTop: theme().terminal ? 0 : 2 }}>
                         <ChoiceIndicator kind="switch" checked={checked()} disabled={locked()} />
                       </View>
                     </Button>
@@ -476,7 +604,15 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
               <Text style={noteStyle()}>{tr('Saving sandbox settings…')}</Text>
             </If>
             <If when={owner.error()}>
-              <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
+              <Text
+                style={[
+                  {
+                    ...noteStyle(),
+                    color: resolveSurfaceStatusForeground(theme(), 'floating', 'danger'),
+                  },
+                  { userSelect: 'text' },
+                ]}
+              >
                 {owner.error()}
               </Text>
             </If>
@@ -486,12 +622,3 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
     </Popover>
   );
 }
-
-const noteStyle = () => ({
-  fontSize: fontSizes.caption,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
-  color: C.muted,
-  paddingHorizontal: 8,
-  paddingTop: 4,
-  paddingBottom: 6,
-});

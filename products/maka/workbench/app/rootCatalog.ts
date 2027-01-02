@@ -34,7 +34,11 @@ import {
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
-import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import {
+  mergeMountedCatalogHead,
+  rejectsExcludeScheduled,
+  updateMountedCatalogStatus,
+} from './catalogStatus';
 import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
@@ -52,7 +56,7 @@ import {
 import { isObservationCancelled, UiError } from './text';
 import { collectUnread } from './unread';
 import { workForRoot } from './bakaWorkbench';
-import { mergeBakaChildren } from './conversationGroups';
+import { hiddenInConversations, workspaceSessions } from './sessionNesting';
 
 const PAGE_SIZE = 32;
 
@@ -552,7 +556,7 @@ export function createRootCatalog(
     const client = rootClient(read.root.rootId);
     const workerQuery = {
       kind: 'agent' as const,
-      filter: options?.desktopWorkbench ? ('all' as const) : ('active' as const),
+      filter: 'active' as const,
       includeArchived: false,
       scope: { kind: 'children' as const, sessionId },
     };
@@ -715,8 +719,10 @@ export function createRootCatalog(
           if (idChanged) {
             if (nextBakaId && read.root.rootId !== excludedCatalogRootId()) {
               watchBakaSelf(read, nextBakaId);
-              watchBakaWorkers(read, nextBakaId);
-              if (!options?.desktopWorkbench) watchBakaReceipts(read, nextBakaId);
+              if (!options?.desktopWorkbench) {
+                watchBakaWorkers(read, nextBakaId);
+                watchBakaReceipts(read, nextBakaId);
+              }
             } else {
               stopBakaSelf(read);
               stopBakaWorkers(read);
@@ -1062,8 +1068,13 @@ export function createRootCatalog(
 
   const recentMentions = async (rootId: string) => {
     const client = rootClient(rootId);
-    const input = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
-    const head = await client.query('agent', 'list', input);
+    const every = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
+    let input: typeof every & { excludeScheduled?: true } = { ...every, excludeScheduled: true };
+    const head = await client.query('agent', 'list', input).catch((reason) => {
+      if (!rejectsExcludeScheduled(reason)) throw reason;
+      input = every;
+      return client.query('agent', 'list', input);
+    });
     if (!head.after) return { sessions: head.sessions, complete: true };
     try {
       const next = await client.query('agent', 'list', {
@@ -1085,29 +1096,18 @@ export function createRootCatalog(
     );
     const loading = activeSources.some((read) => !read.window && !read.catalogError);
     const currentFilter = filter();
-    const ready = activeSources.flatMap(
-      ({ root, window, catalogError, bakaSessionId, bakaWorkers }) => {
-        if (!window) return [];
-        const loaded: CatalogSession[] = [...window.sessions.values()];
-        const work =
-          currentFilter === 'all' && options?.desktopWorkbench
-            ? workForRoot(root.rootId)
-            : undefined;
-        const sessions = work
-          ? mergeBakaChildren(loaded, bakaWorkers ?? [], work.native).filter(
-              (row) => row.id !== bakaSessionId,
-            )
-          : currentFilter === 'all' && bakaSessionId
-            ? loaded.filter(
-                (row) =>
-                  row.id !== bakaSessionId &&
-                  row.parentSessionId !== bakaSessionId &&
-                  !row.ancestorIds?.includes(bakaSessionId),
-              )
-            : loaded;
-        return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
-      },
-    );
+    const ready = activeSources.flatMap(({ root, window, catalogError, bakaSessionId }) => {
+      if (!window) return [];
+      const loaded: CatalogSession[] = [...window.sessions.values()];
+      const work =
+        currentFilter === 'all' && options?.desktopWorkbench ? workForRoot(root.rootId) : undefined;
+      const baka = work?.sessionId ?? bakaSessionId;
+      const sessions =
+        currentFilter === 'all'
+          ? workspaceSessions(loaded, baka ?? null, 'all', true, work?.native)
+          : loaded;
+      return [{ rootId: root.rootId, sessions, after: catalogError ? null : window.page.after }];
+    });
     return loading
       ? { rows: [], waitingFor: null, hasMore: false, loading }
       : { ...mergeCatalogHeads(ready, extent()), loading };
@@ -1234,12 +1234,16 @@ export function createRootCatalog(
       if (read.mirrored || rootId === excluded || !read.window || !read.bakaReady) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const eligible = collectUnread([...read.window.sessions.values()], {
-        isBaka: false,
-        sessionId: read.bakaSessionId ?? null,
-        through: 0,
-        readThrough: 0,
-      }).sessions;
+      const eligible = collectUnread(
+        [...read.window.sessions.values()],
+        {
+          isBaka: false,
+          sessionId: read.bakaSessionId ?? null,
+          through: 0,
+          readThrough: 0,
+        },
+        options?.desktopWorkbench ? workForRoot(rootId)?.native : undefined,
+      ).sessions;
       for (const session of eligible) {
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
@@ -1259,18 +1263,10 @@ export function createRootCatalog(
     for (const [rootId, read] of sources) {
       if (read.mirrored || rootId === excluded || !read.groupedSessions?.size) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const bakaSessionId = read.bakaSessionId;
       const snapshot = options?.desktopWorkbench ? workForRoot(rootId) : undefined;
+      const baka = snapshot?.sessionId ?? read.bakaSessionId;
       for (const session of read.groupedSessions.values()) {
-        if (
-          session.id === bakaSessionId ||
-          (snapshot
-            ? snapshot.native.has(session.id)
-            : bakaSessionId &&
-              (session.parentSessionId === bakaSessionId ||
-                session.ancestorIds?.includes(bakaSessionId)))
-        )
-          continue;
+        if (session.id === baka || hiddenInConversations(session, snapshot?.native, baka)) continue;
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
           session,

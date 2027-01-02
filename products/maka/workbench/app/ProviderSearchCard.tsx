@@ -30,7 +30,7 @@ import {
   ToolFieldDivider,
   type ToolSourceRef,
 } from './ToolSource';
-import { C, secondaryTextStyle } from './ui';
+import { FONT_SIZES, resolveSurfaceStatusForeground, useResolvedTheme } from '@maka-agent/ui';
 
 export function ProviderSearchCard(props: {
   args: ToolSourceRef;
@@ -41,6 +41,12 @@ export function ProviderSearchCard(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   isError: boolean;
 }) {
+  const theme = () => useResolvedTheme();
+  const secondaryStyle = () => ({
+    fontSize: FONT_SIZES.secondary,
+    lineHeight: theme().terminal ? 16 : 20,
+  });
+  const dangerFg = () => resolveSurfaceStatusForeground(theme(), 'sheet', 'danger');
   const host = useHost();
   const args = createToolSource(host, props.args, props.sessionId, props.through);
   const output =
@@ -58,7 +64,7 @@ export function ProviderSearchCard(props: {
         <View style={{ gap: 8 }}>
           <Each of={search().queries} key={(query) => query}>
             {(query) => (
-              <Text style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}>
+              <Text style={{ ...secondaryStyle(), color: theme().colors.text, userSelect: 'text' }}>
                 {query()}
               </Text>
             )}
@@ -67,12 +73,12 @@ export function ProviderSearchCard(props: {
             <AnswerSourceList sources={() => search().sources} openLink={props.openLink} />
           </If>
           <If when={error() || props.isError}>
-            <Text style={{ ...secondaryTextStyle, color: C.danger }}>
+            <Text style={{ ...secondaryStyle(), color: dangerFg() }}>
               {error() || tr('Search failed')}
             </Text>
           </If>
           <If when={showLoading()}>
-            <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+            <LoadingIndicator label={tr('Reading details…')} color={theme().colors.muted} />
           </If>
           <If
             when={
@@ -84,7 +90,7 @@ export function ProviderSearchCard(props: {
               !search().sources.length
             }
           >
-            <Text style={{ ...secondaryTextStyle, color: C.muted }}>
+            <Text style={{ ...secondaryStyle(), color: theme().colors.muted }}>
               {output ? tr('No additional details') : tr('Waiting for tool result')}
             </Text>
           </If>

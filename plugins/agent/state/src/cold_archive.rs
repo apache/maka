@@ -330,6 +330,23 @@ pub(crate) struct DecodedArchive {
     blobs: Vec<ArchiveBlob>,
 }
 
+impl DecodedArchive {
+    pub(crate) fn tool_bodies(&self) -> HashMap<(&str, &str), &str> {
+        self.meta
+            .tools
+            .iter()
+            .map(|t| ((t.run.as_str(), t.key.as_str()), t.body.as_str()))
+            .collect()
+    }
+
+    pub(crate) fn blobs_by_digest(&self) -> HashMap<&str, &[u8]> {
+        self.blobs
+            .iter()
+            .map(|b| (b.sha256.as_str(), b.bytes.as_slice()))
+            .collect()
+    }
+}
+
 struct FreezeSnapshot {
     ns_id: i64,
     owner: String,

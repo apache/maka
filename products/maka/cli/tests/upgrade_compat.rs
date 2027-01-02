@@ -923,6 +923,16 @@ async fn continue_room_invite(
             .await
             .unwrap();
         assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+        // Verify migration 0125 notification mute default and live continuation.
+        assert!(!rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), true))
+            .await
+            .unwrap();
+        assert!(rooms.state(room).await.unwrap().muted);
+        data.write(rooms.set_muted_statement(room.into(), false))
+            .await
+            .unwrap();
+        assert!(!rooms.state(room).await.unwrap().muted);
 
         let compat_remote_root = "bb".repeat(32);
         data.write(
@@ -1240,6 +1250,8 @@ struct CapsuleManifest {
     connection_slug: String,
     primary_session_id: String,
     #[serde(default)]
+    starred_reply_position: Option<Value>,
+    #[serde(default)]
     session_system_prompt: Option<String>,
     #[serde(default)]
     keyed_message_id: Option<String>,
@@ -1259,6 +1271,8 @@ struct CapsuleManifest {
     room_id: String,
     #[serde(default)]
     room_agent_id: Option<String>,
+    #[serde(default)]
+    room_default_responder: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -2093,6 +2107,13 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "negative activity_at after v100 upgrade in {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&127) {
+                let mismatches: u64 = conn.query_row(
+                    "SELECT count(*) FROM agent_runs r JOIN agent_run_specs s ON s.run=r.run JOIN contents c ON c.id=s.spec_content_id WHERE r.realtime IS NOT (maka_content_text(c.payload,c.encoding)->>'$.backend.kind'='realtime')",
+                    [],|row| row.get(0)
+                ).unwrap();
+                assert_eq!(mismatches, 0, "wrong realtime projection in {rel}");
+            }
             if has_runs > 0 && versions.contains(&114) {
                 let legacy_memory_objects: u32 = conn
                     .query_row(
@@ -2115,6 +2136,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     baka_memory_tables, 2,
                     "Baka Memory v2 tables missing after v114 upgrade in {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&126) {
+                let inconsistent: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions s
+                         WHERE EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=s.owner AND r.session=s.session)
+                           AND s.unread_count <> (
+                               SELECT COUNT(*) FROM agent_room_messages m
+                               LEFT JOIN agent_catalog_controls k
+                                 ON k.owner=m.owner AND k.session=m.session
+                               WHERE m.owner=s.owner AND m.session=s.session
+                                 AND m.sequence > COALESCE(k.read_through,0)
+                                 AND m.deleted_at IS NULL
+                                 AND COALESCE(json_extract(m.body_json,'$.author.kind'),'')<>'human'
+                           )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v126 Room unread projection mismatch in {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&72) {
@@ -2357,6 +2401,18 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         let object = parsed.as_object().unwrap_or_else(|| {
                             panic!("migration 84 left invalid Baka watch {key} on {rel}: {raw}")
                         });
+                        if let Some(remote) = object.get("remote").filter(|v| !v.is_null()) {
+                            let snapshot = &remote["snapshot"];
+                            let restored: maka_agent_api::contract::cross_root::WorkSnapshot =
+                                serde_json::from_value(snapshot.clone()).unwrap_or_else(|error| {
+                                    panic!("invalid remote watch {key} on {rel}: {error}")
+                                });
+                            assert_eq!(
+                                serde_json::to_value(restored.interaction).unwrap(),
+                                snapshot["interaction"],
+                                "changed pending requests in remote watch {key} on {rel}"
+                            );
+                        }
                         assert!(
                             ["model", "thinkingLevel", "workspace", "binding"]
                                 .iter()
@@ -2682,6 +2738,20 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     legacy_scheduler, 0,
                     "v115 left legacy bot fields in scheduler plugin_data on {rel}"
+                );
+                let unmarked_checks: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM session_control s JOIN agent_queue_items q
+                           ON q.session = s.id AND q.request GLOB substr(s.id, -32) || '*'
+                         WHERE q.entry_json ->> '$.request.spec.trigger.kind' = 'schedule'
+                           AND json_extract(s.configuration, '$.scheduleId') IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    unmarked_checks, 0,
+                    "v124 left a check without its schedule on {rel}"
                 );
                 let legacy_active_manifests: i64 = conn
                     .query_row(
@@ -4370,6 +4440,13 @@ async fn produce_capsule(
         let row = source_history["chunks"].as_array().unwrap().iter()
             .find(|row| row["role"] == "assistant" && row["text"] == body)
             .expect("pre-upgrade assistant reply");
+        let starred_reply_position = row["position"].clone();
+        let starred = call(
+            &client, "agent", "setReplyStarred",
+            json!({"sessionId":primary_session_id,"position":starred_reply_position,"starred":true}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(starred, true);
         let forwarded_transcript = json!({
             "id": Uuid::new_v4(),
             "source": {"sessionId": primary_session_id, "sessionName": "Compatibility",
@@ -4668,6 +4745,12 @@ async fn produce_capsule(
             "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
         }), Attachments::new()).await;
         assert_eq!(added["kind"], "members_added", "{added}");
+        let set_default = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"set_default_responder","memberSessionId":room_agent_id}
+        }), Attachments::new()).await;
+        assert_eq!(set_default["kind"], "default_responder_updated", "{set_default}");
+        assert_eq!(set_default["defaultResponder"], room_agent_id);
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4764,11 +4847,13 @@ async fn produce_capsule(
             forked_session_id,
             side_session_id: Some(side_session_id),
             forwarded_imported_image: Some(forwarded_image),
+            starred_reply_position: Some(starred_reply_position),
             annotated_quote_note: Some(annotated_quote_note),
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
-            room_agent_id: Some(room_agent_id),
+            room_agent_id: Some(room_agent_id.clone()),
+            room_default_responder: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5562,6 +5647,45 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
             assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
             assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let room_state = call(
+                &client,
+                "agent",
+                "roomState",
+                json!({"sessionId": manifest.room_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(
+                room_state.get("defaultResponder").and_then(Value::as_str),
+                manifest.room_default_responder.as_deref(),
+                "roomState defaultResponder mismatch after upgrade: {room_state}"
+            );
+            let cleared = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": null}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cleared["kind"], "default_responder_updated", "{cleared}");
+            assert!(cleared.get("defaultResponder").is_none(), "{cleared}");
+            let restored = call(
+                &client,
+                "agent",
+                "roomManage",
+                json!({
+                    "sessionId": manifest.room_id,
+                    "action": {"kind": "set_default_responder", "memberSessionId": id}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(restored["kind"], "default_responder_updated", "{restored}");
+            assert_eq!(restored["defaultResponder"], *id);
             let page = call(&client, "agent", "list", json!({
                 "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
             }), Attachments::new()).await;
@@ -6298,6 +6422,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "post-upgrade Code Mode cell did not observe pre-upgrade SessionData"
         );
         let pre_continuation_through = observed["through"].as_u64().unwrap();
+        let stars = call(
+            &client, "agent", "starredReplies",
+            json!({"sessionId":manifest.primary_session_id}), Attachments::new(),
+        ).await;
+        let positions: Vec<_> = stars["replies"].as_array().unwrap().iter()
+            .map(|reply| &reply["position"]).collect();
+        assert_eq!(positions, manifest.starred_reply_position.iter().collect::<Vec<_>>());
         let continuation_history = call(
             &client,
             "agent",
@@ -7307,6 +7438,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&125));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&126));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&129));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,
@@ -8314,10 +8448,29 @@ async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Cl
 
 fn revert_room_agent_migration(db: &Connection) {
     db.execute_batch(
-        "DROP INDEX agent_session_home_room;
+        "DROP INDEX agent_active_call;
+         ALTER TABLE agent_runs DROP COLUMN realtime;
+         ALTER TABLE agent_runs DROP COLUMN utterance_count;
+         DROP INDEX agent_room_members_plan;
+         ALTER TABLE agent_room_members DROP COLUMN plan_id;
+         ALTER TABLE agent_catalog_sessions DROP COLUMN unread_count;
+         DROP TRIGGER agent_room_muted_update;
+         ALTER TABLE agent_rooms DROP COLUMN muted;
+         UPDATE session_control SET configuration=json_remove(configuration, '$.scheduleId')
+             WHERE configuration ->> '$.scheduleId' IS NOT NULL;
+         DROP TRIGGER agent_room_default_responder_update;
+         DROP TRIGGER agent_room_member_delete_default_responder;
+         DROP TRIGGER agent_room_remote_member_delete_default_responder;
+         DROP TRIGGER agent_room_session_archive_default_responder;
+         DROP TRIGGER agent_room_session_retire_default_responder;
+         DROP TRIGGER agent_room_membership_inactive_default_responder;
+         DROP TRIGGER agent_room_membership_delete_default_responder;
+         DROP TRIGGER agent_room_actor_delete_default_responder;
+         ALTER TABLE agent_rooms DROP COLUMN default_responder;
+         DROP INDEX agent_session_home_room;
          DROP INDEX agent_joined_room_actors_session;
          ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
-         DELETE FROM _sqlx_migrations WHERE version=119;",
+         DELETE FROM _sqlx_migrations WHERE version IN (119,123,124,125,126,127,128);",
     )
     .unwrap();
 }
@@ -8410,8 +8563,35 @@ async fn upgrade_v118_session_read_retraction_keeps_reported_worker_done() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
+    check_baka_worker_upgrade(&[115, 116, 117], GroupDetach::Consumed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_detached_before_next_turn() {
+    check_baka_worker_upgrade(&[117], GroupDetach::Pending).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_detached_by_frozen_manager() {
+    check_baka_worker_upgrade(&[117], GroupDetach::Frozen).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_baka_group_preserves_user_archive_after_detach() {
+    check_baka_worker_upgrade(&[117], GroupDetach::FrozenUserArchived).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupDetach {
+    Pending,
+    Consumed,
+    Frozen,
+    FrozenUserArchived,
+}
+
+async fn check_baka_worker_upgrade(versions: &[u32], group: GroupDetach) {
     let bin = maka_binary();
-    for version in [115, 116, 117] {
+    for &version in versions {
         let projected = version >= 116;
         let tmp = tempfile::tempdir().unwrap();
         let dirs = EnvDirs::in_base(&tmp.path().canonicalize().unwrap());
@@ -8486,6 +8666,23 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         remove_fixture_control(&dirs.root).await;
         {
             let db = Connection::open(dirs.root.join("runtime-rust.sqlite")).unwrap();
+            if version == 117 {
+                // Wake cleanup leaves a cursor that emits a detached delta without a user move.
+                let root = maka_event_log::root::resolve(&dirs.root).unwrap();
+                db.execute(
+                    "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL),
+                         ('maka.baka','profile',?2,1,?3)",
+                    params![
+                        format!("{prefix}_watch/{pinned}"),
+                        format!(
+                            "{prefix}_cursor/maka://root/{}/session/{pinned}",
+                            root.root_id()
+                        ),
+                        json!({"mode":"delegated","queueRevision":0}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
             for (child, parent) in [
                 (former, previous),
                 (taken, previous),
@@ -8568,7 +8765,12 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
             assert!(id.starts_with("work_"), "{board}");
             let moved = agent("changeBakaWorkItem", json!({"kind":"detach_item","id":id})).await;
             assert_eq!(moved["id"], id);
-            turn("consume detached member").await;
+            if group != GroupDetach::Pending {
+                turn("consume detached member").await;
+            }
+        }
+        if group == GroupDetach::FrozenUserArchived {
+            change(&client, grouped, "archive").await;
         }
         change(&client, restored, "archive").await;
         change(&client, restored, "restore").await;
@@ -8676,19 +8878,59 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
+            db.execute("DELETE FROM _sqlx_migrations WHERE version=117", [])
+                .unwrap();
+            if version == 117 {
+                maka_event_log::migration::run(&db, &maka_product_native::root_migrations())
+                    .unwrap();
+                let cursor_live: bool = db.query_row(
+                    "SELECT value_json IS NOT NULL FROM plugin_data WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1",
+                    [format!("{prefix}_cursor/maka://root/{}/session/{grouped}", root.root_id())],
+                    |row| row.get(0),
+                ).unwrap();
+                assert_eq!(cursor_live, group == GroupDetach::Pending);
+                if group == GroupDetach::Pending {
+                    // The same watch/cursor state without membership must stay hidden.
+                    db.execute(
+                        "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL)",
+                        [format!("{prefix}_watch/{restored}")],
+                    )
+                    .unwrap();
+                    put(
+                        format!("cursor/maka://root/{}/session/{restored}", root.root_id()),
+                        json!({"mode":"delegated","queueRevision":0}),
+                    );
+                }
+                if matches!(group, GroupDetach::Frozen | GroupDetach::FrozenUserArchived) {
+                    let at = db
+                        .query_row(
+                            "SELECT max(f.at) FROM agent_runs r JOIN agent_facts f ON f.run=r.run WHERE r.session=?1",
+                            [manager],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let frozen = freeze_session_sync(&db, &owner, manager, at).unwrap();
+                    assert!(matches!(frozen, FreezeOutcome::Frozen { .. }), "{frozen:?}");
+                }
+            }
             revert_room_agent_migration(&db);
             db.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
                 .unwrap();
             db.execute(
-                "DELETE FROM _sqlx_migrations WHERE version IN (117,118,120,121,122)",
+                "UPDATE plugin_data SET value_json='{}' WHERE package_id='maka.baka' AND scope_id='profile' AND key GLOB ?1",
+                [format!("{prefix}_former/*")],
+            ).unwrap();
+            for id in [taken, detached, grouped] {
+                db.execute(
+                    "DELETE FROM plugin_data WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1",
+                    [format!("{prefix}_chat/{id}")],
+                ).unwrap();
+            }
+            db.execute(
+                "DELETE FROM _sqlx_migrations WHERE version IN (118,120,121,122,129)",
                 [],
             )
             .unwrap();
-            if version == 117 {
-                let mut migrations = maka_product_native::root_migrations();
-                migrations.retain(|m| m.version <= 117);
-                maka_event_log::migration::run(&db, &migrations).unwrap();
-            }
         }
 
         let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root).unwrap();
@@ -8696,6 +8938,12 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         let agent = async |method: &str, input: Value| {
             call(&client, "agent", method, input, Attachments::new()).await
         };
+        if group == GroupDetach::FrozenUserArchived {
+            let row = agent("observe", json!({"sessionId":grouped})).await;
+            assert_eq!(row["session"]["archived"], true);
+            assert_eq!(row["session"]["bakaChat"], true);
+            change(&client, grouped, "restore").await;
+        }
         assert_eq!(room_revision(), before + 1);
         let work = agent("bakaWorkItems", json!({})).await;
         assert_eq!(work["sessionId"], manager);
@@ -8740,7 +8988,37 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
         assert!(roots.iter().any(|s| s["id"] == *ordinary));
         assert!(roots.iter().any(|s| s["id"] == *pinned));
         assert!(roots.iter().any(|s| s["id"] == *taken));
+        for id in [taken, detached] {
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *id && s["bakaChat"] == true),
+                "{id}: {roots:?}"
+            );
+        }
+        assert!(
+            roots
+                .iter()
+                .any(|s| s["id"] == *pinned && s["bakaChat"] == false)
+        );
+        assert!(
+            children
+                .iter()
+                .any(|s| s["id"] == *restored && s["bakaChat"] == false)
+        );
         if version == 117 {
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *grouped && s["bakaChat"] == true),
+                "{grouped}"
+            );
+            assert!(
+                roots
+                    .iter()
+                    .any(|s| s["id"] == *new_child && s.get("bakaChat").is_none()),
+                "{new_child}"
+            );
             for id in [grouped, new_child] {
                 assert!(roots.iter().any(|s| s["id"] == *id), "{id}");
             }
@@ -9498,7 +9776,15 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         let msgs = outbox["messages"].as_array().expect("messages");
         assert_eq!(msgs.len(), 2, "{outbox}");
         assert_eq!(msgs[0]["text"], "Legacy open choice");
+        assert!(
+            outbox.get("firstUnreadWorkerSequence").is_none(),
+            "{outbox}"
+        );
         assert!(msgs[0].get("workerSessionId").is_none(), "{outbox}");
+        assert!(
+            msgs.iter().all(|m| m.get("workerResult").is_none()),
+            "{outbox}"
+        );
         assert_eq!(
             msgs[1]["choices"]["resolution"]["dismissedBy"],
             json!("baka"),
@@ -10165,6 +10451,55 @@ async fn upgrade_draft_reply_auto_mention_schema_and_older_writer_compat() {
     );
 
     verify_reply_auto_mention_older_writer(&app, &db_path, session).await;
+
+    let composer = app
+        .save_draft("agent", session, "composer", None, "unfinished".into())
+        .await
+        .unwrap();
+    let relay = app
+        .save_draft("agent", session, "voice_relay", None, "review".into())
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let send = app
+        .reserve_send_draft(
+            id,
+            "agent",
+            session,
+            "voice_relay",
+            relay.revision,
+            json!({"delivery":"steer"}),
+        )
+        .await
+        .unwrap();
+    drop(send);
+    assert!(
+        app.operation_for_draft("agent", session, "composer", id)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.operation_for_draft("agent", session, "voice_relay", id)
+            .await
+            .is_ok()
+    );
+    let kept = app
+        .load_draft("agent", session, "composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (kept.text, kept.revision),
+        (composer.text, composer.revision)
+    );
+    assert!(
+        app.load_draft("agent", session, "voice_relay")
+            .await
+            .unwrap()
+            .unwrap()
+            .text
+            .is_empty()
+    );
 
     app.close().await.unwrap();
     host.quit(&mut client).await.expect("Host quit");

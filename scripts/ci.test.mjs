@@ -973,7 +973,6 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
             `FORGE_HOME=${home}`,
             'FORGE_CARGO=real-cargo',
             'MAKA_CI_FORGE_VERSION=v0.42.0',
-            'FORGE_NO_LLVM_FALLBACK=1',
             'FORGE_THREADS=1',
             ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
           ]),
@@ -1459,7 +1458,7 @@ test('invariants check batches shared test targets and rejects missing test bina
   await assert.rejects(short.check('invariants'), /fewer than 5 test binaries/u);
 });
 
-test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+test('pure-TS PR typecheck covers plugin-sdk, maka-ui, bundle, and workbench/UI plugins without cargo', async () => {
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('typecheck-ts');
@@ -1475,6 +1474,10 @@ test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins w
     },
     {
       exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'packages/maka-ui/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
       args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
     },
     {
@@ -1482,6 +1485,21 @@ test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins w
       args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
     },
   ]);
+});
+
+test('packages/maka-ui changes route incrementally to UI product consumers, contracts, and product suites', () => {
+  const planned = createPlan({
+    root,
+    changes: ['packages/maka-ui/src/tokens/look.ts'],
+    metadata: {},
+    revision: 'HEAD',
+  });
+  assert.equal(planned.full, false);
+  assert.ok(planned.suites.root);
+  assert.ok(planned.suites.contracts);
+  assert.ok(planned.suites.product);
+  assert.match(planned.suites.root.filter, /package\(=maka-workbench\)/);
+  assert.match(planned.suites.root.filter, /package\(=maka-ui-build\)/);
 });
 
 test('scheduled CI events plan full validation across all maintained workers', {

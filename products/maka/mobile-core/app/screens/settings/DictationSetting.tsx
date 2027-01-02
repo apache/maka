@@ -17,15 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, platform, signal } from 'nsh';
 import { AlertDialog, MenuButton } from 'nsh/base';
 import { tr } from '../../locale';
 import { choiceId, connections } from '../../state/dictation';
+import { supportsCloudDictation } from '../../state/dictationPolicy';
 import { activeHostInfo, hostById, saveDictation } from '../../state/hostPool';
 import { GroupRow, InsetGroup } from '../../ui';
 
 export function DictationSetting(props: { rootId: string; active?: () => boolean }) {
+  const cloudSupported = supportsCloudDictation(platform.os);
   const generation = computed(() => {
+    if (!cloudSupported) return undefined;
     const host = activeHostInfo(props.rootId);
     return host?.dictation === undefined ? undefined : host.generation;
   });

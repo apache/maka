@@ -40,7 +40,14 @@ export function afterKeyword(query: string, keywords: readonly string[]): string
   for (const keyword of keywords) {
     const word = keyword.toLowerCase();
     if (lower === word) return '';
-    if (lower.startsWith(`${word} `)) return text.slice(word.length + 1).trim();
+    if (lower.startsWith(`${word} `)) {
+      // Lowercasing can expand İ. Locate the same separator in the original text.
+      let end = text.indexOf(' ');
+      for (const ch of word) {
+        if (ch === ' ') end = text.indexOf(' ', end + 1);
+      }
+      return text.slice(end + 1).trim();
+    }
   }
   return null;
 }

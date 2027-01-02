@@ -35,6 +35,7 @@ import {
   normalizeVideoSrcInput,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
+  restoreNoteAssetUris,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -238,6 +239,14 @@ test('multi-line YAML tags list and empty frontmatter update cleanly', () => {
   assert.equal(parseFrontmatterMeta(updatedEmpty).status, 'in-progress');
   assert.equal(splitFrontmatter(updatedEmpty).body, '# Empty');
   assert.ok(!updatedEmpty.includes('---\n\nstatus:'), updatedEmpty);
+});
+
+test('a leading horizontal rule stays in the note body on readback', () => {
+  const rule = { type: 'horizontalRule' };
+  const paragraph = { type: 'paragraph', content: [{ type: 'text', text: 'Keep me' }] };
+  const markdown = serializeDocToMarkdown({ type: 'doc', content: [rule, paragraph, rule] });
+  assert.deepEqual(splitFrontmatter(markdown), { frontmatter: '', body: markdown });
+  assert.equal(markdown, '***\n\nKeep me\n\n---\n');
 });
 
 test('serializeDocToMarkdown deterministically serializes blocks, tables, lists, marks, and live blocks without FFI', () => {
@@ -507,6 +516,20 @@ test('updateFrontmatterPriority and updateFrontmatterTags round-trip cleanly', (
   assert.equal(parseFrontmatterMeta(updatedEmptyTags).title, 'Keep');
   assert.deepEqual(parseFrontmatterMeta(updatedEmptyTags).tags, ['alpha']);
   assert.equal(splitFrontmatter(updatedEmptyTags).body, '# Keep');
+});
+
+test('serializeDocToMarkdown keeps block images in table headers and cells', () => {
+  const chart = { type: 'image', attrs: { src: 'plot 1.png', alt: 'chart' } };
+  const label = { type: 'paragraph', content: [{ type: 'text', text: 'Sales' }] };
+  const row = (type, content) => ({ type: 'tableRow', content: [{ type, content }] });
+  const table = {
+    type: 'table',
+    content: [row('tableHeader', [chart]), row('tableCell', [label, chart])],
+  };
+  assert.equal(
+    serializeDocToMarkdown({ type: 'doc', content: [table] }),
+    '| ![chart](<plot 1.png>) |\n| --- |\n| Sales ![chart](<plot 1.png>) |\n',
+  );
 });
 
 test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
@@ -1064,6 +1087,37 @@ test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentSta
   assert.deepEqual(findTextRangesInDoc(greekDoc, 'ΚΌΣΜΟΣ'), [{ from: 1, to: 7 }]);
 });
 
+test('note Find keeps UTF-16 offsets across marks, expansions and inline boundaries', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '📚Ab' },
+          { type: 'text', text: 'aB', marks: [{ type: 'bold' }] },
+          { type: 'hardBreak' },
+          { type: 'text', text: 'İabİAB' },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(findTextRangesInDoc(doc, 'ab'), [
+    { from: 3, to: 5 },
+    { from: 5, to: 7 },
+    { from: 9, to: 11 },
+    { from: 12, to: 14 },
+  ]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'ba'), [{ from: 4, to: 6 }]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'i'), [
+    { from: 8, to: 9 },
+    { from: 11, to: 12 },
+  ]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'bİa'), [{ from: 10, to: 13 }]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'abİabİab'), []);
+  assert.deepEqual(findTextRangesInDoc(doc, '\ud83d'), [{ from: 1, to: 3 }]);
+});
+
 test('H1-H6 headings round-trip and appear in outline with exact levels', () => {
   const doc = {
     type: 'doc',
@@ -1132,4 +1186,25 @@ test('normalizeVideoSrcInput converts Windows, verbatim, UNC, Explorer-quoted, a
   );
   assert.equal(normalizeVideoSrcInput('note-asset://abc123.mp4'), 'note-asset://abc123.mp4');
   assert.equal(normalizeVideoSrcInput('   '), '');
+});
+
+test('saving notes restores repeated image URLs, keeps unknown data and preserves literal playback URLs', () => {
+  const a = `note-asset://${'a'.repeat(64)}.png`;
+  const b = `note-asset://${'b'.repeat(64)}.png`;
+  const video = `note-asset://${'c'.repeat(64)}.mp4`;
+  const first = 'data:image/png;base64,AAAA';
+  const second = first + 'BBBB';
+  const other = first + 'CCCC';
+  const blob = 'blob:note/$&';
+  const assets = new Map([
+    [first, a],
+    [second, b],
+    [blob, video],
+  ]);
+  assert.equal(restoreNoteAssetUris(other, new Map([[first, a]])), other);
+  const note = (urls) => urls.map((url) => `![](${url})`).join('\n');
+  assert.equal(
+    restoreNoteAssetUris(note([second, first, blob, other, second]), assets),
+    note([b, a, video, other, b]),
+  );
 });

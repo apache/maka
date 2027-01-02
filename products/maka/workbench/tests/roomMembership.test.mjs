@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { changeRoomMember } from '../app/roomMembership.ts';
+import { changeRoomMember, searchRoomAgents } from '../app/roomMembership.ts';
 
 const session = { id: 'agent', revision: 7, title: 'Builder', labels: ['code'] };
 const remote = { kind: 'add', rootId: 'source', session };
@@ -115,4 +115,63 @@ test('ordinary remote agents and same-root room agents join without a metadata w
       { sessionId: 'room', action: { kind: 'add_members', memberSessionIds: ['agent'] } },
     ],
   ]);
+});
+
+test('member search continues past a full page of existing members with the same cursor revision', async () => {
+  const existing = Array.from({ length: 32 }, (_, i) => ({ id: String(i) }));
+  const picker = { excluded: new Set(existing.map((s) => s.id)), limit: 8, current: () => true };
+  const backup = { id: 'backup', title: 'Daily backup' };
+  for (const legacy of [false, true]) {
+    const calls = [];
+    const list = async (input) => {
+      if (legacy && input.excludeScheduled) throw Error('unknown field excludeScheduled');
+      calls.push(input);
+      if (input.position.kind === 'start')
+        return { sessions: existing, revision: '17', after: 'cursor' };
+      return { sessions: [backup], revision: '17', after: null };
+    };
+    assert.deepEqual(await searchRoomAgents(list, 'Daily', picker), [backup]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], {
+      ...calls[0],
+      position: { kind: 'after', cursor: 'cursor', revision: '17' },
+    });
+    assert.equal(calls[1].excludeScheduled, legacy ? undefined : true);
+  }
+});
+
+test('member search stops at capacity or cancellation and does not hide continuation failures', async () => {
+  const page = { sessions: [{ id: 'first' }], revision: '2', after: 'next' };
+  const list = async (input) => {
+    if (input.position.kind === 'after') throw Error('offline');
+    return page;
+  };
+  const picker = { excluded: new Set(), limit: 1, current: () => true };
+  assert.deepEqual(await searchRoomAgents(list, '', picker), page.sessions);
+  assert.deepEqual(await searchRoomAgents(list, '', { ...picker, current: () => false }), []);
+  await assert.rejects(searchRoomAgents(list, '', { ...picker, limit: 8 }), /offline/);
+});
+
+test('member search skips private rows and bounds stalled or unproductive cursors', async () => {
+  const hidden = [
+    { id: 'a', incognito: true },
+    { id: 'b', archived: true },
+  ];
+  const picker = { excluded: new Set(), limit: 1, current: () => true };
+  const list = async ({ position }) =>
+    position.kind === 'start'
+      ? { sessions: hidden, revision: '1', after: 'cursor' }
+      : { sessions: [session], revision: '1', after: null };
+  assert.deepEqual(await searchRoomAgents(list, '', picker), [session]);
+  assert.deepEqual(await searchRoomAgents(list, ''), hidden);
+  for (const repeats of [true, false]) {
+    let calls = 0;
+    const empty = async () => {
+      calls++;
+      assert.ok(calls <= 4);
+      return { sessions: hidden, revision: '1', after: repeats ? 'same' : String(calls) };
+    };
+    assert.deepEqual(await searchRoomAgents(empty, '', picker), []);
+    assert.equal(calls, repeats ? 2 : 4);
+  }
 });
