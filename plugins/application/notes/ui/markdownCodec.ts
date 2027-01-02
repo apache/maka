@@ -1048,3 +1048,44 @@ export function normalizeVideoSrcInput(raw: string): string {
   }
   return trimmed;
 }
+
+/** Map runtime image and playback URLs back to their canonical note-asset URIs. */
+export function restoreNoteAssetUris(
+  markdown: string,
+  assets: ReadonlyMap<string, string>,
+): string {
+  const images: string[] = [];
+  for (const [url, uri] of assets) {
+    if (url.startsWith('data:')) images.push(url);
+    else if (markdown.includes(url)) markdown = markdown.split(url).join(uri);
+  }
+  if (!images.length) return markdown;
+
+  // Base64 never contains "data:". Check only URL starts, not the whole document per image.
+  const continues = (char?: string) => /[a-zA-Z0-9+/=]/.test(char ?? '');
+  if (images.length === 1) {
+    const image = images[0]!;
+    const chunks = markdown.split(image);
+    if (chunks.every((chunk, i) => i === 0 || !continues(chunk[0]))) {
+      return chunks.join(assets.get(image)!);
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let at = markdown.indexOf('data:');
+  while (at >= 0) {
+    const url = images.find(
+      (candidate) =>
+        markdown.startsWith(candidate, at) && !continues(markdown[at + candidate.length]),
+    );
+    if (url) {
+      parts.push(markdown.slice(cursor, at), assets.get(url)!);
+      cursor = at + url.length;
+    }
+    at = markdown.indexOf('data:', url ? cursor : at + 5);
+  }
+  if (!cursor) return markdown;
+  parts.push(markdown.slice(cursor));
+  return parts.join('');
+}
