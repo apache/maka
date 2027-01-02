@@ -23,8 +23,14 @@ export type BakaAppearance = Output<'settings', 'assistantPreferences'>['bakaApp
 export type BakaAvatar = BakaAppearance['avatar'];
 export type BakaVisualState = 'idle' | 'working' | 'waiting' | 'error';
 
+export const defaultBakaAvatar = {
+  kind: 'preset',
+  shape: 'classic',
+  color: 'sky',
+} satisfies BakaAvatar;
+
 export const defaultBakaAppearance: BakaAppearance = {
   displayName: null,
   showCapsuleAvatar: true,
-  avatar: { kind: 'preset', shape: 'classic', color: 'sky' },
+  avatar: defaultBakaAvatar,
 };

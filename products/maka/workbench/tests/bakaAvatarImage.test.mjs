@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readBakaAvatarImage } from '../app/bakaAvatarImage.ts';
+import { readBakaAvatarImage } from '../../../../packages/maka-ui/src/bakaAvatar.ts';
 
 test('avatar data URIs preserve the complete binary payload for every supported image type', async () => {
   const bytes = Uint8Array.from({ length: 257 }, (_, index) => index);

@@ -37,15 +37,19 @@ import {
   type BakaVisualState,
   defaultBakaAppearance,
 } from './bakaAppearance';
-import { maxBakaAvatarBytes, readBakaAvatarImage } from './bakaAvatarImage';
-import { AvatarStillImage, avatarPalettes } from './BakaAvatarArt';
+import {
+  avatarPalettes,
+  maxBakaAvatarBytes,
+  readBakaAvatarImage,
+} from '../../../../packages/maka-ui/src/bakaAvatar';
+import { AvatarStillImage } from './BakaAvatarArt';
 import { BakaAvatarView } from './BakaSidebarAvatar';
 import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { modalInputStyle } from './SettingsField';
 import { SettingsSwitchControl } from './SettingsPage';
-import { createText, errorText } from './text';
+import { createText, errorText, UiError } from './text';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 
 type Preset = Extract<BakaAvatar, { kind: 'preset' }>;
@@ -216,7 +220,7 @@ export function BakaAppearancePanel(props: {
         maxSize: maxBakaAvatarBytes,
       });
       if (!picked || !alive) return;
-      const uri = await readBakaAvatarImage(picked);
+      const uri = await readBakaAvatarImage(picked, UiError);
       await Image.getSize(uri);
       if (!alive) return;
       const current = custom();

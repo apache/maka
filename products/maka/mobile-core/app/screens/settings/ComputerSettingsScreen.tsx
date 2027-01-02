@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, token } from 'nsh';
+import { computed, platform, token } from 'nsh';
 import { tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
 import { GroupRow, IconBadge, InsetGroup } from '../../ui';
@@ -32,7 +32,11 @@ export function ComputerSettingsScreen(props: {
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   const groups = computed(() =>
-    hostSettingGroups(activeHostInfo(props.rootId)?.endpoints ?? [], !!props.onOpenAutomations),
+    hostSettingGroups(
+      activeHostInfo(props.rootId)?.endpoints ?? [],
+      !!props.onOpenAutomations,
+      platform.os === 'ios',
+    ),
   );
 
   return (

@@ -34,6 +34,7 @@ import { languagePreferenceBusy, languagePreferenceError, tr } from '../../local
 import {
   activeHostInfo,
   directoryStatus,
+  hostById,
   hostStatusKind,
   hostStatusText,
   joinedServer,
@@ -63,6 +64,8 @@ import {
   resolveDefaultModel,
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
+import { BakaAvatar } from '../chats/BakaAvatar';
+import { hostBakaAvatar } from '../../state/sessions';
 import { SettingSwitchControl } from './SettingsForm';
 import { hostSourceLabels, duplicateHostIds } from './hostDisplay';
 import {
@@ -100,6 +103,8 @@ function dictationLanguageLabel(pref: DictationLanguagePreference): string {
 
 export function SettingsRootScreen(props: {
   bottomPadding: number;
+  bakaRoot?: string;
+  onAppearance: (rootId: string) => void;
   modelSettingsRevision: number;
   onOpenLog(): void;
   onOpenNotifications(): void;
@@ -207,6 +212,27 @@ export function SettingsRootScreen(props: {
             paddingBottom: props.bottomPadding,
           }}
         >
+          <If when={props.bakaRoot ? hostById(props.bakaRoot) : undefined}>
+            {(host) => (
+              <InsetGroup>
+                <GroupRow
+                  leading={
+                    <BakaAvatar portrait={hostBakaAvatar(host().rootId)} size={44} state="idle" />
+                  }
+                  title={tr('Baka appearance')}
+                  subtitle={[
+                    host().hostName,
+                    duplicateIds().get(host().rootId),
+                    hostStatusText(host().rootId),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  chevron
+                  onPress={() => props.onAppearance(host().rootId)}
+                />
+              </InsetGroup>
+            )}
+          </If>
           <InsetGroup header={tr('Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (

@@ -54,9 +54,7 @@ pub struct PendingOperation {
     /// Whether cleanup succeeded, when the recorded result establishes it.
     pub cleanup_confirmed: Option<bool>,
     pub receipt_json: Option<String>,
-    /// True when this unsettled operation bound a pre-upgrade RecoveryRef on a
-    /// retired contract/method, so reconcile may only check the original receipt
-    /// and must never prepare/replay under a new RecoveryRef on NotRecorded.
+    /// Only the original Host receipt may settle this operation, even on NotRecorded.
     pub replay_blocked: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -84,6 +82,12 @@ impl OperationRequest {
         digest.update(payload_json);
         Ok(hex::encode(digest.finalize()))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalPayload {
+    Store,
+    ReceiptOnly,
 }
 
 pub(crate) enum JournalDispatch {
@@ -368,12 +372,32 @@ impl PendingOperationJournal {
         &self,
         root_id: &RootId,
     ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        self.pending(root_id, false).await
+    }
+
+    pub async fn recoverable(
+        &self,
+        root_id: &RootId,
+    ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        self.pending(root_id, true).await
+    }
+
+    async fn pending(
+        &self,
+        root_id: &RootId,
+        recoverable_only: bool,
+    ) -> Result<Vec<PendingOperation>, RemoteClientError> {
+        let filter = if recoverable_only {
+            " AND (replay_blocked = 0 OR reference_json IS NOT NULL)"
+        } else {
+            ""
+        };
         let root_id = root_id.clone();
         self.run(move |database| {
             database.with(|db| {
                 let mut query = db.prepare_cached(&format!(
                     "SELECT {OPERATION_COLUMNS} FROM pending_operations
-                 WHERE root_id = ?1 AND state IN (0, 1) ORDER BY created_at_ms, op_id"
+                 WHERE root_id = ?1 AND state IN (0, 1){filter} ORDER BY created_at_ms, op_id"
                 ))?;
                 Ok(query
                     .query_map([root_id.as_str()], decode_operation)?
@@ -386,7 +410,7 @@ impl PendingOperationJournal {
     pub(crate) async fn begin(
         &self,
         mut request: OperationRequest,
-        allow_create: bool,
+        create: Option<JournalPayload>,
     ) -> Result<JournalDispatch, RemoteClientError> {
         self.run(move |database| {
             // The digest must survive changes in JSON object insertion order.
@@ -394,14 +418,16 @@ impl PendingOperationJournal {
             let payload_json = serde_json::to_string(&request.params)?;
             let digest = request.digest(&payload_json)?;
             let id = request.op_id.to_string();
-            if allow_create && database.with(|db| {
+            if let Some(policy) = create && database.with(|db| {
+                let receipt_only = policy == JournalPayload::ReceiptOnly;
+                let stored_payload = if receipt_only { "null" } else { &payload_json };
                 Ok(db.execute(
                     "INSERT INTO pending_operations
-                     (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0,
+                     (op_id, root_id, scope, endpoint, method, request_digest, payload_json, replay_blocked, state, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0,
                              CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))
                      ON CONFLICT(op_id) DO NOTHING",
-                    params![id, request.root_id.as_str(), request.scope, request.endpoint, request.method, digest, payload_json],
+                    params![id, request.root_id.as_str(), request.scope, request.endpoint, request.method, digest, stored_payload, receipt_only],
                 )? == 1)
             })? {
                 return Ok(JournalDispatch::Send(request.params));
@@ -899,6 +925,56 @@ fn migrate_v1_to_v2(db: &Connection) -> Result<(), RemoteClientError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ios_avatar_journal_keeps_request_identity_without_the_photo() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operations.sqlite");
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let op_id = Uuid::new_v4();
+    let request = |photo: &str| OperationRequest {
+        op_id,
+        root_id: "root".parse().unwrap(),
+        scope: "ios".into(),
+        endpoint: "settings".into(),
+        method: "updateAssistantPreferences".into(),
+        params: json!({"expectedRevision": 5, "mutation": {
+            "kind": "baka_appearance",
+            "bakaAppearance": {"avatar": {"kind": "custom", "defaultAsset": photo}}
+        }}),
+    };
+    let photo = "data:image/png;base64,QUJDRA==";
+    assert!(matches!(
+        journal.begin(request(photo), Some(JournalPayload::ReceiptOnly)).await.unwrap(),
+        JournalDispatch::Send(params) if params == request(photo).params
+    ));
+    let pending = journal.get(op_id).await.unwrap().unwrap();
+    assert_eq!(pending.payload_json, "null");
+    assert!(pending.replay_blocked);
+    journal.close().await.unwrap();
+
+    let reopened = PendingOperationJournal::open(&path).await.unwrap();
+    assert!(matches!(
+        reopened.begin(request(photo), Some(JournalPayload::ReceiptOnly)).await,
+        Err(RemoteClientError::OperationInProgress(id)) if id == op_id
+    ));
+    assert!(matches!(
+        reopened.begin(request("data:image/png;base64,RUZHSA=="), Some(JournalPayload::ReceiptOnly)).await,
+        Err(RemoteClientError::OperationConflict(id)) if id == op_id
+    ));
+    let root = &pending.root_id;
+    assert_eq!(reopened.unresolved(root).await.unwrap().len(), 1);
+    assert!(reopened.recoverable(root).await.unwrap().is_empty());
+    reopened
+        .bind_reference(op_id, &json!({"operation":op_id}))
+        .await
+        .unwrap();
+    assert_eq!(reopened.recoverable(root).await.unwrap()[0].op_id, op_id);
+    reopened.close().await.unwrap();
 }
 
 #[cfg(test)]

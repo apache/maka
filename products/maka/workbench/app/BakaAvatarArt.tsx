@@ -18,6 +18,7 @@
  */
 
 import { Canvas, Image, Path2D, resource, type CanvasRenderingContext2D } from 'nsh';
+import { avatarPalettes } from '../../../../packages/maka-ui/src/bakaAvatar';
 import type { BakaAvatar } from './bakaAppearance';
 import type { BakaAvatarPose } from './bakaAvatarMotion';
 
@@ -26,17 +27,6 @@ export const bakaOutlinePath =
 
 type Preset = Extract<BakaAvatar, { kind: 'preset' }>;
 type Context = CanvasRenderingContext2D;
-
-export const avatarPalettes = {
-  sky: ['#b8d8f4', '#6794c9', '#527fb5', '#4a73a5'],
-  coral: ['#f3c2ac', '#d2846e', '#c16f59', '#ae6450'],
-  mint: ['#b3dabd', '#6ca684', '#568e70', '#42795c'],
-  amber: ['#f4d7a0', '#cfa05b', '#bc8745', '#9b6c32'],
-  grape: ['#cec6ef', '#8d82c4', '#7b6fb4', '#685c9c'],
-  teal: ['#afe0dc', '#5c9ea3', '#47878e', '#35717b'],
-  berry: ['#efbecb', '#c57e91', '#b0697d', '#985669'],
-  slate: ['#c5d5e4', '#7b8ea3', '#677f98', '#536b85'],
-} satisfies Record<Preset['color'], [string, string, string, string]>;
 
 const shapes = {
   classic: {
