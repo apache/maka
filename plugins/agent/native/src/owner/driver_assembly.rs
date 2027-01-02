@@ -338,10 +338,7 @@ impl Owner {
             .map(|definition| definition.name.as_str())
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = baka::TOOLS
-            .into_iter()
-            .chain([super::image_generation::NAME, super::video_view::NAME])
-            .chain(discovery::VISIBLE_TOOLS.iter().copied())
+        let always_visible: Vec<_> = always_visible_tools()
             .filter(|name| catalog.contains(name))
             .collect();
         catalog

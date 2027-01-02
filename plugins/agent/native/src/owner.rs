@@ -92,7 +92,7 @@ mod predictions;
 mod preferences;
 mod remote_image;
 mod roles;
-mod video_view;
+pub(crate) mod video_view;
 pub use roles::role_model_availability;
 pub(crate) mod dictation_polish;
 mod projects;
@@ -407,6 +407,14 @@ pub(crate) struct Owner {
     acp_connection_test: Arc<Mutex<Option<(u64, CancellationToken)>>>,
     acp_connection_test_next: std::sync::atomic::AtomicU64,
 }
+
+fn always_visible_tools() -> impl Iterator<Item = &'static str> {
+    baka::TOOLS
+        .into_iter()
+        .chain([image_generation::NAME])
+        .chain(discovery::VISIBLE_TOOLS.iter().copied())
+}
+
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
         self.store
@@ -730,11 +738,7 @@ impl Owner {
             .chain(&mcp_registrations)
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = baka::TOOLS
-            .into_iter()
-            .chain([image_generation::NAME, video_view::NAME])
-            .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .collect();
+        let always_visible: Vec<_> = always_visible_tools().collect();
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {

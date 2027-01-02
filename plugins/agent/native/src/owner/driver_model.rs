@@ -708,7 +708,7 @@ impl DriverModel {
     ) -> preparation::MediaProjection {
         preparation::MediaProjection::new(
             modalities,
-            self.video_view_enabled && !modalities.video && modalities.image,
+            self.video_view_enabled && super::video_view::should_expose_video_view(modalities),
         )
     }
 
