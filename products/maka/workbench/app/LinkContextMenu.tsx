@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { platform, split, Text, type JSX, type Point, type StyleProp, type ViewStyle } from 'nsh';
+import {
+  effect,
+  platform,
+  signal,
+  split,
+  Text,
+  untracked,
+  type JSX,
+  type Point,
+  type StyleProp,
+  type ViewStyle,
+} from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
 import { FileMenuItems, revealLabel, runFileAction } from './FileActionMenu';
 import { useOptionalHost } from './host';
@@ -185,6 +196,7 @@ export function openInlineLinkContextMenu(
 export function LinkContextMenu(props: {
   url(): string | null | undefined;
   openUrl?(): string | null | undefined;
+  targetKey?(): string | null | undefined;
   sessionId?: string;
   onOpen?(): void;
   onJump?(): void;
@@ -199,64 +211,93 @@ export function LinkContextMenu(props: {
     ...resolveSecondaryTextStyle(theme()),
     color: theme().surfaces.floating.foregrounds.text,
   });
+  const open = signal(false);
+  const itemsMounted = signal(false);
+  const hasTarget = () => (props.targetKey ? props.targetKey() != null : true);
+  const isDisabled = () =>
+    !hasTarget() || (!isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump);
+  const targetIdentity = () =>
+    props.targetKey ? props.targetKey() : (props.openUrl?.() ?? props.url());
+  let openedIdentity: string | null | undefined = undefined;
+  effect(() => {
+    if (!open()) return;
+    const currentIdentity = targetIdentity();
+    if (isDisabled() || currentIdentity !== openedIdentity) {
+      open.set(false);
+      itemsMounted.set(false);
+    }
+  });
   return (
     <ContextMenu
       offset={4}
       margin={8}
       style={props.style}
       popupStyle={resolveFloatingSurfaceStyle(theme())}
-      disabled={!isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump}
+      open={open()}
+      onOpenChange={(event) => {
+        if (event.open) {
+          openedIdentity = untracked(targetIdentity);
+          itemsMounted.set(true);
+        }
+        open.set(event.open);
+      }}
+      onClose={() => {
+        if (!open()) itemsMounted.set(false);
+      }}
+      disabled={isDisabled()}
       trigger={props.trigger}
     >
-      <If when={Boolean(props.onOpen)}>
-        <MenuItem
-          accessibilityLabel={tr('Open link')}
-          onSelect={() => {
-            props.onOpen?.();
-          }}
-          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
-          hoverStyle={hoverStyle()}
-          focusStyle={hoverStyle()}
-        >
-          <Text style={itemTextStyle()}>{tr('Open link')}</Text>
-        </MenuItem>
-      </If>
-      <If when={Boolean(props.onOpen) && Boolean(props.sessionId)}>
-        <FileMenuItems
-          actions={linkFileActions(
-            host,
-            platform.idiom,
-            props.sessionId,
-            props.openUrl ? props.openUrl() : props.url(),
-            platform.os,
-          )}
-        />
-      </If>
-      <If when={isCopyableLinkUrl(props.url())}>
-        <MenuItem
-          accessibilityLabel={tr('Copy link')}
-          onSelect={() => {
-            void copyLinkToClipboard(props.url(), { onError: props.onError });
-          }}
-          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
-          hoverStyle={hoverStyle()}
-          focusStyle={hoverStyle()}
-        >
-          <Text style={itemTextStyle()}>{tr('Copy link')}</Text>
-        </MenuItem>
-      </If>
-      <If when={Boolean(props.onJump)}>
-        <MenuItem
-          accessibilityLabel={tr('Jump to message')}
-          onSelect={() => {
-            props.onJump?.();
-          }}
-          style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
-          hoverStyle={hoverStyle()}
-          focusStyle={hoverStyle()}
-        >
-          <Text style={itemTextStyle()}>{tr('Jump to message')}</Text>
-        </MenuItem>
+      <If when={itemsMounted()}>
+        <If when={Boolean(props.onOpen)}>
+          <MenuItem
+            accessibilityLabel={tr('Open link')}
+            onSelect={() => {
+              props.onOpen?.();
+            }}
+            style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+            hoverStyle={hoverStyle()}
+            focusStyle={hoverStyle()}
+          >
+            <Text style={itemTextStyle()}>{tr('Open link')}</Text>
+          </MenuItem>
+        </If>
+        <If when={Boolean(props.onOpen) && Boolean(props.sessionId)}>
+          <FileMenuItems
+            actions={linkFileActions(
+              host,
+              platform.idiom,
+              props.sessionId,
+              props.openUrl ? props.openUrl() : props.url(),
+              platform.os,
+            )}
+          />
+        </If>
+        <If when={isCopyableLinkUrl(props.url())}>
+          <MenuItem
+            accessibilityLabel={tr('Copy link')}
+            onSelect={() => {
+              void copyLinkToClipboard(props.url(), { onError: props.onError });
+            }}
+            style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+            hoverStyle={hoverStyle()}
+            focusStyle={hoverStyle()}
+          >
+            <Text style={itemTextStyle()}>{tr('Copy link')}</Text>
+          </MenuItem>
+        </If>
+        <If when={Boolean(props.onJump)}>
+          <MenuItem
+            accessibilityLabel={tr('Jump to message')}
+            onSelect={() => {
+              props.onJump?.();
+            }}
+            style={{ ...resolveMenuRowStyle(theme()), minWidth: 160 }}
+            hoverStyle={hoverStyle()}
+            focusStyle={hoverStyle()}
+          >
+            <Text style={itemTextStyle()}>{tr('Jump to message')}</Text>
+          </MenuItem>
+        </If>
       </If>
     </ContextMenu>
   );

@@ -22,6 +22,8 @@ import {
   cleanup,
   computed,
   effect,
+  List,
+  platform,
   Scroll,
   signal,
   Text,
@@ -85,7 +87,6 @@ import {
   resolveViewSegmentRecipe,
   useResolvedTheme,
 } from '@maka-agent/ui';
-import { platform } from 'nsh';
 import { ViewSegmentGroup } from './ViewSegment';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
@@ -94,7 +95,6 @@ const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad
 
 export type InspectorTab = 'assets' | 'workspace';
 
-const ASSET_PAGE_SIZE = 100;
 const OPEN_TABS_PREVIEW_LIMIT = 6;
 
 const ASSET_FILTERS: readonly {
@@ -119,6 +119,18 @@ function actorLabel(actor: SessionAssetActor): string {
   if (actor === 'assistant') return tr('Assistant');
   return tr('Attachment');
 }
+
+type HoveredAssetCell = {
+  readonly id: number;
+  readonly index: () => number;
+  readonly enteredIndex: number;
+  readonly isBound: () => boolean;
+};
+
+type FocusedAssetCell = {
+  readonly id: number;
+  readonly isBound: () => boolean;
+};
 
 export function SessionInspector(props: {
   embedded?: boolean;
@@ -162,7 +174,9 @@ export function SessionInspector(props: {
   const query = signal('');
   const searchFocused = signal(false);
   const assetFilter = signal<SessionAssetFilter>('all');
-  const visibleLimit = signal(ASSET_PAGE_SIZE);
+  let nextAssetCellId = 0;
+  const hoveredAssetCell = signal<HoveredAssetCell | null>(null);
+  const focusedAssetCell = signal<FocusedAssetCell | null>(null);
   const openTabsExpanded = signal(false);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
@@ -199,6 +213,8 @@ export function SessionInspector(props: {
 
   const selectTab = (tab: InspectorTab) => {
     activeTab.set(tab);
+    hoveredAssetCell.set(null);
+    focusedAssetCell.set(null);
     scrollY.set(0);
     bodyScroll?.scrollTo({ y: 0, animated: false });
   };
@@ -213,12 +229,6 @@ export function SessionInspector(props: {
       lastAssetsFocusTick = tick;
       selectTab('assets');
     }
-  });
-
-  effect(() => {
-    void query();
-    void assetFilter();
-    visibleLimit.set(ASSET_PAGE_SIZE);
   });
 
   effect(() => {
@@ -318,6 +328,8 @@ export function SessionInspector(props: {
   effect(() => {
     if (!isVisible()) {
       repoMenuOpen.set(false);
+      hoveredAssetCell.set(null);
+      focusedAssetCell.set(null);
       return;
     }
     void props.workspacePath;
@@ -349,7 +361,20 @@ export function SessionInspector(props: {
     }),
   );
 
-  const visibleLinks = computed(() => filteredLinks().slice(0, visibleLimit()));
+  effect(() => {
+    const hovered = hoveredAssetCell();
+    if (!hovered) return;
+    if (!hovered.isBound() || hovered.index() !== hovered.enteredIndex) {
+      hoveredAssetCell.set(null);
+    }
+  });
+  effect(() => {
+    const focused = focusedAssetCell();
+    if (!focused) return;
+    if (!focused.isBound()) {
+      focusedAssetCell.set(null);
+    }
+  });
 
   const hasActiveFilter = () => query().trim().length > 0 || assetFilter() !== 'all';
 
@@ -449,6 +474,8 @@ export function SessionInspector(props: {
     let searchInput: { focus(): void } | null = null;
     cleanup(() => {
       searchFocused.set(false);
+      hoveredAssetCell.set(null);
+      focusedAssetCell.set(null);
     });
     return (
       <View style={{ paddingBottom: 8 }}>
@@ -660,246 +687,271 @@ export function SessionInspector(props: {
               </View>
             }
           >
-            <View style={{ paddingHorizontal: 8, gap: 2 }}>
-              <Each of={visibleLinks()} key={(link) => link.key}>
-                {(link) => {
-                  let ref: ViewRef | undefined;
-                  cleanup(() => {
-                    ref = undefined;
-                  });
-                  const hovered = signal(false);
-                  const focused = signal(false);
-                  const kind = attachmentKind(link);
-                  const name = () => link().label || link().target;
-                  const accessibleName = () => accessibleNames().get(link().key) || name();
-                  const actorSummary = () => link().actors.map(actorLabel).join(' · ');
-                  const canCopyLink = () => !link().historyAttachment;
-                  const rowHighlighted = () => !isTouchIdiom() && (hovered() || focused());
-                  const actionsVisible = () => hovered() || focused() || isTouchIdiom();
-                  const rowSurfaceColor = () => {
-                    const t = theme();
-                    if (!rowHighlighted()) return panelColor();
-                    return t.terminal
-                      ? t.colors.raised
-                      : layeredColor(panelColor(), t.colors.text, 'hover', t.dark, t.highContrast);
-                  };
-                  const restoreFocus = () => {
+            <List
+              viewport="parent"
+              each={filteredLinks()}
+              keyExtractor={(link) => link.key}
+              estimatedItemSize={42}
+              style={{ paddingHorizontal: 8 }}
+              contentStyle={{ gap: 2 }}
+            >
+              {(link, index) => {
+                const cellId = ++nextAssetCellId;
+                let ref: ViewRef | undefined;
+                cleanup(() => {
+                  ref = undefined;
+                  if (untracked(hoveredAssetCell)?.id === cellId) hoveredAssetCell.set(null);
+                  if (untracked(focusedAssetCell)?.id === cellId) focusedAssetCell.set(null);
+                });
+                const kind = attachmentKind(link);
+                const name = () => link().label || link().target;
+                const accessibleName = () => accessibleNames().get(link().key) || name();
+                const actorSummary = () => link().actors.map(actorLabel).join(' · ');
+                const isCellBound = () => {
+                  const currentIndex = index();
+                  return currentIndex >= 0 && currentIndex < filteredLinks().length;
+                };
+                const boundLink = (): SessionLink | null => (isCellBound() ? link() : null);
+                const canCopyLink = () => !link().historyAttachment;
+                const isHovered = () => hoveredAssetCell()?.id === cellId;
+                const isFocused = () => focusedAssetCell()?.id === cellId;
+                const rowHighlighted = () => !isTouchIdiom() && (isHovered() || isFocused());
+                const actionsVisible = () => isHovered() || isFocused() || isTouchIdiom();
+                const rowSurfaceColor = () => {
+                  const t = theme();
+                  if (!rowHighlighted()) return panelColor();
+                  return t.terminal
+                    ? t.colors.raised
+                    : layeredColor(panelColor(), t.colors.text, 'hover', t.dark, t.highContrast);
+                };
+                const openCurrentAsset = () => {
+                  const current = untracked(boundLink);
+                  if (!current) return;
+                  const openedKey = current.key;
+                  openAsset(current, () => {
                     if (!ref) return false;
+                    if (untracked(boundLink)?.key !== openedKey) return false;
                     ref.focus();
                     return true;
-                  };
-                  const copy = () => {
-                    if (!canCopyLink()) return;
-                    void copyLinkToClipboard(link().copyTarget);
-                  };
-                  const jump = () => {
-                    props.jumpToAsset?.(link());
-                  };
-                  return (
-                    <View
-                      onMouseEnter={() => hovered.set(true)}
-                      onMouseLeave={() => hovered.set(false)}
-                      onFocusIn={() => focused.set(true)}
-                      onFocusOut={() => focused.set(false)}
-                      style={{
-                        position: 'relative',
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        minHeight: 40,
-                        borderRadius: resolveThemeNominalRadius(theme(), 8),
-                        backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
+                  });
+                };
+                const markHovered = () => {
+                  if (!untracked(isCellBound)) return;
+                  const currentIndex = untracked(index);
+                  const current = untracked(hoveredAssetCell);
+                  if (current?.id === cellId && current.enteredIndex === currentIndex) return;
+                  hoveredAssetCell.set({
+                    id: cellId,
+                    index,
+                    enteredIndex: currentIndex,
+                    isBound: isCellBound,
+                  });
+                };
+                const copy = () => {
+                  const current = untracked(boundLink);
+                  if (!current || current.historyAttachment) return;
+                  void copyLinkToClipboard(current.copyTarget);
+                };
+                const jump = () => {
+                  const current = untracked(boundLink);
+                  if (!current) return;
+                  props.jumpToAsset?.(current);
+                };
+                return (
+                  <View
+                    onMouseEnter={markHovered}
+                    onMouseMove={markHovered}
+                    onMouseLeave={() => {
+                      if (untracked(hoveredAssetCell)?.id === cellId) hoveredAssetCell.set(null);
+                    }}
+                    onFocusIn={() => {
+                      if (!untracked(isCellBound)) return;
+                      if (untracked(focusedAssetCell)?.id !== cellId) {
+                        focusedAssetCell.set({ id: cellId, isBound: isCellBound });
+                      }
+                    }}
+                    onFocusOut={() => {
+                      if (untracked(focusedAssetCell)?.id === cellId) focusedAssetCell.set(null);
+                    }}
+                    style={{
+                      position: 'relative',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      minHeight: 40,
+                      borderRadius: resolveThemeNominalRadius(theme(), 8),
+                      backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
+                    }}
+                  >
+                    <LinkContextMenu
+                      style={{ flex: 1, minWidth: 0 }}
+                      url={() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.copyTarget
+                          : undefined;
                       }}
-                    >
-                      <LinkContextMenu
-                        style={{ flex: 1, minWidth: 0 }}
-                        url={() => (canCopyLink() ? link().copyTarget : undefined)}
-                        openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
-                        sessionId={canCopyLink() ? link().targetSessionId : undefined}
-                        onOpen={() => openAsset(link(), restoreFocus)}
-                        onJump={props.jumpToAsset ? jump : undefined}
-                        trigger={
-                          <Button
-                            emphasis="subtle"
-                            surface={panelSurface()}
-                            ref={(node) => {
-                              ref = node;
-                            }}
-                            role="link"
-                            accessibilityLabel={
-                              accessibleName() +
-                              ', ' +
-                              tr(kind()) +
-                              (actorSummary() ? ', ' + actorSummary() : '')
-                            }
-                            tooltip={<Tooltip content={link().copyTarget} />}
-                            onPress={() => openAsset(link(), restoreFocus)}
-                            style={{
-                              width: '100%',
-                              minWidth: 0,
-                              minHeight: 40,
-                              paddingLeft: 8,
-                              paddingRight: isTouchIdiom() ? 56 : 8,
-                              paddingVertical: 5,
-                              borderRadius: resolveThemeNominalRadius(theme(), 8),
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              justifyContent: 'flex-start',
-                              gap: 8,
-                            }}
-                            hoverStyle={
-                              isTouchIdiom()
-                                ? { backgroundColor: panelText().hoverBg }
-                                : { backgroundColor: 'transparent' }
-                            }
-                            activeStyle={{ backgroundColor: panelText().pressBg }}
-                            focusVisibleStyle={resolveFocusRingStyle(theme())}
-                          >
-                            <Icon
-                              name={assetIcon(kind())}
-                              size={14}
-                              color={panelText().secondary}
-                            />
-                            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                              <View
-                                style={{
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 5,
-                                  minWidth: 0,
-                                }}
-                              >
-                                <Text
-                                  style={[
-                                    {
-                                      ...resolveSecondaryTextStyle(theme()),
-                                      flex: 1,
-                                      minWidth: 0,
-                                      color:
-                                        kind() === 'Web page'
-                                          ? panelText().accent
-                                          : panelText().text,
-                                      fontWeight: FONT_WEIGHTS.medium,
-                                    },
-                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                                  ]}
-                                >
-                                  {name()}
-                                </Text>
-                                <If when={link().occurrenceCount > 1}>
-                                  <View
-                                    style={{
-                                      paddingHorizontal: 5,
-                                      height: 16,
-                                      borderRadius: resolveThemeNominalRadius(theme(), PILL),
-                                      backgroundColor: `${theme().colors.text}${alphaHex(0.06)}`,
-                                      justifyContent: 'center',
-                                      alignItems: 'center',
-                                      flexShrink: 0,
-                                    }}
-                                  >
-                                    <Text
-                                      style={{
-                                        fontSize: FONT_SIZES.small,
-                                        lineHeight: 14,
-                                        color: panelText().secondary,
-                                        fontVariant: ['tabular-nums'],
-                                      }}
-                                    >
-                                      {`×${formatCount(link().occurrenceCount)}`}
-                                    </Text>
-                                  </View>
-                                </If>
-                              </View>
+                      openUrl={() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.openTarget
+                          : undefined;
+                      }}
+                      targetKey={() => boundLink()?.key ?? null}
+                      sessionId={(() => {
+                        const current = boundLink();
+                        return current && !current.historyAttachment
+                          ? current.targetSessionId
+                          : undefined;
+                      })()}
+                      onOpen={openCurrentAsset}
+                      onJump={props.jumpToAsset ? jump : undefined}
+                      trigger={
+                        <Button
+                          emphasis="subtle"
+                          surface={panelSurface()}
+                          ref={(node) => {
+                            ref = node;
+                          }}
+                          role="link"
+                          accessibilityLabel={
+                            accessibleName() +
+                            ', ' +
+                            tr(kind()) +
+                            (actorSummary() ? ', ' + actorSummary() : '')
+                          }
+                          tooltip={<Tooltip content={link().copyTarget} />}
+                          onPress={openCurrentAsset}
+                          style={{
+                            width: '100%',
+                            minWidth: 0,
+                            minHeight: 40,
+                            paddingLeft: 8,
+                            paddingRight: isTouchIdiom() ? 56 : 8,
+                            paddingVertical: 5,
+                            borderRadius: resolveThemeNominalRadius(theme(), 8),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 8,
+                          }}
+                          hoverStyle={
+                            isTouchIdiom()
+                              ? { backgroundColor: panelText().hoverBg }
+                              : { backgroundColor: 'transparent' }
+                          }
+                          activeStyle={{ backgroundColor: panelText().pressBg }}
+                          focusVisibleStyle={resolveFocusRingStyle(theme())}
+                        >
+                          <Icon name={assetIcon(kind())} size={14} color={panelText().secondary} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 5,
+                                minWidth: 0,
+                              }}
+                            >
                               <Text
                                 style={[
                                   {
-                                    ...resolveMenuDetailTextStyle(theme()),
-                                    color: panelText().muted,
+                                    ...resolveSecondaryTextStyle(theme()),
+                                    flex: 1,
                                     minWidth: 0,
+                                    color:
+                                      kind() === 'Web page' ? panelText().accent : panelText().text,
+                                    fontWeight: FONT_WEIGHTS.medium,
                                   },
                                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                                 ]}
                               >
-                                {actorSummary() ? `${tr(kind())} · ${actorSummary()}` : tr(kind())}
+                                {name()}
                               </Text>
+                              <If when={link().occurrenceCount > 1}>
+                                <View
+                                  style={{
+                                    paddingHorizontal: 5,
+                                    height: 16,
+                                    borderRadius: resolveThemeNominalRadius(theme(), PILL),
+                                    backgroundColor: `${theme().colors.text}${alphaHex(0.06)}`,
+                                    justifyContent: 'center',
+                                    alignItems: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: FONT_SIZES.small,
+                                      lineHeight: 14,
+                                      color: panelText().secondary,
+                                      fontVariant: ['tabular-nums'],
+                                    }}
+                                  >
+                                    {`×${formatCount(link().occurrenceCount)}`}
+                                  </Text>
+                                </View>
+                              </If>
                             </View>
-                          </Button>
-                        }
-                      />
-                      <View
-                        style={[
-                          {
-                            position: 'absolute',
-                            right: 4,
-                            top: 0,
-                            bottom: 0,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 2,
-                            paddingLeft: 8,
-                            borderRadius: resolveThemeNominalRadius(theme(), 6),
-                            backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
-                            opacity: actionsVisible() ? 1 : 0,
-                          },
-                          { pointerEvents: actionsVisible() ? 'auto' : 'none' },
-                        ]}
-                      >
-                        <If when={canCopyLink()}>
-                          <IconButton
-                            size="sm"
-                            surface={panelSurface()}
-                            label={tr('Copy link') + ' · ' + accessibleName()}
-                            tooltip={tr('Copy link')}
-                            icon="copy"
-                            onPress={copy}
-                          />
-                        </If>
-                        <If when={props.jumpToAsset !== undefined}>
-                          <IconButton
-                            size="sm"
-                            surface={panelSurface()}
-                            label={tr('Jump to message') + ' · ' + accessibleName()}
-                            tooltip={tr('Jump to message')}
-                            icon="arrow"
-                            onPress={jump}
-                          />
-                        </If>
-                      </View>
+                            <Text
+                              style={[
+                                {
+                                  ...resolveMenuDetailTextStyle(theme()),
+                                  color: panelText().muted,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {actorSummary() ? `${tr(kind())} · ${actorSummary()}` : tr(kind())}
+                            </Text>
+                          </View>
+                        </Button>
+                      }
+                    />
+                    <View
+                      testID={`session-asset-actions-${link().key}`}
+                      style={[
+                        {
+                          position: 'absolute',
+                          right: 4,
+                          top: 0,
+                          bottom: 0,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 2,
+                          paddingLeft: 8,
+                          borderRadius: resolveThemeNominalRadius(theme(), 6),
+                          backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
+                          opacity: actionsVisible() ? 1 : 0,
+                        },
+                        { pointerEvents: actionsVisible() ? 'auto' : 'none' },
+                      ]}
+                    >
+                      <If when={canCopyLink()}>
+                        <IconButton
+                          size="sm"
+                          surface={panelSurface()}
+                          label={tr('Copy link') + ' · ' + accessibleName()}
+                          tooltip={tr('Copy link')}
+                          icon="copy"
+                          onPress={copy}
+                        />
+                      </If>
+                      <If when={props.jumpToAsset !== undefined}>
+                        <IconButton
+                          size="sm"
+                          surface={panelSurface()}
+                          label={tr('Jump to message') + ' · ' + accessibleName()}
+                          tooltip={tr('Jump to message')}
+                          icon="arrow"
+                          onPress={jump}
+                        />
+                      </If>
                     </View>
-                  );
-                }}
-              </Each>
-              <If when={filteredLinks().length > visibleLimit()}>
-                <Button
-                  emphasis="subtle"
-                  surface={panelSurface()}
-                  onPress={() => visibleLimit.set(visibleLimit() + ASSET_PAGE_SIZE)}
-                  style={{
-                    marginTop: 6,
-                    minHeight: 28,
-                    height: 28,
-                    borderRadius: resolveThemeNominalRadius(theme(), 6),
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    paddingHorizontal: 10,
-                    paddingVertical: 0,
-                    borderWidth: theme().geometry.lineWidth,
-                    borderColor: theme().colors.lineSoft,
-                  }}
-                  focusVisibleStyle={resolveFocusRingStyle(theme())}
-                >
-                  <Text
-                    style={{
-                      ...resolveMenuDetailTextStyle(theme()),
-                      color: panelText().secondary,
-                      fontVariant: ['tabular-nums'],
-                    }}
-                  >
-                    {`${tr('Show more')} (${formatCount(filteredLinks().length - visibleLimit())})`}
-                  </Text>
-                </Button>
-              </If>
-            </View>
+                  </View>
+                );
+              }}
+            </List>
           </If>
         </If>
       </View>
@@ -1479,7 +1531,12 @@ export function SessionInspector(props: {
           ref={(node) => {
             bodyScroll = node;
           }}
-          onScroll={({ offset }) => scrollY.set(offset.y)}
+          onScroll={({ offset }) => {
+            if (offset.y !== untracked(scrollY)) {
+              scrollY.set(offset.y);
+              if (untracked(hoveredAssetCell) !== null) hoveredAssetCell.set(null);
+            }
+          }}
           style={{ flexShrink: 1, minHeight: 0 }}
         >
           <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
