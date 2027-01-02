@@ -186,6 +186,8 @@ pub(crate) enum ExternalClientFrame {
         history_delivery: Option<crate::executor::external::HistoryDelivery>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_turn_usage_timing: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_acp_protocol: bool,
     },
     Steer {
         message: String,
@@ -216,6 +218,9 @@ pub(crate) enum ExternalServerFrame {
     },
     ToolCancel {
         call_id: Uuid,
+    },
+    AcpProtocol {
+        version: u8,
     },
     Completed(ExecutorOutcome),
     Failed {
