@@ -197,13 +197,14 @@ export function SystemPermissionSettings({
     autoCopyDirty = true;
     autoCopyAppPath.set(next);
     autoCopyError.set('');
-    autoCopySaving = autoCopySaving
+    const save = autoCopySaving
       .then(() => Storage.setItem(AUTO_COPY_APP_PATH_STORAGE_KEY, next ? 'true' : 'false'))
       .catch((reason) => {
         if (!alive) return;
         console.warn('Could not persist auto-copy app path preference', reason);
-        autoCopyError.set(String(reason));
+        if (autoCopySaving === save) autoCopyError.set(String(reason));
       });
+    autoCopySaving = save;
   };
 
   const copyBundlePath = async (subject: Subject, path: string | null) => {
