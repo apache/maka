@@ -203,7 +203,7 @@ export function createAttachmentLookup(read: ReadAttachment) {
 export function inspectorAttachmentKinds(links: LinkList, read: ReadAttachment) {
   const lookup = createAttachmentLookup(read);
   const verifiedSet = new Set<string>();
-  const verifiedImages = signal(new Set<string>());
+  const verifiedImages = signal(verifiedSet, { equals: false });
   cleanup(() => {
     lookup.dispose();
     verifiedSet.clear();
@@ -218,12 +218,12 @@ export function inspectorAttachmentKinds(links: LinkList, read: ReadAttachment) 
         pruned = true;
       }
     }
-    if (pruned) verifiedImages.set(new Set(verifiedSet));
+    if (pruned) verifiedImages.set(verifiedSet);
     for (const [key, pending] of nextProbes) {
       void pending.then((image) => {
         if (!active || !image || verifiedSet.has(key)) return;
         verifiedSet.add(key);
-        verifiedImages.set(new Set(verifiedSet));
+        verifiedImages.set(verifiedSet);
       });
     }
     return () => {

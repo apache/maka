@@ -520,6 +520,18 @@ test('filterSessionAssets filters by category, multi-token query, actor, and res
 
   assert.equal(filterSessionAssets(assets, { filter: 'all', query: '', resolveKind }).length, 5);
   assert.deepEqual(
+    filterSessionAssets(assets, {
+      filter: 'all',
+      query: '   ',
+      resolveKind: () => assert.fail('An unfiltered list must not depend on attachment kinds'),
+    }),
+    assets,
+  );
+  assert.deepEqual(
+    filterSessionAssets(assets, { filter: 'all', query: 'image', resolveKind }).map((a) => a.label),
+    ['Rendered mockup'],
+  );
+  assert.deepEqual(
     filterSessionAssets(assets, { filter: 'files', query: '', resolveKind }).map((a) => a.label),
     ['SessionInspector.tsx', 'README.md'],
   );

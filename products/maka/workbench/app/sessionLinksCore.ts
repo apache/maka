@@ -1895,6 +1895,7 @@ export function filterSessionAssets(
   },
 ): SessionLink[] {
   const tokens = options.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (options.filter === 'all' && tokens.length === 0) return links.slice();
   return links.filter((link) => {
     const kind = options.resolveKind ? options.resolveKind(link) : link.kind;
     if (!matchesAssetFilter(kind, options.filter)) return false;
