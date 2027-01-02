@@ -25,10 +25,12 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
   Button,
   FONT_SIZES,
+  ModalDialog,
+  ModalFooter,
+  ModalHeader,
   PILL,
   resolveFocusRingStyle,
   resolveThemeNominalRadius,
@@ -42,6 +44,11 @@ import {
   type SpecRetryTarget,
 } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
+import {
+  renderToolSourceOverlay,
+  useSpecSourceActions,
+  type SpecSourceActions,
+} from './spec/sourceRef.tsx';
 
 export const specPresentation: SpecPresentation = {
   problem: (reason, retry) => (
@@ -51,9 +58,9 @@ export const specPresentation: SpecPresentation = {
     />
   ),
   confirm: (confirmation, accept, cancel) => (
-    <ModalDialog size="alert" onCancel={cancel}>
-      <DialogHeader title={confirmation().title} detail={confirmation().message} />
-      <DialogFooter>
+    <ModalDialog size="sm" role="alertdialog" onCancel={cancel}>
+      <ModalHeader title={confirmation().title} description={confirmation().message} />
+      <ModalFooter>
         <Button
           size="sm"
           emphasis="default"
@@ -67,7 +74,7 @@ export const specPresentation: SpecPresentation = {
           label={confirmation().confirmLabel ?? tr('Confirm')}
           onPress={accept}
         />
-      </DialogFooter>
+      </ModalFooter>
     </ModalDialog>
   ),
 };
@@ -192,8 +199,23 @@ export function SpecView(props: {
   card?(): SpecRetryTarget | undefined;
   retrySpec?: SpecRetryControl;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
+  openFile?: SpecSourceActions['openFile'];
+  openDiff?: SpecSourceActions['openDiff'];
+  openBesideSession?: SpecSourceActions['openBesideSession'];
+  openOverlay?: SpecSourceActions['openOverlay'];
 }) {
   const theme = () => useResolvedTheme();
+  const inheritedActions = useSpecSourceActions();
+  const sourceActions = (): SpecSourceActions => {
+    const base = inheritedActions();
+    return {
+      openFile: props.openFile ?? base?.openFile,
+      openDiff: props.openDiff ?? base?.openDiff,
+      openBesideSession: props.openBesideSession ?? base?.openBesideSession,
+      openOverlay: props.openOverlay ?? base?.openOverlay,
+      openLink: props.openLink ?? base?.openLink,
+    };
+  };
   const session = new SpecSession();
   const frame = computed(() => session.ingest(props.source(), props.streaming?.() ?? false));
   const readySpec = (): Spec | null => {
@@ -215,6 +237,8 @@ export function SpecView(props: {
           registry={specComponentRegistry}
           sessionId={props.sessionId}
           openLink={props.openLink}
+          sourceActions={sourceActions()}
+          renderToolOverlay={renderToolSourceOverlay}
         />
         <SpecSourceToggle source={props.source} />
       </If>

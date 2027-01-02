@@ -62,7 +62,9 @@ export const specDefaultRules: string[] = [
   'REQUIRED FIELDS: Every element MUST include "type", "props", and "children" (use "children": [] on leaf elements).',
   'FIELD PLACEMENT: "visible", "on", "repeat", and "watch" belong on the ELEMENT object (siblings of type/props/children), NEVER inside "props".',
   'STATE & REPEAT: Put initial state at top-level "/state" patches. For arrays of items, use "repeat": { "statePath": "/items", "key": "id" } on a container element (or { "statePath": { "$item": "subItems" } } inside an outer repeat) with { "$item": "field" }, { "$index": true }, and { "$bindItem": "field" } inside repeated children.',
-  'NATIVE LAYOUT & VISUALS: Maka renders natively on both Desktop (GPU) and Terminal (TUI) without HTML/CSS/WebView. Rely on Stack, Grid, Card, Tabs, Table, and native chart components with clean hierarchy and realistic data rather than raw markup.',
+  'NATIVE LAYOUT & VISUALS: Maka renders natively on both Desktop (GPU) and Terminal (TUI) without HTML/CSS/WebView. Rely on Stack, Grid, Card, Tabs, Table, native charts, and engineering cognitive primitives (FlowDiagram, SequenceTrace, BeforeAfter, WaterfallSpans, ExecutionSteps) with clean hierarchy and realistic data rather than raw markup.',
+  'ANTI-SLOP VISUAL DISCIPLINE: Keep card titles <= 6 words, subtitles <= 12 words, and metric values concise; never dump multi-sentence paragraphs into cards. Use restrained semantic color (one leading accent plus neutral surfaces; reserve green/amber/red strictly for true success/warning/error states; never rainbow-color unrelated cards). Avoid nested box-in-box clutter; let spacing, alignment, and hierarchy carry structure.',
+  'SOURCE PROVENANCE (sourceRef): Attach optional lightweight sourceRef ({ kind: "file", path, line? } | { kind: "diff", path, line? } | { kind: "session", sessionId } | { kind: "tool", toolName, summary?, detail? }) on cards, metrics, charts, or engineering diagram nodes/steps so clicking jumps straight to the file line, diff, or side session in Maka Stage.',
 ];
 
 export const specSchema = defineSchema(
@@ -79,6 +81,7 @@ export const specSchema = defineSchema(
           on: { ...s.any(), ...s.optional() },
           repeat: { ...s.any(), ...s.optional() },
           watch: { ...s.any(), ...s.optional() },
+          sourceRef: { ...s.any(), ...s.optional() },
         }),
       ),
       state: { ...s.any(), ...s.optional() },

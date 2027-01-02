@@ -24,7 +24,7 @@ import type {
   WorkspacePath,
 } from './generated/runtime.js';
 import type { ComposerDropBounds } from './composer-view.js';
-import type { StageActiveContext } from './stage.js';
+import type { StageActiveContext, StageDiffSourceRef, StageFileSourceRef } from './stage.js';
 import { defineUiViewContract } from './workbench.js';
 
 export interface WorkspaceFocusTarget {
@@ -97,6 +97,9 @@ export interface WorkspaceActions {
   ): Promise<void>;
   openImage(image: WorkspaceImagePreview, focus?: boolean): void;
   openAttachment?(attachment: WorkspaceAttachmentPreview, focus?: boolean): void;
+  openFile?(target: StageFileSourceRef): boolean;
+  openDiff?(target: StageDiffSourceRef): boolean;
+  openOverlay?<Element = unknown>(render: (close: () => void) => Element): () => void;
   openLink(
     sessionId: string,
     target: string,
