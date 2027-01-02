@@ -40,7 +40,14 @@ pub(super) fn open_home(
         .transpose()
 }
 
-fn read(directory: &Dir, agents: bool) -> Vec<WorkspaceInstruction> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Global,
+    Ancestor,
+    Current,
+}
+
+fn read(directory: &Dir, layer: Layer) -> Vec<WorkspaceInstruction> {
     let mut sources = Vec::new();
     for name in [
         InstructionFile::Agents,
@@ -48,7 +55,7 @@ fn read(directory: &Dir, agents: bool) -> Vec<WorkspaceInstruction> {
         InstructionFile::Gemini,
     ]
     .into_iter()
-    .filter(|name| agents || *name != InstructionFile::Agents)
+    .filter(|name| layer != Layer::Global || *name != InstructionFile::Agents)
     {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -56,6 +63,16 @@ fn read(directory: &Dir, agents: bool) -> Vec<WorkspaceInstruction> {
         {
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
+        }
+        if layer == Layer::Ancestor {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            if !directory
+                .symlink_metadata(name.name())
+                .is_ok_and(|meta| meta.is_file())
+            {
+                continue;
+            }
+            options.follow(FollowSymlinks::No);
         }
         // Relative capability opens cannot follow a link outside this directory.
         let Ok(file) = directory.open_with(name.name(), &options) else {
@@ -68,6 +85,12 @@ fn read(directory: &Dir, agents: bool) -> Vec<WorkspaceInstruction> {
             continue;
         }
         let length = metadata.len();
+        if layer == Layer::Ancestor {
+            use cap_fs_ext::MetadataExt;
+            if length > 16 * 1024 || metadata.nlink() != 1 {
+                continue;
+            }
+        }
         let mut bytes = Vec::new();
         if (&file).take(length).read_to_end(&mut bytes).is_ok()
             && u64::try_from(bytes.len()).ok() == Some(length)
@@ -76,6 +99,120 @@ fn read(directory: &Dir, agents: bool) -> Vec<WorkspaceInstruction> {
         }
     }
     parse_instruction_files(sources)
+}
+
+pub(super) struct InstructionRoot {
+    path: std::path::PathBuf,
+    directory: Dir,
+}
+
+impl InstructionRoot {
+    pub(super) fn open(
+        grant: &maka_fs_tools::workspace::directory::PublishedDirectory,
+        excluded: &[std::path::PathBuf],
+    ) -> Result<Arc<Self>, String> {
+        use maka_sandbox::policy_path_from_resolved;
+
+        let invalid = "agent_instruction_root_invalid";
+        let path = grant.path();
+        let policy = policy_path_from_resolved(path).map_err(|_| invalid)?;
+        if path.parent().is_none()
+            || super::setup::host_homes()
+                .map_err(|_| invalid)?
+                .iter()
+                .any(|home| home.starts_with(&policy))
+        {
+            return Err(invalid.into());
+        }
+        for private in excluded {
+            let private = policy_path_from_resolved(private).map_err(|_| invalid)?;
+            if policy.starts_with(&private) || private.starts_with(&policy) {
+                return Err(invalid.into());
+            }
+        }
+        let directory = grant
+            .identity()
+            .and_then(|id| maka_fs_tools::directory::open(path, &id))
+            .map_err(|_| "agent_instruction_root_unavailable")?;
+        Ok(Arc::new(Self {
+            path: path.to_owned(),
+            directory,
+        }))
+    }
+
+    fn read_ancestors(
+        &self,
+        cwd: &Path,
+        selected: &maka_fs_tools::directory::Observation,
+        home: Option<&Dir>,
+    ) -> Option<Vec<Vec<WorkspaceInstruction>>> {
+        let dirs = self.ancestors(cwd, selected, home)?;
+        let layers = dirs.iter().map(|dir| read(dir, Layer::Ancestor)).collect();
+        // Renames can detach an open ancestor or introduce a nested worktree during reads.
+        let current = self.ancestors(cwd, selected, home)?;
+        for (before, after) in dirs.iter().zip(&current) {
+            if !maka_fs_tools::directory::identity(before)
+                .ok()?
+                .matches(after)
+                .ok()?
+            {
+                return None;
+            }
+        }
+        Some(layers)
+    }
+
+    fn ancestors(
+        &self,
+        cwd: &Path,
+        selected: &maka_fs_tools::directory::Observation,
+        home: Option<&Dir>,
+    ) -> Option<Vec<Dir>> {
+        use cap_fs_ext::{DirExt, MetadataExt};
+        use std::io::ErrorKind;
+
+        let relative = cwd.strip_prefix(&self.path).ok()?;
+        if !(1..=4).contains(&relative.components().count()) {
+            return None;
+        }
+        let mut current = self.directory.try_clone().ok()?;
+        let marker = current.symlink_metadata(".git").ok()?;
+        if marker.is_dir() {
+            // An empty .git can be a sandbox mount target.
+            let metadata = current.open_dir_nofollow(".git").ok()?;
+            metadata.entries().ok()?.next()?.ok()?;
+        } else if !marker.is_file() || marker.len() == 0 {
+            return None;
+        }
+        let home = home
+            .map(maka_fs_tools::directory::identity)
+            .transpose()
+            .ok()?;
+        let device = current.dir_metadata().ok()?.dev();
+        let mut dirs = Vec::new();
+        for part in relative.components() {
+            let std::path::Component::Normal(name) = part else {
+                return None;
+            };
+            if name.eq_ignore_ascii_case(".git") {
+                return None;
+            }
+            if let Some(home) = &home
+                && home.matches(&current).ok()?
+            {
+                return None;
+            }
+            let next = current.open_dir_nofollow(name).ok()?;
+            if next.dir_metadata().ok()?.dev() != device
+                || !matches!(next.symlink_metadata(".git"), Err(e) if e.kind() == ErrorKind::NotFound)
+            {
+                return None;
+            }
+            dirs.push(current);
+            current = next;
+        }
+        selected.matches(&current).ok()?.then_some(dirs)
+    }
 }
 
 impl Owner {
@@ -89,7 +226,15 @@ impl Owner {
         let (global_instruction, instructions) = if snapshot.policy.workspace_instructions.enabled {
             let project = match workspace {
                 Some(workspace) => {
-                    Some(workspace::open_workspace(workspace, &self.managed_worktrees).await?)
+                    let (path, dir, observed) =
+                        workspace::open_workspace_observation(workspace, &self.managed_worktrees)
+                            .await?;
+                    let root = self
+                        .instruction_root
+                        .as_ref()
+                        .filter(|_| workspace.worktree.is_none())
+                        .cloned();
+                    Some((path, dir, observed, root))
                 }
                 None => None,
             };
@@ -108,18 +253,22 @@ impl Owner {
                     .map(|instruction| instruction.text)
                     .unwrap_or_default();
                 }
-                let Some(project) = project else {
+                let Some((cwd, project, observed, root)) = project else {
                     return Ok((global_instruction, String::new()));
                 };
+                let parents = root
+                    .and_then(|root| root.read_ancestors(&cwd, &observed, home.as_deref()))
+                    .unwrap_or_default();
                 let global = home
                     .and_then(|home| home.open_dir(".maka").ok())
-                    .map(|directory| read(&directory, false))
+                    .map(|directory| read(&directory, Layer::Global))
                     .unwrap_or_default();
                 Ok::<_, String>((
                     global_instruction,
                     maka_assistant::prompt::workspace::render(
                         global,
-                        read(&project, true),
+                        parents,
+                        read(&project, Layer::Current),
                         language,
                     ),
                 ))
