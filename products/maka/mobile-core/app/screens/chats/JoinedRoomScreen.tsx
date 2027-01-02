@@ -97,7 +97,6 @@ export function JoinedRoomScreen(props: {
   back(): void;
 }) {
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
-  const insets = safeAreaInsets();
   const info = signal(false);
   const host = computed(() => hostById(rootId));
   const connection = () => activeHostInfo(rootId);
@@ -119,7 +118,6 @@ export function JoinedRoomScreen(props: {
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
-  const headerInset = () => (useLiquidGlass() && !showSpace() ? insets().top : 0);
   const fixedNotice = () =>
     generation() === undefined || !!issue() || roomSpace.escapedFromPlugin();
   const link = signal<RoomLink | null>(null);
@@ -479,6 +477,14 @@ export function JoinedRoomScreen(props: {
         />
       }
     >
+      <RoomContent />
+    </NavPage>
+  );
+
+  function RoomContent() {
+    const insets = safeAreaInsets();
+    const headerInset = () => (useLiquidGlass() && !showSpace() ? insets().top : 0);
+    return (
       <View
         style={{
           flex: 1,
@@ -671,6 +677,6 @@ export function JoinedRoomScreen(props: {
           </If>
         </If>
       </View>
-    </NavPage>
-  );
+    );
+  }
 }
