@@ -72,6 +72,15 @@ export function NotificationsSettingsScreen(props: { onBack: () => void }) {
         <If when={notificationsUnavailable()}>
           <BannerNotice title={tr('Unavailable')} />
         </If>
+        <If when={notificationsDenied()}>
+          <InsetGroup header={tr('Notifications are off in Settings.')}>
+            <GroupRow
+              title={tr('Open Settings')}
+              chevron
+              onPress={() => void openNotificationSettings()}
+            />
+          </InsetGroup>
+        </If>
         <InsetGroup
           footer={tr(
             'You may not receive notifications when Maka is in the background or disconnected.',
@@ -89,15 +98,6 @@ export function NotificationsSettingsScreen(props: { onBack: () => void }) {
             )}
           </Each>
         </InsetGroup>
-        <If when={notificationsDenied()}>
-          <InsetGroup header={tr('Notifications are off in Settings.')}>
-            <GroupRow
-              title={tr('Open Settings')}
-              chevron
-              onPress={() => void openNotificationSettings()}
-            />
-          </InsetGroup>
-        </If>
       </Scroll>
     </NavPage>
   );
