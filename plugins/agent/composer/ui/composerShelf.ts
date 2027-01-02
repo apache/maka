@@ -18,7 +18,7 @@
  */
 
 import type { AgentQueue } from '../../../../packages/plugin-sdk/src/index.js';
-import { visibleQueuedEntries } from '../../../../products/maka/workbench/app/queueOrder.ts';
+import { visibleQueuedEntries } from '../../../shared/queueOrder.ts';
 
 export type ComposerShelfSession = {
   sessionId: string;

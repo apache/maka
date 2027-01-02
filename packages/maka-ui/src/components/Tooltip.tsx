@@ -26,7 +26,7 @@ import {
 import { proportionalLineHeight } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { useResolvedTheme } from '../runtime/context.tsx';
-import { resolveTooltipBody } from './recipes.ts';
+import { resolveTooltipBody, resolveTooltipDelay } from './recipes.ts';
 
 const TOOLTIP_MAX_WIDTH = 280;
 
@@ -38,6 +38,11 @@ export type TooltipProps = Omit<BaseTooltipProps, 'children'> & {
   children?: string | JSX.Element;
   /** Uses larger padding/radius for structured multi-line tooltip content. */
   rich?: boolean;
+  /**
+   * Warm-group hint: when true, opens immediately (0ms) as part of an active hover sweep.
+   * NSH native Tooltip also automatically applies a 300ms warm-group grace window across triggers.
+   */
+  warm?: boolean;
   textStyle?: TextStyle;
 };
 
@@ -64,6 +69,7 @@ export function Tooltip(props: TooltipProps): JSX.Element {
     'content',
     'children',
     'rich',
+    'warm',
     'style',
     'textStyle',
     'disabled',
@@ -124,7 +130,7 @@ export function Tooltip(props: TooltipProps): JSX.Element {
       {...enterProps()}
       {...rest}
       disabled={own.disabled ?? isEmpty()}
-      delay={own.delay ?? theme().motion.tooltipDelay}
+      delay={resolveTooltipDelay(theme(), { delay: own.delay, warm: own.warm })}
       style={[bubbleStyle(), own.style]}
     >
       {resolvedBody().kind === 'text' ? (

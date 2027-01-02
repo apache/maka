@@ -671,6 +671,7 @@ export interface UiMotionTokens {
   readonly toastEnter: number;
   readonly toastExit: number;
   readonly tooltipDelay: number;
+  readonly tooltipWarmGroupWindow: number;
   readonly tooltipEnter: number;
   readonly swapText: number;
   readonly swapIcon: number;
@@ -689,6 +690,15 @@ export interface UiMotionTokens {
   readonly pulse: number;
   readonly weight: { readonly stiffness: number; readonly damping: number; readonly mass: number };
   readonly toss: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  readonly springs: {
+    readonly move: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+    readonly control: {
+      readonly stiffness: number;
+      readonly damping: number;
+      readonly mass: number;
+    };
+    readonly enter: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  };
   readonly ease: string;
   readonly easeCurve: readonly [number, number, number, number];
   readonly easeExit: string;

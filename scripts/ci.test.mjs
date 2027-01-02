@@ -1462,8 +1462,21 @@ test('pure-TS PR typecheck covers plugin-sdk, maka-ui, bundle, and workbench/UI 
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('typecheck-ts');
-  assert.deepEqual(calls, [
+  assert.equal(calls.length, 7);
+  assert.deepEqual(calls.slice(0, 2), [
     { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    { exe: process.execPath, args: ['scripts/ui-design-guards.mjs'] },
+  ]);
+  assert.equal(calls[2].exe, process.execPath);
+  assert.equal(calls[2].args[0], '--test');
+  assert.ok(
+    calls[2].args
+      .slice(1)
+      .map((entry) => entry.replaceAll('\\', '/'))
+      .includes('packages/maka-ui/tests/recipes.test.mjs'),
+    'PR typecheck-ts must execute packages/maka-ui/tests/*.test.mjs',
+  );
+  assert.deepEqual(calls.slice(3), [
     {
       exe: process.execPath,
       args: [

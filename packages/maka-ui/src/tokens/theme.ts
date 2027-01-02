@@ -107,7 +107,8 @@ export const MOTION_TOKENS = {
   sheetExit: 250,
   toastEnter: 350,
   toastExit: 250,
-  tooltipDelay: 80,
+  tooltipDelay: 350,
+  tooltipWarmGroupWindow: 300,
   tooltipEnter: 150,
 
   swapText: 150,
@@ -131,6 +132,13 @@ export const MOTION_TOKENS = {
   weight: { stiffness: 420, damping: 41, mass: 1 },
   toss: { stiffness: 420, damping: 33, mass: 1 },
 
+  /** 120Hz critically-to-lightly damped physics spring presets aligned with NSH motion conventions. */
+  springs: {
+    move: { stiffness: 380, damping: 36, mass: 1 },
+    control: { stiffness: 480, damping: 38, mass: 1 },
+    enter: { stiffness: 340, damping: 30, mass: 1 },
+  },
+
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
   easeCurve: [0.22, 1, 0.36, 1] as readonly [number, number, number, number],
   easeExit: 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -146,6 +154,28 @@ export const MOTION_TOKENS = {
   scaleDropdownOut: 0.99,
   scaleTooltip: 0.98,
 } as const;
+
+/** Standardized Tailwind utility curves derived from MOTION_TOKENS for zero ad-hoc cubic-bezier strings. */
+export const MOTION_TW = {
+  ease: 'ease-[cubic-bezier(0.22,1,0.36,1)]',
+  easeOut: 'ease-[cubic-bezier(0,0,0.2,1)]',
+  easeStandard: 'ease-[cubic-bezier(0.2,0,0,1)]',
+  easePop: 'ease-[cubic-bezier(0.34,1.36,0.64,1)]',
+  easeDrawer: 'ease-[cubic-bezier(0.32,0.72,0,1)]',
+  reduce: 'motion-reduce:transition-none',
+} as const;
+
+export type SpringPreset = {
+  readonly stiffness: number;
+  readonly damping: number;
+  readonly mass: number;
+};
+
+export type MotionSprings = {
+  readonly move: SpringPreset;
+  readonly control: SpringPreset;
+  readonly enter: SpringPreset;
+};
 
 export type MotionTokens = {
   hoverIn: number;
@@ -163,6 +193,7 @@ export type MotionTokens = {
   toastEnter: number;
   toastExit: number;
   tooltipDelay: number;
+  tooltipWarmGroupWindow: number;
   tooltipEnter: number;
   swapText: number;
   swapIcon: number;
@@ -179,8 +210,9 @@ export type MotionTokens = {
   shake: number;
   spin: number;
   pulse: number;
-  weight: { readonly stiffness: number; readonly damping: number; readonly mass: number };
-  toss: { readonly stiffness: number; readonly damping: number; readonly mass: number };
+  weight: SpringPreset;
+  toss: SpringPreset;
+  springs: MotionSprings;
   ease: string;
   easeCurve: readonly [number, number, number, number];
   easeExit: string;
@@ -500,6 +532,7 @@ export function resolveTheme(input: ResolveThemeInput = {}): ResolvedTheme {
         toastEnter: 0,
         toastExit: 0,
         tooltipDelay: 0,
+        tooltipWarmGroupWindow: 0,
         tooltipEnter: 0,
         swapText: 0,
         swapIcon: 0,
