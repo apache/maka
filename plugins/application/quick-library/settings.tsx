@@ -71,7 +71,7 @@ export type Library = {
   failure: Signal<unknown>;
   requestEdit(id: string, kind: LibraryKind): () => void;
   takePendingEdit(kind: LibraryKind): string | null;
-  save(next: readonly LibraryItem[], report?: (reason: unknown) => void): void;
+  save(next: readonly LibraryItem[], report?: (reason: unknown, rolledBack: boolean) => void): void;
 };
 
 const sections: readonly { kind: LibraryKind; title(): string; value(): string }[] = [
@@ -321,7 +321,9 @@ export function LibrarySettings(props: {
       value,
       ...(alias ? { alias } : {}),
     };
-    library.save(upsertLibraryItem(existing, item));
+    library.save(upsertLibraryItem(existing, item), (_, rolledBack) => {
+      if (rolledBack && !draft()) draft.set(current);
+    });
     draft.set(null);
   };
   return (

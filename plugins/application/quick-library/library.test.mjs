@@ -19,6 +19,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { readFileSync } from 'node:fs';
+import { transformSync } from 'esbuild';
+import { runQuickLibraryStorageOp } from '../../shared/quick-notes-migration.ts';
 import { afterKeyword } from '../../shared/quick-search.ts';
 import {
   availableSearchPresets,
@@ -872,4 +876,117 @@ test('multiline snippet content passes validation, saves verbatim, and previews 
   });
   assert.equal(saved[0].value, 'Line 1: check invariants\nLine 2: run tests');
   assert.equal(compactSnippetPreview(saved[0].value), 'Line 1: check invariants Line 2: run tests');
+});
+
+async function libraryStore(code, links) {
+  const original = { id: 'a', kind: 'snippet', name: 'A', value: 'old' };
+  const note = { id: 'n', kind: 'note', name: 'N', value: 'keep' };
+  let stored = JSON.stringify([...(links ?? [original]), note]);
+  const error = Object.assign(new Error('write failed'), { code });
+  let first = true;
+  const Storage = {
+    getItem: async () => stored,
+    async setItem(_, value) {
+      if (first) {
+        first = false;
+        if (code !== 'ERR_NSH_QUOTA_EXCEEDED') stored = value;
+        throw error;
+      }
+      stored = value;
+    },
+  };
+  const signal = (value) =>
+    Object.assign(() => value, {
+      set: (next) => {
+        value = next;
+      },
+    });
+  const module = { exports: {} };
+  const ui = readFileSync(new URL('./ui.tsx', import.meta.url), 'utf8');
+  runInNewContext(transformSync(ui, { loader: 'tsx', format: 'cjs' }).code, {
+    module,
+    React: { createElement: (_, props) => props },
+    require: () => ({
+      Storage,
+      signal,
+      quickToolView: {},
+      draftProblem,
+      tr: (key, values) => key.replace('{title}', values.title),
+      parseLibrary,
+      createPendingEditQueue,
+      runQuickLibraryStorageOp,
+    }),
+  });
+  const { library } = module.exports.activate().exports.snippetsSettings.render({});
+  const idle = () => runQuickLibraryStorageOp(async () => {});
+  await idle();
+  return { library, original, note, idle, error, read: () => JSON.parse(stored) };
+}
+
+test('quota refusal restores the library, reports the failure and clears it after a successful save', async () => {
+  const { library, original, note, idle, error, read } =
+    await libraryStore('ERR_NSH_QUOTA_EXCEEDED');
+  const reports = [];
+  library.save([...library.items(), { ...original, id: 'b' }], (reason, rolledBack) =>
+    reports.push({ reason, rolledBack }),
+  );
+  await idle();
+  assert.equal(library.failure(), error);
+  assert.equal(library.items().length, 1);
+  assert.deepEqual(reports, [{ reason: error, rolledBack: true }]);
+  library.save(library.items().filter((item) => item.id !== 'a'));
+  await idle();
+  assert.deepEqual(read(), [note]);
+  assert.equal(library.failure(), null);
+});
+
+for (const code of ['ERR_NSH_QUOTA_EXCEEDED', 'EIO']) {
+  test(`queued saves keep later changes and respect storage state after ${code}`, async () => {
+    const { library, original, note, idle, read } = await libraryStore(code);
+    const edited = { ...original, value: 'new' };
+    const added = { ...original, id: 'b' };
+    library.save([edited]);
+    library.save([...library.items(), added]);
+    await idle();
+    const expected = [code === 'EIO' ? edited : original, added];
+    assert.deepEqual(read(), [...expected, note]);
+    assert.deepEqual([...library.items()], expected);
+    assert.equal(library.failure(), null);
+  });
+}
+
+test('a queued delete does not retry a refused addition or discard a newer edit', async () => {
+  const { library, original, note, idle, read } = await libraryStore('ERR_NSH_QUOTA_EXCEEDED');
+  const reports = [];
+  library.save([...library.items(), { ...original, id: 'b' }], (_, rolledBack) =>
+    reports.push(rolledBack),
+  );
+  const newer = { ...original, id: 'c' };
+  library.save([...library.items(), newer]);
+  library.save(library.items().filter((item) => item.id !== 'a'));
+  await idle();
+  assert.deepEqual(read(), [newer, note]);
+  assert.deepEqual([...library.items()], [newer]);
+  assert.deepEqual(reports, [false]);
+});
+
+test('a refused alias change cannot release the alias for a queued link edit', async () => {
+  const a = { id: 'a', kind: 'link', name: 'A', alias: 'aa', value: 'https://a.test/?q={query}' };
+  const b = { ...a, id: 'b', name: 'B', alias: 'bb' };
+  const { library, note, idle, read } = await libraryStore('ERR_NSH_QUOTA_EXCEEDED', [a, b]);
+  const reports = [];
+  library.save(upsertLibraryItem(library.items(), { ...a, alias: 'zz', name: 'N'.repeat(150) }));
+  const edit = { ...b, alias: 'aa' };
+  assert.equal(draftProblem(edit, library.items()), null);
+  library.save(upsertLibraryItem(library.items(), edit), (error, rolledBack) =>
+    reports.push([error.message, rolledBack]),
+  );
+  await idle();
+  assert.deepEqual(read(), [a, b, note]);
+  assert.deepEqual([...library.items()], [a, b]);
+  assert.deepEqual(reports, [['Used by A', true]]);
+  library.save(upsertLibraryItem(library.items(), { ...b, alias: 'cc' }));
+  await idle();
+  assert.deepEqual(read(), [a, { ...b, alias: 'cc' }, note]);
+  assert.equal(library.failure(), null);
 });

@@ -36,6 +36,7 @@ import {
   compactLinkPreview,
   compactSnippetPreview,
   createPendingEditQueue,
+  draftProblem,
   expandSafeLink,
   expandSnippet,
   hasSnippetPlaceholders,
@@ -66,11 +67,13 @@ const linkKeywords = () => localizedKeywords(['link', 'links'], 'launcher.keywor
 function createLibrary(): Library {
   const items = signal<readonly LibraryItem[] | null>(null);
   const failure = signal<unknown>(null);
+  let settled: readonly LibraryItem[] = [];
   const pendingEdit = createPendingEditQueue();
   runQuickLibraryStorageOp(() => Storage.getItem(KEY)).then(
     (stored) => {
       try {
-        items.set(parseLibrary(stored));
+        settled = parseLibrary(stored);
+        items.set(settled);
       } catch (reason) {
         failure.set(reason);
       }
@@ -83,8 +86,10 @@ function createLibrary(): Library {
     requestEdit: pendingEdit.request,
     takePendingEdit: pendingEdit.take,
     save(next, report) {
+      const previous = items() ?? [];
       const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
       items.set(owned);
+      let refused = false;
       void runQuickLibraryStorageOp(async () => {
         const stored = await Storage.getItem(KEY);
         let unmigratedNotes: unknown[] = [];
@@ -99,10 +104,47 @@ function createLibrary(): Library {
             );
           }
         }
-        await Storage.setItem(KEY, JSON.stringify([...owned, ...unmigratedNotes]));
+        // A queued edit may still include unchanged rows from a refused save.
+        // Keep its own edits, but take those rows from the last accepted snapshot.
+        let nextItems = owned;
+        if (previous !== settled) {
+          const unchanged = new Set(previous);
+          const saved = new Map(settled.map((item) => [item.id, item]));
+          nextItems = owned.flatMap((item) =>
+            unchanged.has(item) ? (saved.get(item.id) ?? []) : item,
+          );
+          // A refused edit may have temporarily freed an alias in the optimistic list.
+          for (const item of owned) {
+            if (unchanged.has(item) || !item.alias) continue;
+            const problem = draftProblem(item, nextItems);
+            if (problem?.key !== 'Used by {title}') continue;
+            refused = items() === owned;
+            if (refused) items.set(settled);
+            throw new Error(tr(problem.key, problem.values));
+          }
+        }
+        try {
+          await Storage.setItem(KEY, JSON.stringify([...nextItems, ...unmigratedNotes]));
+          failure.set(null);
+        } catch (reason) {
+          // NSH rejects quota before mutation. A flush error happens after it.
+          if (
+            typeof reason === 'object' &&
+            reason !== null &&
+            'code' in reason &&
+            reason.code === 'ERR_NSH_QUOTA_EXCEEDED'
+          ) {
+            nextItems = parseLibrary(stored);
+            refused = items() === owned;
+          }
+          throw reason;
+        } finally {
+          settled = nextItems;
+          if (items() === owned && owned !== settled) items.set(settled);
+        }
       }).catch((reason) => {
         failure.set(reason);
-        report?.(reason);
+        report?.(reason, refused);
       });
     },
   };
