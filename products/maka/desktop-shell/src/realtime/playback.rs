@@ -20,7 +20,8 @@
 use super::{fc::Duplex, send};
 use maka_audio_duplex::{OutputStreamId, Playout as Speaker, PlayoutCompletion};
 use maka_model::duplex::{
-    ActivityHint, Audio, Event, Input, Output, Playback, Playout, RealtimeCapabilities, Vision,
+    ActivityHint, Audio, Event, FcTurnState, Input, Output, Playback, Playout,
+    RealtimeCapabilities, Vision,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -168,9 +169,9 @@ impl PlaybackQueue {
         mut fc: Option<&mut Duplex>,
     ) -> Result<(), String> {
         match event {
-            Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
-                fc.unwrap().decision(unit, listen);
-                if listen {
+            Event::ActivityHint(ActivityHint::FcDecision { unit, state }) => {
+                fc.unwrap().decision(unit, state);
+                if state != FcTurnState::Speaking {
                     self.release_held()?;
                 }
             }
