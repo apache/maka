@@ -313,13 +313,36 @@ impl Owner {
         };
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         choices.retain(|choice| {
-            let haystack = format!(
-                "{} {} {} {}",
-                choice.host_name.as_deref().unwrap_or(""),
-                choice.source_name,
-                choice.label,
-                serde_json::to_string(&choice.selection).expect("model identity")
-            )
+            if terms.is_empty() {
+                return true;
+            }
+            let [source, model, detail] = match &choice.selection {
+                BackendPreference::Model {
+                    connection_id,
+                    model_id,
+                    service_tier,
+                    ..
+                } => [
+                    connection_id.as_str(),
+                    model_id.as_str(),
+                    service_tier.as_deref().unwrap_or_default(),
+                ],
+                BackendPreference::Executor { selection } => [
+                    selection.executor.as_str(),
+                    selection.settings.model.as_deref().unwrap_or_default(),
+                    selection.settings.runtime.as_deref().unwrap_or_default(),
+                ],
+            };
+            let haystack = [
+                choice.host_name.as_deref().unwrap_or_default(),
+                &choice.source_name,
+                &choice.label,
+                choice.selection.host_root_id().unwrap_or_default(),
+                source,
+                model,
+                detail,
+            ]
+            .join(" ")
             .to_lowercase();
             terms.iter().all(|term| haystack.contains(term))
         });
