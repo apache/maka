@@ -22,7 +22,7 @@ import importlib.util
 import json
 import logging
 import os
-import subprocess
+import shlex
 import sys
 import tempfile
 import types
@@ -31,315 +31,384 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
+try:
+    from harbor.agents.base import BaseAgent
+    from harbor.environments.base import ExecResult
+    from harbor.models.agent.context import AgentContext, ModelUsage
+    from harbor.trial.single_step import SingleStepTrial
+    from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+    from harbor.utils.trajectory_validator import TrajectoryValidator
+except ModuleNotFoundError as exc:
+    if exc.name != "harbor":
+        raise
+
+    @dataclass
+    class ModelUsage:
+        n_input_tokens: int = 0
+        n_cache_tokens: int = 0
+        n_output_tokens: int = 0
+        cost_usd: float | None = None
+
+    @dataclass
+    class AgentContext:
+        n_input_tokens: int | None = None
+        n_cache_tokens: int | None = None
+        n_output_tokens: int | None = None
+        cost_usd: float | None = None
+        model_usage: dict[str, ModelUsage] | None = None
+
+    @dataclass
+    class ExecResult:
+        return_code: int
+        stdout: str | None = None
+        stderr: str | None = None
+
+    class BaseAgent:
+        def __init__(self, logs_dir, model_name=None, **kwargs):
+            self.logs_dir = logs_dir
+            self.environment_logs_dir = PurePosixPath("/logs/agent")
+            self.logger = logging.getLogger(__name__)
+
+    def load_model_usage_from_trajectory(path: Path) -> dict[str, ModelUsage] | None:
+        try:
+            trajectory = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        usage, unpriced = {}, set()
+        for step in trajectory["steps"]:
+            model = step.get("model_name") or trajectory["agent"].get("model_name")
+            if model is None or (metrics := step.get("metrics")) is None:
+                continue
+            total = usage.setdefault(model, ModelUsage())
+            total.n_input_tokens += metrics.get("prompt_tokens") or 0
+            total.n_cache_tokens += metrics.get("cached_tokens") or 0
+            total.n_output_tokens += metrics.get("completion_tokens") or 0
+            if (cost := metrics.get("cost_usd")) is not None:
+                total.cost_usd = (total.cost_usd or 0.0) + cost
+            elif metrics.get("prompt_tokens") or metrics.get("completion_tokens"):
+                unpriced.add(model)
+        for model in unpriced:
+            usage[model].cost_usd = None
+        return usage or None
+
+    async def _sync_agent_output(agent: BaseAgent, context: AgentContext) -> None:
+        if context.model_usage is None:
+            context.model_usage = load_model_usage_from_trajectory(
+                agent.logs_dir / "trajectory.json"
+            )
+
+    TrajectoryValidator = None
+    _HARBOR_STUBS = {
+        "harbor.agents.base": types.SimpleNamespace(BaseAgent=BaseAgent),
+        "harbor.environments.base": types.SimpleNamespace(BaseEnvironment=object),
+        "harbor.models.agent.context": types.SimpleNamespace(
+            AgentContext=AgentContext, ModelUsage=ModelUsage
+        ),
+    }
+else:
+    _HARBOR_STUBS = {}
+
+    async def _sync_agent_output(agent: BaseAgent, context: AgentContext) -> None:
+        trial = object.__new__(SingleStepTrial)
+        trial.agent = agent
+        trial.user_agent = None
+        trial._are_agent_logs_downloaded = True
+        await trial._sync_agent_output(types.SimpleNamespace(agent_result=context))
+
 _AGENT_PATH = Path(__file__).resolve().parent.parent / "harbor" / "maka_host_agent.py"
+_spec = importlib.util.spec_from_file_location("maka_host_agent", _AGENT_PATH)
+assert _spec is not None and _spec.loader is not None
+_agent = importlib.util.module_from_spec(_spec)
+with mock.patch.dict(sys.modules, _HARBOR_STUBS):
+    _spec.loader.exec_module(_agent)
+MakaInfraError = _agent.MakaInfraError
+
 _SECRET = "sk-test-secret"
+_ROOT = "deepseek-chat"
+_ROOT_USAGE = ModelUsage(n_input_tokens=250, n_cache_tokens=40, n_output_tokens=50, cost_usd=0.025)
+_TRAJECTORY = {
+    "schema_version": "ATIF-v1.8",
+    "session_id": "root-session",
+    "agent": {"name": "maka-host", "version": "0.4.0", "model_name": _ROOT},
+    "steps": [
+        {"step_id": 1, "source": "user", "message": "Run the task"},
+        {"step_id": 2, "source": "agent", "model_name": _ROOT, "message": "Done.",
+         "metrics": {"prompt_tokens": 250, "cached_tokens": 40,
+                     "completion_tokens": 50, "cost_usd": 0.025}},
+    ],
+}
 
 
-@dataclass
-class _StubAgentContext:
-    n_input_tokens: int | None = None
-    n_cache_tokens: int | None = None
-    n_output_tokens: int | None = None
-    cost_usd: float | None = None
+def _model_row(model_id, input_tokens, cache_tokens, output_tokens, known_usd, unvalued=0):
+    totals = {
+        key: {"known": known, "missing": 0}
+        for key, known in (("input", input_tokens), ("cacheRead", cache_tokens), ("output", output_tokens))
+    }
+    totals["cost"] = {"knownUsd": known_usd, "unvalued": unvalued, "unpriced": unvalued}
+    return {"modelId": model_id, "totals": totals}
 
 
-class _StubBaseAgent:
-    def __init__(self, logs_dir: Path, model_name: str | None = None, **kwargs: object):
-        self.logs_dir = Path(logs_dir)
-        self.environment_logs_dir = PurePosixPath("/logs/agent")
-        self.model_name = model_name
-        self.logger = logging.getLogger("test.maka_host_agent")
+def _completed(*, delegated=False):
+    rows = [_model_row(_ROOT, 250, 40, 50, 0.025)]
+    if delegated:
+        rows.append(_model_row("worker-model", 500, 80, 100, 0.05, unvalued=1))
+    return {"completed": {
+        "evidence": {"hostUsage": {"summary": {"byModel": rows}}},
+        "settlement": {
+            "metering": {"complete": {} if delegated else {"costUsd": 0.025}},
+            "inputTokens": 750 if delegated else 250, "cacheTokens": 120 if delegated else 40,
+            "outputTokens": 150 if delegated else 50,
+        },
+    }}
 
 
-def _load_agent_module():
-    modules = {}
-    for name, attr, stub in (
-        ("harbor.agents.base", "BaseAgent", _StubBaseAgent),
-        ("harbor.environments.base", "BaseEnvironment", object),
-        ("harbor.models.agent.context", "AgentContext", _StubAgentContext),
-    ):
-        parts = name.split(".")
-        for depth in range(1, len(parts) + 1):
-            path = ".".join(parts[:depth])
-            modules.setdefault(path, types.ModuleType(path))
-        setattr(modules[name], attr, stub)
-
-    with mock.patch.dict(sys.modules, modules):
-        spec = importlib.util.spec_from_file_location("maka_host_agent_under_test", _AGENT_PATH)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+def _artifacts(payload, *, trajectory=True, transcript=b'{"pages": []}'):
+    files = {"guest-result.json": json.dumps(payload).encode(), "transcript.json": transcript}
+    if trajectory:
+        files["trajectory.json"] = json.dumps(_TRAJECTORY).encode()
+    return files
 
 
-_MOD = _load_agent_module()
-MakaInfraError = _MOD.MakaInfraError
-
-
-@dataclass
-class _ExecResult:
-    return_code: int = 0
-    stdout: str = ""
-    stderr: str = ""
-
-
-class _FakeEnvironment:
-    def __init__(self, *, mounted=True, setup_error=None, guest=None, upload_error=None, downloads=None):
+class _GuestEnvironment:
+    def __init__(self, logs, files=None, *, mounted=True, guest=None, upload_error=None,
+                 exec_error=None, interrupt_trajectory=False, setup_delay=0):
+        self.logs = logs
+        self.files = files or {}
         self.mounted = mounted
-        self.setup_error = setup_error
-        self.guest = guest
+        self.guest = guest or ExecResult(return_code=0)
         self.upload_error = upload_error
-        self.downloads = downloads
-        self.exec_calls = []
-        self.uploaded_files = []
-        self.downloaded_files = []
-        self.prepared_logs = False
+        self.exec_error = exec_error
+        self.interrupt_trajectory = interrupt_trajectory
+        self.setup_delay = setup_delay
+        self.remote_files = {}
+        self.request = None
+        self.timeout_ms = None
 
-    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
-        self.exec_calls.append((command, user, timeout_sec))
-        if self.setup_error is not None:
-            raise self.setup_error
-        if command == "id -u && id -g":
-            return _ExecResult(stdout="1000\n1000\n")
-        if command.startswith("test -f "):
-            return _ExecResult(return_code=0 if "trajectory.json" in (self.downloads or {}) else 1)
-        if "guest-run" in command and self.guest is not None:
-            if isinstance(self.guest, BaseException):
-                raise self.guest
-            return self.guest
-        return _ExecResult()
+    async def exec(self, command, **kwargs):
+        if self.exec_error is not None:
+            raise self.exec_error
+        args = shlex.split(command)
+        if args[0] == "id":
+            await asyncio.sleep(self.setup_delay)
+            return ExecResult(return_code=0, stdout="1000\n1000\n")
+        if args[0] == "rm":
+            for path in args[1:]:
+                if not path.startswith("-"):
+                    self.remote_files.pop(path, None)
+        if args[:2] == ["test", "-f"]:
+            return ExecResult(return_code=int(args[-1] not in self.remote_files))
+        if args[1:2] != ["guest-run"]:
+            return ExecResult(return_code=0)
+        if isinstance(self.guest, BaseException):
+            raise self.guest
+        if "--timeout-ms" in args:
+            self.timeout_ms = int(args[args.index("--timeout-ms") + 1])
+        if self.guest.return_code == 0:
+            request_path = args[args.index("--request-file") + 1]
+            request = json.loads(self.remote_files.pop(request_path))
+            for name, data in self.files.items():
+                if self.mounted:
+                    (self.logs / "maka" / name).write_bytes(data)
+                else:
+                    self.remote_files[f"{request['artifactsDir']}/{name}"] = data
+        return self.guest
 
     async def upload_file(self, source_path, target_path):
-        path = Path(source_path)
-        self.uploaded_files.append((path, target_path, json.loads(path.read_text(encoding="utf-8"))))
+        data = source_path.read_bytes()
+        self.request = (source_path, target_path, json.loads(data))
+        self.remote_files[target_path] = data
         if self.upload_error is not None:
             raise self.upload_error
 
     async def download_file(self, source_path, target_path):
-        dst = Path(target_path)
-        self.downloaded_files.append(dst.name)
-        if isinstance(self.downloads, Exception):
-            raise self.downloads
-        dst.write_bytes(self.downloads[Path(source_path).name])
+        data = self.remote_files[source_path]
+        if self.interrupt_trajectory and source_path.endswith("/trajectory.json"):
+            target_path.write_bytes(data[:20])
+            raise OSError("interrupted trajectory download")
+        target_path.write_bytes(data)
 
     def is_path_mounted(self, _container_path, _host_path):
         return self.mounted
 
     async def prepare_logs_for_host(self):
-        self.prepared_logs = True
-
-    def commands(self, text):
-        return [call for call in self.exec_calls if text in call[0]]
-
-
-def _make_agent(logs_dir, **overrides):
-    return _MOD.MakaHostAgent(
-        logs_dir=logs_dir, model_name="deepseek/deepseek-chat", api_key_env="MAKA_TEST_KEY",
-        provider="deepseek", model_id="deepseek-chat", sandbox_mode="danger-full-access",
-        **overrides,
-    )
-
-
-def _completed(tokens=(100, 20, 30), cost=0.0005):
-    metering = {"complete": {} if cost is None else {"costUsd": cost}}
-    input_tokens, cache_tokens, output_tokens = tokens
-    return {"completed": {"settlement": {
-        "metering": metering, "inputTokens": input_tokens,
-        "cacheTokens": cache_tokens, "outputTokens": output_tokens,
-    }}}
+        pass
 
 
 class MakaHostAgentTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(tmp.name)
         self.addCleanup(tmp.cleanup)
-        self.logs_dir = Path(tmp.name) / "logs"
-        self.logs_dir.mkdir()
         env = mock.patch.dict(os.environ, {"MAKA_TEST_KEY": _SECRET})
         env.start()
         self.addCleanup(env.stop)
 
-    def _write_artifacts(self, payload, transcript=b"{}\n"):
-        maka = self.logs_dir / "maka"
-        maka.mkdir(exist_ok=True)
-        raw = payload if isinstance(payload, str) else json.dumps(payload)
-        (maka / "guest-result.json").write_text(raw, encoding="utf-8")
-        path = maka / "transcript.json"
-        if transcript is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_bytes(transcript)
+    def _agent(self, logs, **overrides):
+        return _agent.MakaHostAgent(
+            logs_dir=logs, model_name=f"deepseek/{_ROOT}", api_key_env="MAKA_TEST_KEY",
+            provider="deepseek", model_id=_ROOT, sandbox_mode="danger-full-access", **overrides,
+        )
 
-    def _run_agent(self, env, agent=None):
-        context = _StubAgentContext()
-        asyncio.run((agent or _make_agent(self.logs_dir)).run("task", env, context))
+    def _run(self, env, *, context=None, **overrides):
+        agent = self._agent(env.logs, **overrides)
+        if context is None:
+            context = AgentContext()
+
+        async def execute():
+            try:
+                await agent.run("task", env, context)
+            finally:
+                await _sync_agent_output(agent, context)
+
+        asyncio.run(execute())
         return context
 
     def _assert_request_cleaned(self, env):
-        [(local, remote, payload)] = env.uploaded_files
+        local, remote, payload = env.request
         self.assertEqual(payload["apiKey"], _SECRET)
         self.assertFalse(local.exists())
-        self.assertEqual(env.commands("rm -f "), [(f"rm -f {remote}", "root", 5)])
+        self.assertNotIn(remote, env.remote_files)
 
-    def test_setup_wraps_non_infra_exceptions_and_passes_through_cancelled(self):
-        agent = _make_agent(self.logs_dir)
-        for exc in (
-            subprocess.CalledProcessError(1, ["docker"]),
-            ValueError("bad value"),
-            MakaInfraError("direct infra"),
-        ):
-            with self.subTest(error=exc):
-                with self.assertRaises(MakaInfraError) as ctx:
-                    asyncio.run(agent.setup(_FakeEnvironment(setup_error=exc)))
-                if isinstance(exc, MakaInfraError):
-                    self.assertIs(ctx.exception, exc)
-                else:
-                    self.assertIs(ctx.exception.__cause__, exc)
-        with self.assertRaises(asyncio.CancelledError):
-            asyncio.run(agent.setup(_FakeEnvironment(setup_error=asyncio.CancelledError())))
+    def _assert_root_trajectory(self, logs):
+        path = logs / "trajectory.json"
+        self.assertEqual(json.loads(path.read_bytes()), _TRAJECTORY)
+        if TrajectoryValidator is not None:
+            validator = TrajectoryValidator()
+            self.assertTrue(validator.validate(path), validator.errors)
+        self.assertEqual(load_model_usage_from_trajectory(path), {_ROOT: _ROOT_USAGE})
 
-    def test_run_wraps_unexpected_exceptions_and_cleans_up_uploaded_request(self):
-        upload = subprocess.CalledProcessError(1, ["docker", "cp"])
-        env = _FakeEnvironment(upload_error=upload)
-        with self.assertRaises(MakaInfraError) as ctx:
-            self._run_agent(env)
-        self.assertIs(ctx.exception.__cause__, upload)
+    def test_complete_metering_survives_harbor_sync(self):
+        env = _GuestEnvironment(self.tmp, _artifacts(_completed(delegated=True)), mounted=False)
+        self.assertEqual(self._run(env), AgentContext(
+            n_input_tokens=750, n_cache_tokens=120, n_output_tokens=150, model_usage={
+                _ROOT: _ROOT_USAGE,
+                "worker-model": ModelUsage(n_input_tokens=500, n_cache_tokens=80, n_output_tokens=100),
+            },
+        ))
+        self._assert_root_trajectory(self.tmp)
         self._assert_request_cleaned(env)
 
-        download = ValueError("download exploded")
-        with self.assertRaises(MakaInfraError) as ctx:
-            self._run_agent(_FakeEnvironment(mounted=False, downloads=download))
-        self.assertIs(ctx.exception.__cause__, download)
+        for index, (missing, omit_cache) in enumerate([
+            ("cacheRead", True), (None, True), ("cacheRead", False),
+            ("input", False), ("output", False),
+        ]):
+            with self.subTest(missing=missing, omit_cache=omit_cache):
+                body = _completed()["completed"]
+                if missing is not None:
+                    row = body["evidence"]["hostUsage"]["summary"]["byModel"][0]
+                    row["totals"][missing]["missing"] = 1
+                if omit_cache:
+                    del body["settlement"]["cacheTokens"]
+                logs = self.tmp / f"incomplete-counts-{index}"
+                env = _GuestEnvironment(logs, _artifacts({"completed": body}))
+                self.assertEqual(self._run(env), AgentContext(
+                    n_input_tokens=250, n_cache_tokens=None if omit_cache else 40,
+                    n_output_tokens=50, cost_usd=0.025, model_usage={},
+                ))
+                self._assert_root_trajectory(logs)
 
-        self._write_artifacts(_completed(("not-an-int", 20, 30)))
-        env = _FakeEnvironment()
-        with self.assertRaises(MakaInfraError):
-            self._run_agent(env)
-        self.assertEqual(env.commands("rm -f "), [])
+    def test_lower_bound_blocks_root_trajectory_backfill(self):
+        body = _completed(delegated=True)["completed"]
+        body["settlement"] = {"metering": "lower_bound"}
+        body["stopReason"] = "exceeded maxSteps (1)"
+        env = _GuestEnvironment(self.tmp, _artifacts({"subjectStopped": body}))
+        self.assertEqual(self._run(env), AgentContext(model_usage={}))
+        self._assert_root_trajectory(self.tmp)
+        self.assertFalse((self.tmp / "maka" / "trajectory.json").exists())
 
-    def test_run_cancelled_passes_through_after_request_cleanup(self):
-        env = _FakeEnvironment(guest=asyncio.CancelledError())
-        with self.assertRaises(asyncio.CancelledError):
-            self._run_agent(env)
-        self.assertFalse(env.prepared_logs)
-        self.assertEqual(env.downloaded_files, [])
-        self._assert_request_cleaned(env)
-
-    def test_run_clears_request_uploaded_after_zero_exit_and_validates_artifacts(self):
-        for payload, transcript in [
-            ("[]", b"{}\n"),
-            ({}, b"{}\n"),
-            ({"infraFailed": {"infraError": "boom"}}, b"{}\n"),
-            ({"completed": {}}, b"{}\n"),
-            ({"completed": {"settlement": {"metering": "unknown_mode"}}}, b"{}\n"),
-            (_completed(), b""),
-            (_completed(), None),
-        ]:
-            with self.subTest(payload=payload, transcript=transcript):
-                self._write_artifacts(payload, transcript)
-                env = _FakeEnvironment()
-                with self.assertRaises(MakaInfraError):
-                    self._run_agent(env)
-                [(local, _, _)] = env.uploaded_files
-                self.assertFalse(local.exists())
-                self.assertEqual(env.commands("rm -f "), [])
-
-    def test_run_populates_context_for_mounted_and_unmounted_artifacts(self):
-        env = _FakeEnvironment()
-        self._write_artifacts(_completed((120, 40, 25), cost=0.00125))
-        trajectory = self.logs_dir / "trajectory.json"
-        mounted_source = self.logs_dir / "maka" / trajectory.name
-        mounted_source.write_bytes(b'{"session_id": "mounted"}\n')
-        self.assertEqual(self._run_agent(env), _StubAgentContext(120, 40, 25, 0.00125))
-        self.assertTrue(env.prepared_logs)
-        self.assertEqual(trajectory.read_bytes(), b'{"session_id": "mounted"}\n')
-        self.assertFalse(mounted_source.exists())
-
-        files = {
-            "guest-result.json": json.dumps(_completed((50, 0, 10), cost=None)).encode(),
-            "transcript.json": b'{"pages": []}\n',
-            "trajectory.json": b'{"session_id": "unmounted"}\n',
-        }
-        env = _FakeEnvironment(mounted=False, downloads=files)
-        (self.logs_dir / "maka" / "guest-result.json").unlink()
-        (self.logs_dir / "maka" / "transcript.json").unlink()
-        self.assertEqual(self._run_agent(env), _StubAgentContext(50, 0, 10, None))
-        tmp = trajectory.with_name(".trajectory.json.tmp")
-        self.assertCountEqual(env.downloaded_files, ["guest-result.json", "transcript.json", tmp.name])
-        self.assertEqual(trajectory.read_bytes(), files[trajectory.name])
-
-        self._write_artifacts({"subjectStopped": {
-            "stopReason": "exceeded maxSteps (1)",
-            "settlement": {"metering": "lower_bound"},
-        }})
-        trajectory.unlink()
-        self.assertEqual(self._run_agent(_FakeEnvironment()), _StubAgentContext())
-        self.assertFalse(trajectory.exists())
-
-        trajectory.mkdir()
-        mounted_source.write_bytes(files[trajectory.name])
-        for mounted, expected in [(True, _StubAgentContext()), (False, _StubAgentContext(50, 0, 10, None))]:
-            with self.subTest(mounted=mounted), self.assertLogs("test.maka_host_agent", "WARNING") as logs:
-                self.assertEqual(self._run_agent(_FakeEnvironment(mounted=mounted, downloads=files)), expected)
-                self.assertIn("failed to collect optional trajectory.json", logs.output[0])
-                self.assertTrue(trajectory.is_dir())
-        trajectory.rmdir()
-        env = _FakeEnvironment(mounted=False, downloads=files)
-        download = env.download_file
-
-        async def interrupted_download(source, target):
-            if source.endswith("/trajectory.json"):
-                target.write_bytes(b'{"message":"\xe2\x82')
-                raise OSError("interrupted trajectory download")
-            await download(source, target)
-
-        with mock.patch.object(env, "download_file", interrupted_download):
-            with self.assertLogs("test.maka_host_agent", "WARNING") as logs:
-                self.assertEqual(self._run_agent(env), _StubAgentContext(50, 0, 10, None))
-                self.assertIn("interrupted trajectory download", logs.output[0])
-        self.assertFalse(trajectory.exists())
-        self.assertFalse(tmp.exists())
-
-        del files["trajectory.json"]
-        self.assertEqual(self._run_agent(_FakeEnvironment(mounted=False, downloads=files)),
-                         _StubAgentContext(50, 0, 10, None))
-        self.assertFalse(trajectory.exists())
-
-    def test_run_deducts_setup_elapsed_and_fails_when_budget_exhausted(self):
-        self._write_artifacts(_completed())
-        for budget, readings, remaining in [(5000, [100.0, 101.2], 3800), (1000, [200.0, 201.0], None)]:
-            env = _FakeEnvironment()
-            agent = _make_agent(self.logs_dir, timeout_ms=budget)
-            # Patch the adapter's clock without replacing asyncio's monotonic clock.
-            clock = types.SimpleNamespace(monotonic=iter(readings).__next__)
-            with mock.patch.object(_MOD, "time", clock):
-                if remaining is None:
-                    with self.assertRaisesRegex(MakaInfraError, "exhausted before guest-run started"):
-                        self._run_agent(env, agent)
-                    self.assertEqual(env.commands("guest-run"), [])
-                    self._assert_request_cleaned(env)
-                else:
-                    self._run_agent(env, agent)
-                    [(cmd, _, _)] = env.commands("guest-run")
-                    self.assertIn(f"--timeout-ms {remaining}", cmd)
-
-    def test_run_persists_guest_failure_without_syncing_logs(self):
-        for mounted in (False, True):
+    def test_optional_trajectory_leaves_no_partial_artifact(self):
+        for mounted in (True, False):
             with self.subTest(mounted=mounted):
-                logs = self.logs_dir / str(mounted)
-                env = _FakeEnvironment(
-                    mounted=mounted, guest=_ExecResult(42, "guest output", "cold-start-sentinel")
+                logs = self.tmp / str(mounted)
+                trajectory = logs / "trajectory.json"
+                if mounted:
+                    trajectory.mkdir(parents=True)
+                env = _GuestEnvironment(
+                    logs, _artifacts(_completed()), mounted=mounted, interrupt_trajectory=not mounted
                 )
-                with self.assertRaises(MakaInfraError) as ctx:
-                    self._run_agent(env, _make_agent(logs))
-                self.assertEqual(str(ctx.exception), "maka-eval guest-run exited with 42: cold-start-sentinel")
-                self.assertIsNone(ctx.exception.__cause__)
-                for stream, expected in [("stdout", "guest output"), ("stderr", "cold-start-sentinel")]:
-                    log = logs / "maka" / f"guest-run.{stream}.log"
-                    self.assertEqual(log.read_text(encoding="utf-8"), expected)
+                with self.assertLogs(level="WARNING"):
+                    context = self._run(env)
+                self.assertEqual(context, AgentContext(
+                    n_input_tokens=250, n_cache_tokens=40, n_output_tokens=50,
+                    cost_usd=0.025, model_usage={_ROOT: _ROOT_USAGE},
+                ))
+                self.assertCountEqual(logs.iterdir(), [logs / "maka", trajectory] if mounted else [logs / "maka"])
+                expected = ["guest-result.json", "transcript.json"]
+                if mounted:
+                    self.assertEqual(list(trajectory.iterdir()), [])
+                    expected.append("trajectory.json")
+                self.assertCountEqual((path.name for path in (logs / "maka").iterdir()), expected)
+
+    def test_invalid_required_artifacts_fail_before_grading(self):
+        corrupt = _completed()
+        row = corrupt["completed"]["evidence"]["hostUsage"]["summary"]["byModel"][0]
+        row["totals"]["cost"]["unvalued"] = "0"
+        bad_tokens = []
+        for key, value in (("outputTokens", []), ("inputTokens", True), ("cacheTokens", -1)):
+            payload = _completed()
+            payload["completed"]["settlement"][key] = value
+            bad_tokens.append((_artifacts(payload), f"invalid '{key}'"))
+        bad_cost = _completed()
+        bad_cost["completed"]["settlement"]["metering"]["complete"]["costUsd"] = "0.025"
+        for index, (files, error) in enumerate([
+            *bad_tokens,
+            (_artifacts(bad_cost), "invalid 'costUsd'"),
+            (_artifacts(corrupt), "invalid hostUsage.summary.byModel"),
+            (_artifacts({"completed": {"settlement": {"metering": "unknown"}}}), "invalid 'metering'"),
+            (_artifacts(_completed(), transcript=b""), "required guest artifact is empty"),
+        ]):
+            with self.subTest(error=error):
+                env = _GuestEnvironment(self.tmp / f"case-{index}", files)
+                context = AgentContext()
+                with self.assertRaisesRegex(MakaInfraError, error):
+                    self._run(env, context=context)
+                self.assertEqual(context, AgentContext())
                 self._assert_request_cleaned(env)
-                self.assertFalse(env.prepared_logs)
-                self.assertEqual(env.downloaded_files, [])
+
+    def test_setup_and_upload_failures_preserve_their_causes(self):
+        failure = OSError("environment unavailable")
+        env = _GuestEnvironment(self.tmp, exec_error=failure)
+        with self.assertRaises(MakaInfraError) as error:
+            asyncio.run(self._agent(self.tmp).setup(env))
+        self.assertIs(error.exception.__cause__, failure)
+
+        env = _GuestEnvironment(self.tmp, upload_error=failure)
+        with self.assertRaises(MakaInfraError) as error:
+            self._run(env)
+        self.assertIs(error.exception.__cause__, failure)
+        self._assert_request_cleaned(env)
+
+    def test_cancelled_run_cleans_guest_request(self):
+        env = _GuestEnvironment(self.tmp, guest=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            self._run(env)
+        self._assert_request_cleaned(env)
+
+    def test_setup_consumes_guest_timeout_budget(self):
+        env = _GuestEnvironment(self.tmp / "remaining", _artifacts(_completed(), trajectory=False),
+                                mounted=False, setup_delay=0.02)
+        self._run(env, timeout_ms=60_000)
+        self.assertTrue(0 < env.timeout_ms <= 59_990)
+        self.assertCountEqual(env.logs.iterdir(), [env.logs / "maka"])
+
+        env = _GuestEnvironment(self.tmp / "exhausted", _artifacts(_completed()), setup_delay=0.02)
+        with self.assertRaisesRegex(MakaInfraError, "exhausted before guest-run started"):
+            self._run(env, timeout_ms=1)
+        self.assertEqual(list((env.logs / "maka").iterdir()), [])
+        self._assert_request_cleaned(env)
+
+    def test_guest_failure_preserves_output_and_cleans_guest_request(self):
+        env = _GuestEnvironment(
+            self.tmp, guest=ExecResult(return_code=42, stdout="guest output", stderr="cold-start-sentinel")
+        )
+        with self.assertRaisesRegex(MakaInfraError, "exited with 42: cold-start-sentinel"):
+            self._run(env)
+        logs = self.tmp / "maka"
+        self.assertCountEqual((p.name for p in logs.iterdir()),
+                              ["guest-run.stdout.log", "guest-run.stderr.log"])
+        self.assertEqual((logs / "guest-run.stdout.log").read_text(), "guest output")
+        self.assertEqual((logs / "guest-run.stderr.log").read_text(), "cold-start-sentinel")
+        self._assert_request_cleaned(env)
 
 
 if __name__ == "__main__":

@@ -172,7 +172,8 @@ fn scored_maka() -> Value {
                 "hostUsage": {
                     "through": {"schemaVersion": 1, "stateDomain": "usage", "sequence": 1,
                         "auxiliarySequence": 0, "cellSequence": 0, "queryDigest": "d0"},
-                    "summary": {"models": models, "tools": tools(1), "byProvider": [], "byModel": [],
+                    "summary": {"models": models, "tools": tools(1), "byProvider": [],
+                        "byModel": [{"modelId": "deepseek-chat", "totals": models}],
                         "byTool": [{"name": "exec", "totals": tools(1)}], "pending": {"models": 0, "tools": 0}}
                 }
             },
@@ -314,16 +315,18 @@ fn mixed_batch_persists_retries_and_resumes_legacy_artifacts() {
     for entry in &invocations {
         assert_eq!(entry["verifierEnv"], json!(["JUDGE_KEY=${JUDGE_KEY}"]));
     }
-    for (subject, attempt, field, suffix) in [
-        ("maka", 1, "transcriptPath", "agent/maka/transcript.json"),
-        ("maka", 1, "trajectoryPath", "agent/trajectory.json"),
-        ("pi", 2, "trajectoryPath", "agent/trajectory.json"),
-    ] {
+    for (subject, attempt) in [("maka", 1), ("pi", 2)] {
         let cell = read_json(&cell_dir(subject).join("cell.json"));
         assert_cell(&cell, attempt, "scored");
-        let path = Path::new(cell[field].as_str().unwrap());
-        assert!(path.ends_with(suffix) && out.join(path).is_file());
-        if subject == "pi" {
+        let trajectory = Path::new(cell["trajectoryPath"].as_str().unwrap());
+        assert!(trajectory.ends_with("agent/trajectory.json") && out.join(trajectory).is_file());
+        if subject == "maka" {
+            let transcript = Path::new(cell["transcriptPath"].as_str().unwrap());
+            assert!(
+                transcript.ends_with("agent/maka/transcript.json")
+                    && out.join(transcript).is_file()
+            );
+        } else {
             assert!(cell.get("transcriptPath").is_none());
         }
     }

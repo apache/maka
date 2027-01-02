@@ -1306,10 +1306,19 @@ async fn guest_run_forwards_thinking_level_and_settles_complete_metering() {
     assert_eq!(blocked_guest["completed"]["settlement"], *settlement);
     assert!(blocked_guest["completed"]["evidence"].is_object());
     assert!(blocked_trajectory.is_dir());
-    assert!(
-        !blocked_trajectory
-            .with_file_name(".trajectory.json.tmp")
-            .exists()
+    let mut artifacts: Vec<_> = std::fs::read_dir(blocked_trajectory.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    artifacts.sort_unstable();
+    assert_eq!(
+        artifacts,
+        [
+            "guest-result.json",
+            "host-serve.stderr.log",
+            "trajectory.json",
+            "transcript.json"
+        ]
     );
     assert!(read_json(&blocked_transcript)["pages"].is_array());
     assert_eq!(env.retire_live_hosts().await, 2);
