@@ -3114,6 +3114,21 @@ impl Engine {
                     if let Some(Err(error @ RunError::FrozenMemoryDenied(_))) = other {
                         return Err(error);
                     }
+                    if view.proactive_summary != Some(attempt)
+                        && view.attempts.get(&attempt).is_some_and(|state| {
+                            !matches!(
+                                state.recovery,
+                                Some(AttemptRecovery::ObserveOriginal { .. })
+                            ) && (state.admission.is_none()
+                                || state.cleanup
+                                    == maka_plugin_core::operation::OperationCleanup::Confirmed)
+                        })
+                        && let Some(Err(
+                            error @ RunError::Model(maka_model::ModelError::LocalAuthorization(_)),
+                        )) = other
+                    {
+                        return Err(error);
+                    }
                     let diagnostic=match other {Some(Err(error))=>error.to_string(),None=>"Original observation transport ended without an upstream completion receipt".into(),Some(Ok(_))=>unreachable!()};
                     if matches!(
                         view.attempts[&attempt].recovery,

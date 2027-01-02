@@ -5568,10 +5568,16 @@ impl DriverModel {
             if let Err(error) = result {
                 cleanup.observe(&error);
                 let denial = authorization_failure.lock().unwrap().clone();
-                if cleanup_confirmed && cleanup_recorded && let Some(materialize::Denial::Memory(message)) = denial {
+                if let Some(refusal) = local_authorization_outcome(
+                    denial,
+                    &error,
+                    proactive,
+                    cleanup_confirmed,
+                    cleanup_recorded,
+                ) {
                     // This local refusal is the outcome, not a wake hint. Deliver
                     // it even when the bounded observation channel is full.
-                    let _ = send.send(Err(RunError::FrozenMemoryDenied(message))).await;
+                    let _ = send.send(Err(refusal)).await;
                     return;
                 }
                 // Preparation failure and lost local observation are not upstream closure.
@@ -6516,6 +6522,40 @@ fn observation_time(time: std::time::SystemTime) -> Result<UnixMillis, RunError>
         .try_into()
         .map_err(|_| RunError::Internal("model observation timestamp overflows".into()))?;
     Ok(UnixMillis(at))
+}
+
+fn local_authorization_outcome(
+    denial: Option<materialize::Denial>,
+    error: &RunError,
+    proactive: bool,
+    cleanup_confirmed: bool,
+    cleanup_recorded: bool,
+) -> Option<RunError> {
+    if !cleanup_confirmed || !cleanup_recorded {
+        return None;
+    }
+    match denial {
+        Some(materialize::Denial::Memory(message)) => Some(RunError::FrozenMemoryDenied(message)),
+        Some(materialize::Denial::Other(message))
+            if !proactive
+                && !error.is_cleanup_unconfirmed()
+                && !matches!(
+                    error,
+                    RunError::Cancelled | RunError::Model(maka_model::ModelError::Cancelled)
+                ) =>
+        {
+            Some(RunError::Model(maka_model::ModelError::LocalAuthorization(
+                message,
+            )))
+        }
+        _ if !proactive => match error {
+            RunError::Model(maka_model::ModelError::LocalAuthorization(message)) => Some(
+                RunError::Model(maka_model::ModelError::LocalAuthorization(message.clone())),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn terminal_outcome(
