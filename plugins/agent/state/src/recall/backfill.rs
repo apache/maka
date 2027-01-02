@@ -21,7 +21,7 @@ use super::{
     index::Postings,
     *,
 };
-use crate::cold_archive::{DecodedArchive, decode_archive, rebuild_frozen_recall};
+use crate::cold_archive::{DecodedArchive, decode_v2_archive, rebuild_frozen_recall};
 use rusqlite::{OptionalExtension, params};
 use std::sync::Arc;
 
@@ -315,7 +315,7 @@ enum StageWork<T> {
 }
 
 impl Query for ReadStagePage {
-    type Output = Option<StagePage<Vec<u8>>>;
+    type Output = Option<StagePage<DecodedArchive>>;
 
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Some((cursor, last)) = c
@@ -378,11 +378,7 @@ impl Query for ReadStagePage {
                 (Some(archived_at), Some(tail), Some(digest), Some(false))
                     if traces || tail != head =>
                 {
-                    let archive = c
-                        .prepare_cached(
-                            "SELECT payload FROM agent_session_archives WHERE namespace_id=?",
-                        )?
-                        .query_row([id], |r| r.get(0))?;
+                    let archive = decode_v2_archive(c, id, &owner, &session)?;
                     StageWork::Cold {
                         archived_at,
                         tail,
@@ -403,53 +399,6 @@ impl Query for ReadStagePage {
             None
         };
         Ok(Some(StagePage { cursor, namespace }))
-    }
-}
-
-impl StagePage<Vec<u8>> {
-    async fn decode(self) -> Result<StagePage<DecodedArchive>, StoreError> {
-        let namespace = if let Some(StageNamespace {
-            id,
-            owner,
-            session,
-            work,
-        }) = self.namespace
-        {
-            let work = match work {
-                StageWork::Skip => StageWork::Skip,
-                StageWork::Hot => StageWork::Hot,
-                StageWork::Cold {
-                    archived_at,
-                    tail,
-                    digest,
-                    archive,
-                } => {
-                    let archive = tokio::task::spawn_blocking(move || decode_archive(&archive))
-                        .await
-                        .map_err(|error| {
-                            invalid(format!("Recall archive decode task failed: {error}"))
-                        })??;
-                    StageWork::Cold {
-                        archived_at,
-                        tail,
-                        digest,
-                        archive,
-                    }
-                }
-            };
-            Some(StageNamespace {
-                id,
-                owner,
-                session,
-                work,
-            })
-        } else {
-            None
-        };
-        Ok(StagePage {
-            cursor: self.cursor,
-            namespace,
-        })
     }
 }
 
@@ -522,9 +471,12 @@ impl StagePage<DecodedArchive> {
                     .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM agent_session_archives
                       WHERE namespace_id=?1 AND archived_at_ms=?2 AND tail_sequence=?3
-                        AND tail_prefix_digest=?4 AND recall_slimmed=0)",
+                        AND tail_prefix_digest=?4 AND archive_generation=?5 AND recall_slimmed=0)",
                     )?
-                    .query_row(params![id, archived_at, tail, digest], |r| r.get(0))?;
+                    .query_row(
+                        params![id, archived_at, tail, digest, archive.generation],
+                        |r| r.get(0),
+                    )?;
                 if !same {
                     return Ok(());
                 }
@@ -766,8 +718,7 @@ pub async fn backfill_step(data: &DataWriter) -> Result<bool, StoreError> {
     if let Some(page) = data.query(ReadPage).await? {
         data.write(page).await?;
     } else if let Some(page) = data.query(ReadStagePage).await? {
-        data.write(CommitStagePage(Arc::new(page.decode().await?)))
-            .await?;
+        data.write(CommitStagePage(Arc::new(page))).await?;
     } else if let Some(page) = data.query(ReadRepackPage).await? {
         data.write(page).await?;
     } else {

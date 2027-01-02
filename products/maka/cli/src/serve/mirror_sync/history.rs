@@ -382,17 +382,13 @@ impl Publisher<'_> {
                 },
             )));
         }
-        let plan = source
-            .data
-            .query(AgentSyncPlan {
-                owner: source.owner.clone(),
-                session: id.to_owned(),
-                through: cut.through_sequence,
-                previous: old
-                    .as_ref()
+        let plan = history
+            .sync_plan(
+                old.as_ref()
                     .filter(|old| !old.checkpoints.is_empty())
-                    .map(|old| old.cut.clone()),
-            })
+                    .map(|old| &old.cut),
+                &cut,
+            )
             .await
             .map_err(|error| SyncStepError::Session(error.into()))?;
         let prefix = old.as_ref().and_then(|old| {
@@ -603,85 +599,6 @@ impl Query for RoomChange {
             },
             rewritten,
         ))
-    }
-}
-
-struct AgentSyncPlan {
-    owner: RunOwner,
-    session: String,
-    through: u64,
-    previous: Option<HistoryCut>,
-}
-
-struct AgentSyncPlanResult {
-    earliest: Option<u64>,
-    latest_run: Option<u64>,
-}
-
-impl Query for AgentSyncPlan {
-    type Output = AgentSyncPlanResult;
-
-    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        let owner = serde_json::to_string(&self.owner)?;
-        let Some(namespace): Option<i64> = db
-            .query_row(
-                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
-                params![owner, self.session],
-                |row| row.get(0),
-            )
-            .optional()?
-        else {
-            return Ok(AgentSyncPlanResult {
-                earliest: None,
-                latest_run: None,
-            });
-        };
-        // Repeats the partial index predicate from 0090_normalize_runtime_storage.sql so SQLite
-        // can satisfy INDEXED BY agent_session_history_kind.
-        let latest_run: Option<u64> = db
-            .prepare_cached(
-                "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind
-                 WHERE namespace_id=?1 AND kind='run_admitted'
-                   AND kind NOT IN ('cell','external_task_observed','external_effect')
-                   AND sequence<=?2
-                 ORDER BY sequence DESC LIMIT 1",
-            )?
-            .query_row(params![namespace, self.through], |row| row.get(0))
-            .optional()?;
-
-        let earliest = match self.previous {
-            Some(previous) if self.through > previous.through_sequence => {
-                let prefix = db
-                    .query_row(
-                        "SELECT prefix_digest FROM agent_session_history
-                         WHERE namespace_id=?1 AND sequence=?2",
-                        params![namespace, previous.through_sequence],
-                        |row| {
-                            maka_agent_state::session_history::decode_prefix_digest(row.get_ref(0)?)
-                        },
-                    )
-                    .optional()?;
-                if prefix.as_ref() == Some(&previous.digest) {
-                    // New facts can change the projection of their existing Run's earlier rows.
-                    // Historical adoptions replace the visible source tree and invalidate its addresses.
-                    let (earliest, replaced): (Option<u64>, bool) = db.query_row(
-                        "SELECT MIN(admission_sequence),COALESCE(MAX(historical),0)
-                         FROM agent_session_history
-                         WHERE namespace_id=?1 AND sequence>?2 AND sequence<=?3",
-                        params![namespace, previous.through_sequence, self.through],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    earliest.filter(|_| !replaced)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        Ok(AgentSyncPlanResult {
-            earliest,
-            latest_run,
-        })
     }
 }
 

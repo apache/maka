@@ -20,7 +20,8 @@ use super::*;
 
 impl SessionHistory {
     pub async fn validate_restore_source(&self, source: &Snapshot) -> Result<(), StoreError> {
-        self.query_hot(RestoreBasis::new(self, source).await?).await
+        self.query_explicit_thaw_required(RestoreBasis::new(self, source).await?)
+            .await
     }
     /// Root separately guards metadata rebinding; this protects the unchanged
     /// original history, allowing only completed installations of this source.
