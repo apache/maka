@@ -30,6 +30,8 @@ import { isTransientHistoryReadError } from './sessionScrollPositionCore';
 import { errorMessage, isObservationCancelled } from './text';
 import { toast } from './toastStore';
 
+const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000, 4000] as const;
+
 function report(reason: unknown) {
   if (isObservationCancelled(reason) || isTransientHistoryReadError(reason)) return;
   toast.show({
@@ -65,7 +67,10 @@ export function useImportantReplies(
       return;
     }
     let alive = true;
+    let retries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let stream: Subscription | undefined;
+    const active = () => alive && enabled();
     const close = () => {
       const opened = stream;
       stream = undefined;
@@ -75,24 +80,35 @@ export function useImportantReplies(
           .catch((reason) => console.warn('Starred reply observer cleanup failed:', reason));
     };
     const watch = async () => {
-      const opened = await host.subscribe('agent', 'watchStarredReplies', { sessionId });
-      stream = opened;
-      while (alive) {
-        const next: AgentStarredReplies | null = await opened.next();
-        if (!alive) return;
-        page.set(next);
-        if (next === null) return;
+      if (!active()) return;
+      try {
+        const opened = await host.subscribe('agent', 'watchStarredReplies', { sessionId });
+        stream = opened;
+        while (active()) {
+          const next: AgentStarredReplies | null = await opened.next();
+          if (!active()) return;
+          if (next === null) break;
+          retries = 0;
+          page.set(next);
+        }
+      } catch (reason) {
+        if (active()) console.warn('Starred reply subscription failed:', reason);
+      } finally {
+        close();
       }
+      if (!active()) return;
+      page.set(null);
+      const delay = RECONNECT_DELAYS_MS[retries++];
+      if (delay === undefined) {
+        console.warn('Starred reply subscription reached its retry limit.');
+        return;
+      }
+      timer = setTimeout(() => void watch(), delay);
     };
-    void watch()
-      .catch((reason) => {
-        if (!alive) return;
-        page.set(null);
-        if (enabled()) report(reason);
-      })
-      .finally(close);
+    void watch();
     return () => {
       alive = false;
+      clearTimeout(timer);
       close();
     };
   });
