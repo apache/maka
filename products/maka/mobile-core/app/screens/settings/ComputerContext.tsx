@@ -28,7 +28,7 @@ import {
   hostStatusText,
 } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice } from '../../ui';
+import { BannerNotice } from '../../ui';
 
 export function ComputerTitle(props: { rootId: string; title: string }) {
   const name = () => hostById(props.rootId)?.hostName;
@@ -93,22 +93,12 @@ export function OfflineComputer(props: { compact?: boolean; rootId: string; sour
   };
   if (props.compact)
     return (
-      <View>
-        <If when={progress() ?? detail()}>
-          {(message) => (
-            <BannerNotice tone={progress() ? 'info' : 'destructive'} title={message()} />
-          )}
-        </If>
-        <If when={retryable()}>
-          <ActionButton
-            title={tr('Reconnect')}
-            variant="quiet"
-            compact
-            minHeight={spacing.rowMinHeight}
-            onPress={() => void reconnect()}
-          />
-        </If>
-      </View>
+      <BannerNotice
+        tone={progress() ? 'info' : detail() ? 'destructive' : 'warning'}
+        title={progress() ?? detail() ?? tr('Offline')}
+        actionLabel={retryable() ? tr('Reconnect') : undefined}
+        onAction={() => void reconnect()}
+      />
     );
   return (
     <BannerNotice

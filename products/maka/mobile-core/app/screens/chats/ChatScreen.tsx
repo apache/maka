@@ -1310,7 +1310,9 @@ export function ChatScreen(
     }
     if (props.bakaHome)
       return savedHosts().length > 1 ? tr('{name} Baka', { name: hostName() }) : 'Baka';
-    return side() && showContext() ? resolvedTitle() : backTitle();
+    if (!side()) return backTitle();
+    const labeled = platform.os === 'ios' ? titleDetail()?.side : showContext();
+    return labeled ? resolvedTitle() : backTitle();
   };
   const bakaWork = computed(() => {
     if (!isBaka()) return [];
@@ -4277,21 +4279,21 @@ export function ChatScreen(
             ...primaryItem(),
           ],
   }));
-  const titleDetail = () => {
+  const titleDetail = computed(() => {
     if (dropHint() || !fitsTitleStatus()) return null;
     const status = titleStatus();
-    if (status) return status;
+    if (status) return { text: status, side: false };
     if (platform.os !== 'ios' || pending || selection.active()) return null;
-    if (ctrl.isRoom()) return savedHosts().length > 1 ? hostName() : null;
     if (
-      side() ||
-      ctrl.forking() ||
-      manualWorkMode() ||
-      (!bakaChrome() && workspaceLeaf(session().workspace?.path))
+      !ctrl.isRoom() &&
+      (side() ||
+        ctrl.forking() ||
+        manualWorkMode() ||
+        (!bakaChrome() && workspaceLeaf(session().workspace?.path)))
     )
-      return subtitleLine();
-    return savedHosts().length > 1 ? hostName() : null;
-  };
+      return { text: subtitleLine(), side: side() && !ctrl.forking() };
+    return savedHosts().length > 1 ? { text: hostName(), side: false } : null;
+  });
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
@@ -4443,7 +4445,7 @@ export function ChatScreen(
         ) : titleDetail() || (platform.os === 'ios' && !hostOnline() && !selection.active()) ? (
           <ChatTitle
             title={headerTitle()}
-            detail={titleDetail()}
+            detail={titleDetail()?.text}
             rootId={rootId}
             rightItems={nativeHeader().headerRightItems.length}
           />
