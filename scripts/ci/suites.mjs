@@ -254,6 +254,7 @@ export const suites = {
       'products/maka/web',
       'products/maka/web-nsh',
       'scripts/ui-button-imports.mjs',
+      'scripts/ui-design-guards.mjs',
       'skills/maka-plugin-authoring/assets',
     ],
   },

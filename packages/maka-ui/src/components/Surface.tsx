@@ -19,14 +19,21 @@
 
 import { cleanup, effect, signal, split, View, type JSX, type ViewStyle } from 'nsh';
 import { Sheet as BaseSheet, type SheetProps as BaseSheetProps } from 'nsh/base';
-import type { CornerRadiusRole, SurfaceLevel } from '../tokens/index.ts';
+import {
+  resolveWellSurfaceLevel,
+  type CornerRadiusRole,
+  type SurfaceLevel,
+  type SurfaceVariant,
+} from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
 import { resolveSurfaceStyle } from './recipes.ts';
 
 export type SurfaceProps = {
-  /** Semantic surface tier from PR 1's 7-level hierarchy (default `'sheet'`). */
+  /** Semantic surface tier from the 7-level hierarchy (defaults via `resolveWellSurfaceLevel` for `well`, otherwise `'sheet'`). */
   level?: SurfaceLevel;
+  /** Lit surface variant: `'default'`, recessed `'well'`, or top-lit `'tile'` card. */
+  variant?: SurfaceVariant;
   /** Optional level-1 lift on `level="sheet"`. */
   lifted?: boolean;
   /** Draw hairline border using the surface tier's semantic border color. */
@@ -40,14 +47,18 @@ export type SurfaceProps = {
 };
 
 /**
- * Semantic surface container bound directly to PR 1's 7-level `SurfaceHierarchy`
- * (`canvas | panel | group | sheet | inline | floating | modal`) and concentric radius recipes.
+ * Semantic surface container bound directly to the 7-level `SurfaceHierarchy`
+ * (`canvas | panel | group | sheet | inline | floating | modal`), lit `well`/`tile` variants,
+ * and concentric radius recipes.
  */
 export function Surface(props: SurfaceProps): JSX.Element {
   const theme = () => useResolvedTheme();
   const surfaceStyle = (): ViewStyle => {
-    const resolved = resolveSurfaceStyle(theme(), {
-      level: props.level ?? 'sheet',
+    const t = theme();
+    const variant = props.variant ?? 'default';
+    const resolved = resolveSurfaceStyle(t, {
+      level: props.level ?? (variant === 'well' ? resolveWellSurfaceLevel(t) : 'sheet'),
+      variant,
       lifted: props.lifted,
       bordered: props.bordered,
       radius: props.radius,

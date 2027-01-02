@@ -51,6 +51,9 @@ export const SURFACE_LEVELS = [
 
 export type SurfaceLevel = (typeof SURFACE_LEVELS)[number];
 
+/** Lit surface treatment: default flat/elevated tier, recessed well groove, or top-lit tile card. */
+export type SurfaceVariant = 'default' | 'well' | 'tile';
+
 export type ElevationLevel = 0 | 1 | 2 | 3;
 
 export type SurfaceForegrounds = {
@@ -172,6 +175,47 @@ export function resolveElevationShadow(
   }
   const own = look ? lookShadow(look, dark, 2) : null;
   return own ?? liftedShadow(level, tokens, elevation);
+}
+
+/**
+ * Resolves lit surface box-shadow for semantic Surface variants (`well` recessed groove or
+ * `tile` 1px top-highlight lifted card). Degrades cleanly to border-only in terminal,
+ * high-contrast, and flat/sharp looks (such as bauhaus).
+ */
+export function resolveSurfaceLightingShadow(
+  variant: Exclude<SurfaceVariant, 'default'>,
+  look: Look | null,
+  tokens: Pick<LookTokens, 'background' | 'text' | 'highlight'>,
+  dark: boolean,
+  highContrast: boolean,
+  terminal = false,
+): string | null {
+  if (terminal || highContrast) return null;
+  const elevation = lookElevation(look);
+  if (variant === 'well') {
+    if (elevation !== 'lifted') return null;
+    return dark
+      ? `inset 0 1px 2px #00000040, inset 0 -1px 0 ${tokens.highlight}`
+      : `inset 0 1px 2px ${withAlpha(tokens.text, 0.06)}, inset 0 -1px 0 ${tokens.highlight}`;
+  }
+  const own = look ? lookShadow(look, dark, 0.5) : null;
+  if (own) return own;
+  if (elevation !== 'lifted') return null;
+  return dark
+    ? `inset 0 1px 0 ${tokens.highlight}, 0 1px 2px #00000048`
+    : `inset 0 1px 0 ${tokens.highlight}, 0 1px 2px ${withAlpha(tokens.text, 0.05)}`;
+}
+
+/**
+ * Canonical recessed surface tier for `Surface(variant="well")` and `SegmentedControl` tracks.
+ * Uses `panel` (deepest background) in dark looks so wells sit darker than `sheet`, `inline`
+ * (tinted recess) in light looks, and `group` in terminal mode.
+ */
+export function resolveWellSurfaceLevel(theme: {
+  readonly terminal: boolean;
+  readonly dark: boolean;
+}): SurfaceLevel {
+  return theme.terminal ? 'group' : theme.dark ? 'panel' : 'inline';
 }
 
 export function surfaceFillForLevel(
@@ -319,6 +363,10 @@ export type CornerRadiusRole =
   | { kind: 'outerConcentric'; inner: number; inset: number }
   | { kind: 'capsule'; height: number };
 
+export function isSharpCornerLook(look: Look): boolean {
+  return shapeValue(look, 'radius') <= 0;
+}
+
 export function resolveCornerRadius(look: Look, role: CornerRadiusRole): number {
   switch (role.kind) {
     case 'control':
@@ -342,7 +390,7 @@ export function resolveCornerRadius(look: Look, role: CornerRadiusRole): number 
     case 'outerConcentric':
       return outerConcentricRadius(role.inner, role.inset);
     case 'capsule':
-      return capsuleRadius(role.height);
+      return isSharpCornerLook(look) ? 0 : capsuleRadius(role.height);
   }
 }
 
