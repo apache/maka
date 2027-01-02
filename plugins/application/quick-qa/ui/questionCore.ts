@@ -277,9 +277,11 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
 
   const prefix = async () => QUICK_HISTORY_PREFIX + (await openBaka()) + '.';
   const historyOwners = new Map<string, number>();
-  const list = async (): Promise<QuickThread[]> => {
+  const list = async (active: () => boolean = () => true): Promise<QuickThread[]> => {
     const root = await prefix();
+    if (!active()) return [];
     const keys = (await storage.keys()).filter((key) => key.startsWith(root));
+    if (!active()) return [];
     const values = await Promise.all(keys.map((key) => storage.getItem(key)));
     return values.flatMap((value, index) => {
       if (value === null) return [];

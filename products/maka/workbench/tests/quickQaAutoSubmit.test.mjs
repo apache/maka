@@ -114,6 +114,30 @@ function createTestController(overrides = {}) {
   });
 }
 
+test('cancelled history loads do not start another local storage batch', async () => {
+  const storage = createMemoryStorage();
+  let active = true;
+  const controller = createTestController({ storage });
+  const thread = { id: 'local', updatedAt: 1, turns: [{ question: 'Q', answer: 'A' }] };
+  const key = 'maka.quick-history.baka-1.local';
+  await storage.setItem(key, JSON.stringify(thread));
+  const reads = [];
+  const get = storage.getItem;
+  storage.getItem = async (key) => {
+    reads.push(key);
+    return get(key);
+  };
+  const keys = storage.keys;
+  storage.keys = async () => {
+    active = false;
+    return keys();
+  };
+  assert.deepEqual(await controller.list(() => active), []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(await controller.list(), [thread]);
+  assert.deepEqual(reads, [key]);
+});
+
 test('bridge.open -> askSelection -> beginSample preserves 5,999-byte multi-line and exact 8,000-byte ASCII selections and safely truncates larger UTF-8/emoji inputs', async () => {
   const sampleCalls = [];
   const bridge = createQuickQaSelectionBridge();
