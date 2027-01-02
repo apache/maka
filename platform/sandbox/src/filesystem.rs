@@ -202,16 +202,30 @@ impl Compiled {
         }
         // A denied directory also denies its descendants, including spellings
         // with repeated separators. Mapping errors must not erase a denial.
-        for ancestor in path.ancestors() {
-            let Some(text) = ancestor.to_str() else {
-                return Access::Deny;
-            };
-            let Ok(text) = crate::path::glob_text(text) else {
-                return Access::Deny;
-            };
-            if self.denied.is_match(text.as_str()) {
+        let Some(text) = path.to_str() else {
+            return Access::Deny;
+        };
+        let Ok(normalized) = crate::path::glob_text(text) else {
+            return Access::Deny;
+        };
+        let mut candidate = normalized.as_str();
+        loop {
+            if self.denied.is_match(candidate) {
                 return Access::Deny;
             }
+            let Some(parent) = Path::new(candidate).parent() else {
+                break;
+            };
+            let Some(text) = parent.to_str() else {
+                return Access::Deny;
+            };
+            // Windows Path retains the separator at a UNC share root.
+            // glob_text drops it, unlike the separator at a drive root.
+            candidate = if cfg!(windows) && text.starts_with("//") && !text.ends_with(":/") {
+                text.trim_end_matches('/')
+            } else {
+                text
+            };
         }
         self.path_access(path, true)
     }
@@ -275,6 +289,54 @@ mod tests {
 
     fn root() -> PathBuf {
         PathBuf::from(if cfg!(windows) { "C:/" } else { "/" })
+    }
+
+    #[test]
+    fn denied_ancestors_survive_separator_normalization_and_exact_grants() {
+        let root = root();
+        let mut policy = Policy::uniform(Access::Read);
+        let denied = root.join("repo/子目录/private");
+        let child = denied.join("nested/file");
+        policy.deny_globs.push(denied.to_str().unwrap().to_owned());
+        policy.rules.push(Rule::exact(&child, Access::Write));
+        let compiled = policy.compile().unwrap();
+        assert_eq!(compiled.access(&child), Access::Deny);
+        assert_eq!(
+            compiled.access(&root.join("repo//子目录///private//nested/file/")),
+            Access::Deny
+        );
+        assert_eq!(
+            compiled.access(&root.join("repo/子目录/private2/file")),
+            Access::Read
+        );
+        assert_eq!(compiled.access(&root.join("repo/./public")), Access::Deny);
+    }
+
+    #[test]
+    fn normalized_ancestor_globs_match_platform_roots_and_names() {
+        let deny = |pattern: &str| {
+            let mut policy = Policy::uniform(Access::Read);
+            policy.deny_globs.push(pattern.into());
+            policy.compile().unwrap()
+        };
+        let compiled = deny(root().to_str().unwrap());
+        assert_eq!(compiled.access(&root()), Access::Deny);
+        assert_eq!(compiled.access(&root().join("nested/file")), Access::Deny);
+
+        #[cfg(windows)]
+        {
+            let unc = deny(r"\\server\share");
+            assert_eq!(
+                unc.access(Path::new(r"\\SERVER\Share\dir/file")),
+                Access::Deny
+            );
+            assert_eq!(unc.access(Path::new(r"\\SERVER\Share2\file")), Access::Read);
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            deny("/café").access(Path::new("/cafe\u{301}/file")),
+            Access::Deny
+        );
     }
 
     #[test]
