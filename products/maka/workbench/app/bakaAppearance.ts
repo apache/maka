@@ -17,15 +17,4 @@
  * under the License.
  */
 
-import { defaultBakaAvatar } from '../../../../packages/maka-ui/src/bakaAvatar.ts';
-import type { Output } from './host';
-
-export type BakaAppearance = Output<'settings', 'assistantPreferences'>['bakaAppearance'];
-export type BakaAvatar = BakaAppearance['avatar'];
-export type BakaVisualState = 'idle' | 'working' | 'waiting' | 'error';
-
-export const defaultBakaAppearance: BakaAppearance = {
-  displayName: null,
-  showCapsuleAvatar: true,
-  avatar: defaultBakaAvatar,
-};
+export * from '../../../../plugins/shared/ui/bakaAppearance.ts';

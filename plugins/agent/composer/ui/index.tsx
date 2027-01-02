@@ -26,7 +26,7 @@ import type {
   UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { Composer } from './Composer';
-import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
+import { initializeComposerToolbar } from '../../../shared/ui/composerToolbar';
 
 export function activate(context?: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const application = context?.application as { rootId?: unknown } | undefined;

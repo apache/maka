@@ -19,13 +19,7 @@
 
 import { Buffer } from 'buffer';
 import type { PickedFile } from 'nsh';
-import type { BakaAvatarColor, BakaAvatar } from '../../plugin-sdk/src/generated/runtime';
-
-export const defaultBakaAvatar = {
-  kind: 'preset',
-  shape: 'classic',
-  color: 'sky',
-} satisfies BakaAvatar;
+import type { BakaAvatarColor } from '../../plugin-sdk/src/generated/runtime';
 
 export const avatarPalettes = {
   sky: ['#b8d8f4', '#6794c9', '#527fb5', '#4a73a5'],

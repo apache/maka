@@ -27,8 +27,8 @@ import type {
   SettingsPageInput,
   SettingsPageNavigation,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { createSettingsDiscard } from '../../../shared/ui/settingsDiscard';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   DINGTALK_CHANNEL_KIND,
   DINGTALK_DEFAULT_API_BASE_URL,

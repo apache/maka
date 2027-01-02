@@ -497,6 +497,7 @@ export function SpreadsheetView(props: {
             <Scroll
               horizontal
               focusable={false}
+              fadingEdgeLength={12}
               accessibilityLabel={tr('Workbook sheets')}
               style={{ flex: 1, minWidth: 0 }}
             >

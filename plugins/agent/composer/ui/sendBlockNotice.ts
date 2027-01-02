@@ -21,7 +21,7 @@ import type {
   ComposerSendBlock,
   ComposerSendBlockKind,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { delayed } from '../../../../products/maka/workbench/app/delayed';
+import { delayed } from '../../../shared/ui/delayed';
 
 /**
  * The message of a send block whose kind this surface displays. Transient

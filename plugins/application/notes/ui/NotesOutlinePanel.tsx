@@ -18,8 +18,7 @@
  */
 
 import { Scroll, Text, View } from 'nsh';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -28,6 +27,7 @@ import {
   resolveButtonRecipe,
   resolveDividerColor,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import type { OutlineHeading } from './markdownCodec';
 
@@ -101,7 +101,7 @@ export function NotesOutlinePanel(props: NotesOutlinePanelProps) {
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={theme().surfaces.canvas.foregrounds.muted} />
+          <UiIcon name="close" size={12} color={theme().surfaces.canvas.foregrounds.muted} />
         </Button>
       </View>
 

@@ -99,11 +99,28 @@ export interface UiRuntimeTheme {
   resolved?(): ResolvedTheme;
 }
 
+export interface UiRuntimeToastAction {
+  readonly label: string;
+  readonly primary?: boolean;
+  readonly dismissOnPress?: boolean;
+  onPress(): void;
+}
+
+export interface UiRuntimeToastDetails {
+  readonly label?: string;
+  readonly text: string;
+}
+
 export interface UiRuntimeToastOptions {
+  readonly id?: string;
   readonly tone?: 'danger' | 'warning' | 'info';
   readonly title?: string;
   readonly message: string;
   readonly durationMs?: number;
+  readonly details?: UiRuntimeToastDetails;
+  readonly persistent?: boolean;
+  readonly dismissible?: boolean;
+  readonly actions?: readonly UiRuntimeToastAction[];
 }
 
 export interface UiRuntimeIconProps {
@@ -114,6 +131,7 @@ export interface UiRuntimeIconProps {
 
 export interface UiRuntimeOverlays<Element = unknown> {
   toast(input: UiRuntimeToastOptions): void;
+  dismissToast?(id: string): void;
   hasOpenModal?(insideDialog?: boolean): boolean;
   trackModalSurface?(): () => void;
   holdHoverSidebar?(): () => void;
@@ -137,6 +155,7 @@ export interface UiRuntimeContract<Element = unknown> {
   readonly contractVersion?: 1;
   readonly theme: UiRuntimeTheme;
   icon(name: string, props?: UiRuntimeIconProps): Element;
+  hasIcon?(name: string): boolean;
   toast(input: UiRuntimeToastOptions): void;
   readonly overlays?: UiRuntimeOverlays<Element>;
   readonly shared?: UiRuntimeSharedContext;

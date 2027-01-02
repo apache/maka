@@ -33,7 +33,7 @@ import {
 import { QuickQuestionPanel } from '../../../../../plugins/application/quick-qa/ui/panel';
 import { createQuickQuestion } from '../../../../../plugins/application/quick-qa/ui/store';
 import { Launcher } from '../../app/QuickLauncher';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 function AlphaPluginPage() {
   const focused = signal(false);

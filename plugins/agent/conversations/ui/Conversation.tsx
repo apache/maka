@@ -60,13 +60,13 @@ import {
 } from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
-import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
+import { ConversationSkeleton } from '../../../shared/ui/Loading';
 import type { RecallAnchor } from '../../../../products/maka/workbench/app/RecallSearch';
 import {
   SessionInspector,
   type InspectorTab,
 } from '../../../../products/maka/workbench/app/SessionInspector';
-import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { sidebarPreferences } from '../../../shared/ui/sidebarPreferences';
 import {
   clampDockedWidth,
   computeInspectorContainerLayout,
@@ -88,8 +88,8 @@ import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import { delayed } from '../../../../products/maka/workbench/app/delayed';
-import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
+import { delayed } from '../../../shared/ui/delayed';
+import { createPendingRecovery } from '../../../shared/ui/pendingRecovery';
 import {
   createText,
   createTransientText,
@@ -100,8 +100,8 @@ import {
   renderText,
   type UiText,
   message as uiMessage,
-} from '../../../../products/maka/workbench/app/text';
-import { tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
+} from '../../../shared/ui/text';
+import { tr, type MessageKey } from '../../../shared/ui/locale';
 import {
   formatCompactCount,
   formatDecimal,
@@ -131,7 +131,7 @@ import {
 } from 'nsh';
 import type { Bounds, JSX, ListRef, Point, ReadonlyListSource, Signal, ViewRef } from 'nsh';
 import { Presence, TextView } from 'nsh/base';
-import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
+import { immutableAsset } from '../../../shared/ui/immutableAsset';
 import {
   buildTurnWindowBounds,
   createDocumentTargetsCache,
@@ -182,7 +182,7 @@ import {
   abandonSend,
   type SendOperation,
   type ScopedHost,
-} from '../../../../products/maka/workbench/app/host';
+} from '../../../shared/ui/host';
 import {
   Button,
   FONT_WEIGHTS,
@@ -196,6 +196,8 @@ import {
   resolveSecondaryTextStyle,
   resolveToolbarControlStyle,
   useResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import { Disclosure } from '../../../../products/maka/workbench/app/Disclosure';
 import { ViewSegment, ViewSegmentGroup } from '../../../../products/maka/workbench/app/ViewSegment';
@@ -237,13 +239,10 @@ import {
   collectHydratedRowTailPages,
   replaceHistoryMetadata,
   pruneConversationWindowStates,
-} from '../../../../products/maka/workbench/app/history';
-import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
+} from '../../../shared/ui/history';
+import type { Row, Subscription } from '../../../shared/ui/history';
 import { useImportantReplies } from '../../../../products/maka/workbench/app/importantReplies';
-import {
-  sessionIdFromLink,
-  skillTokenVisibleText,
-} from '../../../../products/maka/workbench/app/skillTokenText';
+import { sessionIdFromLink, skillTokenVisibleText } from '../../../shared/ui/skillTokenText';
 import {
   specReplyExcerpt,
   type SpecRetryControl,
@@ -295,25 +294,19 @@ import {
   routeKey,
   nativeModelSelection,
   backendName,
-} from '../../../../products/maka/workbench/app/modelSelection';
-import type {
-  BackendIdentity,
-  ModelDetails,
-} from '../../../../products/maka/workbench/app/modelSelection';
+} from '../../../shared/ui/modelSelection';
+import type { BackendIdentity, ModelDetails } from '../../../shared/ui/modelSelection';
 import {
   CompactionDivider,
   NoteDivider,
 } from '../../../../products/maka/workbench/app/CompactionDivider';
-import {
-  currentTimeZone,
-  useLocalDayClock,
-} from '../../../../products/maka/workbench/app/localDayClock';
+import { currentTimeZone, useLocalDayClock } from '../../../shared/ui/localDayClock';
 import {
   DayDivider,
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
-import type { OptimisticMarkRead } from '../../../../products/maka/workbench/app/catalogStatus';
+import type { OptimisticMarkRead } from '../../../shared/catalogStatus';
 import {
   INITIAL_UNREAD_PLACING,
   cancelPlacingVisit,
@@ -375,7 +368,7 @@ import {
   createMergedBakaHeaderProps,
 } from '../../../../products/maka/workbench/app/BakaReply';
 import { VoiceCallCard } from '../../../../products/maka/workbench/app/VoiceCallCard';
-import type { VoiceCall } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import type { VoiceCall } from '../../../shared/ui/bakaTranscriptCore';
 import {
   firstVisibleBakaGroupHeader,
   isTurnSummaryMergeable,
@@ -403,7 +396,7 @@ import {
   nextWorkerReply,
   shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
-} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+} from '../../../shared/ui/bakaTranscriptCore';
 import { ConversationFindBar } from '../../../../products/maka/workbench/app/ConversationFindBar';
 import { createConversationFindController } from '../../../../products/maka/workbench/app/conversationFindController';
 import {
@@ -468,7 +461,7 @@ import {
   isHistoryRowExportable,
   parseBakaSelectionId,
   parseHistorySelectionId,
-} from '../../../../products/maka/workbench/app/messageExportSelectionCore';
+} from '../../../shared/messageExportSelectionCore';
 import {
   createMessageBatchExportController,
   MessageSelectionBar,
@@ -478,7 +471,7 @@ import type { BakaTranscriptMessage } from '../../../../products/maka/workbench/
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
-import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
+import { compactTranscriptSize } from '../../../shared/ui/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
 import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
@@ -495,7 +488,6 @@ import {
 } from '../../../../products/maka/workbench/app/MessageEdit';
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   isDirectSessionAction,
   type SessionMenuAction,
@@ -505,8 +497,7 @@ import {
   sessionActionTarget,
   type SessionAction,
   type SessionActionTarget,
-} from '../../../../products/maka/workbench/app/sessionLifecycle';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
+} from '../../../shared/ui/sessionLifecycle';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
 import { createSessionPermissions } from '../../../../products/maka/workbench/app/sessionPermissions';
 import { createSessionGoal } from '../../../../products/maka/workbench/app/sessionGoal';
@@ -595,7 +586,7 @@ import {
   resolveNavigationPreviewSync,
   type LandmarkEligibility,
   type TurnNavigationItem,
-} from '../../../../products/maka/workbench/app/turnNavigationCore';
+} from '../../../shared/ui/turnNavigationCore';
 import type { ConversationStatus } from '../../../../products/maka/workbench/app/sessionStatus';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
@@ -886,6 +877,7 @@ type ChatVisit = UnreadVisitPhase<ChatReadPosition, ChatBoundary>;
 
 export function Conversation(props: ConversationProps) {
   const historyPadding = props.compact ? 16 : platform.idiom === 'terminal' ? 0 : HISTORY_PADDING;
+  const overlays = useUiOverlays();
   const host = useHost();
   const plugins = viewRuntimeContext();
   const focused = signal(false);
@@ -1966,7 +1958,7 @@ export function Conversation(props: ConversationProps) {
     if (isDirectSessionAction(action)) {
       void props.changeSession({ kind: action, session: target }).catch((reason) => {
         if (!alive) return;
-        toast.show({
+        overlays.toast({
           id: 'workbench.session-action-error',
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not update the conversation.')),
@@ -8757,7 +8749,7 @@ export function Conversation(props: ConversationProps) {
     const isFloating = panel()?.floating() ?? floatingInspector();
     const scanDone = olderScanComplete();
     const notifyUnavailable = () => {
-      toast.show({
+      overlays.toast({
         id: 'session-assets.jump-unavailable',
         tone: 'info',
         message: scanDone
@@ -9385,7 +9377,7 @@ export function Conversation(props: ConversationProps) {
       if (scrollToLoadedChoice(entryKey, cardKey, seq)) return;
     }
     if (!isCurrent()) return;
-    toast.show({
+    overlays.toast({
       id: 'baka-choice.jump-unavailable',
       tone: 'info',
       message: tr('Original message is not yet loaded.'),
@@ -11093,7 +11085,7 @@ export function Conversation(props: ConversationProps) {
         if (!current()) return false;
         if (text === null) throw new UiError('No matching reply found in recent messages.');
         await writeClipboardText(text);
-        if (current()) toast.show({ id: 'message.copy', tone: 'info', message: tr('Copied') });
+        if (current()) overlays.toast({ id: 'message.copy', tone: 'info', message: tr('Copied') });
         return true;
       } catch (reason) {
         if (current()) reportClipboardError(reason);
@@ -13233,7 +13225,7 @@ export function Conversation(props: ConversationProps) {
                     flexShrink: 1,
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name="back"
                     size={14}
                     color={
@@ -14160,7 +14152,7 @@ export function Conversation(props: ConversationProps) {
                   if (familyAction() === target) familyAction.set(null);
                 }}
                 notice={(msg) =>
-                  toast.show({
+                  overlays.toast({
                     id: 'workbench.session-action-error',
                     tone: 'danger',
                     message: renderText(msg),

@@ -122,6 +122,7 @@ import {
   lookRadius,
   PILL,
   resolveDisabledStyle,
+  resolveInsetPanelShadow,
   resolveSegmentedThumbStyle,
   stateOverlayAlpha,
   Tooltip,
@@ -1034,6 +1035,7 @@ export function ModelSettings(props: {
               else={
                 <Scroll
                   horizontal
+                  fadingEdgeLength={12}
                   style={{ flexShrink: 0 }}
                   contentStyle={{
                     flexDirection: 'row',
@@ -1134,9 +1136,7 @@ export function ModelSettings(props: {
                 backgroundColor: theme().surfaces.panel.background,
                 borderRadius: lookRadius(theme().look, PAGE_RADIUS),
                 borderWidth: 1,
-                boxShadow: theme().dark
-                  ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038'
-                  : '0 1px 2px #0c121c0e',
+                boxShadow: resolveInsetPanelShadow(theme()),
                 borderColor: theme().colors.lineSoft,
               }),
           overflow: 'hidden',

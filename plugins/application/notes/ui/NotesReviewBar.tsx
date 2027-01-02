@@ -19,8 +19,7 @@
 
 import { signal, Text, View } from 'nsh';
 import { DiffView } from 'nsh/base';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -28,6 +27,7 @@ import {
   lookRadius,
   resolveButtonRecipe,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import type { NoteDiffHunk } from './noteDiff';
 
@@ -101,7 +101,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
           flexWrap: 'wrap',
         }}
       >
-        <Icon name="ask" size={14} color={theme().surfaces.group.foregrounds.accentText} />
+        <UiIcon name="ask" size={14} color={theme().surfaces.group.foregrounds.accentText} />
         <Text
           style={{
             ...caption(),
@@ -135,7 +135,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
                 justifyContent: 'center',
               }}
             >
-              <Icon name="up" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+              <UiIcon name="up" size={12} color={theme().surfaces.group.foregrounds.secondary} />
             </Button>
             <Button
               emphasis="quiet"
@@ -157,7 +157,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
                 justifyContent: 'center',
               }}
             >
-              <Icon name="down" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+              <UiIcon name="down" size={12} color={theme().surfaces.group.foregrounds.secondary} />
             </Button>
           </View>
         </If>
@@ -181,7 +181,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
             justifyContent: 'center',
           }}
         >
-          <Icon
+          <UiIcon
             name={expanded() ? 'up' : 'down'}
             size={12}
             color={theme().surfaces.group.foregrounds.secondary}
@@ -291,7 +291,7 @@ export function NotesReviewBar(props: NotesReviewBarProps) {
             justifyContent: 'center',
           }}
         >
-          <Icon name="close" size={12} color={theme().surfaces.group.foregrounds.muted} />
+          <UiIcon name="close" size={12} color={theme().surfaces.group.foregrounds.muted} />
         </Button>
       </View>
 

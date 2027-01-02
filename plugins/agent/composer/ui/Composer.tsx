@@ -43,9 +43,11 @@ import {
   resolveThemeNominalRadius,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
-import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
+import { insertPromptTemplateEdit } from '../../../shared/ui/promptTemplatesCore';
 import {
   promptHistoryDirections,
   stepPromptHistory,
@@ -56,7 +58,7 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { composerHasShelf, type ComposerDetailsVisibility } from './composerShelf';
 import { sendBlockNotice } from './sendBlockNotice';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
 import { ContextMenu, Input } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
@@ -68,8 +70,7 @@ import {
   StagedAttachments,
 } from '../../../../products/maka/workbench/app/Attachments';
 import { ComposerDetails } from '../../../../products/maka/workbench/app/ComposerDetails';
-import { ComposerShelf, ComposerShelfRow } from '../../../../products/maka/workbench/app/Feedback';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { ComposerShelf, ComposerShelfRow } from '../../../shared/ui/FeedbackKit';
 import { SessionPermissionsSelect } from '../../../../products/maka/workbench/app/SessionPermissionsSelect';
 import type { AgentExecution } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -109,29 +110,21 @@ const iconSlotOf = (t: ResolvedTheme) => {
   const s = resolveComposerIconSlotStyle(t, { touch: isTouchIdiom() });
   return { ...s, minHeight: s.height, paddingHorizontal: 0, paddingVertical: 0 };
 };
-import { delayed } from '../../../../products/maka/workbench/app/delayed';
-import {
-  LOADING_DELAY_MS,
-  createRiseMotion,
-  LoadingIndicator,
-} from '../../../../products/maka/workbench/app/Loading';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { STREAM_TOKENS } from '../../../../products/maka/workbench/app/streamPacing';
+import { delayed } from '../../../shared/ui/delayed';
+import { LOADING_DELAY_MS, createRiseMotion, LoadingIndicator } from '../../../shared/ui/Loading';
+import { STREAM_TOKENS } from '../../../shared/streamPacing';
 import { ContextGauge } from '../../../../products/maka/workbench/app/ContextGauge';
 import {
   composerToolbar,
   NARROW_COMPOSER_TOOLBAR_WIDTH,
   ToolbarCompactProvider,
   type ComposerToolbarSlot,
-} from '../../../../products/maka/workbench/app/composerToolbar';
+} from '../../../shared/ui/composerToolbar';
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
 import { referenceEdit, validSelection, type Selection } from './composerCompletionSyntax';
-import {
-  dictationPreferences,
-  supportsDictation,
-} from '../../../../products/maka/workbench/app/dictationPreferences';
+import { dictationPreferences, supportsDictation } from '../../../shared/ui/dictationPreferences';
 import {
   attachDictation,
   DictationBar,
@@ -139,21 +132,17 @@ import {
   dictationRetryStatus,
   microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
-import {
-  createText,
-  errorMessage,
-  message,
-  UiError,
-} from '../../../../products/maka/workbench/app/text';
-import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
+import { createText, errorMessage, message, UiError } from '../../../shared/ui/text';
+import { createComposerPaste } from '../../../shared/ui/composerPaste';
 import { RichInput } from '../../../../products/maka/workbench/app/RichInput';
-import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
-import { HeroMark } from '../../../../products/maka/workbench/app/QuickBar';
+import type { ComposerEditor } from '../../../shared/ui/ComposerEditor';
+import { HeroMark } from '../../../shared/ui/QuickBar';
 import logo from '../../../../products/maka/workbench/app/assets/maka.png';
 
 let nextComposerToastOwner = 1;
 
 export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: string }) {
+  const overlays = useUiOverlays();
   const theme = () => useResolvedTheme();
   const completion = createComposerCompletion({
     rootId: props.rootId,
@@ -594,7 +583,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               : theme().surfaces.sheet.states.press,
         }}
       >
-        <Icon
+        <UiIcon
           name="folder"
           size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize}
           color={
@@ -617,7 +606,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           >
             {workspaceLabel()}
           </Text>
-          <Icon
+          <UiIcon
             name="down"
             size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).chevronSize}
             color={platform.idiom === 'terminal' ? theme().colors.secondary : theme().colors.muted}
@@ -684,7 +673,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       <If
         when={showPrimaryLoading()}
         else={
-          <Icon
+          <UiIcon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
             size={resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize}
             color={
@@ -714,10 +703,10 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     }
     if (key === lastNoticeKey) return;
     lastNoticeKey = key;
-    toast.show({ id: noticeToastId, tone: 'info', message });
+    overlays.toast({ id: noticeToastId, tone: 'info', message });
   });
   cleanup(() => {
-    if (lastNoticeKey) toast.dismiss(noticeToastId);
+    if (lastNoticeKey) overlays.dismissToast(noticeToastId);
   });
 
   const shelfStatus = (): ComposerShelfStatus | null => {
@@ -1157,7 +1146,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                   minWidth: 0,
                                 }}
                               >
-                                <Icon
+                                <UiIcon
                                   name="paperclip"
                                   size={isTerminal() ? 16 : 14}
                                   color={theme().colors.muted}
@@ -1264,7 +1253,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                     flexShrink: 0,
                                   }}
                                 >
-                                  <Icon
+                                  <UiIcon
                                     name="close"
                                     size={isTerminal() ? 16 : 13}
                                     color={theme().colors.muted}
@@ -1540,7 +1529,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   hoverStyle={{ backgroundColor: theme().surfaces.sheet.states.hover }}
                   activeStyle={{ backgroundColor: theme().surfaces.sheet.states.press }}
                 >
-                  <Icon
+                  <UiIcon
                     name="plus"
                     size={
                       resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize
@@ -1664,7 +1653,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       borderRadius: resolveThemeNominalRadius(theme(), PILL),
                     }}
                   >
-                    <Icon
+                    <UiIcon
                       name="mic"
                       size={
                         resolveComposerToolbarMetrics(theme(), { touch: isTouchIdiom() }).iconSize
@@ -1708,7 +1697,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                             focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                           >
-                            <Icon name="queue" color={theme().colors.secondary} />
+                            <UiIcon name="queue" color={theme().colors.secondary} />
                             <Text
                               style={{ ...captionStyleOf(theme()), color: theme().colors.text }}
                             >
@@ -1725,7 +1714,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                             focusStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                           >
-                            <Icon name="stop" color={theme().colors.secondary} />
+                            <UiIcon name="stop" color={theme().colors.secondary} />
                             <Text
                               style={{
                                 ...captionStyleOf(theme()),

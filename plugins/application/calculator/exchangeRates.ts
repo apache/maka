@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { boundedJson } from '../../../products/maka/workbench/app/boundedJson.ts';
+import { boundedJson } from '../../shared/boundedJson.ts';
 import type { ExchangeRatesSnapshot } from './currency.ts';
 
 function utcDate(ms: number): string | undefined {

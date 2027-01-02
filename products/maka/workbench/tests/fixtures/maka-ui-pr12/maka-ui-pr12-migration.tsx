@@ -159,6 +159,69 @@ const SAMPLE_ROOTS: readonly RootInfo[] = [
     state: 'direct',
     rttMs: 14,
   },
+  {
+    rootId: 'remote-reconnecting',
+    name: 'Studio Mac',
+    kind: 'remote',
+    connected: false,
+    connecting: true,
+    endpoints: ['agent'],
+    mirrored: true,
+    updateSupported: false,
+    hostFs: 'posix',
+    state: 'reconnecting',
+  },
+  {
+    rootId: 'remote-no-route',
+    name: 'Windows PC',
+    kind: 'remote',
+    connected: false,
+    connecting: false,
+    endpoints: ['agent'],
+    mirrored: true,
+    updateSupported: false,
+    hostFs: 'posix',
+    state: 'offline',
+    serverConnectFailure: 'noNativeRoute',
+  },
+  {
+    rootId: 'remote-unreachable',
+    name: 'Office Workstation',
+    kind: 'remote',
+    connected: false,
+    connecting: false,
+    endpoints: ['agent'],
+    mirrored: true,
+    updateSupported: false,
+    hostFs: 'posix',
+    state: 'offline',
+    serverConnectFailure: 'timedOut',
+  },
+  {
+    rootId: 'remote-denied',
+    name: 'Locked Host',
+    kind: 'remote',
+    connected: false,
+    connecting: false,
+    endpoints: ['agent'],
+    mirrored: true,
+    updateSupported: false,
+    hostFs: 'posix',
+    state: 'offline',
+    serverConnectFailure: 'accessDenied',
+  },
+  {
+    rootId: 'remote-offline',
+    name: 'Sleeping Laptop',
+    kind: 'remote',
+    connected: false,
+    connecting: false,
+    endpoints: ['agent'],
+    mirrored: true,
+    updateSupported: false,
+    hostFs: 'posix',
+    state: 'offline',
+  },
 ];
 
 const SAMPLE_WSL: readonly WslEnvironmentInfo[] = [];
@@ -383,6 +446,7 @@ function Pr12MigrationApp() {
               </View>
               <ComputerSwitcher
                 sidebar
+                testID="pr12-computer-switcher"
                 title="Computers"
                 roots={() => SAMPLE_ROOTS}
                 wslEnvs={() => SAMPLE_WSL}

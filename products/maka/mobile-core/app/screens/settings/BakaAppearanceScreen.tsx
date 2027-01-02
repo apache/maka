@@ -32,10 +32,10 @@ import {
 import type { BakaAvatar as Avatar } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import {
   avatarPalettes,
-  defaultBakaAvatar,
   maxBakaAvatarBytes,
   readBakaAvatarImage,
 } from '../../../../../../packages/maka-ui/src/bakaAvatar';
+import { defaultBakaAvatar } from '../../../../../../plugins/shared/ui/bakaAppearance';
 import { readable } from '@maka-agent/ui/tokens';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';

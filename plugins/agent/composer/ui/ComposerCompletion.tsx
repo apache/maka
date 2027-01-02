@@ -22,8 +22,8 @@ import { Input } from 'nsh/base';
 import type { Bounds, CaretEvent, InputRef, ListRef, ViewRef } from 'nsh';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { createText, errorText } from '../../../../products/maka/workbench/app/text';
+import { tr } from '../../../shared/ui/locale';
+import { createText, errorText } from '../../../shared/ui/text';
 import type {
   ComposerSession,
   ComposerSendAction as SendAction,
@@ -31,13 +31,8 @@ import type {
   ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
-import {
-  routeKey,
-  sameRoute,
-  serviceTier,
-  thinkingLevel,
-} from '../../../../products/maka/workbench/app/modelSelection';
-import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
+import { routeKey, sameRoute, serviceTier, thinkingLevel } from '../../../shared/ui/modelSelection';
+import { matchComposerCommand } from '../../../shared/composerCommands';
 import {
   completionToken,
   decodeFilePath,
@@ -65,19 +60,16 @@ import {
   resolveThemeNominalRadius,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const captionStyleOf = (t: ResolvedTheme) => ({
   fontSize: FONT_SIZES.secondary,
   lineHeight: t.terminal ? 16 : 20,
 });
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
-import {
-  inputEditor,
-  type ComposerEditor,
-} from '../../../../products/maka/workbench/app/ComposerEditor';
-import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
+import { createComposerPaste } from '../../../shared/ui/composerPaste';
+import { inputEditor, type ComposerEditor } from '../../../shared/ui/ComposerEditor';
+import { promptTemplates } from '../../../shared/ui/promptTemplates';
 import {
   createPendingTemplateInsert,
   matchPendingTemplateInsert,
@@ -88,7 +80,7 @@ import {
   resolveSlashCompletionItems,
   type PendingTemplateInsert,
   type PromptTemplate,
-} from '../../../../products/maka/workbench/app/promptTemplatesCore';
+} from '../../../shared/ui/promptTemplatesCore';
 
 type Source =
   | 'add'
@@ -132,7 +124,7 @@ type Read = {
   addState: AddState | null;
   canLookup: boolean;
 };
-type IconName = Parameters<typeof Icon>[0]['name'];
+type IconName = string;
 type Row = {
   id: string;
   title: string;
@@ -1454,7 +1446,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
     >
       <If when={shownOpened()?.explicit && shownOpened()?.source !== 'add'}>
         <View style={resolveMenuRowStyle(theme())}>
-          <Icon name="search" color={theme().colors.muted} />
+          <UiIcon name="search" color={theme().colors.muted} />
           <Input
             ref={state.queryInput}
             onFocus={() => state.queryFocused.set(true)}
@@ -1555,7 +1547,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                 focusVisibleStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
                 disabledStyle={resolveDisabledStyle(theme())}
               >
-                <Icon name={row().icon} size={14} color={theme().colors.secondary} />
+                <UiIcon name={row().icon} size={14} color={theme().colors.secondary} />
                 <View
                   style={{
                     flex: 1,

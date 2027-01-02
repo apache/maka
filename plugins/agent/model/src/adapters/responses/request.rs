@@ -1017,4 +1017,53 @@ mod tests {
         .expect("streaming openResponses encode");
         assert_eq!(static_open["input"], Value::Array(streamed_open));
     }
+
+    #[test]
+    fn encodes_web_search_tool_with_and_without_search_context_size() {
+        use maka_agent_facts::tools::ProviderTool;
+
+        let prompt = [Message::User {
+            content: vec![ContentPart::Text {
+                text: "search".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        }];
+        let options = json!({});
+        let encode_with_args = |args: Value| {
+            let tools = [Arc::new(ToolDefinition {
+                provider: Some(ProviderTool {
+                    id: "openai.web_search".into(),
+                    args,
+                }),
+                name: "WebSearch".into(),
+                description: "Search the web".into(),
+                input_schema: json!({}),
+                freeform: None,
+                output_schema: None,
+            })];
+            Request {
+                language: Language::EN,
+                model: "gpt-6.1-sol",
+                prompt: &prompt,
+                tools: &tools,
+                tool_choice: ToolChoiceMode::Auto,
+                options: &options,
+                max_output_tokens: None,
+                plaintext: None,
+            }
+            .encode()
+            .expect("encode web_search request")
+        };
+
+        let canonical = encode_with_args(json!({"searchContextSize": "medium"}));
+        assert_eq!(
+            canonical["tools"][0],
+            json!({"type": "web_search", "search_context_size": "medium"})
+        );
+
+        let compatible = encode_with_args(json!({}));
+        assert_eq!(compatible["tools"][0], json!({"type": "web_search"}));
+        assert!(compatible["tools"][0].get("search_context_size").is_none());
+    }
 }

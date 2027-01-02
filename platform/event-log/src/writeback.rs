@@ -221,6 +221,10 @@ impl<S: Statement> Pending<S> {
     pub(crate) fn into_request(self) -> Request {
         Request(Box::new(self))
     }
+    pub(crate) fn fail_before_writer(self, error: StoreError) {
+        drop(self.retained);
+        let _ = self.reply.send(Err(error));
+    }
 }
 impl<S: Statement> ErasedRequest for Pending<S> {
     fn allows_optimistic_batch(&self) -> bool {
@@ -317,6 +321,9 @@ impl<S: Statement> ErasedRequest for Pending<S> {
         drop(self.retained);
         let _ = self.reply.send(result);
     }
+    fn fail_before_writer(self: Box<Self>, error: StoreError) {
+        (*self).fail_before_writer(error);
+    }
 }
 
 // Only typed Pending values enter this erased queue; SQL and committed outputs
@@ -330,8 +337,12 @@ trait ErasedRequest: Send {
     fn reject(&mut self, error: StoreError, isolated: bool);
     fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError>;
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>);
+    fn fail_before_writer(self: Box<Self>, error: StoreError);
 }
 impl Request {
+    pub(crate) fn fail_before_writer(self, error: StoreError) {
+        self.0.fail_before_writer(error);
+    }
     fn allows_optimistic_batch(&self) -> bool {
         self.0.allows_optimistic_batch()
     }

@@ -50,6 +50,21 @@ pub trait ChannelIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ChannelIo for S {}
 
 pub type Channel = Box<dyn ChannelIo>;
+
+pub struct InboundPeerWatcher {
+    read: wire::Reader<ReadHalf<Channel>>,
+    _write: WriteHalf<Channel>,
+}
+
+impl InboundPeerWatcher {
+    pub async fn next(&mut self) -> Result<Option<String>> {
+        match self.read.read_opt::<Response>().await? {
+            Some(Response::InboundPeerConnected { peer_id }) => Ok(Some(peer_id)),
+            Some(_) => Err("unexpected Host inbound peer watcher frame".into()),
+            None => Ok(None),
+        }
+    }
+}
 pub type LocalCall = Call<ReadHalf<BufReader<Channel>>, WriteHalf<BufReader<Channel>>>;
 pub type OpenChannel =
     Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, io::Result<Channel>> + Send + Sync>;
@@ -763,6 +778,35 @@ impl Client {
                 return Err("Host control requires a ready local owner session".into());
             }
             call.await
+        }
+    }
+
+    pub fn watch_inbound_peers(&self) -> impl Future<Output = Result<InboundPeerWatcher>> + use<> {
+        let local = self.is_local_owner();
+        let ready = self.phase == Phase::Ready && self.peer.is_none();
+        let target = self.target.clone();
+        let epoch = self.connected.epoch;
+        async move {
+            if !local || !ready {
+                return Err("Inbound peer watcher requires a ready local owner session".into());
+            }
+            let stream = target.open().await?;
+            let (read, mut write) = tokio::io::split(stream);
+            wire::write(
+                &mut write,
+                &Opening {
+                    client_instance: None,
+                    version: VERSION,
+                    epoch: Some(epoch),
+                    request: Request::WatchInboundPeers,
+                },
+            )
+            .await?;
+            write.flush().await.map_err(|error| error.to_string())?;
+            Ok(InboundPeerWatcher {
+                read: wire::Reader::new(read),
+                _write: write,
+            })
         }
     }
 

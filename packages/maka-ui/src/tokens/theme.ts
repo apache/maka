@@ -274,7 +274,7 @@ export const DEFAULT_PALETTE_DARK: SemanticPalette = {
   line: '#eceff51c',
   lineSoft: '#eceff511',
   pressed: '#2b3344',
-  highlight: '#ffffff0e',
+  highlight: '#ffffff18',
   ...DEFAULT_STATUS_DARK,
 };
 

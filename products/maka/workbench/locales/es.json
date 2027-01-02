@@ -5534,5 +5534,8 @@
   "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "GPU Metal de Apple Silicon (~4,38 GB de descarga, ~2,3 GB en disco)",
   "Apple Silicon Metal GPU highest-accuracy recognition": "Reconocimiento de máxima precisión en GPU Metal de Apple Silicon",
   "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "CPU multiplataforma (~4,38 GB de descarga, ~2,3 GB en disco · más lento, 16 GB de RAM recomendados)",
-  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "Reconocimiento de máxima precisión en CPU multiplataforma (más lento, 16 GB de RAM recomendados)"
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "Reconocimiento de máxima precisión en CPU multiplataforma (más lento, 16 GB de RAM recomendados)",
+  "No route": "Sin ruta",
+  "Unreachable": "Inaccesible",
+  "Online on Maka Server, waiting for a relay route.": "En línea en Maka Server, esperando una ruta de retransmisión."
 }

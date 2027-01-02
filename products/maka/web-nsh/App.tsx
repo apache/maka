@@ -53,6 +53,7 @@ import {
   FONT_SIZES,
   FONT_WEIGHTS,
   MakaUiProvider,
+  registerHostUiRuntime,
   lookRadius,
   resolveButtonRecipe,
   resolveSurfaceStatusForeground,
@@ -585,6 +586,7 @@ function WebAppShell() {
 }
 
 export default function App() {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
   installWorkbenchLocaleCatalog();
   installWebWorkbenchModules();
   void initializeAppearance();

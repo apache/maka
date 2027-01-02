@@ -683,6 +683,8 @@ export declare class ApplicationHost {
   get uiScaleFactor(): number;
   /** Physical terminal activity, independent of any focused input field. */
   get foreground(): boolean;
+  /** Observe Fleet root connection state changes immediately without waiting for directory polls. */
+  watchRoots(callback: (value: number) => void): void;
   /** Observe this terminal's current activity for the calling view's lifetime. */
   watchForeground(callback: (value: boolean) => void): void;
   /** The native startup language, using the same resolver as the desktop. */

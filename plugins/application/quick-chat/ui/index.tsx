@@ -31,16 +31,13 @@ import {
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { afterKeyword } from '../../../shared/quick-search';
-import { createBrowsing } from '../../../../products/maka/workbench/app/browsing';
-import { isReplyWithActions } from '../../../../products/maka/workbench/app/history';
-import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
-import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  rememberUsedRole,
-  type RoleSummary,
-} from '../../../../products/maka/workbench/app/roleSettingsState';
-import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
+import { createBrowsing } from '../../../shared/ui/browsing';
+import { isReplyWithActions } from '../../../shared/ui/history';
+import { createHost, type Host, type Output } from '../../../shared/ui/host';
+import { messageTime } from '../../../shared/ui/localDayClock';
+import { localizedKeywords, tr } from '../../../shared/ui/locale';
+import { rememberUsedRole, type RoleSummary } from '../../../shared/ui/roleSettingsState';
+import { roomResult } from '../../../shared/ui/roomMessage';
 
 const bakaKeywords = () =>
   localizedKeywords(['baka', 'Baka', 'Maka Baka'], 'launcher.keywords.baka');
