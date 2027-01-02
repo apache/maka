@@ -228,6 +228,115 @@ test('total pinned byte budget allows >50 tiny snippets and rolls back Storage.s
   assert.equal(parsePinnedEntries(manySaved.get(PINNED_STORAGE_KEY)).length, 60);
 });
 
+test('a rejected pin cannot reappear after clearing history and saving the limit', async () => {
+  const previous = textEntry('old', 'existing', 10, { pinnedAt: 20 });
+  for (const before of [null, JSON.stringify([previous], null, 2)]) {
+    const saved = new Map(before === null ? [] : [[PINNED_STORAGE_KEY, before]]);
+    let fail = true;
+    const storage = {
+      getItem: async (key) => saved.get(key) ?? null,
+      async setItem(key, value) {
+        // Native storage can expose a value in memory before its flush rejects.
+        saved.set(key, value);
+        if (fail) {
+          fail = false;
+          throw new Error('flush failed');
+        }
+      },
+      async removeItem(key) {
+        saved.delete(key);
+      },
+    };
+    const store = createClipboardStore({ storage });
+    await store.ready();
+    store.rememberEntry(textEntry('new', 'example', 30));
+    store.togglePin('new');
+    await store.flush();
+    assert.match(String(store.failure()), /flush failed/);
+    store.clear();
+    store.setLimit(100);
+    await store.flush();
+
+    const reopened = createClipboardStore({ storage });
+    await reopened.ready();
+    assert.equal(reopened.limit(), 100);
+    assert.deepEqual(
+      reopened.entries().map((entry) => entry.id),
+      before === null ? [] : ['old'],
+    );
+    assert.equal(await storage.getItem(PINNED_STORAGE_KEY), before);
+  }
+});
+
+test('pin rollback leaves newer values alone and a failed snapshot read prevents the write', async () => {
+  const newer = JSON.stringify([textEntry('other', 'another entry', 20, { pinnedAt: 30 })]);
+  for (const readFails of [false, true]) {
+    let raw = null;
+    let unavailable = false;
+    const store = createClipboardStore({
+      storage: {
+        async getItem() {
+          if (unavailable) throw new Error('read failed');
+          return raw;
+        },
+        async setItem() {
+          raw = newer;
+          throw new Error('flush failed');
+        },
+        async removeItem() {
+          raw = null;
+        },
+      },
+    });
+    await store.ready();
+    unavailable = readFails;
+    store.rememberEntry(textEntry('new', 'example', 10));
+    store.togglePin('new');
+    await store.flush();
+    assert.equal(raw, readFails ? null : newer);
+    assert.match(String(store.failure()), readFails ? /read failed/ : /flush failed/);
+    assert.equal(isPinned(store.entries()[0]), false);
+  }
+});
+
+test('a queued pin does not reach storage through an earlier pin write', async () => {
+  for (const rejected of ['A', 'B']) {
+    let raw = null;
+    let writes = 0;
+    const store = createClipboardStore({
+      storage: {
+        getItem: async () => raw,
+        async setItem(_, value) {
+          raw = value;
+          writes++;
+          if (writes === (rejected === 'A' ? 1 : 2)) throw new Error('flush failed');
+        },
+        async removeItem() {
+          raw = null;
+        },
+      },
+    });
+    await store.ready();
+    for (const id of ['A', 'B']) {
+      store.rememberEntry(textEntry(id, id, 10));
+      store.togglePin(id);
+    }
+    await store.flush();
+    const expected = [rejected === 'A' ? 'B' : 'A'];
+    assert.deepEqual(
+      store
+        .entries()
+        .filter(isPinned)
+        .map((item) => item.id),
+      expected,
+    );
+    assert.deepEqual(
+      JSON.parse(raw).map((item) => item.id),
+      expected,
+    );
+  }
+});
+
 test('pre-load delete of a same-content item persists to storage so it never resurrects on restart', async () => {
   const pinnedGate = deferred();
   const saved = new Map();
