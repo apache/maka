@@ -44,6 +44,8 @@ mod composer_paste;
 mod composer_selection;
 #[path = "workbench_ui/composer_todo_bar.rs"]
 mod composer_todo_bar;
+#[path = "workbench_ui/computer_stage_tuck.rs"]
+mod computer_stage_tuck;
 #[path = "workbench_ui/cross_root_message_row.rs"]
 mod cross_root_message_row;
 #[path = "workbench_ui/csv_table_viewer.rs"]

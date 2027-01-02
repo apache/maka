@@ -5413,6 +5413,7 @@ export function createConversationUi(
                   controller={computer}
                   source={computerSource}
                   visible={computerVisible}
+                  needsAttention={() => (handle()?.interactions().entries.length ?? 0) > 0}
                   viewport={computerViewport()}
                   report={(reason) => console.warn('Computer Stage:', reason)}
                 />
