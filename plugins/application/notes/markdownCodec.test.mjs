@@ -1086,6 +1086,37 @@ test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentSta
   assert.deepEqual(findTextRangesInDoc(greekDoc, 'ΚΌΣΜΟΣ'), [{ from: 1, to: 7 }]);
 });
 
+test('note Find keeps UTF-16 offsets across marks, expansions and inline boundaries', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '📚Ab' },
+          { type: 'text', text: 'aB', marks: [{ type: 'bold' }] },
+          { type: 'hardBreak' },
+          { type: 'text', text: 'İabİAB' },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(findTextRangesInDoc(doc, 'ab'), [
+    { from: 3, to: 5 },
+    { from: 5, to: 7 },
+    { from: 9, to: 11 },
+    { from: 12, to: 14 },
+  ]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'ba'), [{ from: 4, to: 6 }]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'i'), [
+    { from: 8, to: 9 },
+    { from: 11, to: 12 },
+  ]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'bİa'), [{ from: 10, to: 13 }]);
+  assert.deepEqual(findTextRangesInDoc(doc, 'abİabİab'), []);
+  assert.deepEqual(findTextRangesInDoc(doc, '\ud83d'), [{ from: 1, to: 3 }]);
+});
+
 test('H1-H6 headings round-trip and appear in outline with exact levels', () => {
   const doc = {
     type: 'doc',
