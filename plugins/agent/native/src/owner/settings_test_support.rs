@@ -439,6 +439,28 @@ impl Boundary {
         .await
     }
 
+    pub(crate) async fn open_baka_with_external_and_router(
+        mock: MockAiServer,
+        external: Option<Value>,
+        root_router: Arc<dyn maka_host_runtime::application::RootRouter>,
+    ) -> Self {
+        Self::open_full_with_options_and_router(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(root_router),
+        )
+        .await
+    }
+
     pub(crate) async fn open_with_scheduled_tasks(mock: MockAiServer) -> Self {
         Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
@@ -555,6 +577,38 @@ impl Boundary {
         model_observation: Option<crate::model::Observation>,
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
         extra_service: Option<ExtraService>,
+    ) -> Self {
+        Self::open_full_with_options_and_router(
+            mock,
+            baka,
+            access,
+            sandbox,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            extra_service,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_full_with_options_and_router(
+        mock: MockAiServer,
+        baka: bool,
+        access: &str,
+        sandbox: Option<SandboxMode>,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -686,7 +740,7 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services, owner) = Self::activate(
+        let (host, services, owner) = Self::activate_with_router(
             store,
             state,
             deployment,
@@ -700,6 +754,7 @@ impl Boundary {
             model_observation,
             rooms,
             extra_service,
+            root_router,
         )
         .await;
         Self {
@@ -753,11 +808,50 @@ impl Boundary {
         rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
         extra_service: Option<ExtraService>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
+        Self::activate_with_router(
+            store,
+            state,
+            deployment,
+            expected_revision,
+            access,
+            baka,
+            external,
+            scheduled_tasks,
+            recall,
+            decisions,
+            model_observation,
+            rooms,
+            extra_service,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_with_router(
+        store: Arc<RootStore>,
+        state: AgentStore,
+        deployment: Uuid,
+        expected_revision: u64,
+        access: &str,
+        baka: bool,
+        external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
+        extra_service: Option<ExtraService>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let (owner_tx, owner_rx) = oneshot::channel::<Arc<super::Owner>>();
         let owner_tx = Arc::new(AsyncMutex::new(Some(owner_tx)));
         let mut native = NativeRegistry::default();
+        if let Some(router) = root_router {
+            native.set_root_router(router);
+        }
         let catalog = Arc::new(maka_providers::catalog::Catalog::new(
             maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
         ));

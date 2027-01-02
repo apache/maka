@@ -506,10 +506,14 @@ impl CatalogChanges {
     }
 }
 
+pub(crate) type AcpProtocolListener = Box<dyn FnOnce(u8) + Send>;
+
 pub(crate) struct External {
     runtimes: tokio::sync::watch::Sender<Arc<Runtimes>>,
     scope: ExecutorScope,
-    active_acp_protocols: std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>,
+    active_acp_protocols: Arc<std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>>,
+    acp_protocol_listeners:
+        std::sync::Mutex<BTreeMap<maka_agent_facts::durable::RunId, AcpProtocolListener>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
@@ -562,7 +566,8 @@ impl External {
         Ok(Arc::new(Self {
             scope,
             runtimes: tokio::sync::watch::channel(Arc::new(runtimes)).0,
-            active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+            active_acp_protocols: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            acp_protocol_listeners: std::sync::Mutex::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
             catalog: tokio::sync::Mutex::new(Catalog::default()),
@@ -793,7 +798,12 @@ impl External {
             .map(|info| info.name.clone())
             .unwrap_or_else(|| runtime.as_str().to_owned())
     }
-    pub(super) fn set_active_acp_protocol(
+    pub(crate) fn active_acp_protocols(
+        &self,
+    ) -> Arc<std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>> {
+        self.active_acp_protocols.clone()
+    }
+    pub(crate) fn set_active_acp_protocol(
         &self,
         run_id: maka_agent_facts::durable::RunId,
         version: u8,
@@ -802,10 +812,22 @@ impl External {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(run_id, version);
+        let listener = self
+            .acp_protocol_listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
+        if let Some(listener) = listener {
+            listener(version);
+        }
     }
-    pub(super) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
+    pub(crate) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
         self.active_acp_protocols
             .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
+        self.acp_protocol_listeners
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&run_id);
     }
@@ -1357,6 +1379,7 @@ impl External {
         output: Arc<dyn OutputSink>,
         steering_notify: Arc<tokio::sync::Notify>,
         steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        on_acp_protocol: Option<AcpProtocolListener>,
         isolated: maka_process::isolated::TaskOwner,
         cancellation: CancellationToken,
     ) -> Result<Outcome, Error> {
@@ -1464,6 +1487,30 @@ impl External {
         if let Some(resume) = journal.native_session() {
             native_request.insert("resume".into(), resume.into());
         }
+        struct AcpProtocolListenerGuard<'a> {
+            external: &'a External,
+            run_id: maka_agent_facts::durable::RunId,
+        }
+        impl Drop for AcpProtocolListenerGuard<'_> {
+            fn drop(&mut self) {
+                self.external
+                    .acp_protocol_listeners
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&self.run_id);
+            }
+        }
+        let _acp_listener_guard = on_acp_protocol.map(|listener| {
+            let run_id = synthetic_request.execution.run_id;
+            self.acp_protocol_listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(run_id, listener);
+            AcpProtocolListenerGuard {
+                external: self,
+                run_id,
+            }
+        });
         let tracker = Arc::new(ContextUsageTracker::new(output));
         let result = runtime::execute(
             runtime,
@@ -2515,7 +2562,8 @@ mod probe_swr_tests {
             Arc::new(External {
                 scope,
                 runtimes: tokio::sync::watch::channel(Arc::new(runtimes)).0,
-                active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+                active_acp_protocols: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                acp_protocol_listeners: std::sync::Mutex::new(BTreeMap::new()),
                 queries: Arc::default(),
                 catalog: tokio::sync::Mutex::new(Catalog::default()),
                 catalog_changes: tokio::sync::watch::channel(()).0,
