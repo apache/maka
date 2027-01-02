@@ -1577,6 +1577,10 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
         })
         .handler_fn(move |req: &NormalizedRequest, _ctx| {
             let n = sc.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                assert!(req.tools.iter().any(|tool| tool.name == "VideoView"));
+                assert!(!req.tools.iter().any(|tool| tool.name == "tool_search"));
+            }
             if n < 3 {
                 let a = n * 2;
                 let b = a + 1;
@@ -1764,6 +1768,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
                         "usePackage": "host",
                         "configuration": {
                             "values": {
+                                "toolDiscovery": false,
                                 "permissions": {
                                     "access": "read_only",
                                     "requestPermissions": false
@@ -1824,7 +1829,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
             "title": "Parallel Read Images Wire Prefix",
             "automaticTitle": false,
             "labels": [],
-            "tools": ["Read"],
+            "tools": ["Read", "VideoView"],
             "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() },
             "backend": {
                 "kind": "model",
@@ -1858,6 +1863,7 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
         "parallel tool-image steps must reuse StepPromptPrefix, got {stats:?}"
     );
 
+    mock.assert_no_panics();
     drop(services);
     host.shutdown().await.unwrap();
     drop(host);
