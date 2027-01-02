@@ -19,8 +19,7 @@
 
 import { View } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -28,6 +27,7 @@ import {
   lookRadius,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 
 const TONES = ['info', 'warning', 'success'] as const;
@@ -107,7 +107,7 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
             justifyContent: 'center',
           }}
         >
-          <Icon name={iconName()} size={15} color={accentColor()} />
+          <UiIcon name={iconName()} size={15} color={accentColor()} />
         </Button>
         <Input
           multiline
@@ -141,7 +141,7 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
               justifyContent: 'center',
             }}
           >
-            <Icon name="ask" size={13} color={theme().surfaces.group.foregrounds.accentText} />
+            <UiIcon name="ask" size={13} color={theme().surfaces.group.foregrounds.accentText} />
           </Button>
         </If>
         <Button
@@ -161,7 +161,7 @@ export function createCalloutBlockView(callbacks?: CalloutBlockCallbacks) {
             justifyContent: 'center',
           }}
         >
-          <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
+          <UiIcon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
         </Button>
       </View>
     );

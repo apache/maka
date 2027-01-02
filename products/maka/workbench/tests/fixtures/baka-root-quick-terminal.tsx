@@ -33,7 +33,23 @@ import { viewRuntimeContext } from '../../app/plugins/viewContext';
 import { WORKSPACE_FILES_PACKAGE_ID } from '../../app/stage/launchpadCore';
 import { ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
-import { C, captionTextStyle, fontWeights, layered, radius } from '../../app/ui';
+import {
+  FONT_SIZES,
+  FONT_WEIGHTS,
+  layeredColor,
+  proportionalLineHeight,
+  resolveThemeNominalRadius,
+  useResolvedTheme,
+} from '@maka-agent/ui';
+const captionTextStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: proportionalLineHeight(FONT_SIZES.secondary, useResolvedTheme().terminal),
+});
+const layered = (fill: string, state: 'hover' | 'selected' | 'press') => {
+  const t = useResolvedTheme();
+  return layeredColor(fill, t.colors.text, state, t.dark, t.highContrast);
+};
+const radius = (n: number) => resolveThemeNominalRadius(useResolvedTheme(), n);
 
 type Mode = 'baka' | 'root' | 'root-no-baka' | 'regular';
 
@@ -182,6 +198,25 @@ mount(() => {
       if (service === 'terminal' && method === 'list') {
         return completed(filteredPage(input.sessionId, input.humanOnly));
       }
+      if (service === 'terminal' && method === 'control') {
+        const ref = input.controller.target.ref;
+        const humanOnly = Boolean(input.controller.target.humanOnly);
+        if (typeof input.input === 'string' && input.input.length > 0) {
+          const rendered = input.input.replace(/\r/g, '<CR>');
+          controlLog.set(`control:${ref}:human=${humanOnly}:${rendered}`);
+        } else if (Array.isArray(input.actions) && input.actions.length > 0) {
+          const summary = input.actions
+            .map((action: { type: string; key?: string; text?: string }) =>
+              action.type === 'text' ? (action.text ?? '') : (action.key ?? action.type),
+            )
+            .join(',');
+          controlLog.set(`control:${ref}:human=${humanOnly}:${summary}`);
+        }
+        return completed({
+          sequence: input.sequence,
+          controllerId: input.controller.controllerId,
+        });
+      }
       return null;
     },
     async subscribe(service: string, method: string, input: any) {
@@ -289,37 +324,6 @@ mount(() => {
               },
             };
           }
-          if (method === 'control') {
-            const ref = input.controller.target.ref;
-            const humanOnly = Boolean(input.controller.target.humanOnly);
-            if (typeof input.input === 'string' && input.input.length > 0) {
-              const rendered = input.input.replace(/\r/g, '<CR>');
-              controlLog.set(`control:${ref}:human=${humanOnly}:${rendered}`);
-            } else if (Array.isArray(input.actions) && input.actions.length > 0) {
-              const summary = input.actions
-                .map((action: { type: string; key?: string; text?: string }) =>
-                  action.type === 'text' ? (action.text ?? '') : (action.key ?? action.type),
-                )
-                .join(',');
-              controlLog.set(`control:${ref}:human=${humanOnly}:${summary}`);
-            }
-            return {
-              reply: {
-                receipt: {
-                  kind: 'recorded',
-                  outcome: {
-                    kind: 'returned',
-                    result: {
-                      value: completed({
-                        sequence: input.sequence,
-                        controllerId: input.controller.controllerId,
-                      }),
-                    },
-                  },
-                },
-              },
-            };
-          }
           if (method === 'release') {
             return {
               reply: {
@@ -390,17 +394,29 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <ViewRuntime value={runtime}>
-        <View style={{ flex: 1, backgroundColor: C.background, flexDirection: 'row' }}>
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: useResolvedTheme().colors.background,
+            flexDirection: 'row',
+          }}
+        >
           <View
             style={{
               width: 260,
               borderRightWidth: 1,
-              borderRightColor: C.lineSoft,
+              borderRightColor: useResolvedTheme().colors.lineSoft,
               padding: 12,
               gap: 8,
             }}
           >
-            <Text style={{ fontSize: 14, fontWeight: fontWeights.semibold, color: C.text }}>
+            <Text
+              style={{
+                fontSize: 14,
+                fontWeight: FONT_WEIGHTS.semibold,
+                color: useResolvedTheme().colors.text,
+              }}
+            >
               {mode() === 'baka' ? 'Baka' : mode() === 'regular' ? 'Workspace' : 'Root'}
             </Text>
             <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
@@ -411,10 +427,15 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: mode() === 'baka' ? layered(C.card, 'selected') : C.card,
+                  backgroundColor:
+                    mode() === 'baka'
+                      ? layered(useResolvedTheme().colors.surface, 'selected')
+                      : useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Baka</Text>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
+                  Baka
+                </Text>
               </Button>
               <Button
                 accessibilityLabel="mode:root"
@@ -423,10 +444,15 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: mode() === 'root' ? layered(C.card, 'selected') : C.card,
+                  backgroundColor:
+                    mode() === 'root'
+                      ? layered(useResolvedTheme().colors.surface, 'selected')
+                      : useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Root</Text>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
+                  Root
+                </Text>
               </Button>
               <Button
                 accessibilityLabel="mode:root-no-baka"
@@ -435,10 +461,15 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: mode() === 'root-no-baka' ? layered(C.card, 'selected') : C.card,
+                  backgroundColor:
+                    mode() === 'root-no-baka'
+                      ? layered(useResolvedTheme().colors.surface, 'selected')
+                      : useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Root No Baka</Text>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
+                  Root No Baka
+                </Text>
               </Button>
               <Button
                 accessibilityLabel="mode:regular"
@@ -447,10 +478,15 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: mode() === 'regular' ? layered(C.card, 'selected') : C.card,
+                  backgroundColor:
+                    mode() === 'regular'
+                      ? layered(useResolvedTheme().colors.surface, 'selected')
+                      : useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Regular</Text>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
+                  Regular
+                </Text>
               </Button>
               <Button
                 accessibilityLabel="toggle:bakaReady"
@@ -459,10 +495,10 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
+                  backgroundColor: useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
                   {bakaReady() ? 'Baka:ready' : 'Baka:pending'}
                 </Text>
               </Button>
@@ -473,10 +509,10 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
+                  backgroundColor: useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
                   {localHost() ? 'Host:local' : 'Host:remote'}
                 </Text>
               </Button>
@@ -487,26 +523,36 @@ mount(() => {
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
+                  backgroundColor: useResolvedTheme().colors.surface,
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Toggle Root Term</Text>
+                <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.text }}>
+                  Toggle Root Term
+                </Text>
               </Button>
             </View>
             <Button accessibilityLabel="Switch destination" onPress={() => hidden.set(!hidden())}>
               <Text>Switch destination</Text>
             </Button>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{startLog()}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{watchLog()}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
+              {startLog()}
+            </Text>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
+              {watchLog()}
+            </Text>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
               {`watch-open:${watchOpen()}`}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{controlLog()}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{stopLog()}</Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
+              {controlLog()}
+            </Text>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
+              {stopLog()}
+            </Text>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
               {`sections:${resources.openSections().join(',')}`}
             </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle(), color: useResolvedTheme().colors.muted }}>
               {`shells:${
                 resources.terminals
                   .shells()

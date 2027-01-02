@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from 'crypto';
-import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
+import { createSettingsDiscard } from '../../shared/ui/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
 import {
   cleanup,
@@ -39,16 +39,16 @@ import {
   SettingsRow,
   SettingsSection,
   settingsInset,
-} from '../../../products/maka/workbench/app/SettingsPage';
-import { SettingsEditor, SettingsField } from '../../../products/maka/workbench/app/SettingsField';
-import { tr } from '../../../products/maka/workbench/app/locale';
+} from '../../shared/ui/SettingsKit';
+import { SettingsEditor, SettingsField } from '../../shared/ui/SettingsField';
+import { tr } from '../../shared/ui/locale';
 import {
   FONT_WEIGHTS,
   proportionalLineHeight,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
 } from '@maka-agent/ui';
-import { errorText, renderText } from '../../../products/maka/workbench/app/text';
+import { errorText, renderText } from '../../shared/ui/text';
 import {
   availableSearchPresets,
   compactSnippetPreview,
@@ -71,7 +71,7 @@ export type Library = {
   failure: Signal<unknown>;
   requestEdit(id: string, kind: LibraryKind): () => void;
   takePendingEdit(kind: LibraryKind): string | null;
-  save(next: readonly LibraryItem[], report?: (reason: unknown) => void): void;
+  save(next: readonly LibraryItem[], report?: (reason: unknown, rolledBack: boolean) => void): void;
 };
 
 const sections: readonly { kind: LibraryKind; title(): string; value(): string }[] = [
@@ -321,7 +321,9 @@ export function LibrarySettings(props: {
       value,
       ...(alias ? { alias } : {}),
     };
-    library.save(upsertLibraryItem(existing, item));
+    library.save(upsertLibraryItem(existing, item), (_, rolledBack) => {
+      if (rolledBack && !draft()) draft.set(current);
+    });
     draft.set(null);
   };
   return (

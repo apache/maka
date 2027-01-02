@@ -776,9 +776,39 @@ test('quoted inline tags containing " # " and "," round-trip losslessly across p
   assert.deepEqual(parseFrontmatterMeta('---\ntags: ~\n---\n# Body').tags, []);
 });
 
-test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async () => {
+test('expired workspace indexes release inactive sessions without dropping fresh or in-flight edits', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const cache = createWorkspaceMarkdownCache();
+  const scan = async () => [{ label: 'a.md' }];
+  await cache.getOrScan('inactive', scan);
+  await cache.getOrScan('reopened', scan);
+  t.mock.timers.tick(10_000);
+  cache.invalidate('reopened');
+  await cache.getOrScan('reopened', scan);
+  let finish;
+  const pending = cache.getOrScan(
+    'busy',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  t.mock.timers.tick(5_000);
+  const edit = { label: 'new.md' };
+  assert.equal(cache.applyIncrementalUpdate('inactive', edit), null);
+  assert.deepEqual(cache.applyIncrementalUpdate('reopened', edit), [{ label: 'a.md' }, edit]);
+  t.mock.timers.tick(10_000);
+  assert.equal(cache.applyIncrementalUpdate('reopened', edit), null);
+  cache.applyIncrementalUpdate('busy', edit);
+  finish([]);
+  assert.deepEqual(await pending, [edit]);
+  cache.invalidate();
+});
+
+test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async (t) => {
   let now = 1_000;
   const cache = createWorkspaceMarkdownCache(15_000, () => now);
+  t.after(() => cache.invalidate());
   let scanCalls = 0;
 
   // 1. Seed cache via initial scan, then incrementally update one file with zero rescan.

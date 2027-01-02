@@ -99,6 +99,8 @@ export function WindowDialog(
     'onOpenChange',
     'onClose',
   ]);
+  const theme = () => useResolvedTheme();
+  const animated = () => !theme().terminal && !theme().reducedMotion;
   const phase = signal<'open' | 'closing' | 'closed'>('closed');
   const close = () => {
     if (untracked(phase) === 'open') phase.set('closing');
@@ -121,6 +123,8 @@ export function WindowDialog(
       body.onOpenChange?.({ open: false, reason });
     }
   };
+  const duration = () =>
+    phase() === 'open' ? theme().motion.overlayEnter : theme().motion.overlayExit;
   return (
     <If when={phase() !== 'closed'}>
       <MountedDialog
@@ -135,12 +139,16 @@ export function WindowDialog(
         <If when={body.backdropClass != null || body.backdropStyle != null}>
           <Presence
             when={phase() === 'open'}
-            class={`absolute inset-0 transition-opacity duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
-            startingClass={anim.startingClass == null ? undefined : 'opacity-0'}
+            class={
+              animated()
+                ? `absolute inset-0 transition-opacity duration-${duration()} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+                : 'absolute inset-0'
+            }
+            startingClass={!animated() || anim.startingClass == null ? undefined : 'opacity-0'}
             endingClass={
-              anim.endingClass == null
+              !animated() || anim.endingClass == null
                 ? undefined
-                : `opacity-0 duration-${MOTION_TOKENS.overlayExit}`
+                : `opacity-0 duration-${theme().motion.overlayExit}`
             }
             style={phase() === 'open' ? undefined : { pointerEvents: 'none' }}
           >
@@ -159,10 +167,14 @@ export function WindowDialog(
         </If>
         <Presence
           when={phase() === 'open'}
-          class={`transition-[opacity,transform] duration-${MOTION_TOKENS.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
+          class={
+            animated()
+              ? `transition-[opacity,transform] duration-${duration()} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${body.class ?? ''}`
+              : body.class
+          }
           style={[body.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
-          startingClass={anim.startingClass}
-          endingClass={anim.endingClass}
+          startingClass={animated() ? anim.startingClass : undefined}
+          endingClass={animated() ? anim.endingClass : undefined}
           onClose={() => {
             if (phase() === 'closing') {
               phase.set('closed');
@@ -293,6 +305,7 @@ export function ModalDialog(props: {
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => {
   const theme = useResolvedTheme();
+  const strongBorder = theme.highContrast || theme.geometry.lineWidth > 1;
   return {
     ...(theme.terminal
       ? {
@@ -302,7 +315,7 @@ export const dialogCardStyle = () => {
         }
       : {
           backgroundColor: theme.surfaces.modal.background,
-          borderColor: theme.colors.lineSoft,
+          borderColor: strongBorder ? theme.surfaces.modal.border : theme.colors.lineSoft,
           borderRadius: lookRadius(theme.look, MODAL_RADIUS),
           ...(theme.surfaces.modal.boxShadow ? { boxShadow: theme.surfaces.modal.boxShadow } : {}),
         }),

@@ -1462,8 +1462,21 @@ test('pure-TS PR typecheck covers plugin-sdk, maka-ui, bundle, and workbench/UI 
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('typecheck-ts');
-  assert.deepEqual(calls, [
+  assert.equal(calls.length, 7);
+  assert.deepEqual(calls.slice(0, 2), [
     { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    { exe: process.execPath, args: ['scripts/ui-design-guards.mjs'] },
+  ]);
+  assert.equal(calls[2].exe, process.execPath);
+  assert.equal(calls[2].args[0], '--test');
+  assert.ok(
+    calls[2].args
+      .slice(1)
+      .map((entry) => entry.replaceAll('\\', '/'))
+      .includes('packages/maka-ui/tests/recipes.test.mjs'),
+    'PR typecheck-ts must execute packages/maka-ui/tests/*.test.mjs',
+  );
+  assert.deepEqual(calls.slice(3), [
     {
       exe: process.execPath,
       args: [
@@ -1639,10 +1652,35 @@ test('shared history and Room changes select iOS without selecting it for unrela
   assert.ok(selectsIos('agentLoader.ts'));
   assert.ok(selectsIos('bakaChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
-  assert.ok(selectsIos('queueOrder.ts'));
+  assert.ok(
+    rootFilter('plugins/shared/queueOrder.ts').includes('package(=maka-ios-shell)'),
+    'plugins/shared/queueOrder.ts must select maka-ios-shell',
+  );
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
   assert.ok(selectsIos('streamPacing.ts'));
+  for (const sharedPath of [
+    'plugins/shared/composerCommands.ts',
+    'plugins/shared/duration.ts',
+    'plugins/shared/modelGroupingCore.ts',
+    'plugins/shared/queueOrder.ts',
+    'plugins/shared/sessionNesting.ts',
+    'plugins/shared/streamPacing.ts',
+    'plugins/shared/ui/agentLoader.ts',
+    'plugins/shared/ui/bakaAppearance.ts',
+    'plugins/shared/ui/bakaTranscriptCore.ts',
+    'plugins/shared/ui/bakaWorkbenchCore.ts',
+    'plugins/shared/ui/history.ts',
+    'plugins/shared/ui/modelSelectionCore.ts',
+    'plugins/shared/ui/roomMessage.ts',
+    'plugins/shared/ui/skillTokenText.ts',
+    'plugins/shared/ui/text-value.ts',
+  ]) {
+    assert.ok(
+      rootFilter(sharedPath).includes('package(=maka-ios-shell)'),
+      'expected mobile CI selection for ' + sharedPath,
+    );
+  }
   assert.equal(selectsIos('Conversation.tsx'), false);
   assert.deepEqual(
     parseYamlEventPaths(
@@ -1904,8 +1942,8 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     'plugins/shared/MirrorBrowser.tsx',
     'plugins/shared/ServerEnrollmentForm.tsx',
     'plugins/shared/makaServer.ts',
+    'plugins/shared/queueOrder.ts',
     'products/maka/workbench/app/bakaChoicesCore.ts',
-    'products/maka/workbench/app/queueOrder.ts',
     'products/maka/workbench/app/roleSettingsCore.ts',
     'products/maka/workbench/app/roomSpacesCore.ts',
     'products/maka/workbench/app/workerProgress.ts',

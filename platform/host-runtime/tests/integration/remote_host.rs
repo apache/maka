@@ -1929,3 +1929,34 @@ async fn service_host_stays_alive_on_ephemeral_quit_with_remote_peer() {
     cancel.cancel();
     wait_for_server(server).await;
 }
+
+#[tokio::test]
+async fn local_owner_watch_inbound_peers_receives_authorized_peer_notifications() {
+    let (dir, host, _configuration, _store) = logs_host_with_store().await;
+    let (socket, local) = local_listener(dir.path());
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move { host.serve_with_peers(local, None, None, cancel).await }
+    });
+
+    let local_desktop = Client::connect(&socket, None).await.unwrap();
+    let mut watcher = local_desktop.watch_inbound_peers().await.unwrap();
+
+    // Yield briefly so the Host registers its broadcast receiver before sending.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let peer = PeerId::new("a".repeat(64)).unwrap();
+    host.notify_inbound_peer_connected(&peer);
+
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(3), watcher.next())
+        .await
+        .expect("inbound peer notification timed out")
+        .unwrap();
+    assert_eq!(observed.as_deref(), Some(peer.as_str()));
+
+    drop(watcher);
+    drop(local_desktop);
+    cancel.cancel();
+    wait_for_server(server).await;
+}

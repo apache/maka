@@ -20,9 +20,8 @@
 import { signal, Text, View } from 'nsh';
 import { DiffView } from 'nsh/base';
 import type { UiToolProps } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { activityFailure } from '../../../../products/maka/workbench/app/toolActivityPresentation';
+import { tr } from '../../../shared/ui/locale';
+import { activityFailure } from '../../../shared/ui/toolActivityPresentation';
 import {
   Button,
   FONT_SIZES,
@@ -34,6 +33,7 @@ import {
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import { formatNoteUri } from './store';
 
@@ -283,7 +283,7 @@ function NoteHeaderCard(props: {
 
   const body = (interactive: boolean) => (
     <>
-      <Icon
+      <UiIcon
         name="note"
         size={14}
         color={
@@ -349,7 +349,7 @@ function NoteHeaderCard(props: {
           >
             {tr('Open')}
           </Text>
-          <Icon name="arrow" size={11} color={theme().surfaces.panel.foregrounds.accentText} />
+          <UiIcon name="arrow" size={11} color={theme().surfaces.panel.foregrounds.accentText} />
         </View>
       </If>
     </>
@@ -561,7 +561,7 @@ function NoteListResult(props: {
                     minWidth: 0,
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name="note"
                     size={14}
                     color={theme().surfaces.panel.foregrounds.accentText}
@@ -599,7 +599,7 @@ function NoteListResult(props: {
                   <If when={item().status.length > 0}>
                     <Badge label={item().status} tone="muted" />
                   </If>
-                  <Icon name="arrow" size={12} color={theme().surfaces.panel.foregrounds.muted} />
+                  <UiIcon name="arrow" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 </Button>
               );
             }}
@@ -648,7 +648,7 @@ function NoteListResult(props: {
                   backgroundColor: theme().surfaces.panel.background,
                 }}
               >
-                <Icon name="folder" size={12} color={theme().surfaces.panel.foregrounds.muted} />
+                <UiIcon name="folder" size={12} color={theme().surfaces.panel.foregrounds.muted} />
                 <Text
                   style={[
                     {
@@ -703,7 +703,7 @@ function NotesToolArguments(props: NotesToolCardProps) {
             minWidth: 0,
           }}
         >
-          <Icon name="search" size={13} color={theme().surfaces.panel.foregrounds.muted} />
+          <UiIcon name="search" size={13} color={theme().surfaces.panel.foregrounds.muted} />
           <Text
             style={[
               { ...captionText(theme()), color: theme().surfaces.panel.foregrounds.muted },

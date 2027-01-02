@@ -26,7 +26,11 @@ import type {
 } from '../../../workbench/app/computerPermissionSetupState';
 import { currentLocale } from '../../../workbench/app/locale';
 import { installWorkbenchLocaleCatalog } from '../../../workbench/app/localeCatalog';
-import { C, bodyTextStyle } from '../../../workbench/app/ui';
+import { FONT_SIZES, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+const bodyTextStyle = () => ({
+  fontSize: FONT_SIZES.body,
+  lineHeight: proportionalLineHeight(FONT_SIZES.body, useResolvedTheme().terminal),
+});
 
 type Mode = 'local' | 'remote' | 'old';
 
@@ -84,20 +88,37 @@ mount(() => {
   currentLocale.set('en');
   installWorkbenchLocaleCatalog();
   return (
-    <View style={{ flexGrow: 1, padding: 24, backgroundColor: C.background, gap: 12 }}>
-      <Text style={{ ...bodyTextStyle, color: C.text }}>Computer permission preview</Text>
+    <View
+      style={{
+        flexGrow: 1,
+        padding: 24,
+        backgroundColor: useResolvedTheme().colors.background,
+        gap: 12,
+      }}
+    >
+      <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}>
+        Computer permission preview
+      </Text>
       <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <Button accessibilityLabel="Local Host" onPress={() => selectMode('local')}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>Local Host</Text>
+          <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}>
+            Local Host
+          </Text>
         </Button>
         <Button accessibilityLabel="Remote Host" onPress={() => selectMode('remote')}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>Remote Host</Text>
+          <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}>
+            Remote Host
+          </Text>
         </Button>
         <Button accessibilityLabel="Older request" onPress={() => selectMode('old')}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>Older request</Text>
+          <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}>
+            Older request
+          </Text>
         </Button>
         <Button accessibilityLabel={result()} onPress={() => {}}>
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{result()}</Text>
+          <Text style={{ ...bodyTextStyle(), color: useResolvedTheme().colors.text }}>
+            {result()}
+          </Text>
         </Button>
       </View>
       <Each of={[mode()]} key={(current) => current}>

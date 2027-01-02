@@ -65,6 +65,7 @@ import {
   isInvalidExplicitPrQuery,
   isLaunchpadWorkspaceAllowed,
   parseLaunchpadPrNumber,
+  readLaunchpadFiles,
   WORKSPACE_FILES_PACKAGE_ID,
 } from './stage/launchpadCore';
 import { orderWorktrees } from './WorktreePicker';
@@ -245,24 +246,26 @@ export function StageLaunchpad(props: {
     if (!sid || !allowWorkspace) {
       return;
     }
+    let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
+    const close = () => {
+      void sub?.close().catch(() => undefined);
+      sub = null;
+    };
+    cleanup(close);
     void (async () => {
-      let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
       try {
         sub = await host.subscribe('agent', 'fileCandidates', {
           target: { kind: 'session', sessionId: sid },
           directory: null,
           query: q,
         });
-        const next = await sub.next();
+        const files = await readLaunchpadFiles(sub, () => alive && seq === searchSeq);
         if (!alive || seq !== searchSeq) return;
-        const files = (next?.entries ?? [])
-          .filter((e: AgentFileEntry) => e.kind === 'file')
-          .slice(0, 8);
         fileResults.set({ query: q, items: files });
       } catch {
         if (alive && seq === searchSeq) fileResults.set({ query: q, items: [] });
       } finally {
-        void sub?.close().catch(() => undefined);
+        close();
       }
     })();
   });

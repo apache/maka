@@ -787,6 +787,17 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0129_detached_baka_chats.sql"),
     )
     .with_data(migrate_v129::migrate),
+    maka_event_log::migration::Migration::sql(
+        130,
+        "session starred replies",
+        include_str!("../migrations/0130_starred_replies.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        131,
+        "segment cold archives and retain external content",
+        include_str!("../migrations/0131_cold_archive_v2_generation_and_pins.sql"),
+    )
+    .with_data(cold_archive::migrate_v131),
 ];
 
 fn migrate_worker_reports(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {

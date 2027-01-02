@@ -20,7 +20,7 @@
 import {
   fontScale,
   keyboardFrame,
-  reduceMotion,
+  platform,
   safeArea,
   Scroll,
   Text,
@@ -29,7 +29,8 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { Dialog, Sheet } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, NavPage, NavStack, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { SheetHeader } from '../../ui/SheetHeader';
@@ -93,6 +94,8 @@ export function ConversationSheet(props: {
   children: JSX.Element;
   busy?: boolean;
   open?: boolean;
+  dismissAction?: 'done' | 'cancel';
+  largeOnly?: boolean;
   formAction?: { title: string; testID?: string; onPress: () => void };
   formTrailing?: JSX.Element;
   confirm?: {
@@ -107,13 +110,63 @@ export function ConversationSheet(props: {
 }) {
   const stacked = () => fontScale() > 1.2;
   const dismissible = () => !props.busy && !props.preventDismiss;
+  if (platform.os === 'ios' && !props.formAction) {
+    const nav = createNavStack(['details']);
+    const action = props.dismissAction ?? 'done';
+    const items = () => [
+      {
+        key: action,
+        systemItem: action,
+        label: action === 'cancel' ? tr('Cancel') : tr('Done'),
+        disabled: props.busy,
+        onPress: props.onClose,
+      },
+    ];
+    return (
+      <SheetDialog
+        open={props.open ?? true}
+        presentation="pageSheet"
+        detents={props.largeOnly ? ['large'] : ['medium', 'large']}
+        grabber
+        accessibilityLabel={props.title}
+        closeOnSwipe={dismissible()}
+        closeOnEscape={dismissible()}
+        closeOnBackdropPress={dismissible()}
+        onCancel={props.onCancel}
+        onOpenChange={({ open }) => {
+          if (!open) props.onClose();
+        }}
+        style={{ flex: 1 }}
+      >
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {() => (
+            <NavPage
+              title={props.title}
+              style={{
+                paddingLeft: 'env(safe-area-inset-left)',
+                paddingRight: 'env(safe-area-inset-right)',
+                flex: 1,
+                backgroundColor: token('grouped-bg'),
+                paddingBottom: 'env(keyboard-inset-height)',
+              }}
+              ios={{
+                headerLeftItems: action === 'cancel' ? items() : [],
+                headerRightItems: action === 'done' ? items() : [],
+              }}
+            >
+              {props.children}
+            </NavPage>
+          )}
+        </NavStack>
+      </SheetDialog>
+    );
+  }
   return (
-    <Dialog
+    <SheetDialog
       open={props.open ?? true}
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
-      detents={props.formAction ? ['large'] : ['medium', 'large']}
+      detents={props.formAction || props.largeOnly ? ['large'] : ['medium', 'large']}
       grabber
       closeOnSwipe={dismissible()}
       closeOnEscape={dismissible()}
@@ -137,7 +190,8 @@ export function ConversationSheet(props: {
         else={
           <SheetHeader
             title={props.title}
-            action={tr('Done')}
+            action={props.dismissAction === 'cancel' ? tr('Cancel') : tr('Done')}
+            leadingAction={props.dismissAction === 'cancel'}
             onPress={props.onClose}
             disabled={props.busy}
           />
@@ -199,6 +253,6 @@ export function ConversationSheet(props: {
         </View>
       </If>
       {props.children}
-    </Dialog>
+    </SheetDialog>
   );
 }

@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { computed, effect, platform, reduceMotion, signal, Scroll, Text, token, View } from 'nsh';
+import { computed, effect, platform, signal, Scroll, Text, token, View } from 'nsh';
 import type { MenuItem } from 'nsh/desktop';
-import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, NavPage, NavStack, Sheet } from 'nsh/base';
 import { catalogPager } from './catalogPager';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
@@ -214,11 +215,10 @@ export function ProjectFilter(props: {
     if (platform.os === 'ios') {
       const nav = createNavStack(['projects']);
       return (
-        <Dialog
+        <SheetDialog
           open={projects.open()}
           presentation="pageSheet"
           detents={['large']}
-          animation={reduceMotion() ? 'none' : 'slide'}
           accessibilityLabel={tr('Projects')}
           onOpenChange={({ open }) => projects.open.set(open)}
           style={{ flex: 1 }}
@@ -266,7 +266,7 @@ export function ProjectFilter(props: {
               </NavPage>
             )}
           </NavStack>
-        </Dialog>
+        </SheetDialog>
       );
     }
     return (

@@ -17,14 +17,14 @@
  * under the License.
  */
 
-import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
+import { roomRootLabel } from '../../../shared/ui/roomMessage';
 import {
   clearSessionReadingPosition,
   loadConversationReadingPosition,
   peekConversationReadingPosition,
   whenSessionScrollIdle,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
-import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
+import { createPendingRecovery } from '../../../shared/ui/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
   handleTextViewLinkContextMenuSelect,
@@ -85,6 +85,7 @@ import {
   type ComposerSessionCandidate,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { BakaPanel } from '../../../../products/maka/workbench/app/BakaPanel';
+import { SpecSourceActionsProvider, UiIcon, useUiOverlays } from '@maka-agent/ui';
 import { DiscoveryWorkspace } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
@@ -100,7 +101,7 @@ import {
   sameRoute,
   selectionForChoice,
   unsupportedThinkingLevel,
-} from '../../../../products/maka/workbench/app/modelSelection';
+} from '../../../shared/ui/modelSelection';
 import type { UiContext, UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { StagedFile } from 'maka/host';
 import type { ComposerIntake } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -138,9 +139,8 @@ import {
   type ComposerShelfStatus,
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { InlineCallout } from '../../../shared/ui/FeedbackKit';
 import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
 import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
@@ -152,19 +152,19 @@ import {
   errorMessage,
   message as uiMessage,
   renderText,
-} from '../../../../products/maka/workbench/app/text';
-import { displayText, tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
+} from '../../../shared/ui/text';
+import { displayText, tr, type MessageKey } from '../../../shared/ui/locale';
 import {
   loadDraft,
   searchSessions,
   type Host,
   type Output,
   type RecentModel,
-} from '../../../../products/maka/workbench/app/host';
+} from '../../../shared/ui/host';
 import type { FloatingSessionInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating/FloatingOutbox';
 import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   FONT_SIZES,
   FONT_WEIGHTS,
@@ -233,21 +233,17 @@ import {
   type RecallTarget,
 } from '../../../../products/maka/workbench/app/RecallSearch';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { Palette } from '../../../../products/maka/workbench/app/Palette';
-import type {
-  CommandEntry,
-  ComposerCommand,
-} from '../../../../products/maka/workbench/app/composerCommands';
-import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
-import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
-import { qualifiedSessionFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import type { CommandEntry, ComposerCommand } from '../../../shared/composerCommands';
+import { matchComposerCommand } from '../../../shared/composerCommands';
+import { promptTemplates } from '../../../shared/ui/promptTemplates';
+import { qualifiedSessionFromLink } from '../../../shared/ui/skillTokenText';
 import {
   dispatchPinnedPromptTemplate,
   insertPromptTemplateDraft,
   pinnedPromptTemplates,
   type PromptTemplate,
-} from '../../../../products/maka/workbench/app/promptTemplatesCore';
+} from '../../../shared/ui/promptTemplatesCore';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
 import {
   ProjectRemoveDialog,
@@ -272,13 +268,10 @@ import {
   rememberUsedRole,
   stageRoleNavigation,
   type RoleSummary,
-} from '../../../../products/maka/workbench/app/roleSettingsState';
+} from '../../../shared/ui/roleSettingsState';
 import { GoalDialog } from '../../../../products/maka/workbench/app/GoalDialog';
 import { CompactDialog } from '../../../../products/maka/workbench/app/CompactDialog';
-import type {
-  ModelBackend,
-  ModelDetails,
-} from '../../../../products/maka/workbench/app/modelSelection';
+import type { ModelBackend, ModelDetails } from '../../../shared/ui/modelSelection';
 import {
   InteractionComposer,
   interactionOutcomeSummary,
@@ -286,16 +279,12 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
-import {
-  createBrowsing,
-  type Browsing,
-  type BrowserWorkspace,
-} from '../../../../products/maka/workbench/app/browsing';
+import { createBrowsing, type Browsing, type BrowserWorkspace } from '../../../shared/ui/browsing';
 import {
   type AuthoritativeSessionOptions,
   findKnownSession,
   type OptimisticMarkRead,
-} from '../../../../products/maka/workbench/app/catalogStatus';
+} from '../../../shared/catalogStatus';
 import {
   browserOrder,
   desktopSidebarGroups,
@@ -303,8 +292,8 @@ import {
   mergeUnreadSessions,
   selectBubbledChildren,
 } from '../../../../products/maka/workbench/app/conversationGroups';
-import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
-import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { workspaceSessions } from '../../../shared/sessionNesting';
+import { sidebarPreferences } from '../../../shared/ui/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import {
   BakaCapsule,
@@ -330,7 +319,7 @@ import {
   historyTurnKey,
   roomOnlyTurns,
   type Row,
-} from '../../../../products/maka/workbench/app/history';
+} from '../../../shared/ui/history';
 import {
   orderProcessRows,
   projectProcessGroups,
@@ -340,14 +329,14 @@ import {
   activeWorkers,
   bakaChatHidesRow,
   isVisibleBakaMessage,
-} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+} from '../../../shared/ui/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   deriveBakaWorkerPills,
   shouldShowBakaWorkerPillsForMode,
   type BakaWorkerPillItem,
 } from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
-import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
+import { composerToolbar } from '../../../shared/ui/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -367,7 +356,7 @@ import {
   sessionActionTarget,
   showArchiveUndo,
   type SessionAction,
-} from '../../../../products/maka/workbench/app/sessionLifecycle';
+} from '../../../shared/ui/sessionLifecycle';
 import {
   createTerminalInterrupt,
   TerminalInterrupt,
@@ -531,6 +520,7 @@ export function createConversationUi(
   window: ConversationWindow,
   side?: { browsing: Browsing; bakaSession?: ReturnType<typeof signal<string | null | undefined>> },
 ) {
+  const overlays = useUiOverlays();
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
   const navigationShell = signal<ConversationShell | null>(null);
@@ -2506,8 +2496,11 @@ export function createConversationUi(
     }
     if (result.kind === 'updated') {
       if (action.kind === 'archive')
-        showArchiveUndo([sessionActionTarget(result.session)], (restore) =>
-          changeBrowsedSession(restore, selected()),
+        showArchiveUndo(
+          [sessionActionTarget(result.session)],
+          (restore) => changeBrowsedSession(restore, selected()),
+          [],
+          overlays,
         );
       if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
       else if (alive && handle()?.sessionId === result.session.id) await handle()!.refresh();
@@ -2736,7 +2729,7 @@ export function createConversationUi(
       onInsert: insertPinnedPrompt,
       onSendBlocked: () => {
         const message = pinnedSendBlockMessage() ?? tr('Could not send the message.');
-        toast.show({ id: 'pinned-prompt.refused', tone: 'warning', message });
+        overlays.toast({ id: 'pinned-prompt.refused', tone: 'warning', message });
       },
     });
   };
@@ -3527,7 +3520,7 @@ export function createConversationUi(
             reply.receipt.outcome?.kind === 'unknown'
           ) {
             await host.dismissControl(original.id);
-            toast.show({
+            overlays.toast({
               id: 'workbench.add-project-error',
               tone: 'danger',
               message: tr('The original result is unconfirmed. Check its receipt.'),
@@ -3998,7 +3991,7 @@ export function createConversationUi(
         location,
       })),
     notifyError: (message) =>
-      toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
+      overlays.toast({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
   });
   projectActionBusy = () =>
@@ -4037,7 +4030,7 @@ export function createConversationUi(
         await browsing.refresh();
       } catch (reason) {
         if (alive)
-          toast.show({
+          overlays.toast({
             id: 'workbench.project-action-error',
             tone: 'danger',
             message: renderText(errorText(reason, 'Could not remove the project.')),
@@ -4102,7 +4095,7 @@ export function createConversationUi(
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {
-        toast.show({
+        overlays.toast({
           id: 'workbench.mark-read-error',
           tone: 'danger',
           message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
@@ -5066,7 +5059,7 @@ export function createConversationUi(
         }
         if (message === lastStatus) return;
         lastStatus = message;
-        toast.show({ id: statusToastId, tone: 'info', message });
+        overlays.toast({ id: statusToastId, tone: 'info', message });
       });
 
       let shownForkId: string | null = null;
@@ -5076,13 +5069,13 @@ export function createConversationUi(
         if (!currentFork || currentFork.id !== currentId || connectionLost()) {
           if (shownForkId !== null) {
             shownForkId = null;
-            toast.dismiss(forkToastId);
+            overlays.dismissToast(forkToastId);
           }
           return;
         }
         if (shownForkId === currentFork.id) return;
         shownForkId = currentFork.id;
-        toast.show({
+        overlays.toast({
           id: forkToastId,
           tone: 'info',
           message: tr('This is a fork of {title}. The original conversation is unchanged.', {
@@ -5111,13 +5104,13 @@ export function createConversationUi(
         if (!recovered) {
           if (shownRecoveredId !== null) {
             shownRecoveredId = null;
-            toast.dismiss(recoveredToastId);
+            overlays.dismissToast(recoveredToastId);
           }
           return;
         }
         if (shownRecoveredId === recovered.id) return;
         shownRecoveredId = recovered.id;
-        toast.show({
+        overlays.toast({
           id: recoveredToastId,
           tone: 'info',
           persistent: true,
@@ -5141,9 +5134,9 @@ export function createConversationUi(
       });
 
       cleanup(() => {
-        if (lastStatus) toast.dismiss(statusToastId);
-        if (shownForkId !== null) toast.dismiss(forkToastId);
-        if (shownRecoveredId !== null) toast.dismiss(recoveredToastId);
+        if (lastStatus) overlays.dismissToast(statusToastId);
+        if (shownForkId !== null) overlays.dismissToast(forkToastId);
+        if (shownRecoveredId !== null) overlays.dismissToast(recoveredToastId);
       });
 
       const shelfStatus = (): ComposerShelfStatus | null => {
@@ -5272,6 +5265,9 @@ export function createConversationUi(
                         requestId={entry().requestId}
                         control={control}
                         openBeside={shell()?.openBeside}
+                        openTerminal={(processRef) =>
+                          void previewTerminal(owner.sessionId, processRef, () => true)
+                        }
                         focusComposer={focusComposer}
                         confirming={() =>
                           connectionLost() ||
@@ -5413,6 +5409,7 @@ export function createConversationUi(
                   controller={computer}
                   source={computerSource}
                   visible={computerVisible}
+                  needsAttention={() => (handle()?.interactions().entries.length ?? 0) > 0}
                   viewport={computerViewport()}
                   report={(reason) => console.warn('Computer Stage:', reason)}
                 />
@@ -5494,332 +5491,367 @@ export function createConversationUi(
                 const usePool =
                   hotSessionPoolLimit(platform.idiom, input.compact !== undefined) > 1;
                 const renderConversation = (id: () => string) => (
-                  <Conversation
-                    chooseModel={() => open({ kind: 'models', sessionId: id() })}
-                    openRecall={(initialQuery) =>
-                      open({
-                        kind: 'search',
-                        sessionId: id(),
-                        within: false,
-                        initialQuery,
-                      })
-                    }
-                    openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
-                    bakaPanel={id() === selected() ? panelWork()?.panel : undefined}
-                    bakaCapsuleInset={capsule()?.inset}
-                    bakaHeaderSlot={
-                      side || input.compact !== undefined || capsule()
-                        ? undefined
-                        : () => {
-                            const fleet = effectiveFleet();
-                            if (
-                              !isBakaSession() ||
-                              !fleet?.openBakaOn ||
-                              (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
-                            ) {
-                              return undefined;
-                            }
-                            return (
-                              <View
-                                style={{
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                  minWidth: 0,
-                                }}
-                              >
-                                <Text
-                                  style={[
-                                    {
-                                      color: useResolvedTheme().colors.text,
-                                      flexShrink: 1,
-                                      minWidth: 0,
-                                      fontWeight:
-                                        platform.idiom === 'terminal'
-                                          ? FONT_WEIGHTS.medium
-                                          : FONT_WEIGHTS.semibold,
-                                    },
-                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                                  ]}
-                                >
-                                  {tr('Baka')}
-                                </Text>
-                                <ComputerSwitcher
-                                  title={tr('Baka')}
-                                  testID="baka-computer-switcher"
-                                  roots={() => effectiveFleet()?.roots() ?? []}
-                                  wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
-                                  activeRootId={() => host.rootId}
-                                  activatingDistro={() =>
-                                    effectiveFleet()?.activatingBakaWsl?.() ?? null
-                                  }
-                                  onSelectRoot={(nextRootId) =>
-                                    effectiveFleet()?.openBakaOn?.(nextRootId)
-                                  }
-                                  onActivateWsl={(distro) =>
-                                    effectiveFleet()?.activateWslForBaka?.(distro)
-                                  }
-                                  badgeForRoot={(candidateRootId) => {
-                                    const currentFleet = effectiveFleet();
-                                    if (!currentFleet) return null;
-                                    if (candidateRootId === host.rootId) {
-                                      if (unreadSummary().baka !== null) return 'unread';
-                                      return bakaWorkers
-                                        .sessions()
-                                        .some((s) => !s.archived && s.activity !== 'idle')
-                                        ? 'active'
-                                        : null;
-                                    }
-                                    const baka = currentFleet.catalog
-                                      .bakaStates()
-                                      .get(candidateRootId);
-                                    if (!baka) return null;
-                                    if (baka.unread) return 'unread';
-                                    return baka.workers.some(
-                                      (s) => !s.archived && s.activity !== 'idle',
-                                    )
-                                      ? 'active'
-                                      : null;
-                                  }}
-                                />
-                              </View>
-                            );
-                          }
-                    }
-                    compact={input.compact !== undefined}
-                    forwardDestinations={{
-                      projects: browsing.projects,
-                      bakaSession,
-                      target: window.forwardTarget,
-                      create: createForwardSession,
-                      open: (sessionId) => void switchSession(sessionId),
-                    }}
-                    side={input.compact?.side !== undefined}
-                    onTurnNavActive={(active) => setTurnNavActive(id(), active)}
-                    askBeside={shell()?.askBeside}
-                    openSideQuestion={shell()?.openSideQuestion}
-                    sideQuestionId={shell()?.sideQuestionId}
-                    pendingSideQuotes={shell()?.pendingSideQuotes}
-                    client={host.session(id())}
-                    connectionLost={connectionLost}
-                    bakaSession={bakaSession}
-                    bakaChoiceActions={bakaChoiceActions}
-                    bakaOpenChoices={() => (id() === bakaSession() ? bakaOpenChoices() : [])}
-                    onBakaChoiceSettled={(sequence, choiceId) =>
-                      markBakaChoiceSettled(id(), sequence, choiceId)
-                    }
-                    historyCache={historyCache}
-                    staging={() =>
-                      usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
-                    }
-                    onVisualReady={markSessionVisualReady}
-                    onMarkReadStart={beginOptimisticMarkRead}
-                    onSessionRead={applyReadSession}
-                    visible={() =>
-                      (usePool
-                        ? revealState().presented === id() && selected() === id()
-                        : selected() === id()) &&
-                      paneVisible() &&
-                      !automationsOpen()
-                    }
-                    foreground={foreground}
-                    control={control}
-                    continuationPending={() =>
-                      !controlsKnown() ||
-                      controls().some(
-                        (original) =>
-                          original.method === 'continueRun' && original.sessionId === id(),
-                      )
-                    }
-                    fork={async (action) => {
-                      await changeBrowsedSession(action, id());
-                    }}
-                    changeSession={async (action) => {
-                      await changeBrowsedSession(action, id());
-                    }}
-                    sessionActionBusy={() => switching() || isRevisionControlActive(id())}
-                    openBeside={shell()?.openBeside}
-                    besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
-                    regenerate={
-                      input.compact?.side !== undefined
-                        ? undefined
-                        : (action, text) => changeBrowsedSession(action, id(), { text, send: true })
-                    }
-                    firstMessage={() => {
-                      const prefill = prefills.get(id());
-                      if (!prefill?.send) return null;
+                  <SpecSourceActionsProvider
+                    value={() => {
+                      const ws = workspace();
+                      const currentShell = shell();
+                      const currentSessionId = id();
                       return {
-                        text: prefill.text,
-                        quotes: prefill.quotes,
-                        files: prefill.files?.map((file) => {
-                          const meta = file.metadata() as { name: string; bytes: number };
-                          return {
-                            name: meta.name,
-                            bytes: meta.bytes,
-                            image: Boolean(file.imageUri()),
-                          };
-                        }),
+                        openFile: ws?.openFile
+                          ? (target) =>
+                              ws.openFile!({
+                                ...target,
+                                sessionId: target.sessionId ?? currentSessionId,
+                              })
+                          : undefined,
+                        openDiff: ws?.openDiff
+                          ? (target) =>
+                              ws.openDiff!({
+                                ...target,
+                                sessionId: target.sessionId ?? currentSessionId,
+                              })
+                          : undefined,
+                        openBesideSession: currentShell?.openBeside
+                          ? (targetSessionId) => {
+                              currentShell.openBeside!(targetSessionId);
+                              return true;
+                            }
+                          : undefined,
+                        openOverlay: ws?.openOverlay as
+                          | ((render: (close: () => void) => JSX.Element) => () => void)
+                          | undefined,
                       };
                     }}
-                    takePrefill={(available: boolean) => {
-                      const prefill = prefills.get(id()) ?? null;
-                      prefills.delete(id());
-                      const current = submission();
-                      const handoff =
-                        current.kind === 'handing_off' && current.sessionId === id()
-                          ? current
-                          : null;
-                      if (!available) {
-                        if (handoff) {
-                          submission.set({ kind: 'idle' });
-                          if (handoff.attempt.slot === task)
-                            effectiveFleet()!.bakaWorkbench!.newTask();
-                          else void shell()!.openSession(null).catch(report);
+                  >
+                    <Conversation
+                      chooseModel={() => open({ kind: 'models', sessionId: id() })}
+                      openRecall={(initialQuery) =>
+                        open({
+                          kind: 'search',
+                          sessionId: id(),
+                          within: false,
+                          initialQuery,
+                        })
+                      }
+                      openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                      bakaPanel={id() === selected() ? panelWork()?.panel : undefined}
+                      bakaCapsuleInset={capsule()?.inset}
+                      bakaHeaderSlot={
+                        side || input.compact !== undefined || capsule()
+                          ? undefined
+                          : () => {
+                              const fleet = effectiveFleet();
+                              if (
+                                !isBakaSession() ||
+                                !fleet?.openBakaOn ||
+                                (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
+                              ) {
+                                return undefined;
+                              }
+                              return (
+                                <View
+                                  style={{
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <Text
+                                    style={[
+                                      {
+                                        color: useResolvedTheme().colors.text,
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                        fontWeight:
+                                          platform.idiom === 'terminal'
+                                            ? FONT_WEIGHTS.medium
+                                            : FONT_WEIGHTS.semibold,
+                                      },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {tr('Baka')}
+                                  </Text>
+                                  <ComputerSwitcher
+                                    title={tr('Baka')}
+                                    testID="baka-computer-switcher"
+                                    roots={() => effectiveFleet()?.roots() ?? []}
+                                    wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
+                                    activeRootId={() => host.rootId}
+                                    activatingDistro={() =>
+                                      effectiveFleet()?.activatingBakaWsl?.() ?? null
+                                    }
+                                    onSelectRoot={(nextRootId) =>
+                                      effectiveFleet()?.openBakaOn?.(nextRootId)
+                                    }
+                                    onActivateWsl={(distro) =>
+                                      effectiveFleet()?.activateWslForBaka?.(distro)
+                                    }
+                                    badgeForRoot={(candidateRootId) => {
+                                      const currentFleet = effectiveFleet();
+                                      if (!currentFleet) return null;
+                                      if (candidateRootId === host.rootId) {
+                                        if (unreadSummary().baka !== null) return 'unread';
+                                        return bakaWorkers
+                                          .sessions()
+                                          .some((s) => !s.archived && s.activity !== 'idle')
+                                          ? 'active'
+                                          : null;
+                                      }
+                                      const baka = currentFleet.catalog
+                                        .bakaStates()
+                                        .get(candidateRootId);
+                                      if (!baka) return null;
+                                      if (baka.unread) return 'unread';
+                                      return baka.workers.some(
+                                        (s) => !s.archived && s.activity !== 'idle',
+                                      )
+                                        ? 'active'
+                                        : null;
+                                    }}
+                                  />
+                                </View>
+                              );
+                            }
+                      }
+                      compact={input.compact !== undefined}
+                      forwardDestinations={{
+                        projects: browsing.projects,
+                        bakaSession,
+                        target: window.forwardTarget,
+                        create: createForwardSession,
+                        open: (sessionId) => void switchSession(sessionId),
+                      }}
+                      side={input.compact?.side !== undefined}
+                      onTurnNavActive={(active) => setTurnNavActive(id(), active)}
+                      askBeside={shell()?.askBeside}
+                      openSideQuestion={shell()?.openSideQuestion}
+                      sideQuestionId={shell()?.sideQuestionId}
+                      pendingSideQuotes={shell()?.pendingSideQuotes}
+                      client={host.session(id())}
+                      connectionLost={connectionLost}
+                      bakaSession={bakaSession}
+                      bakaChoiceActions={bakaChoiceActions}
+                      bakaOpenChoices={() => (id() === bakaSession() ? bakaOpenChoices() : [])}
+                      onBakaChoiceSettled={(sequence, choiceId) =>
+                        markBakaChoiceSettled(id(), sequence, choiceId)
+                      }
+                      historyCache={historyCache}
+                      staging={() =>
+                        usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
+                      }
+                      onVisualReady={markSessionVisualReady}
+                      onMarkReadStart={beginOptimisticMarkRead}
+                      onSessionRead={applyReadSession}
+                      visible={() =>
+                        (usePool
+                          ? revealState().presented === id() && selected() === id()
+                          : selected() === id()) &&
+                        paneVisible() &&
+                        !automationsOpen()
+                      }
+                      foreground={foreground}
+                      control={control}
+                      continuationPending={() =>
+                        !controlsKnown() ||
+                        controls().some(
+                          (original) =>
+                            original.method === 'continueRun' && original.sessionId === id(),
+                        )
+                      }
+                      fork={async (action) => {
+                        await changeBrowsedSession(action, id());
+                      }}
+                      changeSession={async (action) => {
+                        await changeBrowsedSession(action, id());
+                      }}
+                      sessionActionBusy={() => switching() || isRevisionControlActive(id())}
+                      openBeside={shell()?.openBeside}
+                      besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
+                      regenerate={
+                        input.compact?.side !== undefined
+                          ? undefined
+                          : (action, text) =>
+                              changeBrowsedSession(action, id(), { text, send: true })
+                      }
+                      firstMessage={() => {
+                        const prefill = prefills.get(id());
+                        if (!prefill?.send) return null;
+                        return {
+                          text: prefill.text,
+                          quotes: prefill.quotes,
+                          files: prefill.files?.map((file) => {
+                            const meta = file.metadata() as { name: string; bytes: number };
+                            return {
+                              name: meta.name,
+                              bytes: meta.bytes,
+                              image: Boolean(file.imageUri()),
+                            };
+                          }),
+                        };
+                      }}
+                      takePrefill={(available: boolean) => {
+                        const prefill = prefills.get(id()) ?? null;
+                        prefills.delete(id());
+                        const current = submission();
+                        const handoff =
+                          current.kind === 'handing_off' && current.sessionId === id()
+                            ? current
+                            : null;
+                        if (!available) {
+                          if (handoff) {
+                            submission.set({ kind: 'idle' });
+                            if (handoff.attempt.slot === task)
+                              effectiveFleet()!.bakaWorkbench!.newTask();
+                            else void shell()!.openSession(null).catch(report);
+                          }
+                          if (prefill)
+                            report(
+                              new UiError(
+                                'The draft changed before confirmation. Send again to confirm it.',
+                              ),
+                            );
+                          return null;
                         }
-                        if (prefill)
-                          report(
-                            new UiError(
-                              'The draft changed before confirmation. Send again to confirm it.',
-                            ),
+                        if (handoff) {
+                          handoff.attempt.slot.set(null);
+                          submission.set(
+                            handoff.task === 'pending'
+                              ? { kind: 'finishing', attempt: handoff.attempt }
+                              : { kind: 'idle' },
                           );
-                        return null;
-                      }
-                      if (handoff) {
-                        handoff.attempt.slot.set(null);
-                        submission.set(
-                          handoff.task === 'pending'
-                            ? { kind: 'finishing', attempt: handoff.attempt }
-                            : { kind: 'idle' },
-                        );
-                      }
-                      return prefill;
-                    }}
-                    commands={inputAction(invokeCommand, {
-                      id: 'commands',
-                      sessionId: id(),
-                    })}
-                    browser={() => browserHeader(id())}
-                    files={
-                      workspace()
-                        ? inputAction(invokeCommand, {
-                            id: 'files',
-                            sessionId: id(),
-                          })
-                        : undefined
-                    }
-                    toggleFiles={
-                      workspace()
-                        ? inputAction(resources.toggleFiles, {
-                            sessionId: id(),
-                          })
-                        : undefined
-                    }
-                    filesOpen={() => Boolean(workspace()) && resources.filesOpen(id())}
-                    changes={
-                      workspace()
-                        ? inputAction(resources.openChanges, {
-                            sessionId: id(),
-                          })
-                        : undefined
-                    }
-                    stage={() =>
-                      workspace()
-                        ? {
-                            open: resources.shown(),
-                            toggle: () => resources.toggleStage({ sessionId: id() }),
-                          }
-                        : undefined
-                    }
-                    activeWorktree={() => resources.activeWorktree(id())}
-                    selectWorktree={(worktreePath) =>
-                      resources.selectWorktree({ sessionId: id(), worktreePath })
-                    }
-                    sources={() => resources.sources(id())}
-                    openChangesWithWorktree={
-                      workspace()
-                        ? (worktreePath) => resources.openChanges({ sessionId: id(), worktreePath })
-                        : undefined
-                    }
-                    openLaunchpad={
-                      workspace() ? () => resources.openLaunchpad({ sessionId: id() }) : undefined
-                    }
-                    openPullRequest={
-                      workspace()
-                        ? (target) => resources.openPullRequest({ sessionId: id(), ...target })
-                        : undefined
-                    }
-                    openRole={(role, backend) =>
-                      open({ kind: 'role', sessionId: id(), role, backend })
-                    }
-                    filesOpener={(node) => resources.attachOpener(id(), node)}
-                    activeStageContext={() =>
-                      previewHandle.shown() && !stagePanel()?.hidden()
-                        ? (workspace()?.activeContext?.(id()) ?? null)
-                        : null
-                    }
-                    previewImage={previewImage}
-                    openAttachment={openAttachment}
-                    previewTerminal={(ref, restoreFocus) =>
-                      previewTerminal(id(), ref, restoreFocus)
-                    }
-                    openLink={(target, restoreFocus, source) =>
-                      openLink(id(), target, restoreFocus, source)
-                    }
-                    rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
-                    knownSession={(sessionId) =>
-                      findKnownSession(sessionId, [
-                        browsing.sessions(),
-                        browsing.groupedSessions(),
-                        waitingChildren(),
-                        notificationSessionsSource(),
-                        bakaSelfCatalogSource(),
-                      ])
-                    }
-                    openSessionBeside={
-                      shell()?.openBeside ??
-                      (side
-                        ? (sessionId) => {
-                            void shell()?.openSession(sessionId).catch(report);
-                          }
-                        : undefined)
-                    }
-                    openSessionHere={(sessionId) => {
-                      void shell()?.openSession(sessionId).catch(report);
-                    }}
-                    openHomeRoom={
-                      side || !effectiveFleet()
-                        ? undefined
-                        : (sessionId) =>
-                            effectiveFleet()?.openSession({
-                              rootId: host.rootId,
-                              sessionId,
-                              kind: 'room',
+                        }
+                        return prefill;
+                      }}
+                      commands={inputAction(invokeCommand, {
+                        id: 'commands',
+                        sessionId: id(),
+                      })}
+                      browser={() => browserHeader(id())}
+                      files={
+                        workspace()
+                          ? inputAction(invokeCommand, {
+                              id: 'files',
+                              sessionId: id(),
                             })
-                    }
-                    focusComposer={focusComposer}
-                    stopAction={stopAction}
-                    restartBaka={restartBaka}
-                    attach={(next) => {
-                      const updated = new Map(untracked(handles));
-                      updated.set(next.sessionId, next);
-                      handles.set(updated);
-                      const request = pendingReveal;
-                      if (request !== null && request.sessionId === next.sessionId) {
-                        pendingReveal = null;
-                        void next
-                          .reveal(request.anchor, request.current)
-                          .then(request.resolve, request.reject);
+                          : undefined
                       }
-                    }}
-                    detach={(previous) => {
-                      const current = untracked(handles);
-                      if (current.get(previous.sessionId) === previous) {
-                        const updated = new Map(current);
-                        updated.delete(previous.sessionId);
+                      toggleFiles={
+                        workspace()
+                          ? inputAction(resources.toggleFiles, {
+                              sessionId: id(),
+                            })
+                          : undefined
+                      }
+                      filesOpen={() => Boolean(workspace()) && resources.filesOpen(id())}
+                      changes={
+                        workspace()
+                          ? inputAction(resources.openChanges, {
+                              sessionId: id(),
+                            })
+                          : undefined
+                      }
+                      stage={() =>
+                        workspace()
+                          ? {
+                              open: resources.shown(),
+                              toggle: () => resources.toggleStage({ sessionId: id() }),
+                            }
+                          : undefined
+                      }
+                      activeWorktree={() => resources.activeWorktree(id())}
+                      selectWorktree={(worktreePath) =>
+                        resources.selectWorktree({ sessionId: id(), worktreePath })
+                      }
+                      sources={() => resources.sources(id())}
+                      openChangesWithWorktree={
+                        workspace()
+                          ? (worktreePath) =>
+                              resources.openChanges({ sessionId: id(), worktreePath })
+                          : undefined
+                      }
+                      openLaunchpad={
+                        workspace() ? () => resources.openLaunchpad({ sessionId: id() }) : undefined
+                      }
+                      openPullRequest={
+                        workspace()
+                          ? (target) => resources.openPullRequest({ sessionId: id(), ...target })
+                          : undefined
+                      }
+                      openRole={(role, backend) =>
+                        open({ kind: 'role', sessionId: id(), role, backend })
+                      }
+                      filesOpener={(node) => resources.attachOpener(id(), node)}
+                      activeStageContext={() =>
+                        previewHandle.shown() && !stagePanel()?.hidden()
+                          ? (workspace()?.activeContext?.(id()) ?? null)
+                          : null
+                      }
+                      previewImage={previewImage}
+                      openAttachment={openAttachment}
+                      previewTerminal={(ref, restoreFocus) =>
+                        previewTerminal(id(), ref, restoreFocus)
+                      }
+                      openLink={(target, restoreFocus, source) =>
+                        openLink(id(), target, restoreFocus, source)
+                      }
+                      rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
+                      knownSession={(sessionId) =>
+                        findKnownSession(sessionId, [
+                          browsing.sessions(),
+                          browsing.groupedSessions(),
+                          waitingChildren(),
+                          notificationSessionsSource(),
+                          bakaSelfCatalogSource(),
+                        ])
+                      }
+                      openSessionBeside={
+                        shell()?.openBeside ??
+                        (side
+                          ? (sessionId) => {
+                              void shell()?.openSession(sessionId).catch(report);
+                            }
+                          : undefined)
+                      }
+                      openSessionHere={(sessionId) => {
+                        void shell()?.openSession(sessionId).catch(report);
+                      }}
+                      openHomeRoom={
+                        side || !effectiveFleet()
+                          ? undefined
+                          : (sessionId) =>
+                              effectiveFleet()?.openSession({
+                                rootId: host.rootId,
+                                sessionId,
+                                kind: 'room',
+                              })
+                      }
+                      focusComposer={focusComposer}
+                      stopAction={stopAction}
+                      restartBaka={restartBaka}
+                      attach={(next) => {
+                        const updated = new Map(untracked(handles));
+                        updated.set(next.sessionId, next);
                         handles.set(updated);
-                      }
-                    }}
-                  />
+                        const request = pendingReveal;
+                        if (request !== null && request.sessionId === next.sessionId) {
+                          pendingReveal = null;
+                          void next
+                            .reveal(request.anchor, request.current)
+                            .then(request.resolve, request.reject);
+                        }
+                      }}
+                      detach={(previous) => {
+                        const current = untracked(handles);
+                        if (current.get(previous.sessionId) === previous) {
+                          const updated = new Map(current);
+                          updated.delete(previous.sessionId);
+                          handles.set(updated);
+                        }
+                      }}
+                    />
+                  </SpecSourceActionsProvider>
                 );
                 if (!usePool) {
                   return (

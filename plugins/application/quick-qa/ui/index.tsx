@@ -30,14 +30,14 @@ import {
   type QuickPanelInput,
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
-import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
+import { createHost, HostProvider } from '../../../shared/ui/host';
+import { localizedKeywords, tr } from '../../../shared/ui/locale';
 import {
   QUICK_QA_HISTORY_DETAIL_CHARS,
   previewQuickQaQuote,
   quickQaSelection,
   type QuickQaQuote,
-} from '../../../../products/maka/workbench/app/quickQaSelection';
+} from '../../../shared/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
 import {
@@ -65,8 +65,7 @@ function QuickQaTool(props: {
   effect(() => {
     if (input.visible() && inHistory() && !panelOpen()) {
       void store.loadHistory(() => input.visible() && inHistory() && !panelOpen());
-    } else {
-      store.cancelHistoryLoad();
+      cleanup(store.cancelHistoryLoad);
     }
   });
 

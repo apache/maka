@@ -63,7 +63,19 @@ export function WelcomeScreen(props: {
       title={props.onCloseModal ? tr('Add Computer') : ''}
       headerTransparent={platform.os !== 'android'}
       headerShadowVisible={false}
-      headerLeft={isAvailable ? closeButton() : undefined}
+      ios={{
+        headerLeftItems: props.onCloseModal
+          ? [
+              {
+                key: 'cancel',
+                systemItem: 'cancel',
+                label: tr('Cancel'),
+                onPress: props.onCloseModal,
+              },
+            ]
+          : [],
+      }}
+      headerLeft={isAvailable && platform.os !== 'ios' ? closeButton() : undefined}
       headerRight={isAvailable && !props.onCloseModal ? <LanguageHeaderButton /> : undefined}
       header={
         isAvailable ? undefined : (

@@ -22,7 +22,6 @@ import {
   fontScale,
   keyboardFrame,
   platform,
-  reduceMotion,
   Scroll,
   signal,
   type Signal,
@@ -31,7 +30,8 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { ContextMenu, Dialog, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
 import {
   hasAgentEndpoint,
   type AgentWorkBucket,
@@ -560,9 +560,8 @@ export function BakaWorkSheet(props: {
       keyboardFrame().height,
     );
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       open={open()}
       accessibilityLabel={tr('Tasks')}
       detents={[detent()]}
@@ -598,7 +597,7 @@ export function BakaWorkSheet(props: {
         }
         onClose={() => finish()}
       />
-    </Dialog>
+    </SheetDialog>
   );
 }
 

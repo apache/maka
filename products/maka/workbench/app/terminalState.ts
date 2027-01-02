@@ -196,7 +196,7 @@ export function createTerminals(
     }
   };
 
-  const mutate = async <M extends 'start' | 'stop' | 'control' | 'release'>(
+  const mutate = async <M extends 'start' | 'stop' | 'release'>(
     owner: ScopedHost,
     method: M,
     input: Parameters<typeof terminalMutation<M>>[2],
@@ -631,9 +631,17 @@ export function createTerminals(
   const open = (entry: ResourceUpdate) => {
     if (!scope || !owns(entry.sessionId)) return;
     if (entry.initiator === 'agent') {
-      if (agent()?.target.ref !== entry.result.ref) {
-        agent()?.dispose();
+      const existing = agent();
+      if (existing?.target.ref !== entry.result.ref) {
+        existing?.dispose();
         agent.set(modelFor(entry));
+      } else {
+        existing.update(entry);
+      }
+      const activeAgent = agent();
+      if (activeAgent?.entry().result.awaitingInput) {
+        activeAgent.focusRequested.set(true);
+        activeAgent.takeControl();
       }
     } else if (personal(entry) && shells().some((s) => s.value().result.ref === entry.result.ref)) {
       choose(entry.result.ref);
@@ -704,6 +712,7 @@ export function createTerminals(
           if (selected()?.agentOwned()) selected()?.suspend();
           selected.set(command);
         }
+        if (command.entry().result.awaitingInput) command.focusRequested.set(true);
         command.activate();
       } else {
         const currentAgent = agent();
@@ -1264,13 +1273,15 @@ function createTerminal(
   let sending = false;
   const local = () => entry().ownership.kind === 'local';
   const agentOwned = () => initial.initiator === 'agent';
+  const awaitingInput = () => Boolean(entry().result.awaitingInput);
+  const handoverControllable = () => !agentOwned() || awaitingInput();
   const acquirable = () =>
     alive &&
     active() &&
     !refusal() &&
     (state() === 'loading' || state() === 'live') &&
     !stopping() &&
-    !agentOwned() &&
+    handoverControllable() &&
     hooks.admitted() &&
     local() &&
     entry().result.status === 'running' &&
@@ -1380,7 +1391,17 @@ function createTerminal(
               }
               reconnects = 0;
               const next = completed(value);
-              if (next.result.revision >= entry().result.revision) entry.set(next);
+              if (next.result.revision >= entry().result.revision) {
+                const wasControllable = handoverControllable();
+                entry.set(next);
+                const nowControllable = handoverControllable();
+                if (!wasControllable && nowControllable) {
+                  focusRequested.set(true);
+                  acquireRequested();
+                } else if (wasControllable && !nowControllable) {
+                  resetControl();
+                }
+              }
               if (!terminalRunning(next)) {
                 resetControl();
                 if (state() === 'unavailable') snapshot();
@@ -1530,7 +1551,7 @@ function createTerminal(
         const batch = owner.queue.take();
         if (!batch) break;
         const receipt: TerminalControlReceipt = completed(
-          await hooks.mutate(scope, 'control', {
+          await host.query('terminal', 'control', {
             controller: { target, controllerId: owner.id },
             sequence: owner.next,
             ...batch,
@@ -1649,13 +1670,34 @@ function createTerminal(
     focusRequested,
     controllable,
     canRetry: () =>
-      state() === 'failed' || (!agentOwned() && Boolean(refusal()) && terminalRunning(entry())),
+      state() === 'failed' ||
+      (handoverControllable() && Boolean(refusal()) && terminalRunning(entry())),
     update(value: ResourceUpdate) {
       if (alive && value.sessionId === target.sessionId && value.result.ref === target.ref) {
-        if (value.result.revision < entry().result.revision) return;
-        const startingNow = entry().result.status === 'starting';
-        if (grid || !observing) entry.set(value);
+        const prev = entry();
+        if (value.result.revision < prev.result.revision) return;
+        const startingNow = prev.result.status === 'starting';
+        const wasControllable = handoverControllable();
+        if (grid || !observing) {
+          // Durable list refreshes omit ephemeral awaitingInput; keep the live watch state while running.
+          const merged =
+            observing &&
+            agentOwned() &&
+            terminalRunning(value) &&
+            value.result.awaitingInput === undefined &&
+            prev.result.awaitingInput !== undefined
+              ? { ...value, result: { ...value.result, awaitingInput: prev.result.awaitingInput } }
+              : value;
+          entry.set(merged);
+        }
+        const nowControllable = handoverControllable();
         if (startingNow && value.result.status === 'running') acquireRequested();
+        else if (!wasControllable && nowControllable) {
+          focusRequested.set(true);
+          acquireRequested();
+        } else if (wasControllable && !nowControllable) {
+          resetControl();
+        }
         if (!terminalRunning(value)) {
           resetControl();
           if (state() === 'unavailable') snapshot();
@@ -1665,7 +1707,7 @@ function createTerminal(
     activate() {
       if (!alive || active()) return;
       active.set(true);
-      if (!grid) observe();
+      if (!grid || agentOwned()) observe();
       follow();
       acquireRequested();
     },
@@ -1698,7 +1740,7 @@ function createTerminal(
           follow();
         } else {
           error.set('');
-          if (!agentOwned()) {
+          if (handoverControllable()) {
             refusal.set(null);
             focusRequested.set(true);
             if (acquirable()) void acquire();

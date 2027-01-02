@@ -26,13 +26,13 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { UiError } from '../../../products/maka/workbench/app/text';
+import { currentLocale, localizedKeywords, tr } from '../../shared/ui/locale';
+import { UiError } from '../../shared/ui/text';
 import { search } from '../../shared/quick-search';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
-} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
+} from '../../shared/quickToolsSettingsBus';
 import {
   bakaPayloadForEntry,
   canSendEntryToBaka,
@@ -41,6 +41,7 @@ import {
   makeEntryId,
   PDF_FORMAT,
   TEXT_FORMAT,
+  textEntryTitle,
   type HistoryEntry,
   type Limit,
 } from './history';
@@ -138,7 +139,7 @@ function entryTitle(entry: HistoryEntry): string {
         ),
       )
       .join(' · ');
-  if (entry.format === TEXT_FORMAT) return entry.data.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (entry.format === TEXT_FORMAT) return textEntryTitle(entry.data);
   const type =
     entry.format === PDF_FORMAT
       ? 'PDF'

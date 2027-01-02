@@ -27,8 +27,8 @@ import type {
   SettingsPageInput,
   SettingsPageNavigation,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { createSettingsDiscard } from '../../../shared/ui/settingsDiscard';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   SLACK_CHANNEL_KIND,
   SLACK_PACKAGE_ID,

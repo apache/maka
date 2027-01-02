@@ -2189,17 +2189,17 @@ mod tests {
         assert_eq!(first["refreshing"], true);
         drop(failed);
         assert_eq!(settled(&mut watch).await["choices"], json!([]));
-        let search = || {
+        let search = |query: &str| {
             host.owner.models(
                 ModelsRead::Start {
-                    query: "Zephyr".into(),
+                    query: query.into(),
                     limit: None,
                 },
                 &stop,
             )
         };
         for _ in 0..2 {
-            let page = timeout(Duration::from_secs(1), search())
+            let page = timeout(Duration::from_secs(1), search("Zephyr"))
                 .await
                 .expect("search blocked on peer")
                 .unwrap();
@@ -2234,8 +2234,14 @@ mod tests {
         assert_eq!(updated["choices"][0]["label"], "Zephyr");
         assert_eq!(updated["choices"][0]["hostRootId"], "peer");
         assert!(
-            matches!(search().await.unwrap(), ModelsPage::Ready { refreshing: false, choices, .. } if choices.len() == 1 && choices[0].label == "Zephyr")
+            matches!(search("Zephyr").await.unwrap(), ModelsPage::Ready { refreshing: false, choices, .. } if choices.len() == 1 && choices[0].label == "Zephyr")
         );
+        for query in ["connectionid", "thinking", "null", "kind"] {
+            assert!(
+                matches!(search(query).await.unwrap(), ModelsPage::Ready { choices, .. } if choices.is_empty()),
+                "matched serialization metadata: {query}"
+            );
+        }
         assert!(streams.is_empty());
         drop(watch);
         request.finish().await.unwrap();

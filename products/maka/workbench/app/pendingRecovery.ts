@@ -17,48 +17,4 @@
  * under the License.
  */
 
-import { cleanup, effect } from 'nsh';
-
-// Retry observations. Business mutations stay with their caller.
-export function createPendingRecovery(options: {
-  pending(): boolean;
-  blocked?(): boolean;
-  recover(): Promise<unknown> | void;
-}) {
-  let alive = true;
-  let running = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const stop = () => {
-    clearTimeout(timer);
-    timer = undefined;
-  };
-  const schedule = (delay: number) => {
-    if (!alive || running || timer !== undefined || !options.pending()) return;
-    timer = setTimeout(async () => {
-      timer = undefined;
-      if (!alive || !options.pending()) return;
-      if (!options.blocked?.()) {
-        running = true;
-        try {
-          await options.recover();
-        } catch (reason) {
-          console.warn('Maka operation recovery failed:', reason);
-        } finally {
-          running = false;
-        }
-      }
-      // Match the existing observation reconnect cadence while disconnected.
-      schedule(2000);
-    }, delay);
-  };
-  effect(() => {
-    const pending = options.pending();
-    const blocked = options.blocked?.() ?? false;
-    if (!pending) stop();
-    else if (!blocked) schedule(0);
-  });
-  cleanup(() => {
-    alive = false;
-    stop();
-  });
-}
+export * from '../../../../plugins/shared/ui/pendingRecovery.ts';

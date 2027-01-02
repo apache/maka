@@ -19,7 +19,7 @@
 
 import { cleanup, computed, effect, signal, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
-import { LiveImage } from '../../../../products/maka/workbench/app/LiveImage';
+import { LiveImage } from '../../../shared/ui/LiveImage';
 import { ComputerStage } from './ComputerStage';
 import {
   createComputerFrames,
@@ -27,7 +27,7 @@ import {
   type ComputerFrameSource,
 } from './computerFrames';
 import type { ComputerStageController, ComputerTarget } from './computerStageController';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 
 function frameAuthority(value: ComputerFrame): string {
   return JSON.stringify([value.sessionId, value.bindingId, value.targetId, value.revision]);
@@ -99,6 +99,7 @@ export function ComputerStageView(props: {
   controller: ComputerStageController;
   source(): ComputerFrameSource | null;
   visible(): boolean;
+  needsAttention?(): boolean;
   viewport: { width: number; height: number };
   report(reason: unknown): void;
 }) {
@@ -139,6 +140,7 @@ export function ComputerStageView(props: {
             return (
               <ComputerStage
                 controller={props.controller}
+                needsAttention={props.needsAttention}
                 viewport={props.viewport}
                 frameSize={(id) => {
                   const target = props.controller.targets().find((target) => target.id === id);

@@ -183,6 +183,10 @@ pub struct SearchInput {
     pub limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_inactive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_first: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -18,20 +18,32 @@
  */
 
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
+  FONT_SIZES,
   MODAL_RADIUS,
   MODAL_TERMINAL_RADIUS,
+  MOTION_TOKENS,
+  MOTION_TW,
   PILL,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   SURFACE_LEVELS,
   capsuleRadius,
+  compositeOver,
   concentricRadius,
+  contrast,
+  isSharpCornerLook,
   outerConcentricRadius,
   presetLooks,
+  proportionalLineHeight,
+  relativeLuminance,
   resolveCornerRadius,
+  resolveElevationShadow,
   resolveTheme,
+  resolveWellSurfaceLevel,
 } from '@maka-agent/ui/tokens';
 import {
   resolveControlFocusStyle,
@@ -86,9 +98,32 @@ import {
   resolveDisclosureTitleStyle,
   resolveInsetPanelShadow,
   resolveReadingMotion,
+  createDelayedLoadingController,
+  resolveButtonRecipe,
+  resolveCalloutRecipe,
+  resolveOpaqueLayer,
+  resolvePillRecipe,
+  resolveScrollFadeEdgeLength,
+  resolveSegmentedRecipe,
+  resolveSurfaceStyle,
+  resolveSheetDialogMotion,
+  resolveSwitchRecipe,
+  resolveTabStripRecipe,
+  resolveTextFieldRecipe,
   resolveToolbarControlStyle,
+  resolveTooltipDelay,
   resolveViewSegmentRecipe,
 } from '../src/components/recipes.ts';
+import {
+  resolveAsyncProgressRecipe,
+  resolveChoiceOptionRecipe,
+  resolveCollectionRecipe,
+} from '../src/patterns/recipes.ts';
+import {
+  GALLERY_ICON_PATHS,
+  hasGalleryIcon,
+  resolveGalleryIconPaths,
+} from '../src/gallery/iconPaths.ts';
 
 test('7-level surface hierarchy defines fills, borders, elevations, foregrounds, and state layers cleanly', () => {
   const light = resolveTheme({ look: null, environment: { systemColorScheme: 'light' } });
@@ -310,7 +345,7 @@ test('shared focus, disabled, transition, floating, menu-row, and thumb recipes 
   assert.equal(readingNoTrack.letterSpacing, undefined);
   const readingTerm = resolveReadingTextStyle(term);
   assert.equal(readingTerm.fontSize, 14);
-  assert.equal(readingTerm.lineHeight, 16);
+  assert.equal(readingTerm.lineHeight, proportionalLineHeight(FONT_SIZES.body, true));
 
   const compRest = resolveComposerFieldStyle(gui, { focused: false, standalone: true });
   assert.equal(compRest.backgroundColor, gui.surfaces.sheet.background);
@@ -396,8 +431,14 @@ test('Wave 7 pure recipes support terminal zero-shadow degradation, HC borders, 
   assert.equal(secHdr.fontSize, 12);
   assert.ok(secHdr.color.startsWith('#'));
 
-  assert.equal(resolveMenuDetailTextStyle(gui).lineHeight, 18);
-  assert.equal(resolveMenuDetailTextStyle(term).lineHeight, 16);
+  assert.equal(
+    resolveMenuDetailTextStyle(gui).lineHeight,
+    proportionalLineHeight(FONT_SIZES.small, false),
+  );
+  assert.equal(
+    resolveMenuDetailTextStyle(term).lineHeight,
+    proportionalLineHeight(FONT_SIZES.small, true),
+  );
 
   assert.ok(resolveFloatingElevation(gui));
   assert.equal(resolveFloatingElevation(term), undefined);
@@ -438,10 +479,22 @@ test('Wave 8 pure recipes handle desktop, touch, high-contrast, and terminal deg
   assert.ok(resolveInputBorderRadius(gui) > 0);
   assert.equal(resolveInputBorderRadius(term), 0);
 
-  assert.equal(resolveTitleTextStyle(gui).lineHeight, 24);
-  assert.equal(resolveTitleTextStyle(term).lineHeight, 18);
-  assert.equal(resolveSecondaryTextStyle(gui).lineHeight, 20);
-  assert.equal(resolveSecondaryTextStyle(term).lineHeight, 16);
+  assert.equal(
+    resolveTitleTextStyle(gui).lineHeight,
+    proportionalLineHeight(FONT_SIZES.title, false),
+  );
+  assert.equal(
+    resolveTitleTextStyle(term).lineHeight,
+    proportionalLineHeight(FONT_SIZES.title, true),
+  );
+  assert.equal(
+    resolveSecondaryTextStyle(gui).lineHeight,
+    proportionalLineHeight(FONT_SIZES.secondary, false),
+  );
+  assert.equal(
+    resolveSecondaryTextStyle(term).lineHeight,
+    proportionalLineHeight(FONT_SIZES.secondary, true),
+  );
 
   assert.equal(resolveComposerIconSlotStyle(gui).width, 28);
   assert.equal(resolveComposerIconSlotStyle(gui, { touch: true }).width, 34);
@@ -521,7 +574,10 @@ test('Wave 9 pure recipes support terminal flat fallback, HC borders, reduced mo
   assert.deepEqual(resolveControlShadowStyle(term), {});
 
   // Display text & rich tooltip
-  assert.equal(resolveDisplayTextStyle(gui).lineHeight, 28);
+  assert.equal(
+    resolveDisplayTextStyle(gui).lineHeight,
+    proportionalLineHeight(FONT_SIZES.display, false),
+  );
   assert.equal(resolveDisplayTextStyle(term).lineHeight, 16);
 
   const richGui = resolveRichTooltipStyle(gui);
@@ -659,8 +715,14 @@ test('Wave 11 recipes: inset panel shadow, reading motion, toolbar control, disc
   assert.equal(resolveDisclosureInset(term, 2), 2);
   assert.equal(resolveDisclosureContentInset(light, 24), 24);
   assert.equal(resolveDisclosureContentInset(term, 24), 24);
-  assert.equal(resolveDisclosureTitleStyle(light).lineHeight, 20);
-  assert.equal(resolveDisclosureTitleStyle(term).lineHeight, 16);
+  assert.equal(
+    resolveDisclosureTitleStyle(light).lineHeight,
+    proportionalLineHeight(FONT_SIZES.secondary, false),
+  );
+  assert.equal(
+    resolveDisclosureTitleStyle(term).lineHeight,
+    proportionalLineHeight(FONT_SIZES.secondary, true),
+  );
 
   const segGui = resolveViewSegmentRecipe(light, 'sheet');
   assert.ok(segGui.selectedTextColor.startsWith('#'));
@@ -785,4 +847,480 @@ test('interactive surface and sidebar selected-row palettes cache per ResolvedTh
       }
     }
   }
+});
+
+test('bauhaus and zero-radius sharp looks enforce 0px corners across all component and pattern recipes', () => {
+  const zeroBrutalist = {
+    ...presetLooks.brutalist,
+    cssVars: {
+      ...presetLooks.brutalist.cssVars,
+      theme: { ...presetLooks.brutalist.cssVars.theme, radius: 0 },
+    },
+  };
+  for (const look of [presetLooks.bauhaus, zeroBrutalist]) {
+    assert.equal(isSharpCornerLook(look), true);
+    for (const scheme of ['light', 'dark']) {
+      const theme = resolveTheme({
+        look,
+        environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+      });
+      for (const role of [
+        { kind: 'control' },
+        { kind: 'tooltip' },
+        { kind: 'row' },
+        { kind: 'group' },
+        { kind: 'sheet' },
+        { kind: 'floating' },
+        { kind: 'modal' },
+        { kind: 'composer' },
+        { kind: 'capsule', height: 16 },
+      ]) {
+        assert.equal(resolveCornerRadius(look, role), 0, `role ${role.kind} must stay 0px`);
+      }
+      assert.equal(
+        resolveButtonRecipe(theme, { emphasis: 'primary', tone: 'neutral', size: 'md' })
+          .borderRadius,
+        0,
+      );
+      assert.equal(resolveSwitchRecipe(theme, { checked: true }).trackRadius, 0);
+      assert.equal(resolveSwitchRecipe(theme, { checked: true }).thumbRadius, 0);
+      assert.equal(resolveSwitchRecipe(theme, { checked: false }).trackRadius, 0);
+      assert.equal(resolveSwitchRecipe(theme, { checked: false }).thumbRadius, 0);
+      assert.equal(resolvePillRecipe(theme, { tone: 'accent', size: 'md' }).borderRadius, 0);
+      assert.equal(resolveSegmentedRecipe(theme).wellRadius, 0);
+      assert.equal(resolveSegmentedRecipe(theme).segmentRadius, 0);
+      assert.equal(resolveComposerTrayStyle(theme).borderRadius, 0);
+      assert.equal(resolveAsyncProgressRecipe(theme, 'panel', 'running').trackRadius, 0);
+      assert.equal(resolveCollectionRecipe(theme).skeletonRowRadius, 0);
+      assert.equal(resolveCollectionRecipe(theme).skeletonBarRadius, 0);
+      for (const selectionMode of ['single', 'multiple']) {
+        const choice = resolveChoiceOptionRecipe(theme, { selected: true, selectionMode });
+        assert.equal(choice.borderRadius, 0);
+        assert.equal(choice.indicatorRadius, 0);
+        assert.equal(choice.indicatorDotRadius, 0);
+      }
+      assert.equal(resolveViewSegmentRecipe(theme).trackBorderRadius, 0);
+      assert.equal(resolveViewSegmentRecipe(theme).segmentBorderRadius, 0);
+      assert.equal(resolveSurfaceStyle(theme, { level: 'sheet', variant: 'tile' }).borderRadius, 0);
+      assert.equal(
+        resolveSurfaceStyle(theme, { level: 'inline', variant: 'well' }).borderRadius,
+        0,
+      );
+      assert.equal(resolveSurfaceStyle(theme, { level: 'modal' }).borderRadius, 0);
+      assert.equal(resolveTextFieldRecipe(theme).borderRadius, 0);
+      assert.equal(resolveCalloutRecipe(theme, { tone: 'info' }).borderRadius, 0);
+      assert.equal(resolveRichTooltipStyle(theme).borderRadius, 0);
+      assert.equal(resolveFloatingSurfaceStyle(theme).borderRadius, 0);
+      assert.equal(resolveSheetStyle(theme).borderRadius, 0);
+    }
+  }
+});
+
+test('MOTION_TOKENS exposes 120Hz springs, MOTION_TW, and 350ms tooltip delay with warm-group support', () => {
+  assert.equal(MOTION_TOKENS.tooltipDelay, 350);
+  assert.equal(MOTION_TOKENS.tooltipWarmGroupWindow, 300);
+  for (const key of ['move', 'control', 'enter']) {
+    const spring = MOTION_TOKENS.springs[key];
+    assert.ok(spring.stiffness >= 300 && spring.stiffness <= 520);
+    assert.ok(spring.damping >= 28 && spring.damping <= 45);
+    assert.equal(spring.mass, 1);
+  }
+  assert.ok(MOTION_TW.ease.includes('cubic-bezier'));
+  assert.ok(MOTION_TW.easeOut.includes('cubic-bezier'));
+  assert.ok(MOTION_TW.easeStandard.includes('cubic-bezier'));
+
+  const gui = resolveTheme({ look: null, environment: { systemColorScheme: 'light' } });
+  const reduced = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'light' },
+    accessibility: { reducedMotion: true },
+  });
+  assert.equal(resolveTooltipDelay(gui), 350);
+  assert.equal(resolveTooltipDelay(gui, { warm: true }), 0);
+  assert.equal(resolveTooltipDelay(gui, { delay: 120 }), 120);
+  assert.equal(resolveTooltipDelay(reduced), 0);
+  assert.equal(reduced.motion.tooltipWarmGroupWindow, 0);
+});
+
+test('Surface lit well and tile variants preserve contrast, dark well <= sheet luminance, HC clarity, and bauhaus 0px geometry', () => {
+  for (const lookId of Object.keys(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look: presetLooks[lookId],
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const minRatio = theme.highContrast ? 7.0 : 4.5;
+        const wellLevel = resolveWellSurfaceLevel(theme);
+        const well = resolveSurfaceStyle(theme, { level: wellLevel, variant: 'well' });
+        const tile = resolveSurfaceStyle(theme, { level: 'sheet', variant: 'tile' });
+        assert.ok(well.borderWidth > 0 && well.borderColor);
+        assert.ok(tile.borderWidth > 0 && tile.borderColor);
+        assert.ok(
+          contrast(theme.surfaces[wellLevel].foregrounds.text, well.backgroundColor) >= minRatio,
+        );
+        assert.ok(
+          contrast(theme.surfaces.sheet.foregrounds.text, tile.backgroundColor) >= minRatio,
+        );
+        if (theme.dark) {
+          assert.ok(
+            relativeLuminance(well.backgroundColor) <= relativeLuminance(tile.backgroundColor),
+            `${lookId} dark well must not be brighter than sheet`,
+          );
+        }
+        if (theme.highContrast) {
+          assert.equal(well.boxShadow, undefined);
+          assert.equal(tile.boxShadow, undefined);
+          assert.equal(well.borderColor, theme.colors.line);
+          assert.equal(tile.borderColor, theme.colors.line);
+        }
+        if (lookId === 'default' && !theme.highContrast) {
+          assert.ok(well.boxShadow?.includes('inset 0 1px 2px'));
+          assert.ok(tile.boxShadow?.includes('inset 0 1px 0'));
+        }
+        if (lookId === 'bauhaus') {
+          assert.equal(well.borderRadius, 0);
+          assert.equal(tile.borderRadius, 0);
+          assert.equal(well.boxShadow, undefined);
+          assert.equal(tile.boxShadow, undefined);
+        }
+      }
+    }
+  }
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'terminal' },
+  });
+  assert.equal(resolveWellSurfaceLevel(term), 'group');
+  assert.equal(
+    resolveSurfaceStyle(term, { level: resolveWellSurfaceLevel(term), variant: 'well' }).boxShadow,
+    undefined,
+  );
+  assert.equal(resolveSurfaceStyle(term, { level: 'sheet', variant: 'tile' }).boxShadow, undefined);
+});
+
+test('SegmentedControl count and labels meet WCAG AA/AAA across well, selected, hover, and press on all 36 themes', () => {
+  for (const lookId of Object.keys(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look: presetLooks[lookId],
+          environment: { systemColorScheme: scheme, os: 'macos', idiom: 'desktop' },
+          accessibility: { highContrast },
+        });
+        const minRatio = theme.highContrast ? 7.0 : 4.5;
+        const seg = resolveSegmentedRecipe(theme);
+        const wellBg = seg.wellBackgroundColor;
+        const selectedBg = seg.selectedBackgroundColor;
+        const hoverBg = resolveOpaqueLayer(seg.hoverBackgroundColor, wellBg);
+        const pressBg = resolveOpaqueLayer(seg.pressBackgroundColor, wellBg);
+
+        for (const [stateName, bg] of [
+          ['well', wellBg],
+          ['selected', selectedBg],
+          ['hover', hoverBg],
+          ['press', pressBg],
+        ]) {
+          const ratio = contrast(seg.countColor, bg);
+          assert.ok(
+            ratio >= minRatio,
+            `${lookId}/${scheme}/hc=${highContrast} SegmentedControl count on ${stateName} below ${minRatio}: ${ratio.toFixed(2)}`,
+          );
+        }
+        assert.ok(contrast(seg.selectedForegroundColor, selectedBg) >= minRatio);
+        for (const bg of [wellBg, hoverBg, pressBg]) {
+          assert.ok(contrast(seg.unselectedForegroundColor, bg) >= minRatio);
+        }
+      }
+    }
+  }
+});
+
+test('ScrollFade resolves native NSH fadingEdgeLength and disables fading in terminal or none mode', () => {
+  const gui = resolveTheme({ look: null, environment: { systemColorScheme: 'light' } });
+  const term = resolveTheme({
+    look: null,
+    environment: { systemColorScheme: 'dark', idiom: 'terminal' },
+  });
+  assert.equal(resolveScrollFadeEdgeLength(gui), 24);
+  assert.equal(resolveScrollFadeEdgeLength(gui, { edges: 'auto', fadeSize: 16 }), 16);
+  assert.equal(resolveScrollFadeEdgeLength(gui, { edges: 'both', fadeSize: 20 }), 20);
+  assert.deepEqual(resolveScrollFadeEdgeLength(gui, { edges: 'start', fadeSize: 18 }), {
+    start: 18,
+  });
+  assert.deepEqual(resolveScrollFadeEdgeLength(gui, { edges: 'end', fadeSize: 18 }), { end: 18 });
+  assert.equal(resolveScrollFadeEdgeLength(gui, { edges: 'none', fadeSize: 24 }), undefined);
+  assert.equal(resolveScrollFadeEdgeLength(gui, { fadeSize: 0 }), undefined);
+  assert.equal(resolveScrollFadeEdgeLength(term, { fadeSize: 24, edges: 'both' }), undefined);
+});
+
+test('GalleryIcons registers valid centered refresh, loader, palette paths and all icons used by maka-ui', () => {
+  for (const name of ['refresh', 'loader', 'palette']) {
+    assert.equal(hasGalleryIcon(name), true, `GalleryIcons must register ${name}`);
+    assert.notEqual(resolveGalleryIconPaths(name), GALLERY_ICON_PATHS.app);
+  }
+  assert.ok(
+    GALLERY_ICON_PATHS.palette[0].endsWith('Z') || GALLERY_ICON_PATHS.palette[0].endsWith('z'),
+    'palette outline path must be closed',
+  );
+  assert.equal(
+    GALLERY_ICON_PATHS.refresh[0].includes('2 5.3'),
+    false,
+    'refresh path must not use broken off-canvas relative arc',
+  );
+
+  const srcRoot = resolve(import.meta.dirname, '../src');
+  const walk = (dir, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, out);
+      else if (/\.tsx?$/u.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  const usedNames = new Set();
+  for (const f of walk(srcRoot)) {
+    const src = readFileSync(f, 'utf8');
+    for (const m of src.matchAll(/<UiIcon[^>]*\bname=["']([^"']+)["']/gu)) usedNames.add(m[1]);
+    for (const m of src.matchAll(/\bicon\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']/gu)) usedNames.add(m[1]);
+  }
+  assert.ok(usedNames.has('loader'), 'Button loading state uses loader icon');
+  for (const iconName of usedNames) {
+    assert.equal(
+      hasGalleryIcon(iconName),
+      true,
+      `Missing GalleryIcons registration for "${iconName}"`,
+    );
+  }
+});
+
+test('modal and floating surfaces apply adaptive top highlight on lifted looks and suppress it in highContrast and bauhaus', () => {
+  const darkLifted = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  const darkHc = resolveTheme({
+    look: presetLooks.default,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+    accessibility: { highContrast: true },
+  });
+  const bauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
+  });
+
+  assert.equal(darkLifted.surfaces.modal.topHighlight, 'inset 0 1px 0 #ffffff18');
+  assert.ok(darkLifted.surfaces.modal.boxShadow?.startsWith('inset 0 1px 0 #ffffff18,'));
+  assert.equal(darkLifted.surfaces.floating.topHighlight, 'inset 0 1px 0 #ffffff18');
+
+  assert.equal(darkHc.surfaces.modal.topHighlight, null);
+  assert.equal(darkHc.surfaces.floating.topHighlight, null);
+  assert.ok(!darkHc.surfaces.modal.boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!darkHc.surfaces.floating.boxShadow?.includes('inset 0 1px 0'));
+  assert.equal(resolveFloatingSurfaceStyle(darkHc).borderColor, darkHc.surfaces.floating.border);
+
+  // Every direct elevation-shadow recipe must also suppress top highlight under highContrast.
+  assert.ok(
+    !resolveElevationShadow(
+      1,
+      darkHc.look,
+      darkHc.colors,
+      darkHc.dark,
+      false,
+      darkHc.highContrast,
+    )?.includes('inset 0 1px 0'),
+  );
+  for (const tone of ['neutral', 'danger']) {
+    for (const emphasis of ['primary', 'default']) {
+      const btn = resolveButtonRecipe(darkHc, { emphasis, tone });
+      assert.ok(
+        !btn.boxShadow?.includes('inset 0 1px 0'),
+        `Button (${emphasis}/${tone}) leaked top highlight in highContrast: ${btn.boxShadow}`,
+      );
+    }
+  }
+  assert.ok(
+    !resolveSurfaceStyle(darkHc, { level: 'sheet', lifted: true }).boxShadow?.includes(
+      'inset 0 1px 0',
+    ),
+  );
+  assert.ok(
+    !resolveComposerFieldStyle(darkHc, { standalone: true }).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(
+    !resolveComposerFieldStyle(darkHc, { standalone: false }).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(
+    !resolveComposerTrayStyle(darkHc, COMPOSER_CORNER, true).boxShadow?.includes('inset 0 1px 0'),
+  );
+  assert.ok(!resolveSheetStyle(darkHc, 12, true).boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!resolveRaisedControlStyle(darkHc).boxShadow?.includes('inset 0 1px 0'));
+
+  const darkBauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'dark', os: 'macos', idiom: 'desktop' },
+  });
+  assert.ok(resolveInsetPanelShadow(darkLifted).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(darkHc).includes('inset 0 1px 0'));
+  assert.ok(!resolveInsetPanelShadow(darkBauhaus).includes('inset 0 1px 0'));
+  assert.ok(!resolveSidebarSelectedRowStyle(darkHc).boxShadow?.includes('inset 0 1px 0'));
+  assert.ok(!resolveSidebarSelectedRowStyle(darkBauhaus).boxShadow?.includes('inset 0 1px 0'));
+
+  assert.equal(bauhaus.surfaces.modal.topHighlight, null);
+  assert.equal(bauhaus.surfaces.floating.topHighlight, null);
+  assert.equal(resolveFloatingSurfaceStyle(bauhaus).borderColor, bauhaus.surfaces.floating.border);
+});
+
+test('delayed loading controller suppresses 200ms short loads and holds 320ms loads for full 500ms minHold', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const events = [];
+  let visible = false;
+  const ctrl = createDelayedLoadingController({
+    delay: 300,
+    minHold: 500,
+    onChange: (next) => {
+      visible = next;
+      events.push({ visible: next, at: Date.now() - 1000 });
+    },
+  });
+
+  // 1. Short 200ms request must never flash a spinner.
+  ctrl.setLoading(true);
+  t.mock.timers.tick(200);
+  assert.equal(visible, false);
+  ctrl.setLoading(false);
+  t.mock.timers.tick(600);
+  assert.equal(visible, false);
+  assert.deepEqual(events, []);
+
+  // 2. 320ms request turns visible at 300ms and stays visible for full 500ms minHold (until 800ms).
+  const start = Date.now();
+  ctrl.setLoading(true);
+  t.mock.timers.tick(299);
+  assert.equal(visible, false);
+  t.mock.timers.tick(1);
+  assert.equal(visible, true);
+  t.mock.timers.tick(20);
+  ctrl.setLoading(false);
+  assert.equal(visible, true);
+  t.mock.timers.tick(479);
+  assert.equal(visible, true);
+  t.mock.timers.tick(1);
+  assert.equal(visible, false);
+  assert.equal(Date.now() - start, 800);
+  ctrl.dispose();
+});
+
+test('resolveSwitchRecipe touch sizing respects mobile geometry, sharp looks, and RTL travel', () => {
+  const light = resolveTheme({ environment: { systemColorScheme: 'light' } });
+  const touchOff = resolveSwitchRecipe(light, { checked: false, touch: true });
+  const touchOnLtr = resolveSwitchRecipe(light, { checked: true, touch: true, rtl: false });
+  const touchOnRtl = resolveSwitchRecipe(light, { checked: true, touch: true, rtl: true });
+  assert.equal(touchOff.trackWidth, 44);
+  assert.equal(touchOff.trackHeight, 26);
+  assert.equal(touchOff.trackPadding, 2);
+  assert.equal(touchOff.thumbSize, 22);
+  assert.equal(touchOnLtr.thumbTranslateX, 18);
+  assert.equal(touchOnRtl.thumbTranslateX, -18);
+
+  const bauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'dark' },
+  });
+  const sharpTouch = resolveSwitchRecipe(bauhaus, { checked: true, touch: true });
+  assert.equal(sharpTouch.trackRadius, 0);
+  assert.equal(sharpTouch.thumbRadius, 0);
+
+  // Across all 36 built-in themes x 2 host surfaces (72 pairs per state), both checked and
+  // unchecked Switch track boundaries must achieve >= 3.0:1 (highContrast >= 4.5:1), plus
+  // mobile Android light/dark settings surfaces (#FFFFFF / #1C1C1E).
+  for (const [name, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme },
+          accessibility: { highContrast },
+        });
+        const minBoundary = highContrast ? 4.5 : 3.0;
+        const surfaces = [
+          theme.surfaces.panel.background,
+          theme.surfaces.group.background,
+          ...(name === 'default' ? [scheme === 'dark' ? '#1c1c1e' : '#ffffff'] : []),
+        ];
+        for (const checked of [false, true]) {
+          const sw = resolveSwitchRecipe(theme, { checked, touch: true });
+          for (const bg of surfaces) {
+            const opaqueFill = compositeOver(sw.trackBackgroundColor, bg);
+            const fillRatio = contrast(opaqueFill, bg);
+            const borderRatio = sw.trackBorderColor
+              ? contrast(compositeOver(sw.trackBorderColor, bg), bg)
+              : 0;
+            assert.ok(
+              Math.max(fillRatio, borderRatio) >= minBoundary,
+              `${name}/${scheme}/hc=${highContrast} Switch(checked=${checked}) track boundary on ${bg} below ${minBoundary} (fill=${fillRatio.toFixed(2)}, border=${borderRatio.toFixed(2)})`,
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test('resolveTabStripRecipe meets >= 3.0:1 contrast across all 36 built-in themes and 0px corners in bauhaus', () => {
+  for (const [name, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme },
+          accessibility: { highContrast },
+        });
+        const recipe = resolveTabStripRecipe(theme);
+        for (const bg of [theme.surfaces.panel.background, theme.surfaces.group.background]) {
+          const ratio = contrast(recipe.indicatorColor, bg);
+          assert.ok(
+            ratio >= 3.0,
+            `${name}/${scheme}/hc=${highContrast} TabStrip indicator below 3.0: ${ratio.toFixed(2)}`,
+          );
+        }
+        if (name === 'bauhaus') {
+          assert.equal(recipe.indicatorRadius, 0, 'bauhaus TabStrip indicator must stay 0px');
+        }
+      }
+    }
+  }
+});
+
+test('resolveSheetDialogMotion enforces reducedMotion for animations and iOS zoom transitions', () => {
+  const sheetDefault = resolveSheetDialogMotion({
+    presentation: 'pageSheet',
+    ios: { zoomTransition: 'pill' },
+    reducedMotion: false,
+  });
+  assert.equal(sheetDefault.animation, 'slide');
+  assert.equal(sheetDefault.ios?.zoomTransition, 'pill');
+
+  const fullDefault = resolveSheetDialogMotion({
+    presentation: 'fullScreen',
+    reducedMotion: false,
+  });
+  assert.equal(fullDefault.animation, 'fade');
+
+  const explicitNone = resolveSheetDialogMotion({
+    presentation: 'pageSheet',
+    animation: 'none',
+    reducedMotion: false,
+  });
+  assert.equal(explicitNone.animation, 'none');
+
+  const reduced = resolveSheetDialogMotion({
+    presentation: 'fullScreen',
+    animation: 'fade',
+    ios: { zoomTransition: 'photo-1' },
+    reducedMotion: true,
+  });
+  assert.equal(reduced.animation, 'none');
+  assert.equal(reduced.ios?.zoomTransition, undefined);
 });

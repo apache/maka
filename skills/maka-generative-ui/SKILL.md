@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Maka Generative UI
 
-Use inline ```` ```spec ```` code fences to render interactive UIs, dashboards, native GPU/Braille charts, sortable tables, calculators, and forms directly in conversation messages on Desktop (GPU), iOS and Terminal (TUI) without HTML/CSS/WebView. Use ```` ```spec ```` for data charts, dashboards, and interactive controls; use ```` ```mermaid ```` for architecture/sequence diagrams; skip ```` ```spec ```` for plain prose or tiny static tables.
+Use inline ```` ```spec ```` code fences to render interactive UIs, dashboards, native GPU/Braille charts, sortable tables, calculators, forms, and engineering cognitive primitives (`FlowDiagram`, `SequenceTrace`, `BeforeAfter`, `WaterfallSpans`, `ExecutionSteps`) directly in conversation messages on Desktop (GPU), iOS and Terminal (TUI) without HTML/CSS/WebView. Prefer engineering primitives over long explanatory prose for architecture flows, concurrency traces, before/after diffs, latency breakdowns, and step-by-step bug walkthroughs; skip ```` ```spec ```` for plain prose or tiny static tables.
 
 **CLIENT-ONLY BOUNDARY:** Generated UIs run strictly locally in the conversation view and never send prompts or RPC calls back to the Agent or Host. Use only the built-in client actions below.
 
@@ -23,8 +23,8 @@ Emit one JSON Patch object (`add`, `remove`, `replace`) per line inside ```` ```
 {"op":"add","path":"/state/items/0","value":{"id":"1","title":"First"}}
 ```
 
-- Every element requires `type` (from the 63-component catalog below), `props`, and `children` (`[]` on leaves).
-- Optional element fields — `slots`, `visible`, `on`, `repeat`, `watch` — are top-level siblings of `type`/`props`/`children`, not inside `props`.
+- Every element requires `type` (from the 68-component catalog below), `props`, and `children` (`[]` on leaves).
+- Optional element fields (`slots`, `visible`, `on`, `repeat`, `watch`, `sourceRef`) are top-level siblings of `type`/`props`/`children`, not inside `props`.
 - Every key in `children` or `slots` needs a matching `/elements/<key>` entry. State paths use RFC 6901 JSON Pointers (`"/todos/0/title"`), not dot notation.
 
 ## State, Repeat & Expressions
@@ -48,7 +48,15 @@ Bind events in top-level `on`: `{ "press": { "action": "<name>", "params": { ...
 - **Visible (`visible`):** `{ "$state": "/path" }`, `{ "$state": "/path", "not": true }`, one comparison op per object (`eq|neq|gt|gte|lt|lte`, optional `"not": true`), `[a, b]` (AND), `{ "$and": [...] }`, `{ "$or": [...] }`, or `true|false`. Default-active tab pattern: `{ "$or": [{ "$state": "/activeTab", "eq": "home" }, { "$state": "/activeTab", "not": true }] }`.
 - **Validation (`checks`):** Requires `$bindState`/`$bindItem`. Built-ins: `required`, `email`, `url`, `numeric`, `minLength`, `maxLength`, `pattern`, `min`, `max`, `matches`/`equalTo`, `lessThan`/`greaterThan`, `requiredIf` (arg shapes in `references/forms-and-actions.md`).
 
-## Component Catalog (63)
+## Visual Craft & Anti-Slop Rules
+
+- **Concise density limits:** Card titles <= 6 words, subtitles <= 12 words, diagram node/step labels <= 4 words. Never pack multi-sentence prose paragraphs into cards, metrics, or tables.
+- **Restrained semantic colors:** Lead with the theme accent and neutral surfaces. Reserve green/amber/red strictly for real pass/warning/error or speedup/regression semantics; never apply random rainbow colors across sibling tiles.
+- **Flat hierarchy, no box-in-box clutter:** Let spacing, alignment, and subtle surface tint separate inner groups instead of nesting bordered cards inside bordered cards.
+- **Engineering primitives first:** Reach for `FlowDiagram`, `SequenceTrace`, `BeforeAfter`, `WaterfallSpans`, and `ExecutionSteps` before writing wall-of-text explanations.
+- **In-place provenance (`sourceRef`):** Attach optional `sourceRef` (`{ "kind": "file", "path": "...", "line": 42 }`, `{ "kind": "diff", "path": "..." }`, `{ "kind": "session", "sessionId": "..." }`, or `{ "kind": "tool", "toolName": "...", "summary": "..." }`) on cards, metrics, charts, diagram nodes, spans, or steps so clicks open the target directly in Maka Stage.
+
+## Component Catalog (68)
 
 Read exact props/slots/events on demand via `resource: { path: "<file>" }` (each reference fits in one call):
 
@@ -58,3 +66,5 @@ Read exact props/slots/events on demand via `resource: { path: "<file>" }` (each
   `LineChart`, `AreaChart`, `BarChart`, `PieChart`, `ScatterChart`, `Heatmap`, `Sparkline` | `Tabs`, `TabContent`, `Accordion`, `Collapsible`, `Dialog`, `Drawer`, `Popover`, `Tooltip`, `Carousel` | `Image`, `Avatar`, `Skeleton`, `Spinner`, `EmptyState`
 - **[Form Inputs, Validation & Actions](references/forms-and-actions.md)** (18):
   `Input`, `TextInput`, `Textarea`, `NumberInput`, `Select`, `MultiSelect`, `Checkbox`, `Radio`, `Switch`, `Slider` | `Button`, `ButtonGroup`, `Toggle`, `ToggleGroup`, `DropdownMenu`, `Pagination`, `ConfirmInput`, `Link`
+- **[Engineering Cognitive Primitives & Source Provenance](references/engineering-primitives.md)** (5):
+  `FlowDiagram`, `SequenceTrace`, `BeforeAfter`, `WaterfallSpans`, `ExecutionSteps`

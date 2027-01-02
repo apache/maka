@@ -30,7 +30,7 @@ pub(crate) const FORK_VALIDATE_BASELINE_SQL: &str = "SELECT sequence FROM agent_
 
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        self.query_hot(ForkCut(self.namespace.clone(), position))
+        self.query_explicit_thaw_required(ForkCut(self.namespace.clone(), position))
             .await
     }
 }

@@ -78,7 +78,7 @@ impl fmt::Display for RegisteredRootId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ServerPeerId(String);
 
@@ -125,6 +125,25 @@ pub struct ServerHostEntry {
     pub revoked_at_ms: Option<u64>,
     pub revision: u64,
     pub online: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostReachability {
+    Offline,
+    ControlOnly,
+    NativeRouteReady,
+}
+
+impl ServerHostEntry {
+    pub fn reachability(&self) -> HostReachability {
+        if !self.online {
+            HostReachability::Offline
+        } else if self.relay_urls.is_empty() {
+            HostReachability::ControlOnly
+        } else {
+            HostReachability::NativeRouteReady
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

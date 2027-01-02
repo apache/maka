@@ -28,7 +28,8 @@ import {
   token,
   View,
 } from 'nsh';
-import { Dialog, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { MenuButton, type MenuButtonItem } from 'nsh/base';
 import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { watchHost } from '../../bridge';
 import { tr } from '../../locale';
@@ -388,10 +389,9 @@ function Viewer(props: { source: Source }) {
         </If>
       </Button>
       <If when={open()}>
-        <Dialog
+        <SheetDialog
           presentation="fullScreen"
-          ios={{ zoomTransition: reduceMotion() ? undefined : zoomSource }}
-          animation={reduceMotion() ? 'none' : 'fade'}
+          ios={{ zoomTransition: zoomSource }}
           closeOnSwipe
           closeOnEscape
           accessibilityLabel={tr('Computer preview')}
@@ -443,7 +443,7 @@ function Viewer(props: { source: Source }) {
               <Icon name="close" size={19} color={token('image-viewer-foreground')} />
             </Button>
           </View>
-        </Dialog>
+        </SheetDialog>
       </If>
     </View>
   );

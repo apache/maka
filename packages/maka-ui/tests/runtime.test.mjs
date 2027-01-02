@@ -28,6 +28,8 @@ import {
   createRuntimeRegistry,
   createStandaloneThemeReader,
   createUiThemeAdapter,
+  isRtlLocaleTag,
+  resolveStandaloneIsRtl,
   resolveSharedContextSlot,
   resolveThemeCornerRadius,
   resolveThemeFromUiTheme,
@@ -221,6 +223,32 @@ test('standalone fallback runtime does not bind an owner-scoped computed() memo'
   const contextFile = fileURLToPath(new URL('../src/runtime/context.tsx', import.meta.url));
   const source = readFileSync(contextFile, 'utf8');
   assert.equal(/\bcomputed\s*(?:<|\()/.test(source), false);
+});
+
+test('isRtlLocaleTag matches RTL scripts and languages and rejects LTR tags', () => {
+  for (const tag of ['ar', 'ar-SA', 'he-IL', 'fa-IR', 'ur', 'ckb', 'az-Arab', 'pa_Arab_PK']) {
+    assert.equal(isRtlLocaleTag(tag), true, `expected RTL for ${tag}`);
+  }
+  for (const tag of [
+    '',
+    null,
+    undefined,
+    'en',
+    'en-US',
+    'zh-Hans-CN',
+    'ja',
+    'ku-Latn',
+    'uz-Latn',
+    'arn',
+  ]) {
+    assert.equal(isRtlLocaleTag(tag), false, `expected LTR for ${String(tag)}`);
+  }
+  // Standalone RTL detection falls back to system languages when catalog defaults to English.
+  assert.equal(resolveStandaloneIsRtl('ar', ['en-US']), true);
+  assert.equal(resolveStandaloneIsRtl('en', ['ar-SA']), true);
+  assert.equal(resolveStandaloneIsRtl('en-US', ['he-IL']), true);
+  assert.equal(resolveStandaloneIsRtl('zh-Hans-CN', ['ar-SA']), false);
+  assert.equal(resolveStandaloneIsRtl('en', ['en-US']), false);
 });
 
 test('pure runtime contract module stays free of NSH runtime imports', () => {

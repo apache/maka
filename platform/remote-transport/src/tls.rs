@@ -26,7 +26,11 @@ use rustls::{
     server::ParsedCertificate,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, RwLock},
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TlsTrust {
@@ -53,29 +57,72 @@ impl TlsTrust {
     }
 }
 
-pub(crate) fn ca_config(trust: HashMap<ServerName<'static>, TlsTrust>) -> CaTlsConfig {
-    CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
+#[derive(Clone, Debug)]
+pub(crate) struct DynamicTrustStore {
+    policies: Arc<RwLock<HashMap<ServerName<'static>, Verify>>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl DynamicTrustStore {
+    pub(crate) fn from_map(
+        trust: HashMap<ServerName<'static>, TlsTrust>,
+        provider: Arc<CryptoProvider>,
+    ) -> io::Result<Self> {
         let policies = trust
             .iter()
-            .map(|(name, trust)| {
-                let policy = match trust {
-                    TlsTrust::System => {
-                        Verify::Pki(CaTlsConfig::system().server_cert_verifier(provider.clone())?)
-                    }
-                    TlsTrust::CaDer(der) => Verify::Pki(
-                        CaTlsConfig::custom_roots([CertificateDer::from(der.clone())])
-                            .server_cert_verifier(provider.clone())?,
-                    ),
-                    TlsTrust::LeafSha256(pin) => Verify::Pin(*pin),
-                };
-                Ok((name.clone(), policy))
-            })
+            .map(|(name, trust)| Ok((name.clone(), build_verify(trust, provider.clone())?)))
             .collect::<io::Result<_>>()?;
-        Ok(Arc::new(Verifier { policies, provider }))
+        Ok(Self {
+            policies: Arc::new(RwLock::new(policies)),
+            provider,
+        })
+    }
+
+    pub(crate) fn insert(&self, name: ServerName<'static>, trust: &TlsTrust) -> io::Result<()> {
+        let verify = build_verify(trust, self.provider.clone())?;
+        self.policies.write().unwrap().insert(name, verify);
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self, name: &ServerName<'static>) {
+        self.policies.write().unwrap().remove(name);
+    }
+
+    pub(crate) fn ca_config(&self) -> CaTlsConfig {
+        let policies = self.policies.clone();
+        CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
+            Ok(Arc::new(Verifier {
+                policies: policies.clone(),
+                provider,
+            }))
+        }))
+    }
+}
+
+fn build_verify(trust: &TlsTrust, provider: Arc<CryptoProvider>) -> io::Result<Verify> {
+    match trust {
+        TlsTrust::System => Ok(Verify::Pki(
+            CaTlsConfig::system().server_cert_verifier(provider)?,
+        )),
+        TlsTrust::CaDer(der) => Ok(Verify::Pki(
+            CaTlsConfig::custom_roots([CertificateDer::from(der.clone())])
+                .server_cert_verifier(provider)?,
+        )),
+        TlsTrust::LeafSha256(pin) => Ok(Verify::Pin(*pin)),
+    }
+}
+
+pub(crate) fn ca_config(trust: HashMap<ServerName<'static>, TlsTrust>) -> CaTlsConfig {
+    CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
+        let store = DynamicTrustStore::from_map(trust.clone(), provider.clone())?;
+        Ok(Arc::new(Verifier {
+            policies: store.policies,
+            provider,
+        }))
     }))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Verify {
     Pki(Arc<dyn ServerCertVerifier>),
     Pin([u8; 32]),
@@ -83,7 +130,7 @@ enum Verify {
 
 #[derive(Debug)]
 struct Verifier {
-    policies: HashMap<ServerName<'static>, Verify>,
+    policies: Arc<RwLock<HashMap<ServerName<'static>, Verify>>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -97,11 +144,18 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let rejected = Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure);
-        match self.policies.get(name).ok_or(rejected.clone())? {
+        let policy = self
+            .policies
+            .read()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .ok_or(rejected.clone())?;
+        match policy {
             Verify::Pki(verifier) => verifier.verify_server_cert(leaf, chain, name, ocsp, now),
             Verify::Pin(pin) => {
                 let digest: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
-                if digest != *pin {
+                if digest != pin {
                     return Err(rejected);
                 }
                 let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())

@@ -32,10 +32,10 @@ import {
   type QuickPreview,
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
-import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { createHost, type Host, type Output } from '../../../shared/ui/host';
+import { messageTime } from '../../../shared/ui/localDayClock';
+import { localizedKeywords, tr } from '../../../shared/ui/locale';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
   type CaptureDraftState,
@@ -108,7 +108,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
   const listedFolders = signal<readonly string[]>([]);
   const contentHits = signal<SearchHitState>({ query: '', hits: [] });
   const previewCache = signal<ReadonlyMap<string, CachedPreview>>(new Map());
-  const inFlightReads = new Set<string>();
+  const inFlightReads = new Map<string, { revision: string }>();
   let alive = true;
   let creatingNote = false;
   let listSeq = 0;
@@ -163,17 +163,27 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
     }
   };
 
+  const previewNote = (id: string) =>
+    summaries().find((note) => note.id === id) ?? contentHits().hits.find((hit) => hit.id === id);
+
   const dropPreviewIds = (ids: readonly string[]) => {
+    for (const id of ids) inFlightReads.delete(id);
     const next = invalidatePreviewCache(untracked(previewCache), ids);
     if (next) previewCache.set(next);
   };
 
   const loadPreview = async (id: string, requestedRevision: string) => {
-    if (!alive || inFlightReads.has(id)) return;
-    inFlightReads.add(id);
+    if (!alive || inFlightReads.get(id)?.revision === requestedRevision) return;
+    const request = { revision: requestedRevision };
+    inFlightReads.set(id, request);
     try {
       const res = await host.query('notes', 'read', { id });
-      if (!alive) return;
+      if (
+        !alive ||
+        inFlightReads.get(id) !== request ||
+        untracked(() => previewNote(id)?.revision) !== requestedRevision
+      )
+        return;
       const doc = res?.note;
       if (!doc) {
         dropPreviewIds([id]);
@@ -211,7 +221,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
     } catch {
       // Preview stays metadata-only when a transient read fails.
     } finally {
-      inFlightReads.delete(id);
+      if (inFlightReads.get(id) === request) inFlightReads.delete(id);
     }
   };
 
@@ -226,12 +236,17 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
     const res = await host.query('notes', 'read', { id: note.id });
     const doc = res?.note;
     if (!doc) throw new Error(tr('Note not found'));
+    const current = untracked(() => previewNote(note.id));
+    if (!alive || !current) throw new Error(tr('Note not found'));
+    if (current.revision !== note.revision && current.revision !== doc.revision) {
+      throw new Error(tr('Note changed externally — refresh and try again.'));
+    }
     const previewBody = stripFrontmatter(doc.content);
     const copyBody = stripFrontmatterForCopy(doc.content);
     previewCache.set(
       upsertPreviewCache(untracked(previewCache), note.id, {
         revision: doc.revision,
-        satisfiedRevision: note.revision,
+        satisfiedRevision: current.revision,
         previewBody,
         copyBody,
       }),
@@ -523,17 +538,13 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
           fields,
         };
       }
-      const hitsState = contentHits();
-      const note =
-        summaries().find((candidate) => candidate.id === id) ??
-        hitsState.hits.find((hit) => hit.id === id);
+      const note = previewNote(id);
       if (!note) return undefined;
       const cache = previewCache();
       const cached = cache.get(id);
-      if (
-        !cached ||
-        (cached.revision !== note.revision && cached.satisfiedRevision !== note.revision)
-      ) {
+      const current =
+        cached?.revision === note.revision || cached?.satisfiedRevision === note.revision;
+      if (!current) {
         // Schedule lazy read outside the reactive computed read.
         queueMicrotask(() => void loadPreview(id, note.revision));
       }
@@ -545,7 +556,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host; bridge: Quic
       if (note.updatedAt > 0)
         fields.push({ label: tr('Updated'), value: messageTime(note.updatedAt) });
       return {
-        text: cached?.previewBody ?? '',
+        text: current ? cached.previewBody : '',
         fields,
       };
     },

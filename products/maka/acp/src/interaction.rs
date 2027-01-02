@@ -86,7 +86,8 @@ pub fn request(
         InteractionRequest::ServiceApproval { .. }
         | InteractionRequest::Permissions { .. }
         | InteractionRequest::ClientCapability { .. }
-        | InteractionRequest::SystemPermission { .. } => permission::request(snapshot),
+        | InteractionRequest::SystemPermission { .. }
+        | InteractionRequest::HumanHandover { .. } => permission::request(snapshot),
         InteractionRequest::Historical { .. } => {
             Err("Historical interactions cannot be answered".into())
         }
@@ -108,7 +109,8 @@ pub fn answer(
             InteractionRequest::ServiceApproval { .. }
             | InteractionRequest::Permissions { .. }
             | InteractionRequest::ClientCapability { .. }
-            | InteractionRequest::SystemPermission { .. },
+            | InteractionRequest::SystemPermission { .. }
+            | InteractionRequest::HumanHandover { .. },
             Response::Permission(response),
         ) => permission::answer(snapshot, response)?,
         (

@@ -1832,7 +1832,7 @@ fn fc_force_before_playout_discards_late_pcm_even_without_a_listen_reply() {
             .events,
         [Event::ActivityHint(ActivityHint::FcDecision {
             unit: 2,
-            listen: false
+            state: FcTurnState::TurnEnded
         })]
     );
     assert!(
@@ -4162,4 +4162,215 @@ async fn user_text_sent_during_reconnect_is_buffered_and_delivered_after_rebuild
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn fc_session_init_sets_non_spoken_budgets_while_speaking() {
+    use minicpm_omni_fc::InputMode;
+    for mode in [InputMode::Audio, InputMode::Omni] {
+        let mut fc = MiniCpmOmniFc::new(mode);
+        let init = fc.open(setup()).unwrap();
+        assert_eq!(
+            init["payload"]["config"]["unit_policy"]["non_spoken_budgets_while_speaking"],
+            json!([10])
+        );
+    }
+}
+
+#[test]
+fn fc_spoken_end_decisions_distinguish_speaking_turn_ended_and_listening() {
+    use minicpm_omni_fc::InputMode;
+    let mut fc = MiniCpmOmniFc::new(InputMode::Audio);
+    fc.open(setup()).unwrap();
+    fc.receive(json!({"type":"session.created"})).unwrap();
+    for (unit, reason, expected_state) in [
+        (0, "slot_eos", FcTurnState::Speaking),
+        (1, "tts_pad", FcTurnState::Speaking),
+        (2, "turn_eos", FcTurnState::TurnEnded),
+        (3, "listen", FcTurnState::Listening),
+    ] {
+        fc.push_media(Media {
+            audio: vec![0; 64000],
+            jpeg: None,
+            force_listen: false,
+        })
+        .unwrap();
+        assert_eq!(
+            fc.receive(json!({"type":"response.spoken.end","unit_index":unit,"reason":reason}))
+                .unwrap()
+                .events,
+            [Event::ActivityHint(ActivityHint::FcDecision {
+                unit,
+                state: expected_state
+            })]
+        );
+    }
+}
+
+#[test]
+fn fc_defers_mid_turn_tool_results_across_slot_eos_and_tts_pad_until_turn_closes() {
+    use minicpm_omni_fc::InputMode;
+    let quiet_unit = || Media {
+        audio: vec![0; 64000],
+        jpeg: None,
+        force_listen: false,
+    };
+    let mut fc = MiniCpmOmniFc::new(InputMode::Audio);
+    fc.open(setup()).unwrap();
+    fc.receive(json!({"type":"session.created"})).unwrap();
+
+    fc.push_media(quiet_unit()).unwrap();
+    fc.receive(json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"好的，"}]})).unwrap();
+    fc.receive(json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}))
+        .unwrap();
+    fc.receive(json!({"type":"response.tool_call.done","unit_index":0,"tool_call_id":"tc_1","call":{"name":"add","arguments":{"a":1,"b":2}}})).unwrap();
+    fc.receive(json!({"type":"response.unit.committed","unit_index":0}))
+        .unwrap();
+
+    assert!(fc.append_context(result("tc_1")).unwrap().send.is_empty());
+    let typed = fc
+        .append_context(Context::UserText("顺便快点".into()))
+        .unwrap();
+    assert_eq!(typed.send.len(), 1);
+    assert_eq!(typed.send[0]["type"], "input.standalone_event");
+
+    // tts_pad keeps turn_open active and must keep deferring tool results until turn_eos.
+    fc.push_media(quiet_unit()).unwrap();
+    let u1_end = fc
+        .receive(json!({"type":"response.spoken.end","unit_index":1,"reason":"tts_pad"}))
+        .unwrap();
+    assert!(u1_end.send.is_empty());
+    assert_eq!(
+        u1_end.events,
+        [Event::ActivityHint(ActivityHint::FcDecision {
+            unit: 1,
+            state: FcTurnState::Speaking
+        })]
+    );
+    fc.receive(json!({"type":"response.unit.committed","unit_index":1}))
+        .unwrap();
+
+    fc.push_media(quiet_unit()).unwrap();
+    let u2_end = fc
+        .receive(json!({"type":"response.spoken.end","unit_index":2,"reason":"turn_eos"}))
+        .unwrap();
+    assert_eq!(
+        u2_end.send,
+        [json!({"type":"input.tool_result","tool_call_id":"tc_1","content":"计算结果为十五。"})]
+    );
+    // Tail PCM arriving after turn_eos for unit 2 must not re-open turn_open.
+    fc.receive(json!({"type":"response.spoken.delta","unit_index":2,"sample_rate":24000,"audio":"AACAPw=="})).unwrap();
+    fc.receive(json!({"type":"response.tool_call.done","unit_index":2,"tool_call_id":"tc_2","call":{"name":"add","arguments":{"a":3,"b":4}}})).unwrap();
+    fc.receive(json!({"type":"response.unit.committed","unit_index":2}))
+        .unwrap();
+    assert_eq!(
+        fc.append_context(result("tc_2")).unwrap().send,
+        [json!({"type":"input.tool_result","tool_call_id":"tc_2","content":"计算结果为十五。"})]
+    );
+
+    fc.push_media(quiet_unit()).unwrap();
+    fc.receive(json!({"type":"response.spoken.end","unit_index":3,"reason":"tts_pad"}))
+        .unwrap();
+    fc.receive(json!({"type":"response.tool_call.done","unit_index":3,"tool_call_id":"tc_3","call":{"name":"add","arguments":{"a":5,"b":6}}})).unwrap();
+    fc.receive(json!({"type":"response.unit.committed","unit_index":3}))
+        .unwrap();
+    assert!(fc.append_context(result("tc_3")).unwrap().send.is_empty());
+    let cut = fc
+        .push_media(Media {
+            audio: vec![0; 64000],
+            jpeg: None,
+            force_listen: true,
+        })
+        .unwrap();
+    assert_eq!(cut.send.len(), 2);
+    assert_eq!(cut.send[0]["type"], "input.append");
+    assert_eq!(cut.send[0]["input"]["force_listen"], true);
+    assert_eq!(
+        cut.send[1],
+        json!({"type":"input.tool_result","tool_call_id":"tc_3","content":"计算结果为十五。"})
+    );
+}
+
+#[test]
+fn fc_flushes_deferred_tool_result_on_long_turn_cap_and_handles_drain_honestly() {
+    use minicpm_omni_fc::InputMode;
+    let quiet_unit = || Media {
+        audio: vec![0; 64000],
+        jpeg: None,
+        force_listen: false,
+    };
+
+    let mut fc = MiniCpmOmniFc::new(InputMode::Audio);
+    fc.open(setup()).unwrap();
+    fc.receive(json!({"type":"session.created"})).unwrap();
+    fc.push_media(quiet_unit()).unwrap();
+    fc.receive(json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}))
+        .unwrap();
+    fc.receive(json!({"type":"response.tool_call.done","unit_index":0,"tool_call_id":"tc_cap","call":{"name":"add","arguments":{"a":1,"b":1}}})).unwrap();
+    fc.receive(json!({"type":"response.unit.committed","unit_index":0}))
+        .unwrap();
+    assert!(fc.append_context(result("tc_cap")).unwrap().send.is_empty());
+
+    let mut flushed = Vec::new();
+    for unit in 1..=8 {
+        fc.push_media(quiet_unit()).unwrap();
+        let batch = fc
+            .receive(json!({"type":"response.spoken.end","unit_index":unit,"reason":"slot_eos"}))
+            .unwrap();
+        if unit < 8 {
+            assert!(batch.send.is_empty(), "should stay deferred at unit {unit}");
+        } else {
+            flushed = batch.send;
+        }
+        fc.receive(json!({"type":"response.unit.committed","unit_index":unit}))
+            .unwrap();
+    }
+    assert_eq!(
+        flushed,
+        [json!({"type":"input.tool_result","tool_call_id":"tc_cap","content":"计算结果为十五。"})]
+    );
+
+    // Draining stops new media units, so deferred tool results are dropped rather than flushed
+    // onto a closing socket (whether an earlier unit is still uncommitted or already settled).
+    let mut fc2 = MiniCpmOmniFc::new(InputMode::Audio);
+    fc2.open(setup()).unwrap();
+    fc2.receive(json!({"type":"session.created"})).unwrap();
+    fc2.push_media(quiet_unit()).unwrap();
+    fc2.receive(json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}))
+        .unwrap();
+    fc2.receive(json!({"type":"response.tool_call.done","unit_index":0,"tool_call_id":"tc_inflight","call":{"name":"add","arguments":{"a":2,"b":2}}})).unwrap();
+    fc2.receive(json!({"type":"response.unit.committed","unit_index":0}))
+        .unwrap();
+    fc2.push_media(quiet_unit()).unwrap();
+    assert!(
+        fc2.append_context(result("tc_inflight"))
+            .unwrap()
+            .send
+            .is_empty()
+    );
+    assert!(fc2.begin_drain().unwrap().send.is_empty());
+    let settled = fc2
+        .receive(json!({"type":"response.unit.committed","unit_index":1}))
+        .unwrap();
+    assert_eq!(settled.send, [json!({"type":"session.close"})]);
+
+    let mut fc3 = MiniCpmOmniFc::new(InputMode::Audio);
+    fc3.open(setup()).unwrap();
+    fc3.receive(json!({"type":"session.created"})).unwrap();
+    fc3.push_media(quiet_unit()).unwrap();
+    fc3.receive(json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}))
+        .unwrap();
+    fc3.receive(json!({"type":"response.tool_call.done","unit_index":0,"tool_call_id":"tc_settled","call":{"name":"add","arguments":{"a":3,"b":3}}})).unwrap();
+    fc3.receive(json!({"type":"response.unit.committed","unit_index":0}))
+        .unwrap();
+    assert!(
+        fc3.append_context(result("tc_settled"))
+            .unwrap()
+            .send
+            .is_empty()
+    );
+    assert_eq!(
+        fc3.begin_drain().unwrap().send,
+        [json!({"type":"session.close"})]
+    );
 }

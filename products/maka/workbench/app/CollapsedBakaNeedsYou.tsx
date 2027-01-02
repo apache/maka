@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text } from 'nsh';
+import { platform, Text } from 'nsh';
 import {
   Button,
   FONT_SIZES,
@@ -28,11 +28,13 @@ import {
 } from '@maka-agent/ui';
 import { useBakaNavigation } from './bakaNavigation';
 import { tr } from './locale';
+import { CARD_GAP } from './sideCardLayout';
 
 export function CollapsedBakaNeedsYou() {
   const target = useBakaNavigation();
   if (!target) return null;
   const theme = () => useResolvedTheme();
+  const height = () => (platform.idiom === 'phone' || platform.idiom === 'pad' ? 36 : 28);
   const warningColor = () => {
     const t = theme();
     const bg = t.surfaces.panel.background;
@@ -57,8 +59,9 @@ export function CollapsedBakaNeedsYou() {
         onPress={target.showSidebar}
         style={{
           alignSelf: 'flex-start',
-          height: 26,
-          minHeight: 26,
+          height: height(),
+          minHeight: height(),
+          marginBottom: CARD_GAP,
           paddingHorizontal: 8,
           paddingVertical: 0,
           justifyContent: 'center',

@@ -17,12 +17,25 @@
  * under the License.
  */
 
-import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
+import {
+  colorScheme,
+  context,
+  locale,
+  localeSettings,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  type Context,
+  type JSX,
+} from 'nsh';
 import { type ResolvedTheme } from '../tokens/index.ts';
 import {
   createRuntimeRegistry,
   createStandaloneThemeReader,
   createUiThemeAdapter,
+  resolveStandaloneIsRtl,
   MAKA_UI_FALLBACK_RUNTIMES_KEY,
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   resolveSharedContextSlot,
@@ -73,6 +86,7 @@ const FALLBACK_GLYPHS: Readonly<Record<string, string>> = {
   search: '⌕',
   chevronDown: '▾',
   down: '▾',
+  back: '◂',
   right: '▸',
   info: 'ℹ',
   warning: '⚠',
@@ -114,6 +128,16 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
     idiom: () => platform.idiom,
   });
   const toast = () => {};
+  const openModalCount = signal(0);
+  const trackModalSurface = () => {
+    let released = false;
+    openModalCount.set(untracked(openModalCount) + 1);
+    return () => {
+      if (released) return;
+      released = true;
+      openModalCount.set(Math.max(0, untracked(openModalCount) - 1));
+    };
+  };
   cachedDefaultRuntime = {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,
     theme: createUiThemeAdapter(resolved),
@@ -121,13 +145,14 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
     toast,
     overlays: {
       toast,
-      hasOpenModal: () => false,
-      trackModalSurface: () => () => {},
+      dismissToast: () => {},
+      hasOpenModal: () => openModalCount() > 0,
+      trackModalSurface,
       holdHoverSidebar: () => () => {},
     },
     shared: {
-      locale: () => 'en',
-      isRtl: () => false,
+      locale: () => locale() || 'en',
+      isRtl: () => resolveStandaloneIsRtl(locale(), localeSettings().languages),
       highContrast: () => resolved().highContrast,
       reducedMotion: () => reduceMotion(),
       uiScale: () => resolved().uiScale,
@@ -191,7 +216,7 @@ export function useResolvedTheme(): ResolvedTheme {
 export function useUiOverlays(): Required<
   Pick<
     UiRuntimeOverlays<JSX.Element>,
-    'toast' | 'hasOpenModal' | 'trackModalSurface' | 'holdHoverSidebar'
+    'toast' | 'dismissToast' | 'hasOpenModal' | 'trackModalSurface' | 'holdHoverSidebar'
   >
 > &
   Pick<UiRuntimeOverlays<JSX.Element>, 'renderOverlay'> {
@@ -199,6 +224,7 @@ export function useUiOverlays(): Required<
   const overlays = runtime.overlays;
   return {
     toast: (input) => (overlays?.toast ? overlays.toast(input) : runtime.toast(input)),
+    dismissToast: (id) => overlays?.dismissToast?.(id),
     hasOpenModal: (insideDialog) => overlays?.hasOpenModal?.(insideDialog) ?? false,
     trackModalSurface: () => overlays?.trackModalSurface?.() ?? (() => {}),
     holdHoverSidebar: () => overlays?.holdHoverSidebar?.() ?? (() => {}),
@@ -250,8 +276,10 @@ export function useUiShared(): Required<UiRuntimeSharedContext> {
   const runtime = useUiRuntime();
   const shared = runtime.shared;
   return {
-    locale: () => shared?.locale?.() ?? 'en',
-    isRtl: () => shared?.isRtl?.() ?? false,
+    locale: () => shared?.locale?.() ?? (locale() || 'en'),
+    isRtl: () =>
+      shared?.isRtl?.() ??
+      resolveStandaloneIsRtl(shared?.locale?.() ?? locale(), localeSettings().languages),
     highContrast: () => shared?.highContrast?.() ?? resolveThemeForRuntime(runtime).highContrast,
     reducedMotion: () => shared?.reducedMotion?.() ?? reduceMotion(),
     uiScale: () => shared?.uiScale?.() ?? resolveThemeForRuntime(runtime).uiScale,

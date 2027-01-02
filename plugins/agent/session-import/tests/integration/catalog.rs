@@ -23,6 +23,7 @@ use maka_session_import::{
     Error,
     access::ReadSource,
     catalog::{self, Format, Query},
+    source,
 };
 use serde_json::json;
 use std::{
@@ -387,6 +388,162 @@ impl ReadSource for SqliteCodexDbSource {
 
 fn write_codex_state_db(path: &Path, queries: &[database::Query]) {
     database::query::execute_fixture(path, queries).unwrap();
+}
+
+/// The title that the preview offers, which has to be the same in both readers.
+async fn imported_title(
+    views: &SqliteCodexDbSource,
+    location: source::Location,
+    session_id: &str,
+    path: &str,
+) -> String {
+    let source = source::Source {
+        id: uuid::Uuid::nil(),
+        name: "Source".into(),
+        location,
+    };
+    let selection = source::Selection {
+        source_id: source.id,
+        source_revision: 0,
+        session_id: session_id.into(),
+        path: path.into(),
+    };
+    let mut sink = CountSink::default();
+    let exact = source
+        .read_exact(views, &selection, &mut sink)
+        .await
+        .unwrap();
+    let plain = source.read(views, &selection).await.unwrap();
+    assert_eq!(exact.title, plain.title);
+    exact.title
+}
+
+#[tokio::test]
+async fn codex_import_keeps_the_name_of_a_chat_but_not_a_title_codex_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = owner();
+    let view = ReadRoot::open(directory.path())
+        .await
+        .unwrap()
+        .bind_scope(&owner);
+    let root = directory.path().canonicalize().unwrap();
+    let location = || source::Location::Codex {
+        root: root.to_str().unwrap().into(),
+    };
+    // The user took back the first prompt, so the next one is the first that the chat has.
+    let prompt =
+        |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"chat","cwd":"/work","source":"cli"}}),
+        prompt("Old prompt"),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+        prompt("New prompt"),
+    ];
+    let path = "sessions/2026/12/rollout-2026-12-01T00-00-00-chat.jsonl";
+    let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    write(&root, path, bytes.as_bytes(), 1_000);
+    let views = SqliteCodexDbSource { view };
+    let database = root.join("state_5.sqlite");
+
+    // (history mode, name, title) as Codex stores them, and the title of the import.
+    for (mode, name, title, expected) in [
+        (
+            "paginated",
+            Some("Tax  rounding"),
+            "Old prompt",
+            "Tax rounding",
+        ),
+        ("paginated", None, "Old prompt", "New prompt"),
+        // Codex shows the title of a paginated chat nowhere, so it isn't a name.
+        ("paginated", None, "Search text", "New prompt"),
+        ("legacy", None, "Tax rounding", "Tax rounding"),
+        ("legacy", None, "Old prompt", "New prompt"),
+        (
+            "legacy",
+            Some("Imported session"),
+            "Old prompt",
+            "New prompt",
+        ),
+    ] {
+        let _ = std::fs::remove_file(&database);
+        let text = |text: &str| database::Cell::Text(text.into());
+        write_codex_state_db(
+            &database,
+            &[
+                database::Query {
+                    sql: "CREATE TABLE threads (id TEXT, rollout_path TEXT, name TEXT, title TEXT, first_user_message TEXT, history_mode TEXT)".into(),
+                    parameters: vec![],
+                },
+                database::Query {
+                    sql: "INSERT INTO threads VALUES ('other', '', 'Other chat', '', '', 'paginated'), ('chat', ?1, ?2, ?3, 'Old prompt', ?4)".into(),
+                    parameters: vec![
+                        text(root.join(path).to_str().unwrap()),
+                        name.map_or(database::Cell::Null, text),
+                        text(title),
+                        text(mode),
+                    ],
+                },
+            ],
+        );
+        assert_eq!(
+            imported_title(&views, location(), "chat", path).await,
+            expected,
+            "{mode} {name:?} {title}"
+        );
+    }
+
+    // Without a usable database the list may still show the old prompt.
+    for bytes in [None, Some(b"not a database")] {
+        std::fs::remove_file(&database).unwrap_or_default();
+        if let Some(bytes) = bytes {
+            std::fs::write(&database, bytes).unwrap();
+        }
+        let page = catalog::codex(&views, root.to_str().unwrap().into(), query())
+            .await
+            .unwrap();
+        assert_eq!(page.entries[0].title, "Old prompt");
+        assert_eq!(
+            imported_title(&views, location(), "chat", path).await,
+            "New prompt"
+        );
+    }
+    owner.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_import_finds_a_custom_title_that_the_list_did_not_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = owner();
+    let view = ReadRoot::open(directory.path())
+        .await
+        .unwrap()
+        .bind_scope(&owner);
+    let root = directory.path().canonicalize().unwrap();
+    let prompt = |number: usize, text: &str| json!({"type":"user","uuid":format!("u{number}"),"sessionId":"aa-bb","cwd":"/work","message":{"role":"user","content":text}});
+    let filler = "x".repeat(300 * 1024);
+    let rows = [
+        prompt(1, "First prompt"),
+        prompt(2, &filler),
+        json!({"type":"custom-title","sessionId":"aa-bb","customTitle":"Tax rounding"}),
+        prompt(3, &filler),
+        prompt(4, "Last prompt"),
+    ];
+    let path = "projects/work/aa-bb.jsonl";
+    let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    write(&root, path, bytes.as_bytes(), 1_000);
+    let views = SqliteCodexDbSource { view };
+    let page = catalog::list(&views.view, catalog::Format::ClaudeCode, query())
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0].title, "First prompt");
+    let location = source::Location::ClaudeCode {
+        root: root.to_str().unwrap().into(),
+    };
+    assert_eq!(
+        imported_title(&views, location, "aa-bb", path).await,
+        "Tax rounding"
+    );
+    owner.finish().await.unwrap();
 }
 
 #[tokio::test]

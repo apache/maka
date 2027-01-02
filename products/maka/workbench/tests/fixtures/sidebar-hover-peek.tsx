@@ -26,7 +26,8 @@ import {
   topChromeBar,
 } from '../../app/chrome';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { Button, SidebarTitleRow, SidebarToggle } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
+import { SidebarTitleRow, SidebarToggle } from '../../app/WorkbenchHeader';
 import {
   createSidebarHover,
   DEFAULT_SIDEBAR_WIDTH,

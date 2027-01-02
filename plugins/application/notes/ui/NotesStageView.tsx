@@ -38,7 +38,6 @@ import {
   Editor,
   Input,
   insertContent,
-  Popover,
   replaceSuggestion,
   RichEditor,
   setSuggestionOpen,
@@ -50,18 +49,19 @@ import type {
   StageViewProps,
   WorkspacePath,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host, Output } from '../../../../products/maka/workbench/app/host';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import type { Host, Output } from '../../../shared/ui/host';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
   FONT_WEIGHTS,
   PILL,
+  Popover,
   Tooltip,
   dropdownMotionConfig,
   lookRadius,
+  proportionalLineHeight,
   resolveButtonRecipe,
   resolveFloatingSurfaceStyle,
   resolveOpaqueLayer,
@@ -69,6 +69,8 @@ import {
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import { buildNotesEditorStyles, NOTES_EDITOR_CLASSES } from './editorTheme';
@@ -117,6 +119,7 @@ import {
   hydrateLiveBlocks,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
+  restoreNoteAssetUris,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -135,16 +138,9 @@ import {
   truncateCodePoints,
   WORKFLOW_STATUSES,
 } from './noteFilters.ts';
-import {
-  currentDaySnapshot,
-  useLocalDayClock,
-} from '../../../../products/maka/workbench/app/localDayClock';
-import {
-  readingPlace,
-  type ReadingPlace,
-} from '../../../../products/maka/workbench/app/readingPlace';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
-import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
+import { currentDaySnapshot, useLocalDayClock } from '../../../shared/ui/localDayClock';
+import { readingPlace, type ReadingPlace } from '../../../shared/readingPlace';
+import { loadDiagramSvg } from '../../../shared/ui/mermaidLoader';
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
 import {
   countOpenTasks,
@@ -292,7 +288,7 @@ export function NotesInlineLinkChip(props: {
         justifyContent: 'center',
       }}
     >
-      <Icon
+      <UiIcon
         name={
           props.kind === 'resolved'
             ? 'right'
@@ -314,6 +310,7 @@ export function NotesStageView(props: {
   host: Host;
   store: PersonalNotesStore;
 }) {
+  const overlays = useUiOverlays();
   const { stageProps, host, store } = props;
   const sessionId = stageProps.sessionId;
   const workspaceAllowed = () =>
@@ -901,17 +898,6 @@ export function NotesStageView(props: {
     }
   };
 
-  /** Map runtime display/playback URLs back to canonical note-asset://<id> before saving. */
-  const dehydrateNoteAssets = (markdown: string): string => {
-    let out = markdown;
-    for (const [runtimeUrl, assetUri] of runtimeUrlToAssetUri.entries()) {
-      if (out.includes(runtimeUrl)) {
-        out = out.split(runtimeUrl).join(assetUri);
-      }
-    }
-    return out;
-  };
-
   const revokeBlobUrls = (urls: Iterable<string>) => {
     if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
     for (const blobUrl of urls) URL.revokeObjectURL(blobUrl);
@@ -931,7 +917,7 @@ export function NotesStageView(props: {
     const urlMap = new Map<string, string>();
     const blobUrls: string[] = [];
     if (matches.length === 0) return { markdown, urlMap, blobUrls };
-    let out = markdown;
+    const resolvedUrls = new Map<string, string>();
     const uniqueUris = new Set(matches.map((m) => m[0]));
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
@@ -945,11 +931,15 @@ export function NotesStageView(props: {
         if (resolved) {
           if (resolved.startsWith('blob:')) blobUrls.push(resolved);
           urlMap.set(resolved, assetUri);
-          out = out.split(assetUri).join(resolved);
+          resolvedUrls.set(assetUri, resolved);
         }
       }),
     );
-    return { markdown: out, urlMap, blobUrls };
+    return {
+      markdown: markdown.replace(NOTE_ASSET_URI_RE, (uri) => resolvedUrls.get(uri) ?? uri),
+      urlMap,
+      blobUrls,
+    };
   };
 
   const publishMetaAndContext = () => {
@@ -1192,7 +1182,10 @@ export function NotesStageView(props: {
       getDocNode: () => editor.getJSON() as RichDocNode,
       getDocJson: () => JSON.stringify(editor.getJSON()),
       serializeBody: () =>
-        dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
+        restoreNoteAssetUris(
+          serializeDocToMarkdown(editor.getJSON() as RichDocNode),
+          runtimeUrlToAssetUri,
+        ),
       paintHighlights: paintReviewDecorations,
       onExternalApplied: (doc, beforeText, afterText) => {
         const ownRename = doc.version === localRenameRevision;
@@ -1283,7 +1276,7 @@ export function NotesStageView(props: {
       }
     } catch (reason) {
       if (alive) {
-        toast.show({
+        overlays.toast({
           tone: 'danger',
           message: reason instanceof Error ? reason.message : tr('Unable to open note.'),
         });
@@ -1299,7 +1292,7 @@ export function NotesStageView(props: {
     sendMenuOpen.set(false);
     statusMenuOpen.set(false);
     if (incomingReview() !== null) {
-      toast.show({
+      overlays.toast({
         tone: 'warning',
         message: tr('Note changed externally — review conflict before saving'),
       });
@@ -1318,12 +1311,12 @@ export function NotesStageView(props: {
       }
       if (!saved) {
         if (incomingReview() !== null) {
-          toast.show({
+          overlays.toast({
             tone: 'warning',
             message: tr('Note changed externally — review conflict before saving'),
           });
         } else {
-          toast.show({
+          overlays.toast({
             tone: 'danger',
             message: saveError() ?? tr('Unable to save note.'),
           });
@@ -1649,7 +1642,7 @@ export function NotesStageView(props: {
         const res = await host.exportNoteDocument(format, title, html);
         if (!alive) return;
         if (res.saved) {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message:
               format === 'pdf'
@@ -1657,7 +1650,7 @@ export function NotesStageView(props: {
                 : tr('Exported HTML to {path}', { path: res.path ?? '' }),
           });
         } else if (res.openedPrintPreview) {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message: tr('Opened print-ready HTML in browser — use Print to save as PDF.'),
           });
@@ -1671,7 +1664,7 @@ export function NotesStageView(props: {
           a.download = `${title || 'note'}.html`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
-          toast.show({ tone: 'info', message: tr('Exported HTML file.') });
+          overlays.toast({ tone: 'info', message: tr('Exported HTML file.') });
         } else if (webPrintPopup) {
           webPrintPopup.document.write(html);
           webPrintPopup.document.close();
@@ -1942,7 +1935,7 @@ export function NotesStageView(props: {
     statusMenuOpen.set(false);
     if (statusSaving() || !docSession.current) return;
     if (incomingReview() !== null) {
-      toast.show({
+      overlays.toast({
         tone: 'warning',
         message: tr('Resolve the conflict before updating status'),
       });
@@ -1963,12 +1956,12 @@ export function NotesStageView(props: {
         sourceDraft.set(docSession.current.rawDraft);
       }
       if (outcome === 'conflict') {
-        toast.show({
+        overlays.toast({
           tone: 'warning',
           message: tr('Note changed externally — review conflict before saving'),
         });
       } else if (outcome === 'failed') {
-        toast.show({
+        overlays.toast({
           tone: 'danger',
           message: saveError() ?? tr('Unable to save note.'),
         });
@@ -1986,7 +1979,7 @@ export function NotesStageView(props: {
     try {
       if (mode === 'send') {
         if (incomingReview() !== null) {
-          toast.show({
+          overlays.toast({
             tone: 'warning',
             message: tr('Note changed externally — review conflict before saving'),
           });
@@ -1997,12 +1990,12 @@ export function NotesStageView(props: {
           if (!alive || !docSession.isCurrent(targetDoc)) return;
           if (!saved) {
             if (incomingReview() !== null) {
-              toast.show({
+              overlays.toast({
                 tone: 'warning',
                 message: tr('Note changed externally — review conflict before saving'),
               });
             } else {
-              toast.show({
+              overlays.toast({
                 tone: 'danger',
                 message: saveError() ?? tr('Unable to save note.'),
               });
@@ -2047,7 +2040,7 @@ export function NotesStageView(props: {
       });
       const delivered = stageProps.stage.prompt(payload);
       if (delivered) {
-        toast.show({
+        overlays.toast({
           tone: 'info',
           message:
             mode === 'send'
@@ -2055,7 +2048,7 @@ export function NotesStageView(props: {
               : tr('Added note to conversation'),
         });
       } else {
-        toast.show({
+        overlays.toast({
           tone: 'warning',
           message:
             stageProps.sessionId === null
@@ -2076,7 +2069,7 @@ export function NotesStageView(props: {
         const resolved = await resolveFullTaskText({ read: store.readNoteForTaskIndex }, task);
         if (!alive) return;
         if (!resolved.ok) {
-          toast.show({
+          overlays.toast({
             tone: 'warning',
             message:
               resolved.reason === 'conflict'
@@ -2090,7 +2083,7 @@ export function NotesStageView(props: {
         taskRawLine = resolved.rawLine;
       } catch (reason) {
         if (alive) {
-          toast.show({
+          overlays.toast({
             tone: 'danger',
             message: reason instanceof Error ? reason.message : tr('Unable to open note.'),
           });
@@ -2112,9 +2105,9 @@ export function NotesStageView(props: {
     });
     const delivered = stageProps.stage.prompt(payload);
     if (delivered) {
-      toast.show({ tone: 'info', message: tr('Handed off task to conversation') });
+      overlays.toast({ tone: 'info', message: tr('Handed off task to conversation') });
     } else {
-      toast.show({
+      overlays.toast({
         tone: 'warning',
         message:
           stageProps.sessionId === null
@@ -2139,9 +2132,9 @@ export function NotesStageView(props: {
     });
     const delivered = stageProps.stage.prompt(payload);
     if (delivered) {
-      toast.show({ tone: 'info', message: tr('Handed off note to conversation') });
+      overlays.toast({ tone: 'info', message: tr('Handed off note to conversation') });
     } else {
-      toast.show({
+      overlays.toast({
         tone: 'warning',
         message:
           stageProps.sessionId === null
@@ -2870,7 +2863,7 @@ export function NotesStageView(props: {
                     minWidth: 0,
                   }}
                 >
-                  <Icon
+                  <UiIcon
                     name={
                       stageMode() === 'tasks'
                         ? 'statusSuccess'
@@ -2900,7 +2893,7 @@ export function NotesStageView(props: {
                   >
                     {stageMode() === 'tasks' ? tr('Tasks') : currentTitle()}
                   </Text>
-                  <Icon name="down" size={12} color={pFg().muted} />
+                  <UiIcon name="down" size={12} color={pFg().muted} />
                 </Button>
               }
             >
@@ -2928,7 +2921,7 @@ export function NotesStageView(props: {
               minWidth: 0,
             }}
           >
-            <Icon
+            <UiIcon
               name={
                 stageMode() === 'tasks'
                   ? 'statusSuccess'
@@ -2986,7 +2979,7 @@ export function NotesStageView(props: {
               gap: 4,
             }}
           >
-            <Icon
+            <UiIcon
               name="statusSuccess"
               size={13}
               color={
@@ -2996,8 +2989,12 @@ export function NotesStageView(props: {
             <If when={visibleOpenTaskCount() > 0}>
               <Text
                 style={{
-                  ...caption(),
-                  fontSize: 10,
+                  fontSize: theme().typography.fontSizes.caption,
+                  lineHeight: proportionalLineHeight(
+                    theme().typography.fontSizes.caption,
+                    theme().terminal,
+                  ),
+                  fontVariant: ['tabular-nums'],
                   color:
                     stageMode() === 'tasks'
                       ? selectedQuietBtn('panel').foregroundColor
@@ -3054,7 +3051,7 @@ export function NotesStageView(props: {
                   gap: 3,
                 }}
               >
-                <Icon
+                <UiIcon
                   name="link"
                   size={11}
                   color={
@@ -3115,7 +3112,7 @@ export function NotesStageView(props: {
                             gap: 6,
                           }}
                         >
-                          <Icon
+                          <UiIcon
                             name={
                               entry().status === 'missing'
                                 ? entry().canCreate === false
@@ -3191,7 +3188,7 @@ export function NotesStageView(props: {
                                     gap: 6,
                                   }}
                                 >
-                                  <Icon name="note" size={10} color={fFg().accentText} />
+                                  <UiIcon name="note" size={10} color={fFg().accentText} />
                                   <Text
                                     style={[
                                       { ...caption(), color: fFg().secondary, flex: 1 },
@@ -3245,7 +3242,7 @@ export function NotesStageView(props: {
                           gap: 6,
                         }}
                       >
-                        <Icon name="back" size={11} color={fFg().muted} />
+                        <UiIcon name="back" size={11} color={fFg().muted} />
                         <View style={{ flex: 1, minWidth: 0 }}>
                           <Text
                             style={[
@@ -3293,7 +3290,7 @@ export function NotesStageView(props: {
             justifyContent: 'center',
           }}
         >
-          <Icon name="squarePen" size={14} color={pFg().secondary} />
+          <UiIcon name="squarePen" size={14} color={pFg().secondary} />
         </Button>
 
         <If when={stageMode() === 'doc' && sessionState().doc !== null && !sourceMode()}>
@@ -3317,7 +3314,7 @@ export function NotesStageView(props: {
                 justifyContent: 'center',
               }}
             >
-              <Icon
+              <UiIcon
                 name="queue"
                 size={14}
                 color={outlineOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
@@ -3346,7 +3343,7 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon
+            <UiIcon
               name="search"
               size={14}
               color={findOpen() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
@@ -3380,7 +3377,7 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon
+            <UiIcon
               name="code"
               size={14}
               color={sourceMode() ? selectedQuietBtn('panel').iconColor : pFg().secondary}
@@ -3430,7 +3427,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="download" size={14} color={pFg().secondary} />
+                <UiIcon name="download" size={14} color={pFg().secondary} />
               </Button>
             }
           >
@@ -3452,7 +3449,7 @@ export function NotesStageView(props: {
                 gap: 8,
               }}
             >
-              <Icon name="globe" size={13} color={fFg().secondary} />
+              <UiIcon name="globe" size={13} color={fFg().secondary} />
               <Text style={{ ...caption(), color: fFg().text }}>{tr('Export as HTML')}</Text>
             </Button>
             <Button
@@ -3473,7 +3470,7 @@ export function NotesStageView(props: {
                 gap: 8,
               }}
             >
-              <Icon name="file" size={13} color={fFg().secondary} />
+              <UiIcon name="file" size={13} color={fFg().secondary} />
               <Text style={{ ...caption(), color: fFg().text }}>{tr('Export as PDF')}</Text>
             </Button>
           </Popover>
@@ -3521,7 +3518,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon
+                <UiIcon
                   name="send"
                   size={14}
                   color={sendMenuOpen() ? selectedQuietBtn('panel').iconColor : pFg().accentText}
@@ -3547,7 +3544,7 @@ export function NotesStageView(props: {
                 gap: 8,
               }}
             >
-              <Icon name="conversation" size={13} color={fFg().secondary} />
+              <UiIcon name="conversation" size={13} color={fFg().secondary} />
               <Text style={{ ...caption(), color: fFg().text }}>
                 {tr('Insert into conversation')}
               </Text>
@@ -3570,7 +3567,7 @@ export function NotesStageView(props: {
                 gap: 8,
               }}
             >
-              <Icon name="send" size={13} color={fFg().accentText} />
+              <UiIcon name="send" size={13} color={fFg().accentText} />
               <Text style={{ ...caption(), color: fFg().text }}>{tr('Start task from note')}</Text>
             </Button>
           </Popover>
@@ -3595,7 +3592,7 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="ask" size={14} color={pFg().accentText} />
+            <UiIcon name="ask" size={14} color={pFg().accentText} />
           </Button>
         </If>
 
@@ -3632,7 +3629,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon
+                <UiIcon
                   name="trash"
                   size={14}
                   color={
@@ -3719,7 +3716,7 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="code" size={14} color={pFg().secondary} />
+            <UiIcon name="code" size={14} color={pFg().secondary} />
           </Button>
         </If>
       </View>
@@ -3752,7 +3749,7 @@ export function NotesStageView(props: {
             gap: 8,
           }}
         >
-          <Icon name="ask" size={14} color={gFg().accentText} />
+          <UiIcon name="ask" size={14} color={gFg().accentText} />
           <Text style={{ ...caption(), color: gFg().text, flex: 1 }}>
             {(() => {
               const rev = incomingReview();
@@ -3851,7 +3848,7 @@ export function NotesStageView(props: {
               justifyContent: 'center',
             }}
           >
-            <Icon name="close" size={12} color={gFg().muted} />
+            <UiIcon name="close" size={12} color={gFg().muted} />
           </Button>
         </View>
       </If>
@@ -3910,7 +3907,7 @@ export function NotesStageView(props: {
               }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Icon
+                <UiIcon
                   name="info"
                   size={14}
                   color={resolveSurfaceStatusForeground(theme(), 'group', 'warning')}
@@ -3947,7 +3944,7 @@ export function NotesStageView(props: {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="close" size={12} color={gFg().muted} />
+                  <UiIcon name="close" size={12} color={gFg().muted} />
                 </Button>
               </View>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -3975,7 +3972,7 @@ export function NotesStageView(props: {
                         gap: 6,
                       }}
                     >
-                      <Icon name="note" size={12} color={selectedQuietBtn('group').iconColor} />
+                      <UiIcon name="note" size={12} color={selectedQuietBtn('group').iconColor} />
                       <Text
                         style={{
                           ...caption(),
@@ -4093,7 +4090,7 @@ export function NotesStageView(props: {
                       >
                         {docMeta().status ? formatNoteStatusLabel(docMeta().status!) : tr('Status')}
                       </Text>
-                      <Icon name="down" size={10} color={pFg().muted} />
+                      <UiIcon name="down" size={10} color={pFg().muted} />
                     </Button>
                   }
                 >
@@ -4131,7 +4128,7 @@ export function NotesStageView(props: {
                             {formatNoteStatusLabel(statusOption())}
                           </Text>
                           <If when={active()}>
-                            <Icon
+                            <UiIcon
                               name="check"
                               size={12}
                               color={selectedQuietBtn('floating').iconColor}
@@ -4166,7 +4163,7 @@ export function NotesStageView(props: {
                         gap: 6,
                       }}
                     >
-                      <Icon name="close" size={11} color={fFg().muted} />
+                      <UiIcon name="close" size={11} color={fFg().muted} />
                       <Text style={{ ...caption(), color: fFg().muted }}>{tr('Clear status')}</Text>
                     </Button>
                   </If>
@@ -4256,7 +4253,7 @@ export function NotesStageView(props: {
                           justifyContent: 'center',
                         }}
                       >
-                        <Icon
+                        <UiIcon
                           name="close"
                           size={9}
                           color={theme().surfaces.inline.foregrounds.muted}
@@ -4370,7 +4367,7 @@ export function NotesStageView(props: {
                 backgroundColor: theme().surfaces.group.background,
               }}
             >
-              <Icon name="search" size={13} color={gFg().muted} />
+              <UiIcon name="search" size={13} color={gFg().muted} />
               <Input
                 value={findQuery()}
                 onChange={({ value }) => runFind(value)}
@@ -4419,7 +4416,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="up" size={12} color={gFg().secondary} />
+                <UiIcon name="up" size={12} color={gFg().secondary} />
               </Button>
               <Button
                 emphasis="quiet"
@@ -4439,7 +4436,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="down" size={12} color={gFg().secondary} />
+                <UiIcon name="down" size={12} color={gFg().secondary} />
               </Button>
               <Button
                 emphasis="quiet"
@@ -4458,7 +4455,7 @@ export function NotesStageView(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="close" size={12} color={gFg().muted} />
+                <UiIcon name="close" size={12} color={gFg().muted} />
               </Button>
             </View>
           </If>
@@ -4478,7 +4475,7 @@ export function NotesStageView(props: {
                 backgroundColor: theme().surfaces.group.background,
               }}
             >
-              <Icon name="mosaic" size={12} color={gFg().accentText} />
+              <UiIcon name="mosaic" size={12} color={gFg().accentText} />
               <Text style={{ ...caption(), color: gFg().muted, marginRight: 4 }}>
                 {tr('Table')}
               </Text>

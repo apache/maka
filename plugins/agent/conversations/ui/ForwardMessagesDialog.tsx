@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
-import { Input, Select } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type {
   AgentSession,
   AgentSessionListScope,
@@ -26,28 +26,22 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
 import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
-import { loadDraft, saveDraft, useHost } from '../../../../products/maka/workbench/app/host';
+import { loadDraft, saveDraft, useHost } from '../../../shared/ui/host';
 import { forwardQuoteToUnmountedSession } from './draftReload';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { readOriginal } from '../../../../products/maka/workbench/app/MessageCopy';
 import {
   MessageSelectionBar,
   type MessageBatchExportController,
 } from '../../../../products/maka/workbench/app/MessageSelectionBar';
-import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { LoadingIndicator } from '../../../shared/ui/Loading';
+import { tr } from '../../../shared/ui/locale';
 import {
   DialogClose,
   DialogHeader,
   ModalDialog,
 } from '../../../../products/maka/workbench/app/ModalDialog';
 import { pathBasename } from '../../../../products/maka/workbench/app/pathUtils';
-import {
-  createText,
-  errorText,
-  message,
-  UiError,
-} from '../../../../products/maka/workbench/app/text';
+import { createText, errorText, message, UiError } from '../../../shared/ui/text';
 import {
   Button,
   dropdownMotionConfig,
@@ -61,8 +55,10 @@ import {
   resolveReadableToneAcross,
   resolveSurfaceStatusForeground,
   resolveThemeNominalRadius,
+  Select,
   Tooltip,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import {
   prepareForward,
@@ -507,7 +503,7 @@ function ForwardSessionPicker(props: {
         <Select
           accessibilityLabel={tr('Project')}
           value={project()}
-          items={choices()}
+          options={choices().map((choice) => ({ value: choice.value, label: choice.title }))}
           open={projectMenu()}
           onOpenChange={({ open }) => projectMenu.set(open)}
           disabled={!!props.saving()}
@@ -515,7 +511,7 @@ function ForwardSessionPicker(props: {
           offset={4}
           {...dropdownMotionConfig(theme(), 'bottom', 'start')}
           popupStyle={{ ...floatingSurfaceStyle(theme()), width: 284, maxHeight: 300, padding: 4 }}
-          onChange={({ value }) => {
+          onChange={(value) => {
             if (value) project.set(value);
           }}
           trigger={
@@ -530,7 +526,7 @@ function ForwardSessionPicker(props: {
               hoverStyle={{ backgroundColor: theme().surfaces.modal.states.hover }}
               focusVisibleStyle={resolveFocusRingStyle(theme())}
             >
-              <Icon name="folder" size={15} color={fieldTriggerSecondaryFg()} />
+              <UiIcon name="folder" size={15} color={fieldTriggerSecondaryFg()} />
               <Text
                 style={{
                   ...captionStyle(),
@@ -542,7 +538,7 @@ function ForwardSessionPicker(props: {
               >
                 {scopeTitle()}
               </Text>
-              <Icon name="down" size={14} color={fieldTriggerMutedFg()} />
+              <UiIcon name="down" size={14} color={fieldTriggerMutedFg()} />
             </View>
           }
           itemClass={`rounded-lg focus:bg-[${theme().surfaces.floating.states.hover}]`}
@@ -573,7 +569,7 @@ function ForwardSessionPicker(props: {
                 </If>
               </View>
               <If when={item.value === project()}>
-                <Icon name="check" color={checkAccentFg()} size={14} />
+                <UiIcon name="check" color={checkAccentFg()} size={14} />
               </If>
             </View>
           )}
@@ -618,7 +614,7 @@ function ForwardSessionPicker(props: {
                 borderRadius: r(9),
               }}
             >
-              <Icon name="plus" size={17} color={plusAccentFg()} />
+              <UiIcon name="plus" size={17} color={plusAccentFg()} />
             </View>
             <Text
               style={{
@@ -640,7 +636,7 @@ function ForwardSessionPicker(props: {
                   >
                     {project() === 'all' ? tr('Choose project…') : tr('Add to draft')}
                   </Text>
-                  <Icon name="right" size={14} color={modalRowMutedFg()} />
+                  <UiIcon name="right" size={14} color={modalRowMutedFg()} />
                 </>
               }
             >
@@ -700,7 +696,7 @@ function ForwardSessionPicker(props: {
                       borderRadius: r(9),
                     }}
                   >
-                    <Icon name="conversation" size={17} color={groupIconSecondaryFg()} />
+                    <UiIcon name="conversation" size={17} color={groupIconSecondaryFg()} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text
@@ -740,7 +736,7 @@ function ForwardSessionPicker(props: {
                     <LoadingIndicator />
                   </If>
                   <If when={!savingTo(target().id)}>
-                    <Icon name="right" size={14} color={modalRowMutedFg()} />
+                    <UiIcon name="right" size={14} color={modalRowMutedFg()} />
                   </If>
                 </Button>
               );

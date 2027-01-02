@@ -389,39 +389,52 @@ impl RootStore {
         let bytes_before = runtime_db_total_bytes(&root_path).await?;
 
         let mut released_content_rows = 0u64;
-        for _ in 0..DEFAULT_COMPACT_BATCHES {
-            let deleted = self
-                .log
-                .connection
-                .run(|connection| {
-                    let tx =
-                        Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-                    let count = tx.execute(
-                        "WITH batch AS MATERIALIZED (
-                             SELECT content_id
-                             FROM pending_content_releases
-                             ORDER BY content_id
-                             LIMIT ?1
-                         )
-                         DELETE FROM pending_content_releases
-                         WHERE content_id IN (SELECT content_id FROM batch)",
-                        [DEFAULT_COMPACT_RELEASE_LIMIT as i64],
-                    )?;
-                    tx.commit().map_err(StoreError::CommitUnknown)?;
-                    Ok(count as u64)
-                })
-                .await?;
-            if deleted == 0 {
-                break;
+        let has_pending_releases = self
+            .log
+            .connection
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_content_releases LIMIT 1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?;
+        if has_pending_releases {
+            for _ in 0..DEFAULT_COMPACT_BATCHES {
+                let deleted = self
+                    .log
+                    .connection
+                    .run(|connection| {
+                        let tx =
+                            Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+                        let count = tx.execute(
+                            "WITH batch AS MATERIALIZED (
+                                 SELECT content_id
+                                 FROM pending_content_releases
+                                 ORDER BY content_id
+                                 LIMIT ?1
+                             )
+                             DELETE FROM pending_content_releases
+                             WHERE content_id IN (SELECT content_id FROM batch)",
+                            [DEFAULT_COMPACT_RELEASE_LIMIT as i64],
+                        )?;
+                        tx.commit().map_err(StoreError::CommitUnknown)?;
+                        Ok(count as u64)
+                    })
+                    .await?;
+                if deleted == 0 {
+                    break;
+                }
+                released_content_rows = released_content_rows.saturating_add(deleted);
             }
-            released_content_rows = released_content_rows.saturating_add(deleted);
         }
 
         for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
             let candidates = self
                 .log
                 .connection
-                .run(|connection| {
+                .read(|connection| {
                     crate::content::packs::fetch_pack_candidates(
                         connection,
                         crate::content::packs::PACK_MIN_ROWS_COMPACT,
@@ -452,7 +465,7 @@ impl RootStore {
             let candidates = self
                 .log
                 .connection
-                .run(|connection| crate::content::packs::fetch_app_pack_candidates(connection))
+                .read(|connection| crate::content::packs::fetch_app_pack_candidates(connection))
                 .await?;
             let Some(candidates) = candidates else {
                 break;
@@ -471,11 +484,28 @@ impl RootStore {
             let fetch = self
                 .log
                 .connection
-                .run(crate::content::packs::fetch_repack_candidates)
+                .read(|connection| crate::content::packs::fetch_repack_candidates(connection))
                 .await?;
             match fetch {
-                crate::content::packs::RepackFetch::Done => break,
-                crate::content::packs::RepackFetch::AdvancedOnly => continue,
+                crate::content::packs::RepackFetch::Done { reset_cursor } => {
+                    if reset_cursor {
+                        self.log
+                            .connection
+                            .run(|connection| {
+                                crate::content::packs::set_repack_cursor(connection, 0)
+                            })
+                            .await?;
+                    }
+                    break;
+                }
+                crate::content::packs::RepackFetch::AdvanceCursor(next_cursor) => {
+                    self.log
+                        .connection
+                        .run(move |connection| {
+                            crate::content::packs::set_repack_cursor(connection, next_cursor)
+                        })
+                        .await?;
+                }
                 crate::content::packs::RepackFetch::Ready(candidates) => {
                     let prepared = tokio::task::spawn_blocking(move || {
                         crate::content::packs::build_repack(candidates)
@@ -495,7 +525,7 @@ impl RootStore {
             let orphan_ids = self
                 .log
                 .connection
-                .run(|connection| crate::content::packs::list_orphan_pack_ids(connection, 256))
+                .read(|connection| crate::content::packs::list_orphan_pack_ids(connection, 256))
                 .await?;
             if orphan_ids.is_empty() {
                 break;
@@ -514,31 +544,41 @@ impl RootStore {
         }
 
         let mut vacuumed_pages = 0u64;
-        for _ in 0..DEFAULT_COMPACT_VACUUM_STEPS {
-            let reclaimed = self
-                .log
-                .connection
-                .run(|connection| {
-                    let mode: i64 =
-                        connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-                    if mode != 2 {
-                        return Ok(0u64);
-                    }
-                    let free_before: i64 =
-                        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                    if free_before <= 0 {
-                        return Ok(0u64);
-                    }
-                    material::incremental_vacuum(connection, DEFAULT_COMPACT_VACUUM_PAGES)?;
-                    let free_after: i64 =
-                        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                    Ok((free_before - free_after).max(0) as u64)
-                })
-                .await?;
-            if reclaimed == 0 {
-                break;
+        let can_incremental_vacuum = self
+            .log
+            .connection
+            .read(|connection| {
+                let mode: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+                if mode != 2 {
+                    return Ok(false);
+                }
+                let free: i64 =
+                    connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                Ok(free > 0)
+            })
+            .await?;
+        if can_incremental_vacuum {
+            for _ in 0..DEFAULT_COMPACT_VACUUM_STEPS {
+                let reclaimed = self
+                    .log
+                    .connection
+                    .run(|connection| {
+                        let free_before: i64 =
+                            connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                        if free_before <= 0 {
+                            return Ok(0u64);
+                        }
+                        material::incremental_vacuum(connection, DEFAULT_COMPACT_VACUUM_PAGES)?;
+                        let free_after: i64 =
+                            connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                        Ok((free_before - free_after).max(0) as u64)
+                    })
+                    .await?;
+                if reclaimed == 0 {
+                    break;
+                }
+                vacuumed_pages = vacuumed_pages.saturating_add(reclaimed);
             }
-            vacuumed_pages = vacuumed_pages.saturating_add(reclaimed);
         }
 
         // In-place pointer updates (content_packs and Recall block repacks) leave sparsely
@@ -575,11 +615,15 @@ impl RootStore {
             }
         }
 
+        self.log
+            .connection
+            .checkpoint_truncate_best_effort()
+            .await?;
+        self.log.connection.shrink_memory_all().await?;
         let (remaining_freelist_bytes, remaining_pending_releases) = self
             .log
             .connection
-            .run(|connection| {
-                let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            .read(|connection| {
                 let page_size: i64 =
                     connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
                 let remaining_free: i64 =
@@ -2259,6 +2303,174 @@ mod tests {
                 crate::connection::StorageChangesSince::RequiresFullRescan { .. }
             ),
             "subsequent compact_storage must stay a no-op once Recall B-tree is compact"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_and_repack_orphan_gc_preserve_zero_tearing_and_aba() {
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let store = Arc::new(RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap());
+
+        let mut live_items: Vec<(i64, String, Vec<u8>)> = Vec::new();
+        let mut dead_ids: Vec<i64> = Vec::new();
+
+        // Populate 180 distinct compressible payloads (~4 KiB each) and pack them.
+        let inserted: Vec<(i64, String, Vec<u8>, bool)> = store
+            .log
+            .connection
+            .run(|conn| {
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                let mut rows = Vec::new();
+                for i in 0..180usize {
+                    // Use distinct per-row patterns so compressed pack stays large enough to trigger repack savings.
+                    let mut body = Vec::with_capacity(4096);
+                    body.extend_from_slice(format!(r#"{{"idx":{i},"pad":""#).as_bytes());
+                    let mut x =
+                        (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+                    while body.len() < 4000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let ch = b'a' + (x % 26) as u8;
+                        body.push(ch);
+                        body.push(ch);
+                    }
+                    body.extend_from_slice(br#""}"#);
+                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                    let id = crate::content::put(&tx, &sha, &body)?;
+                    let keep = i % 5 == 0;
+                    rows.push((id, sha, body, keep));
+                }
+                tx.commit().map_err(StoreError::CommitUnknown)?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+
+        for (id, sha, body, keep) in inserted {
+            if keep {
+                live_items.push((id, sha, body));
+            } else {
+                dead_ids.push(id);
+            }
+        }
+
+        // First compact packs rows into content_packs.
+        store.compact_storage().await.unwrap();
+        let old_pack_id: i64 = store
+            .log
+            .connection
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM content_packs WHERE owned_by_apps = 0",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(
+            old_pack_id > 0,
+            "initial compact_storage must create a content pack"
+        );
+
+        // Delete 80% of rows so the pack becomes sparse (< 50% live) and triggers repack + orphan GC.
+        let dead_count = dead_ids.len();
+        store
+            .log
+            .connection
+            .run(move |conn| {
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                for id in dead_ids {
+                    tx.execute("DELETE FROM contents WHERE id = ?1", [id])?;
+                }
+                tx.commit().map_err(StoreError::CommitUnknown)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(dead_count > 100);
+
+        let live_shared = Arc::new(live_items);
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for worker in 0..4usize {
+            let s = Arc::clone(&store);
+            let items = Arc::clone(&live_shared);
+            let flag = Arc::clone(&done);
+            readers.push(tokio::spawn(async move {
+                let mut iter = 0usize;
+                while !flag.load(Ordering::Acquire) || iter < 60 {
+                    let (id, sha, expected) = &items[(iter + worker * 7) % items.len()];
+                    let sha_c = sha.clone();
+                    let expected_c = expected.clone();
+                    let id_c = *id;
+                    s.log
+                        .connection
+                        .read(move |conn| {
+                            let got = crate::content::read(conn, &sha_c)?.ok_or_else(|| {
+                                StoreError::InvalidTransition("live packed row vanished".into())
+                            })?;
+                            assert_eq!(got, expected_c, "content::read bytes mismatch");
+
+                            let mut r = crate::content::open_by_id(conn, id_c)?;
+                            let mut buf = Vec::new();
+                            r.read_to_end(&mut buf)?;
+                            r.close()?;
+                            assert_eq!(buf, expected_c, "content::open_by_id bytes mismatch");
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    iter += 1;
+                }
+            }));
+        }
+
+        // Concurrently run multiple compact_storage passes driving release + repack + reader barrier + orphan GC.
+        for _ in 0..4 {
+            store.compact_storage().await.unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for h in readers {
+            h.await.unwrap();
+        }
+
+        let (old_exists, max_pack_after): (bool, i64) = store
+            .log
+            .connection
+            .read(move |conn| {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM content_packs WHERE id = ?1)",
+                    [old_pack_id],
+                    |r| r.get(0),
+                )?;
+                let max_id: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM content_packs WHERE owned_by_apps = 0",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((exists, max_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !old_exists,
+            "repacked orphan pack {old_pack_id} must be deleted"
+        );
+        assert!(
+            max_pack_after > old_pack_id,
+            "live rows must relocate into a fresh pack"
         );
     }
 }

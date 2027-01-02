@@ -48,7 +48,7 @@ pub use maka_remote_pairing::{
     DeviceIdentity, PairingNameError, RelayEndpoint, directory::*, validate_pairing_name,
 };
 pub use maka_remote_transport::{
-    ConnectionStats, OPEN_BI_TIMEOUT, PathSummary, SLEEP_WATCH_TICK, ServerProfile,
-    ServerRelayTarget, StreamBudgetExhausted, TlsTrust, sleep_resume_detected,
-    transport_diagnostic,
+    ConnectionStats, NetworkChangeWatcher, OPEN_BI_TIMEOUT, PathSummary, QUIC_KEEP_ALIVE_INTERVAL,
+    QUIC_MAX_IDLE_TIMEOUT, SLEEP_WATCH_TICK, ServerProfile, ServerRelayTarget,
+    StreamBudgetExhausted, TlsTrust, sleep_resume_detected, transport_diagnostic,
 };

@@ -26,8 +26,8 @@ pub(crate) mod refresh;
 
 use diagnostics::Trace;
 use maka_remote_client::{
-    ConnectionStats, DialStage, FleetRouter, HostProfile, MirrorRequest, PairingDevice,
-    PairingNameError, PendingOperationJournal, PendingPairing, RelayAuthorization,
+    ConnectionStats, DialStage, FleetRouter, HostProfile, HostReachability, MirrorRequest,
+    PairingDevice, PairingNameError, PendingOperationJournal, PendingPairing, RelayAuthorization,
     RemoteCallHandle, RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId,
     SavedHosts, ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory,
     ServerEnrollment, ServerHostEntry, TlsTrust, validate_pairing_name,
@@ -1155,18 +1155,33 @@ impl Bridge {
                 self.remove(&root_id).await
             }
             "ios.networkChange" => {
-                let calls = {
-                    let _state = self.state.lock().await;
-                    self.fleet
+                let (calls, server) = {
+                    let state = self.state.lock().await;
+                    let calls = self
+                        .fleet
                         .roots()
                         .iter()
                         .map(|root| self.fleet.remote_calls(root))
                         .collect::<Result<Vec<_>, _>>()
-                        .map_err(error)?
+                        .map_err(error)?;
+                    let server = state
+                        .server
+                        .as_ref()
+                        .map(|joined| joined.connection.clone());
+                    (calls, server)
                 };
+                let mut tasks = tokio::task::JoinSet::new();
                 for calls in calls {
-                    calls.network_change().await;
+                    tasks.spawn(async move {
+                        calls.network_change().await;
+                    });
                 }
+                if let Some(server) = server {
+                    tasks.spawn(async move {
+                        let _ = server.notify_network_change().await;
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
                 Ok(Value::Null)
             }
             "ios.setDictation" => self.set_dictation(decode(data)?).await,
@@ -1661,7 +1676,7 @@ impl Bridge {
             let state = self.state.lock().await;
             state.joined_server(generation)?.refresh.clone()
         };
-        let (directory, admissions, directory_attempt) = {
+        let (directory, admissions, control_only, directory_attempt) = {
             let _refresh = refresh.lock().await;
             let (server, initial, recovering) = {
                 let state = self.state.lock().await;
@@ -1777,9 +1792,11 @@ impl Bridge {
                     // A connection to a different peer must never back the new directory entry.
                     state.clear_admission(host.root_id.as_str());
                     self.remove_connection(&mut state, &host.root_id.clone().into());
-                } else if !host.online
-                    || previous.is_some_and(|old| old.authorization_id != host.authorization_id)
+                } else if previous.is_some_and(|old| old.authorization_id != host.authorization_id)
+                    || (!host.online && !state.connections.contains_key(root))
                 {
+                    // Transient control-plane heartbeat expiry (!host.online) must not tear down
+                    // a live healthy QUIC connection; only clear non-connected server admissions.
                     retired.push(host.root_id.clone().into());
                 }
             }
@@ -1801,22 +1818,52 @@ impl Bridge {
                 self.retire_server_host(&mut state, &root);
             }
             let mut admissions = Vec::new();
+            let mut control_only = Vec::new();
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
-                if host.online
-                    && !state.reconnect_paused(root, host.peer_id.as_str())
-                    && !state.connections.contains_key(root)
-                    && match state.admissions.get(root) {
-                        Some(Admission::Connecting(..)) => false,
-                        Some(Admission::Error {
-                            can_retry: false, ..
-                        }) => manual_root == Some(root),
-                        _ => true,
+                match host.reachability() {
+                    HostReachability::NativeRouteReady => {
+                        if !state.reconnect_paused(root, host.peer_id.as_str())
+                            && !state.connections.contains_key(root)
+                            && match state.admissions.get(root) {
+                                Some(Admission::Connecting(..)) => false,
+                                Some(Admission::Error {
+                                    can_retry: false, ..
+                                }) => manual_root == Some(root),
+                                _ => true,
+                            }
+                        {
+                            let cancel = self.shutdown.child_token();
+                            let id = state.start_admission(root, cancel.clone(), Authority::Server);
+                            admissions.push((host.clone(), id, cancel));
+                        }
                     }
-                {
-                    let cancel = self.shutdown.child_token();
-                    let id = state.start_admission(root, cancel.clone(), Authority::Server);
-                    admissions.push((host.clone(), id, cancel));
+                    HostReachability::ControlOnly => {
+                        // Host is heartbeat-online on the control plane but currently advertises
+                        // no native relay routes: surface NoNativeRoute without starting a futile
+                        // dial admission or touching PeerEndpoint.
+                        if !state.reconnect_paused(root, host.peer_id.as_str())
+                            && !state.connections.contains_key(root)
+                            && match state.admissions.get(root) {
+                                Some(Admission::Connecting(..)) => false,
+                                Some(Admission::Error {
+                                    can_retry: false, ..
+                                }) => manual_root == Some(root),
+                                _ => true,
+                            }
+                        {
+                            state.admissions.insert(
+                                root.to_owned(),
+                                Admission::Error {
+                                    reason: error(RemoteClientError::NoNativeRoute),
+                                    can_retry: true,
+                                    server_failure: Some(ServerConnectFailure::NoNativeRoute),
+                                },
+                            );
+                            control_only.push(host.clone());
+                        }
+                    }
+                    HostReachability::Offline => {}
                 }
             }
             let directory_attempt = observation.and_then(|mut log| {
@@ -1824,15 +1871,47 @@ impl Bridge {
                 if recovering {
                     log.trace.context["recovered"] = json!(true);
                 }
-                if !admissions.is_empty() || initial || recovering || manual_root.is_some() {
+                if !admissions.is_empty()
+                    || !control_only.is_empty()
+                    || initial
+                    || recovering
+                    || manual_root.is_some()
+                {
                     self.record_step(log.trace, "directory", log.started, "ok");
                 }
                 parent
             });
             state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
-            (directory, admissions, directory_attempt)
+            (directory, admissions, control_only, directory_attempt)
         };
+        for host in control_only {
+            let manual = manual_root == Some(host.root_id.as_str());
+            let mut trace = self
+                .trace(
+                    if manual { "serverManual" } else { "server" },
+                    host.root_id.as_str(),
+                )
+                .named(&host.display_name)
+                .peer(host.peer_id.as_str())
+                .candidates(&host.relay_urls, &[]);
+            if trace.epoch != 0 {
+                if let Some((epoch, parent)) = directory_attempt
+                    && epoch == trace.epoch
+                {
+                    trace.context["directoryAttempt"] = json!(parent);
+                }
+                trace.context["online"] = json!(host.online);
+                trace.context["lastHeartbeatAtMs"] = json!(host.last_heartbeat_at_ms);
+                trace.failure(&RemoteClientError::NoNativeRoute);
+                self.record_step(
+                    trace,
+                    "endpoint",
+                    Instant::now(),
+                    diagnostics::category(&RemoteClientError::NoNativeRoute),
+                );
+            }
+        }
         // Admissions are now fenced by id; a slow dial must not delay the next revocation.
         let mut dials = tokio::task::JoinSet::new();
         for (host, id, cancel) in admissions {

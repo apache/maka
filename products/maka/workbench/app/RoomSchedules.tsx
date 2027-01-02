@@ -57,6 +57,7 @@ import {
   resolveSecondaryTextStyle,
   resolveSectionHeaderStyle,
   resolveThemeNominalRadius,
+  useDelayedLoading,
   useResolvedTheme,
 } from '@maka-agent/ui';
 
@@ -64,16 +65,21 @@ type AgentScheduleScriptTestResult = ServiceMethods['agent']['testScheduleScript
 
 export function useRoomSchedules(host: Host, roomId: () => string, enabled: () => boolean) {
   const tasks = signal<AgentScheduledSummary[]>([]);
-  const loading = signal(true);
+  const loading = signal(false);
   const error = createText();
   const generation = signal(0);
+  let loadedRoomId = '';
   effect(() => {
     const id = roomId();
     generation();
-    if (!enabled() || !id) {
+    if (!id || id !== loadedRoomId) {
+      loadedRoomId = id;
       tasks.set([]);
-      loading.set(false);
       error.set('');
+      loading.set(false);
+    }
+    if (!enabled() || !id) {
+      loading.set(false);
       return;
     }
     let active = true;
@@ -415,6 +421,7 @@ export function RoomScheduleEditorModal(props: {
   const theme = () => useResolvedTheme();
   const localTz = localTimeZone();
   const loading = signal(false);
+  const showLoading = useDelayedLoading(() => props.open() && loading());
   const loadError = createText();
   const saveError = createText();
   const conflict = signal(false);
@@ -555,85 +562,84 @@ export function RoomScheduleEditorModal(props: {
   };
 
   return (
-    <If when={props.open()}>
-      <ModalDialog
-        size="editor"
-        height={800}
-        accessibilityLabel={tr(props.taskId() ? 'Edit scheduled message' : 'New scheduled message')}
-        onCancel={() => {
-          if (!pending()) props.onClose();
-        }}
-      >
-        <View style={{ flex: 1, minHeight: 0 }}>
-          <If when={loading()}>
-            <LoadingIndicator
-              label={tr('Loading…')}
-              color={resolveReadableToneForeground(
-                theme().colors.muted,
-                theme().surfaces.sheet.background,
-                theme(),
-              )}
-            />
-          </If>
-          <If when={Boolean(loadError())}>
-            <View style={{ gap: 8, padding: 16 }}>
-              <Text
-                style={{
-                  fontSize: FONT_SIZES.body,
-                  lineHeight: theme().terminal ? 16 : 20,
-                  color: resolveReadableToneForeground(
-                    theme().colors.danger,
-                    theme().surfaces.sheet.background,
-                    theme(),
-                  ),
-                }}
-              >
-                {loadError()}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <Button
-                  label={tr('Retry')}
-                  emphasis="quiet"
-                  onPress={() => reloadKey.set(reloadKey() + 1)}
-                />
-                <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
-              </View>
+    <ModalDialog
+      open={props.open()}
+      size="editor"
+      height={800}
+      accessibilityLabel={tr(props.taskId() ? 'Edit scheduled message' : 'New scheduled message')}
+      onCancel={() => {
+        if (!pending()) props.onClose();
+      }}
+    >
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <If when={showLoading()}>
+          <LoadingIndicator
+            label={tr('Loading…')}
+            color={resolveReadableToneForeground(
+              theme().colors.muted,
+              theme().surfaces.sheet.background,
+              theme(),
+            )}
+          />
+        </If>
+        <If when={!showLoading() && Boolean(loadError())}>
+          <View style={{ gap: 8, padding: 16 }}>
+            <Text
+              style={{
+                fontSize: FONT_SIZES.body,
+                lineHeight: theme().terminal ? 16 : 20,
+                color: resolveReadableToneForeground(
+                  theme().colors.danger,
+                  theme().surfaces.sheet.background,
+                  theme(),
+                ),
+              }}
+            >
+              {loadError()}
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Button
+                label={tr('Retry')}
+                emphasis="quiet"
+                onPress={() => reloadKey.set(reloadKey() + 1)}
+              />
+              <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
             </View>
-          </If>
-          <If when={Boolean(editor()) && Boolean(draft())}>
-            <AutomationEditor
-              session={editor()!}
-              draft={() => draft() ?? editor()!.initial}
-              sessions={() => []}
-              hasMoreSessions={() => false}
-              loadingSessions={() => false}
-              sessionAutoLoadPaused={() => false}
-              sessionLoadError={() => ''}
-              loadMoreSessions={() => {}}
-              retrySessions={() => {}}
-              onOpenSessions={() => {}}
-              pending={pending}
-              saveError={saveError}
-              conflict={conflict}
-              onDraftChange={(next) => draft.set(next)}
-              onSave={save}
-              onReloadConflict={() => reloadKey.set(reloadKey() + 1)}
-              onCancel={() => {
-                if (!pending()) props.onClose();
-              }}
-              onTestScript={testScript}
-              scriptTest={scriptTest}
-              room={{
-                id: props.sessionId,
-                title: props.roomTitle(),
-                members: props.members,
-                name: props.name,
-              }}
-            />
-          </If>
-        </View>
-      </ModalDialog>
-    </If>
+          </View>
+        </If>
+        <If when={!showLoading() && Boolean(editor()) && Boolean(draft())}>
+          <AutomationEditor
+            session={editor()!}
+            draft={() => draft() ?? editor()!.initial}
+            sessions={() => []}
+            hasMoreSessions={() => false}
+            loadingSessions={() => false}
+            sessionAutoLoadPaused={() => false}
+            sessionLoadError={() => ''}
+            loadMoreSessions={() => {}}
+            retrySessions={() => {}}
+            onOpenSessions={() => {}}
+            pending={pending}
+            saveError={saveError}
+            conflict={conflict}
+            onDraftChange={(next) => draft.set(next)}
+            onSave={save}
+            onReloadConflict={() => reloadKey.set(reloadKey() + 1)}
+            onCancel={() => {
+              if (!pending()) props.onClose();
+            }}
+            onTestScript={testScript}
+            scriptTest={scriptTest}
+            room={{
+              id: props.sessionId,
+              title: props.roomTitle(),
+              members: props.members,
+              name: props.name,
+            }}
+          />
+        </If>
+      </View>
+    </ModalDialog>
   );
 }
 
@@ -650,40 +656,39 @@ export function RoomSchedulesDialog(props: {
 }) {
   const theme = () => useResolvedTheme();
   return (
-    <If when={props.open()}>
-      <ModalDialog
-        size="form"
-        height={640}
-        accessibilityLabel={tr('Scheduled messages')}
-        onCancel={props.onClose}
-      >
-        <View style={{ flex: 1, minHeight: 0, gap: 10 }}>
-          <Text
-            style={{
-              fontSize: FONT_SIZES.body,
-              lineHeight: theme().terminal ? 16 : 20,
-              color: theme().colors.text,
-              fontWeight: FONT_WEIGHTS.semibold,
-            }}
-          >
-            {tr('Scheduled messages')}
-          </Text>
-          <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingRight: 4 }}>
-            <RoomScheduledPanel
-              host={props.host}
-              tasks={props.tasks}
-              loading={props.loading}
-              error={props.error}
-              onRetry={props.onRetry}
-              onNew={props.onNew}
-              onEdit={props.onEdit}
-            />
-          </Scroll>
-          <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-            <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
-          </View>
+    <ModalDialog
+      open={props.open()}
+      size="form"
+      height={640}
+      accessibilityLabel={tr('Scheduled messages')}
+      onCancel={props.onClose}
+    >
+      <View style={{ flex: 1, minHeight: 0, gap: 10 }}>
+        <Text
+          style={{
+            fontSize: FONT_SIZES.body,
+            lineHeight: theme().terminal ? 16 : 20,
+            color: theme().colors.text,
+            fontWeight: FONT_WEIGHTS.semibold,
+          }}
+        >
+          {tr('Scheduled messages')}
+        </Text>
+        <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingRight: 4 }}>
+          <RoomScheduledPanel
+            host={props.host}
+            tasks={props.tasks}
+            loading={props.loading}
+            error={props.error}
+            onRetry={props.onRetry}
+            onNew={props.onNew}
+            onEdit={props.onEdit}
+          />
+        </Scroll>
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+          <Button label={tr('Close')} emphasis="quiet" onPress={props.onClose} />
         </View>
-      </ModalDialog>
-    </If>
+      </View>
+    </ModalDialog>
   );
 }

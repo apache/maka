@@ -118,6 +118,26 @@ pub trait NativeCallAccess: Access {
         budget: usize,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>>;
+    fn human_handover_completed<'a>(
+        &'a self,
+        _request: &'a str,
+    ) -> BoxFuture<'a, Result<InteractionRecord, ToolError>> {
+        Box::pin(async {
+            Err(ToolError::Failed(
+                "Human handover settlement is unavailable in this context".into(),
+            ))
+        })
+    }
+    fn human_handover_timed_out<'a>(
+        &'a self,
+        _request: &'a str,
+    ) -> BoxFuture<'a, Result<InteractionRecord, ToolError>> {
+        Box::pin(async {
+            Err(ToolError::Failed(
+                "Human handover timeout settlement is unavailable in this context".into(),
+            ))
+        })
+    }
 }
 
 /// Read-only policy for an already owned audio output. It cannot admit input

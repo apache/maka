@@ -44,13 +44,13 @@ import {
 import {
   AlertDialog,
   ContextMenu,
-  Dialog,
   Input,
   MenuButton,
   NavPage,
   TextView,
   type TextViewRef,
 } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import { Share } from 'nsh-extra';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
 import { Markdown } from '../CodeBlockModal';
@@ -408,6 +408,7 @@ function CatalogSearchBridge(props: { search: Signal<string>; onChange: (value: 
       initialQuery={initialQuery()}
       placeholder={tr('Search notes')}
       onQuery={({ value }) => {
+        if (value === props.search()) return;
         if (value) initialQuery.set(undefined);
         props.onChange(value);
       }}
@@ -591,6 +592,7 @@ function NotesList(props: {
   const showEmpty = () => hasLoaded() && items().length === 0;
   const footerHeight = () =>
     Math.max(footerBaseHeight, type.footnote.lineHeight * fontScale() + 20);
+  const listBottomPadding = () => footerHeight() + insets().bottom + 12;
 
   return (
     <View style={{ flex: 1 }}>
@@ -656,26 +658,28 @@ function NotesList(props: {
         </View>
       </If>
 
-      <If when={showColdSkeleton()}>
-        <View style={{ paddingTop: 12 }}>
-          <ListSkeleton />
-        </View>
-      </If>
-
-      <If when={showColdError()}>
-        <View style={{ flex: 1, paddingTop: 24 }}>
-          <EmptyState
-            icon="file"
-            title={tr('Could not load notes.')}
-            actionTitle={tr('Retry')}
-            onAction={props.onReload}
-          />
-        </View>
-      </If>
-
-      <If when={showEmpty()}>
-        <View style={{ flex: 1, paddingTop: 24 }}>
-          <If when={activeQuery()}>
+      <If when={items().length === 0}>
+        <Scroll
+          style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+          contentStyle={{
+            paddingTop: showColdSkeleton() ? 12 : 24,
+            paddingBottom: hasLoaded() ? listBottomPadding() : 0,
+          }}
+        >
+          <If when={showColdSkeleton()}>
+            <ListSkeleton />
+          </If>
+          <If when={showColdError()}>
+            <EmptyState
+              icon="file"
+              title={tr('Could not load notes.')}
+              actionTitle={tr('Retry')}
+              onAction={props.onReload}
+            />
+          </If>
+          <If when={showEmpty() && activeQuery()}>
             <EmptyState
               icon="search"
               title={tr('No notes matching “{query}”', { query: activeQuery() })}
@@ -683,7 +687,7 @@ function NotesList(props: {
               onAction={() => props.onChangeSearch('')}
             />
           </If>
-          <If when={!activeQuery() && folder()}>
+          <If when={showEmpty() && !activeQuery() && folder()}>
             <EmptyState
               icon="folder"
               title={tr('No notes in this folder')}
@@ -691,7 +695,7 @@ function NotesList(props: {
               onAction={() => folder.set(null)}
             />
           </If>
-          <If when={!activeQuery() && !folder()}>
+          <If when={showEmpty() && !activeQuery() && !folder()}>
             <EmptyState
               icon="file"
               title={tr('No notes')}
@@ -702,7 +706,7 @@ function NotesList(props: {
               onAction={props.onNewNote}
             />
           </If>
-        </View>
+        </Scroll>
       </If>
 
       <If when={hasLoaded() && items().length > 0}>
@@ -714,7 +718,7 @@ function NotesList(props: {
           keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 8,
-            paddingBottom: footerHeight() + insets().bottom + 12,
+            paddingBottom: listBottomPadding(),
           }}
           onScroll={({ offset, size, contentSize }) => {
             if (contentSize.height - (offset.y + size.height) < 200) {
@@ -1848,11 +1852,10 @@ function OutlineSheet(props: {
   const insets = safeAreaInsets();
   const isRemote = () => props.remote.length > 0;
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
       detents={['medium', 'large']}
       grabber
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Outline')}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -1925,7 +1928,7 @@ function OutlineSheet(props: {
           </InsetGroup>
         </Scroll>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 
@@ -1938,11 +1941,10 @@ function BacklinksSheet(props: {
   const insets = safeAreaInsets();
   const data = resource(() => queryNotes(props.target, 'backlinks', { id: props.id }));
   return (
-    <Dialog
+    <SheetDialog
       presentation="pageSheet"
       detents={['medium', 'large']}
       grabber
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Backlinks')}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -1987,7 +1989,7 @@ function BacklinksSheet(props: {
           </If>
         </Scroll>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 
@@ -2003,9 +2005,8 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
   });
   const size = signal({ width: 0, height: 0 });
   return (
-    <Dialog
+    <SheetDialog
       presentation="fullScreen"
-      animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={props.item.name}
       onOpenChange={({ open }) => {
         if (!open) props.close();
@@ -2064,7 +2065,7 @@ function NotePicture(props: { target: NotesConnection; item: Picture; close: () 
           </If>
         </View>
       </View>
-    </Dialog>
+    </SheetDialog>
   );
 }
 

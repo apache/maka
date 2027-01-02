@@ -29,8 +29,8 @@ import {
   type UiHost,
   type UiToolProps,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { createHost, HostProvider } from '../../../shared/ui/host';
+import { tr } from '../../../shared/ui/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
 import { NotesToolCard, type NotesToolMethod } from './NotesToolCard';
@@ -45,6 +45,7 @@ import {
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const host = createHost(context.host);
   const store = createPersonalNotesStore(host);
+  let retry: ReturnType<typeof store.refresh> | undefined;
   // Derive Stage target dynamically from the active deployment instance path (never hardcode).
   const stageTarget = { path: [...context.instance], id: 'notes' };
 
@@ -65,6 +66,12 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
         },
         async search(query: string, ctx: StageSearchContext): Promise<readonly StageSearchItem[]> {
           await store.ready;
+          if (store.listError() !== null) {
+            retry ??= store.refresh().finally(() => {
+              retry = undefined;
+            });
+            await retry;
+          }
           const items: StageSearchItem[] = store.searchPersonal(query, 6).map((note) => ({
             id: `note:${note.id}`,
             title: note.title,

@@ -371,11 +371,103 @@ export function transcriptErrorMessage<TError>(state: TranscriptState<TError>): 
 export function nextTranscriptRetryAfterWatchPage(
   current: TranscriptRetryBudget,
   pageKind: string,
-  advancedEvents: boolean,
+  advanced: boolean,
   needsHistoryFollow: boolean,
 ): TranscriptRetryBudget {
-  if (pageKind === 'events' && advancedEvents && !needsHistoryFollow) return 'immediate';
+  if (
+    (pageKind === 'events' ||
+      pageKind === 'queue' ||
+      pageKind === 'interactions' ||
+      pageKind === 'preview') &&
+    advanced &&
+    !needsHistoryFollow
+  ) {
+    return 'immediate';
+  }
   return current;
+}
+
+export type WatchStreamProgressTracker = {
+  noteQueue(revision: number): boolean;
+  noteInteractions(revision: number): boolean;
+  notePreview(key: string | null): boolean;
+};
+
+export function createWatchStreamProgressTracker(): WatchStreamProgressTracker {
+  let baselineQueue: number | null = null;
+  let baselineInteractions: number | null = null;
+  let seenPreview = false;
+  let baselinePreview: string | null = null;
+  return {
+    noteQueue(revision: number): boolean {
+      if (baselineQueue === null) {
+        baselineQueue = revision;
+        return false;
+      }
+      if (revision > baselineQueue) {
+        baselineQueue = revision;
+        return true;
+      }
+      return false;
+    },
+    noteInteractions(revision: number): boolean {
+      if (baselineInteractions === null) {
+        baselineInteractions = revision;
+        return false;
+      }
+      if (revision > baselineInteractions) {
+        baselineInteractions = revision;
+        return true;
+      }
+      return false;
+    },
+    notePreview(key: string | null): boolean {
+      if (!seenPreview) {
+        seenPreview = true;
+        baselinePreview = key;
+        return false;
+      }
+      const advanced = key !== null && baselinePreview !== null && key !== baselinePreview;
+      baselinePreview = key;
+      return advanced;
+    },
+  };
+}
+
+export function nextRunBackendOnOpened<TBackend>(input: {
+  currentRunId: string | null;
+  currentRunBackend: TBackend | null;
+  openedRunId: string;
+  openedBackend?: TBackend | null;
+}): TBackend | null {
+  if (input.openedBackend != null) {
+    return input.openedBackend;
+  }
+  if (input.currentRunId === input.openedRunId && input.currentRunBackend !== null) {
+    return input.currentRunBackend;
+  }
+  return null;
+}
+
+export function nextRunBackendOnExecution<TBackend>(input: {
+  currentRunId: string | null;
+  currentRunBackend: TBackend | null;
+  executionRunId: string;
+}): TBackend | null {
+  if (input.currentRunId === input.executionRunId && input.currentRunBackend !== null) {
+    return input.currentRunBackend;
+  }
+  return null;
+}
+
+export function shouldObserveForRunBackend(input: {
+  runId: string;
+  runBackend: unknown;
+  pendingObserve: boolean;
+  settledNoBackendRunId: string | null;
+}): boolean {
+  if (input.runBackend !== null || input.pendingObserve) return false;
+  return input.settledNoBackendRunId !== input.runId;
 }
 
 export type HistoryFollowProgress = {
@@ -419,6 +511,7 @@ export function createTranscriptRecovery<TError = string>(options: {
   formatError: (reason: unknown) => TError;
   endedMessage: () => TError;
   delayMs?: number;
+  transientGraceMs?: number;
   scheduleDelay?: (ms: number, onDone: () => void) => () => void;
 }): TranscriptRecovery {
   let alive = true;
@@ -433,11 +526,27 @@ export function createTranscriptRecovery<TError = string>(options: {
   };
 
   const delayMs = options.delayMs ?? 2000;
+  const transientGraceMs = options.transientGraceMs ?? 0;
   const scheduleDelay =
     options.scheduleDelay ??
     ((ms, onDone) => {
       const timer = setTimeout(onDone, ms);
       return () => clearTimeout(timer);
+    });
+  const waitDelay = (ms: number) =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        wakeReconnect = null;
+        resolve();
+      };
+      const cancel = scheduleDelay(ms, finish);
+      wakeReconnect = () => {
+        cancel();
+        finish();
+      };
     });
 
   const noteHistoryFollow = (progress: HistoryFollowProgress) => {
@@ -475,25 +584,18 @@ export function createTranscriptRecovery<TError = string>(options: {
             retryBudget = 'delayed';
             continue;
           }
+          if (retryBudget === 'immediate' && transientGraceMs > 0) {
+            retryBudget = 'delayed';
+            await waitDelay(transientGraceMs);
+            if (!alive) return;
+            continue;
+          }
           const message = options.formatError(reason);
           options.onFailure?.(message);
           setStatus({ kind: 'failed', message });
           if (retryBudget === 'manual') return;
           retryBudget = 'manual';
-          await new Promise<void>((resolve) => {
-            let settled = false;
-            const finish = () => {
-              if (settled) return;
-              settled = true;
-              wakeReconnect = null;
-              resolve();
-            };
-            const cancel = scheduleDelay(delayMs, finish);
-            wakeReconnect = () => {
-              cancel();
-              finish();
-            };
-          });
+          await waitDelay(delayMs);
           if (!alive) return;
         }
       }

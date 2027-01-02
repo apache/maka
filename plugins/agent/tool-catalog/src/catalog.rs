@@ -272,6 +272,20 @@ impl ToolCatalog {
         self.clone()
     }
 
+    pub fn with_definition_projections(mut self, projections: &Self) -> Self {
+        for (name, projection) in projections.entries.iter() {
+            if let Some(entry) = self.entries.get(name) {
+                let projected = RegisteredTool {
+                    definition: projection.definition.clone(),
+                    validator: projection.validator.clone(),
+                    ..(**entry).clone()
+                };
+                Arc::make_mut(&mut self.entries).insert(name.clone(), Arc::new(projected));
+            }
+        }
+        self
+    }
+
     pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
         self.entries
             .get(name)

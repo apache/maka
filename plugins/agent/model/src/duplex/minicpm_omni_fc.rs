@@ -17,6 +17,13 @@
  * under the License.
  */
 use super::*;
+use std::collections::VecDeque;
+
+// Keep per-unit non-spoken decode (tool calls / thinking) within the 1s real-time audio budget
+// in both audio and omni modes, preventing playout underruns while speaking.
+const NON_SPOKEN_BUDGETS_WHILE_SPEAKING: [u32; 1] = [10];
+// Safeguard against a runaway speaking turn without turn_eos starving a completed tool result.
+const MAX_DEFERRED_TOOL_RESULT_UNITS: u8 = 8;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum InputMode {
@@ -56,6 +63,10 @@ pub struct MiniCpmOmniFc {
     speech: BTreeMap<u64, Speech>,
     awaiting_receipt: BTreeSet<String>,
     committed: Option<u64>,
+    turn_open: bool,
+    last_spoken_end: Option<u64>,
+    deferred_tool_results: VecDeque<Value>,
+    deferred_slot_eos: u8,
 }
 
 fn extract_limit(v: &Value) -> Option<u32> {
@@ -112,6 +123,11 @@ impl MiniCpmOmniFc {
 
     fn in_flight_units_settled(&self) -> bool {
         self.committed.map_or(0, |v| v + 1) >= self.next
+    }
+
+    fn flush_deferred_tool_results(&mut self, out: &mut Batch) {
+        self.deferred_slot_eos = 0;
+        out.send.extend(self.deferred_tool_results.drain(..));
     }
 
     fn flush_confirmed_speech_for_drain(&mut self, out: &mut Batch) {
@@ -256,7 +272,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 "mode":"full_duplex","fc_duplex":true,"input_mode":match self.mode { InputMode::Audio=>"audio",InputMode::Omni=>"omni"},
                 "use_tts":true,"generate_audio":true,
                 "system":{"segments":[{"kind":"text","text":setup.system}],"tools":tools},
-                "config":{"decoding_policy":"constrained_decoding"}
+                "config":{
+                    "decoding_policy":"constrained_decoding",
+                    "unit_policy":{"non_spoken_budgets_while_speaking":NON_SPOKEN_BUDGETS_WHILE_SPEAKING}
+                }
             }
         }))
     }
@@ -273,6 +292,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         let mut out = Batch::default();
         self.draining = true;
         self.ready = false;
+        self.turn_open = false;
+        // Draining stops new input.append units, so deferred tool results cannot be consumed on this socket.
+        self.deferred_slot_eos = 0;
+        self.deferred_tool_results.clear();
         self.maybe_finish_drain(&mut out);
         Ok(out)
     }
@@ -294,8 +317,10 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
         let mut out = Batch::send(json!({"type":"input.append","input":input}));
         if media.force_listen {
             self.muted_before = self.next;
+            self.turn_open = false;
             self.settle(&mut out, Some(unit));
             self.speech.clear();
+            self.flush_deferred_tool_results(&mut out);
         }
         Ok(out)
     }
@@ -317,9 +342,13 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 }
                 self.returned.insert(id.clone());
                 self.awaiting_receipt.insert(id.clone());
-                Ok(Batch::send(
-                    json!({"type":"input.tool_result","tool_call_id":id,"content":text}),
-                ))
+                let frame = json!({"type":"input.tool_result","tool_call_id":id,"content":text});
+                if self.turn_open && !self.draining {
+                    self.deferred_tool_results.push_back(frame);
+                    Ok(Batch::default())
+                } else {
+                    Ok(Batch::send(frame))
+                }
             }
             _ => Err("unsupported FC context".into()),
         }
@@ -408,6 +437,11 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
                 if unit < self.muted_before {
                     return Ok(out);
                 }
+                if self.last_spoken_end.is_none_or(|end| unit > end)
+                    && self.committed.is_none_or(|last| unit > last)
+                {
+                    self.turn_open = true;
+                }
                 if v["audio"].is_string() {
                     if number(&v, "sample_rate")? != 24000 {
                         return Err("unexpected FC audio rate".into());
@@ -441,15 +475,34 @@ impl RealtimeModelAdapter for MiniCpmOmniFc {
             "response.spoken.end" => {
                 let reason = field(&v, "reason")?;
                 let unit = number(&v, "unit_index")?;
-                if reason == "turn_eos" && unit >= self.muted_before {
+                self.last_spoken_end = Some(self.last_spoken_end.map_or(unit, |end| end.max(unit)));
+                let state = if unit < self.muted_before {
+                    FcTurnState::Listening
+                } else {
+                    match reason {
+                        "slot_eos" | "tts_pad" => FcTurnState::Speaking,
+                        "turn_eos" => FcTurnState::TurnEnded,
+                        _ => FcTurnState::Listening,
+                    }
+                };
+                if state == FcTurnState::TurnEnded {
                     // FC can send the tail PCM after turn_eos, with no text in that unit.
                     self.speech.entry(unit).or_default().ends_turn = true;
                     self.settle(&mut out, None);
                 }
+                self.turn_open = state == FcTurnState::Speaking;
+                if !self.turn_open {
+                    self.flush_deferred_tool_results(&mut out);
+                } else if !self.deferred_tool_results.is_empty() {
+                    self.deferred_slot_eos = self.deferred_slot_eos.saturating_add(1);
+                    if self.deferred_slot_eos >= MAX_DEFERRED_TOOL_RESULT_UNITS {
+                        self.flush_deferred_tool_results(&mut out);
+                    }
+                }
                 out.events
                     .push(Event::ActivityHint(ActivityHint::FcDecision {
                         unit,
-                        listen: reason == "listen",
+                        state,
                     }));
             }
             "response.tool_call.done" => {

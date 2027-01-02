@@ -26,17 +26,14 @@ import type {
   UiMutation,
   UiService,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Output } from '../../../../products/maka/workbench/app/host';
-import { currentLocale, tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  formatQuickQaPrompt,
-  normalizeQuickQaQuote,
-} from '../../../../products/maka/workbench/app/quickQaSelection';
+import type { Output } from '../../../shared/ui/host';
+import { currentLocale, tr } from '../../../shared/ui/locale';
+import { formatQuickQaPrompt, normalizeQuickQaQuote } from '../../../shared/quickQaSelection';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
-} from '../../../../products/maka/workbench/app/quickToolsSettingsBus';
-import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
+} from '../../../shared/quickToolsSettingsBus';
+import { roomResult } from '../../../shared/ui/roomMessage';
 import {
   createQuickQuestionController,
   promoteQuickThread,
@@ -122,7 +119,7 @@ export function createQuickQaStore(agent: UiService) {
       .catch((reason) => syncFailure.set(reason));
   };
 
-  const formalQuestions = async (): Promise<AgentSession[]> => {
+  const formalQuestions = async (active: () => boolean = () => true): Promise<AgentSession[]> => {
     const matches: AgentSession[] = [];
     let position: AgentSessionPosition = { kind: 'start' };
     for (;;) {
@@ -131,6 +128,7 @@ export function createQuickQaStore(agent: UiService) {
         filter: 'all',
         position,
       })) as Output<'agent', 'list'>;
+      if (!active()) return [];
       matches.push(...result.sessions.filter((item) => item.labels.includes('quick-question')));
       if (!result.after) return matches;
       position = { kind: 'after', revision: result.revision, cursor: result.after };
@@ -189,11 +187,12 @@ export function createQuickQaStore(agent: UiService) {
 
   const loadHistory = async (stillActive: () => boolean) => {
     const request = ++loadingLibrary;
+    const active = () => request === loadingLibrary && stillActive();
     try {
       library.set([]);
       libraryStatus.set(tr('Loading…'));
-      const [sessions, local] = await Promise.all([formalQuestions(), question.list()]);
-      if (request !== loadingLibrary || !stillActive()) return;
+      const [sessions, local] = await Promise.all([formalQuestions(active), question.list(active)]);
+      if (!active()) return;
       const published = new Set(sessions.flatMap((item) => item.labels));
       const matches: QuickHistoryItem[] = [
         ...sessions,
@@ -209,7 +208,7 @@ export function createQuickQaStore(agent: UiService) {
       library.set(matches.sort((a, b) => b.updatedAt - a.updatedAt));
       libraryStatus.set(matches.length ? '' : tr('No conversations yet.'));
     } catch (reason) {
-      if (request === loadingLibrary) libraryStatus.set(String(reason));
+      if (active()) libraryStatus.set(String(reason));
     }
   };
 

@@ -64,6 +64,7 @@ use uuid::Uuid;
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
     pub(crate) baka_memory_tool: bool,
+    pub(crate) notes_search_tool: bool,
     pub(crate) requires_turn: bool,
     selection: ServiceTool,
     binding: String,
@@ -113,6 +114,27 @@ impl SelectedTool {
             return Err("original native tool binding changed".into());
         }
         services.select_method(&self.selection.target, &self.selection.method)
+    }
+    pub(crate) async fn query_json(
+        &self,
+        services: &NativeServices,
+        stop: CancellationToken,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let services = self.services(services)?;
+        let request = services.request(Identity::Native, stop)?;
+        let result = request
+            .call_target(
+                &self.selection.target,
+                self.selection.method.clone(),
+                payload,
+                Attachments::default(),
+            )?
+            .await;
+        let cleanup = request.finish().await;
+        let value = result?;
+        cleanup?;
+        Ok(value)
     }
 }
 
@@ -482,21 +504,20 @@ struct PreparedServiceTool {
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
-    is_workspace_read: bool,
     error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
     mode: MethodMode,
     shell_input: Option<Arc<Value>>,
-    read_input: Option<Arc<Value>>,
 }
 
 /// Pre-validated, pre-compiled Host tool catalog reused across Runs without
 /// re-inlining schemas or recompiling JSON Schema validators.
 pub(crate) struct PreparedCatalog {
     run_base: ToolCatalog,
-    request_bound: std::collections::BTreeSet<String>,
+    dynamic_definitions: std::collections::BTreeSet<String>,
+    resources_only_reads: ToolCatalog,
     services: Vec<PreparedServiceTool>,
     tool_names: ToolNames,
 }
@@ -578,36 +599,30 @@ impl PreparedCatalog {
             })
     }
 
-    pub(crate) fn fixed_schema_tokens<'a>(
+    pub(crate) fn fixed_schema_tokens(
         &self,
         model: &crate::model::AcceptedModel,
         discovery: bool,
-        definitions: impl Iterator<Item = &'a ToolDefinition>,
+        resources_only: bool,
+        selected: &ToolCatalog,
     ) -> u64 {
-        if model.tool_mode == maka_agent_facts::execution::ToolMode::CodeMode {
-            return maka_tools::CodeCells::fixed_schema_tokens(model.code_language);
-        }
-        // The wire can gain loaded or dynamically bound tools at the step.
-        // Only charge the part of its initial surface already known here.
-        let mut direct = Vec::new();
-        let mut deferred = Vec::new();
-        for tool in definitions {
-            if !self.run_base.contains(&tool.name) || self.request_bound.contains(&tool.name) {
-                continue;
-            }
-            if discovery && !self.run_base.visible_before_search(&tool.name) {
-                deferred.push(tool.name.as_str());
-            } else {
-                direct.push(tool);
-            }
-        }
-        let search;
-        if !deferred.is_empty() {
-            deferred.retain(|name| !name.starts_with("mcp__"));
-            search = maka_tools::availability::Availability::search_definition(&deferred);
-            direct.push(&search);
-        }
-        maka_agent_facts::context::measure::json_tokens(&direct)
+        let catalog = selected.select(|name| {
+            self.run_base.contains(name) && !self.dynamic_definitions.contains(name)
+        });
+        let catalog = if resources_only {
+            catalog.with_definition_projections(&self.resources_only_reads)
+        } else {
+            catalog
+        };
+        let catalog = if discovery {
+            catalog.with_discovery()
+        } else {
+            catalog
+        };
+        let language = (model.tool_mode == maka_agent_facts::execution::ToolMode::CodeMode)
+            .then_some(model.code_language);
+        let definitions = maka_tools::CodeCells::initial_definitions(&catalog, language);
+        maka_agent_facts::context::measure::json_tokens(&definitions)
     }
 
     pub(crate) fn for_run(
@@ -619,7 +634,6 @@ impl PreparedCatalog {
         let mut web_bindings = std::collections::BTreeMap::<ServiceTarget, Vec<Service>>::new();
         let mut shell_bindings = Vec::new();
         let mut skill_bindings = Vec::new();
-        let mut read_bindings = Vec::new();
         let mut handlers = Vec::with_capacity(self.services.len());
         for template in &self.services {
             let service = template.bind(access.clone(), self.tool_names.clone());
@@ -643,17 +657,6 @@ impl PreparedCatalog {
                     .entry(template.selected.selection.target.clone())
                     .or_default()
                     .push(service.clone()),
-                ToolInput::Json if template.is_workspace_read => read_bindings.push((
-                    template.selected.selection.name.clone(),
-                    Arc::new(ReadResourceBinding {
-                        service: service.clone(),
-                        access: access.clone(),
-                        input: template
-                            .read_input
-                            .clone()
-                            .expect("workspace read tool captures input schema"),
-                    }),
-                )),
                 ToolInput::Json => {}
             }
             handlers.push((
@@ -691,10 +694,24 @@ impl PreparedCatalog {
                 .with_request_binding([name].into(), binding)
                 .map_err(|_| "agent_shell_binding_invalid")?;
         }
-        for (name, binding) in read_bindings {
-            catalog = catalog
-                .with_request_binding([name].into(), binding)
-                .map_err(|_| "agent_read_binding_invalid")?;
+        if access.resources_only() {
+            for definition in self.resources_only_reads.shared_definitions() {
+                let template = self
+                    .services
+                    .iter()
+                    .find(|tool| tool.selected.name() == definition.name)
+                    .expect("resource read service");
+                let handler = Arc::new(template.bind(access.clone(), self.tool_names.clone()));
+                catalog = catalog
+                    .with_request_binding(
+                        [definition.name.clone()].into(),
+                        Arc::new(ReadResourceBinding {
+                            handler,
+                            definition,
+                        }),
+                    )
+                    .map_err(|_| "agent_read_binding_invalid")?;
+            }
         }
         Ok(catalog)
     }
@@ -704,6 +721,7 @@ pub(crate) fn catalog(
     services: NativeServices,
     selected: &[ServiceTool],
     additional: Vec<ToolRegistration>,
+    request_projected: [ToolRegistration; 2],
     always_visible: &[&str],
 ) -> Result<Catalog, String> {
     let mut basis = Vec::new();
@@ -736,7 +754,12 @@ pub(crate) fn catalog(
         selected
             .iter()
             .map(|tool| tool.name.clone())
-            .chain(additional.iter().map(|tool| tool.definition.name.clone()))
+            .chain(
+                additional
+                    .iter()
+                    .chain(&request_projected)
+                    .map(|tool| tool.definition.name.clone()),
+            )
             .map(|name| {
                 let style = editing
                     .iter()
@@ -747,6 +770,11 @@ pub(crate) fn catalog(
             .collect::<Vec<_>>()
             .into(),
     );
+    let mut dynamic_definitions = request_projected
+        .iter()
+        .map(|tool| tool.definition.name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut resources_only_reads = Vec::new();
     let registrations = selected
         .iter()
         .map(|selection| {
@@ -849,6 +877,7 @@ pub(crate) fn catalog(
                     {
                         return Err("agent_shell_tool_contract_invalid".into());
                     }
+                    dynamic_definitions.insert(selection.name.clone());
                     shell::schema(method.input.as_ref().clone(), true)
                 }
                 ToolInput::Json => {
@@ -870,6 +899,7 @@ pub(crate) fn catalog(
                     {
                         return Err("agent_web_tool_contract_invalid".into());
                     }
+                    dynamic_definitions.insert(selection.name.clone());
                     maka_web_api::contract::model_input_schema(&selection.method)
                         .ok_or("agent_web_tool_method_invalid")?
                 }
@@ -892,6 +922,9 @@ pub(crate) fn catalog(
                     || (contract == agent_contract && selection.method == "manageMemory"),
                 baka_memory_tool: contract == agent_contract
                     && selection.method == "manageMemory",
+                notes_search_tool: contract.name == "maka.notes.Notes"
+                    && contract.version == 1
+                    && selection.method == "search",
                 discovery_group,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
@@ -933,7 +966,6 @@ pub(crate) fn catalog(
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
-                is_workspace_read,
                 error_contract: ResultErrorContract::for_contract(
                     contract,
                     &file_contract,
@@ -946,22 +978,23 @@ pub(crate) fn catalog(
                 mode: method.mode,
                 shell_input: (selection.input == ToolInput::Shell)
                     .then(|| Arc::new(method.input.as_ref().clone())),
-                read_input: is_workspace_read.then(|| Arc::new(input_schema.clone())),
             });
             basis.push(selected);
             let mut description = selection.description.clone();
-            if binding.contract() == &file_contract && selection.method == "read" {
+            if is_workspace_read {
                 description.push_str("\n\nAlso reads Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Pass page.next unchanged to continue reading.");
             }
             if contract == &process_contract {
                 let guidance = match selection.method.as_str() {
-                    "execute" => "\n\nFor slow or long-running commands, set run_in_background: true to start a background process and return a snapshot with ref for ProcessRead, ProcessInput, BackgroundTaskHealth or ProcessStop, or set timeout_ms to enforce a deadline.",
+                    "execute" => "\n\nFor slow or long-running commands, set run_in_background: true to start a background process and return a snapshot with ref for ProcessRead, ProcessInput, ProcessHandover, BackgroundTaskHealth or ProcessStop, or set timeout_ms to enforce a deadline.",
+                    "read" => "\n\nIf awaitingInput is present on an active PTY snapshot, call ProcessHandover so the user can enter credentials or confirmations directly in the terminal.",
+                    "handover" => "\n\nRequest human input directly in a background PTY (e.g. sudo password, SSH passphrase, 2FA, or interactive confirmation). Never ask the user to paste passwords into chat.",
                     "stop" => "\n\nPass the ref from a background Shell process snapshot (run_in_background: true).",
                     _ => "",
                 };
                 description.push_str(guidance);
             }
-            Ok(ToolRegistration {
+            let registration = ToolRegistration {
                 definition: ToolDefinition {
                     provider: None,
                     name: selection.name.clone(),
@@ -984,35 +1017,43 @@ pub(crate) fn catalog(
                     ToolSemantics::Parallel
                 },
                 handler: ToolHandler::Declaration(selection.name.clone()),
-            })
+            };
+            if is_workspace_read {
+                let mut resources_read = registration.clone();
+                let definition = &mut resources_read.definition;
+                definition.description = RESOURCES_ONLY_READ_DESCRIPTION.into();
+                definition.input_schema["properties"]["path"]["description"] = Value::String(
+                    "Maka resource URI only: maka://session/<id>, maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, archive:<event-id>, or page.next.".into(),
+                );
+                resources_only_reads.push(resources_read);
+            }
+            Ok(registration)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let compiled = ToolCatalog::new(registrations.into_iter().chain(additional))
-        .map_err(|_| "agent_tool_catalog_invalid")?;
+    let compiled = ToolCatalog::new(
+        registrations
+            .into_iter()
+            .chain(additional)
+            .chain(request_projected),
+    )
+    .map_err(|_| "agent_tool_catalog_invalid")?;
+    let visible: Vec<_> = editing
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(always_visible.iter().copied())
+        .filter(|name| compiled.contains(name))
+        .collect();
     let run_base = compiled
-        .clone()
-        .with_always_visible(
-            &editing
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .chain(
-                    always_visible
-                        .iter()
-                        .copied()
-                        .filter(|name| compiled.contains(name)),
-                )
-                .collect::<Vec<_>>(),
-        )
+        .with_always_visible(&visible)
         .map_err(|_| "agent_tool_catalog_invalid")?;
+    let resources_only_reads =
+        ToolCatalog::new(resources_only_reads).map_err(|_| "agent_tool_catalog_invalid")?;
     Ok(Catalog {
-        tools: Declarations(compiled),
+        tools: Declarations(run_base.clone()),
         prepared: PreparedCatalog {
             run_base,
-            request_bound: prepared_services
-                .iter()
-                .filter(|tool| tool.selected.selection.input != ToolInput::Json)
-                .map(|tool| tool.selected.name().to_owned())
-                .collect(),
+            dynamic_definitions,
+            resources_only_reads,
             services: prepared_services,
             tool_names,
         },
@@ -1912,43 +1953,21 @@ impl maka_tools::request::RequestBinding for SkillBinding {
 const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading. When the user references local workspace paths or Stage selections, delegate reading or editing them to a worker via SessionCreate + SessionSend.";
 
 struct ReadResourceBinding {
-    service: Service,
-    access: Arc<RunAccess>,
-    input: Arc<Value>,
+    handler: Arc<Service>,
+    definition: Arc<ToolDefinition>,
 }
 impl maka_tools::request::RequestBinding for ReadResourceBinding {
     fn bind(
         &self,
         _request: maka_tools::request::BindingRequest,
     ) -> maka_tools::request::BindingFuture {
-        let service = self.service.clone();
-        let name = service.selection.name.clone();
-        let resources_only = self.access.resources_only();
-        let input = self.input.clone();
-        Box::pin(async move {
-            let bound = if resources_only {
-                let mut schema = (*input).clone();
-                if let Some(path_desc) = schema
-                    .pointer_mut("/properties/path")
-                    .and_then(Value::as_object_mut)
-                {
-                    path_desc.insert(
-                        "description".into(),
-                        Value::String(
-                            "Maka resource URI only: maka://session/<id>, maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, archive:<event-id>, or page.next.".into(),
-                        ),
-                    );
-                }
-                maka_tools::request::BoundTool::Input {
-                    handler: Arc::new(service) as Arc<dyn ToolPreparer>,
-                    schema,
-                    description: Some(RESOURCES_ONLY_READ_DESCRIPTION.into()),
-                }
-            } else {
-                maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>)
-            };
-            Ok(std::collections::BTreeMap::from([(name, bound)]))
-        })
+        let name = self.definition.name.clone();
+        let bound = maka_tools::request::BoundTool::Input {
+            handler: self.handler.clone(),
+            schema: self.definition.input_schema.clone(),
+            description: Some(self.definition.description.clone()),
+        };
+        Box::pin(async move { Ok(std::collections::BTreeMap::from([(name, bound)])) })
     }
 }
 
@@ -2142,6 +2161,7 @@ mod tests {
                             nestable: bool| {
             SelectedTool {
                 baka_memory_tool: false,
+                notes_search_tool: false,
                 requires_turn: false,
                 selection: ServiceTool {
                     nestable,

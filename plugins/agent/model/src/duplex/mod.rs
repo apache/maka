@@ -18,7 +18,10 @@
  */
 use crate::ToolDefinition;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-pub use maka_agent_facts::{duplex::Bootstrap, durable::CallSpeaker};
+pub use maka_agent_facts::{
+    duplex::{Bootstrap, FcTurnState},
+    durable::CallSpeaker,
+};
 use maka_agent_ports::model::Connect;
 use serde_json::{Value, json};
 use std::{
@@ -296,7 +299,7 @@ pub enum ActivityHint {
     Rejected(String),
     FcDecision {
         unit: u64,
-        listen: bool,
+        state: FcTurnState,
     },
     AwaitPlayout {
         id: String,

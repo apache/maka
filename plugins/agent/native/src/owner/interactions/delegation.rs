@@ -353,7 +353,8 @@ impl Owner {
                 | InteractionAnswer::Permissions {
                     decision: PermissionDecision::Deny,
                 }
-                | InteractionAnswer::SystemPermissionCancel {},
+                | InteractionAnswer::SystemPermissionCancel {}
+                | InteractionAnswer::HumanHandoverCancel {},
             ) => Ok(true),
             (
                 InteractionRequest::Permissions { request, .. },

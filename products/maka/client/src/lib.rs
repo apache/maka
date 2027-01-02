@@ -33,7 +33,7 @@ pub use journal::{
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
 use maka_host_runtime::application::{
     CallResources,
-    host::{Client as HostClient, LocalCall},
+    host::{Client as HostClient, InboundPeerWatcher, LocalCall},
     transport::{Description, wire::Reply},
 };
 use maka_plugin_core::work::resources::Resources;
@@ -43,8 +43,11 @@ use maka_plugin_core::{
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
+pub use maka_remote_client::{
+    HostReachability, NetworkChangeWatcher, QUIC_KEEP_ALIVE_INTERVAL, QUIC_MAX_IDLE_TIMEOUT,
+    SLEEP_WATCH_TICK, sleep_resume_detected,
+};
 pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
-pub use maka_remote_client::{SLEEP_WATCH_TICK, sleep_resume_detected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -80,6 +83,7 @@ const CONTROL_METHODS: &[&str] = &[
     "setSystemPrompt",
     "markRead",
     "markBakaRead",
+    "setReplyStarred",
     "respondBakaChoice",
     "dismissBakaChoice",
     "roomManage",
@@ -110,7 +114,7 @@ const CONTROL_METHODS: &[&str] = &[
 const CONTROL_KIND: &str = "agent-control";
 const SETTINGS_KIND: &str = "settings";
 const TERMINAL_KIND: &str = "terminal";
-const TERMINAL_METHODS: [&str; 4] = ["start", "stop", "control", "release"];
+const TERMINAL_METHODS: [&str; 3] = ["start", "stop", "release"];
 const SETTINGS_ENDPOINTS: [&str; 7] = [
     "settings",
     "agent",
@@ -611,6 +615,17 @@ impl Client {
                 return Err("client scope is closing".into());
             }
             host.host_control(request)
+        };
+        call.await
+    }
+
+    pub async fn watch_inbound_peers(&self) -> Result<InboundPeerWatcher> {
+        let call = {
+            let host = self.0.host.lock().await;
+            if self.0.opening_stop.is_cancelled() {
+                return Err("client scope is closing".into());
+            }
+            host.watch_inbound_peers()
         };
         call.await
     }

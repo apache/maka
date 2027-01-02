@@ -60,6 +60,58 @@ export function noticeForDictationTransition(
 ): Shown | null {
   return !wasDictating && dictating ? null : notice;
 }
+export type FloatingOverlayViewState = {
+  request: Shown | null;
+  expanded: boolean;
+  notice: Shown | null;
+};
+
+export function applyDesktopOverlayState(
+  current: FloatingOverlayViewState,
+  incoming: Shown | { kind: 'hidden' },
+  editing: { kind: 'quick' | 'call' | 'note'; targetKey?: string } | null,
+): FloatingOverlayViewState {
+  if (incoming.kind !== 'shown') {
+    return { request: null, expanded: false, notice: null };
+  }
+  if (incoming.attention === 'glance') {
+    if (current.expanded && editing !== null) {
+      const preserveTarget =
+        current.request === null ||
+        editing.kind === 'call' ||
+        editing.kind === 'note' ||
+        current.request.target.sessionId !== incoming.target.sessionId;
+      return {
+        request: preserveTarget ? current.request : incoming,
+        expanded: true,
+        notice: incoming,
+      };
+    }
+    return { request: incoming, expanded: false, notice: incoming };
+  }
+  return { request: incoming, expanded: true, notice: null };
+}
+
+export function settleDesktopOverlayExpansion(
+  current: FloatingOverlayViewState,
+  nextExpanded: boolean,
+): FloatingOverlayViewState {
+  if (!nextExpanded) {
+    return {
+      request: current.request,
+      expanded: false,
+      notice: current.notice,
+    };
+  }
+  const deferred =
+    current.notice !== null && current.notice !== current.request ? current.notice : null;
+  return {
+    request: deferred ?? current.request,
+    expanded: true,
+    notice: null,
+  };
+}
+
 export function floatingTargetKey(item: Shown['target']) {
   return item.kind === 'session'
     ? `session:${item.sessionId}`

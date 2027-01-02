@@ -3020,11 +3020,20 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
             assert_eq!(a.recorded, b.recorded, "{session}");
         }
         assert!(
+            data.query(IsArchived(owner_json.clone(), session.into()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            maka_agent_state::cold_archive::ensure_thawed(&data, &fx.owner, session)
+                .await
+                .unwrap()
+        );
+        assert!(
             !data
                 .query(IsArchived(owner_json.clone(), session.into()))
                 .await
-                .unwrap(),
-            "{session} must be thawed after history capture"
+                .unwrap()
         );
         let frontier_after = fx.store.frontier(run).await.unwrap();
         assert_eq!(
@@ -3530,6 +3539,16 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
             assert_eq!(a.sequence, b.sequence, "{session}");
             assert_eq!(a.recorded, b.recorded, "{session}");
         }
+        assert!(
+            data.query(IsArchived(owner_json.clone(), session.into()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            maka_agent_state::cold_archive::ensure_thawed(&data, &fx.owner, session)
+                .await
+                .unwrap()
+        );
         assert!(
             !data
                 .query(IsArchived(owner_json.clone(), session.into()))

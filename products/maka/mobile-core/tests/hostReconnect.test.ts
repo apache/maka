@@ -34,10 +34,13 @@ const nshStub = `
     return read;
   }
   export const computed = (fn) => fn;
-  export const effect = (fn) => fn();
+  export const effect = (fn) => {
+    (globalThis.__hostRetryTest.effects ??= []).push(fn);
+    return fn();
+  };
   export const batch = (fn) => fn();
   export const untracked = (fn) => fn();
-  export const lifecycle = () => 'active';
+  export const lifecycle = () => globalThis.__hostRetryTest.lifecycle ?? 'active';
   export const network = () => globalThis.__hostRetryTest.network;
   export const platform = { os: 'ios' };
   export const openUrl = () => Promise.resolve();
@@ -64,7 +67,10 @@ const bridgeStub = `
   export const enrollServer = () => Promise.reject(new Error('unused'));
   export const hostQuery = () => Promise.reject(new Error('unused'));
   export const liveActivity = () => Promise.resolve();
-  export const networkChange = () => Promise.resolve();
+  export const networkChange = () => {
+    globalThis.__hostRetryTest.networkChanges = (globalThis.__hostRetryTest.networkChanges ?? 0) + 1;
+    return Promise.resolve();
+  };
   export const onHostPath = () => {};
   export const removeHost = () => Promise.reject(new Error('unused'));
   export const renameHost = () => Promise.reject(new Error('unused'));
@@ -213,8 +219,8 @@ test('Baka only hides Add Computer while the empty directory can actually sync',
   assert.deepEqual(pool.directoryFeedback(), { status: undefined, canAddComputer: true });
 });
 
-test('a scoped refresh does not reconnect an already connected Host', async () => {
-  const { pool, connectCalls } = await startPool(() => Promise.resolve(snapshot()));
+test('directory retry refreshes an unavailable directory without redialing a connected mirror', async () => {
+  const { pool, connectCalls, refreshCalls } = await startPool(() => Promise.resolve(snapshot()));
   globalThis.__hostRetryTest.emit(
     snapshot(
       {
@@ -234,6 +240,11 @@ test('a scoped refresh does not reconnect an already connected Host', async () =
     ),
   );
   assert.equal(await pool.retryDisconnectedHosts('mac'), false);
+  assert.equal(connectCalls.length, 0);
+  assert.equal(refreshCalls.length, 0);
+  pool.retryDisconnectedHosts();
+  await flushMicrotasks();
+  assert.deepEqual(refreshCalls, [[7]]);
   assert.equal(connectCalls.length, 0);
 });
 
@@ -403,4 +414,27 @@ test('list notices distinguish connection progress, offline actions, and safe ac
     );
     assert.deepEqual(pool.hostListConnectionNotice('mac', false), { kind: 'offline', detail });
   }
+});
+
+test('foreground resume and route change invoke networkChange even when zero hosts are connected', async () => {
+  await startPool(() => Promise.resolve(snapshot()));
+  const state = globalThis.__hostRetryTest;
+  const runEffects = () => {
+    for (const fn of state.effects ?? []) fn();
+  };
+  assert.equal(state.networkChanges ?? 0, 0);
+
+  // Move to background then resume to foreground with zero connected hosts.
+  state.lifecycle = 'background';
+  runEffects();
+  assert.equal(state.networkChanges ?? 0, 0);
+
+  state.lifecycle = 'active';
+  runEffects();
+  assert.equal(state.networkChanges, 1);
+
+  // Network route change while active with zero connected hosts must also notify.
+  state.network = { online: true, interface: 'wifi' };
+  runEffects();
+  assert.equal(state.networkChanges, 2);
 });

@@ -22,17 +22,18 @@ use async_channel::Sender;
 use futures_util::{FutureExt, future::Shared};
 use rusqlite::{Connection, OpenFlags};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 mod authority;
 pub use authority::ConnectionAuthority;
@@ -54,6 +55,222 @@ pub trait Query: Send + 'static {
 }
 
 const WRITE_CAPACITY: usize = 128;
+const WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES: i32 = 4_000;
+const WAL_PASSIVE_CHECKPOINT_RETRY_STRIDE_PAGES: i32 = 1_000;
+const WAL_PASSIVE_CHECKPOINT_MAX_STRIDE_PAGES: i32 = 8_000;
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
+const WAL_CONVERGE_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const WAL_CONVERGE_RETRY_MAX: Duration = Duration::from_secs(2);
+const WAL_CONSECUTIVE_ERROR_LIMIT: u32 = 3;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryTier {
+    /// CI runners or hosts/containers with < 12 GiB memory.
+    Low,
+    /// Mid-sized systems with 12 GiB .. 16 GiB memory.
+    Medium,
+    /// High-memory desktops/workstations with >= 16 GiB memory.
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryBudget {
+    pub(crate) tier: MemoryTier,
+    pub(crate) reader_pool_total_kib: usize,
+    pub(crate) reader_min_kib: i64,
+    pub(crate) reader_max_kib: i64,
+    pub(crate) standalone_reader_kib: i64,
+    pub(crate) writer_cache_kib: i64,
+    pub(crate) pack_cache_max_bytes: usize,
+    pub(crate) pack_cache_max_entries: usize,
+}
+
+impl MemoryBudget {
+    pub(crate) fn for_memory(available_bytes: Option<u64>, is_ci: bool) -> Self {
+        let tier = if is_ci {
+            MemoryTier::Low
+        } else {
+            match available_bytes {
+                Some(bytes) if bytes >= 16 * GIB => MemoryTier::High,
+                Some(bytes) if bytes >= 12 * GIB => MemoryTier::Medium,
+                _ => MemoryTier::Low,
+            }
+        };
+        match tier {
+            MemoryTier::Low => Self {
+                tier,
+                reader_pool_total_kib: 64 * 1024,
+                reader_min_kib: 8 * 1024,
+                reader_max_kib: 16 * 1024,
+                standalone_reader_kib: 4 * 1024,
+                writer_cache_kib: 16 * 1024,
+                pack_cache_max_bytes: 64 * 1024 * 1024,
+                pack_cache_max_entries: 128,
+            },
+            MemoryTier::Medium => Self {
+                tier,
+                reader_pool_total_kib: 128 * 1024,
+                reader_min_kib: 16 * 1024,
+                reader_max_kib: 32 * 1024,
+                standalone_reader_kib: 8 * 1024,
+                writer_cache_kib: 32 * 1024,
+                pack_cache_max_bytes: 128 * 1024 * 1024,
+                pack_cache_max_entries: 192,
+            },
+            MemoryTier::High => Self {
+                tier,
+                reader_pool_total_kib: 192 * 1024,
+                reader_min_kib: 16 * 1024,
+                reader_max_kib: 32 * 1024,
+                standalone_reader_kib: 8 * 1024,
+                writer_cache_kib: 32 * 1024,
+                pack_cache_max_bytes: 192 * 1024 * 1024,
+                pack_cache_max_entries: 256,
+            },
+        }
+    }
+
+    pub(crate) fn pool_reader_cache_kib(self, pool_readers: usize) -> i64 {
+        if pool_readers == 0 {
+            return self.standalone_reader_kib;
+        }
+        let per_reader = (self.reader_pool_total_kib / pool_readers) as i64;
+        per_reader.clamp(self.reader_min_kib, self.reader_max_kib)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_available_memory_bytes() -> Option<u64> {
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = c"hw.memsize";
+    // SAFETY: valid NUL-terminated sysctl name and properly sized stack output buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut memsize).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0).then_some(memsize)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn push_cgroup_hierarchy_paths(paths: &mut Vec<PathBuf>, root: &Path, rel: &str, file: &str) {
+    let mut dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    loop {
+        let candidate = dir.join(file);
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+        if dir == root || !dir.pop() || !dir.starts_with(root) {
+            break;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_memory_paths(proc_self_cgroup: &str) -> Vec<PathBuf> {
+    parse_cgroup_memory_paths_under(
+        proc_self_cgroup,
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/sys/fs/cgroup/memory"),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_memory_paths_under(
+    proc_self_cgroup: &str,
+    v2_root: &Path,
+    v1_root: &Path,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(hierarchy), Some(controllers), Some(raw_path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let rel = raw_path.trim().trim_start_matches('/');
+        if hierarchy == "0" && controllers.is_empty() {
+            push_cgroup_hierarchy_paths(&mut paths, v2_root, rel, "memory.max");
+        } else if controllers.split(',').any(|c| c == "memory") {
+            push_cgroup_hierarchy_paths(&mut paths, v1_root, rel, "memory.limit_in_bytes");
+        }
+    }
+    for fallback in [
+        v2_root.join("memory.max"),
+        v1_root.join("memory.limit_in_bytes"),
+    ] {
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
+    }
+    paths
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_min_cgroup_memory_limit(paths: &[PathBuf]) -> Option<u64> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0 && v < (1u64 << 60))
+        })
+        .min()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_available_memory_bytes() -> Option<u64> {
+    // SAFETY: POSIX sysconf calls with standard integer constants.
+    let host_bytes = unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && page_size > 0 {
+            (pages as u64).checked_mul(page_size as u64)
+        } else {
+            None
+        }
+    };
+    let cgroup_info = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let cgroup_paths = parse_cgroup_memory_paths(&cgroup_info);
+    let cgroup_min = read_min_cgroup_memory_limit(&cgroup_paths);
+    [host_bytes, cgroup_min].into_iter().flatten().min()
+}
+
+#[cfg(target_os = "windows")]
+fn detect_available_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: dwLength initialized to struct size per Win32 GlobalMemoryStatusEx contract.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn detect_available_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub(crate) fn memory_budget() -> MemoryBudget {
+    static BUDGET: OnceLock<MemoryBudget> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let is_ci = std::env::var_os("CI").is_some();
+        MemoryBudget::for_memory(detect_available_memory_bytes(), is_ci)
+    })
+}
 
 fn pure_reader_count() -> usize {
     std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 8))
@@ -61,6 +278,21 @@ fn pure_reader_count() -> usize {
 
 fn prepare_thread_count() -> usize {
     std::thread::available_parallelism().map_or(2, |count| (count.get() / 2).clamp(2, 4))
+}
+
+pub(crate) fn new_instance_id() -> u64 {
+    NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn register_instance_id(c: &Connection, instance: u64) -> Result<(), StoreError> {
+    use rusqlite::functions::FunctionFlags;
+    c.create_scalar_function(
+        "maka_root_instance_id",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        move |_| Ok(instance as i64),
+    )?;
+    Ok(())
 }
 
 /// Physical SQLite opening policy. Anonymous databases stay on their own actor.
@@ -72,6 +304,7 @@ pub struct OpenOptions {
     exclusive: bool,
     immutable: bool,
     worker_pool: bool,
+    reader_cache_kib: Option<i64>,
     pragmas: Vec<(String, String)>,
 }
 impl OpenOptions {
@@ -83,6 +316,7 @@ impl OpenOptions {
             exclusive: false,
             immutable: false,
             worker_pool: false,
+            reader_cache_kib: None,
             pragmas: Vec::new(),
         }
     }
@@ -119,7 +353,7 @@ impl OpenOptions {
     fn local(&self) -> bool {
         self.path.as_os_str().is_empty() || self.path == Path::new(":memory:")
     }
-    fn open(&self) -> Result<Connection, StoreError> {
+    fn open(&self, instance_id: u64) -> Result<Connection, StoreError> {
         verify_sqlite_runtime_version(
             rusqlite::version_number(),
             rusqlite::version(),
@@ -162,9 +396,17 @@ impl OpenOptions {
         )?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.set_prepared_statement_cache_capacity(512);
+        register_instance_id(&connection, instance_id)?;
         crate::content::register_sql_functions(&connection)?;
         if !self.local() {
-            let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
+            let budget = memory_budget();
+            let cache_kib: i64 = if self.read_only {
+                -self
+                    .reader_cache_kib
+                    .unwrap_or(budget.standalone_reader_kib)
+            } else {
+                -budget.writer_cache_kib
+            };
             connection.pragma_update(None, "cache_size", cache_kib)?;
         }
         for (name, value) in &self.pragmas {
@@ -186,21 +428,435 @@ struct Envelope {
 }
 enum Command {
     Run(Job),
-    Write(PreparedWrite),
+    Write(crate::writeback::Request),
     Wake,
     ReaderClosed(Result<(), String>),
     Take(oneshot::Sender<Result<Connection, StoreError>>),
 }
-enum PreparedWrite {
-    Ready(crate::writeback::Request),
-    Preparing(oneshot::Receiver<Option<crate::writeback::Request>>),
+
+#[derive(Default)]
+struct PrepareTrackerState {
+    next_seq: u64,
+    in_flight: BTreeSet<u64>,
 }
-impl PreparedWrite {
-    fn resolve(self) -> Option<crate::writeback::Request> {
-        match self {
-            Self::Ready(request) => Some(request),
-            Self::Preparing(receiver) => receiver.blocking_recv().ok().flatten(),
+
+/// Tracks accepted off-thread preparations until they have been enqueued into the
+/// writer FIFO channel (or aborted), preserving query_barrier FIFO and shutdown drain
+/// without blocking independent ready writes behind slow off-thread preparations.
+#[derive(Default)]
+struct PrepareTracker {
+    state: Mutex<PrepareTrackerState>,
+    changed: Notify,
+}
+
+struct PrepareGuard {
+    tracker: Arc<PrepareTracker>,
+    seq: u64,
+    accepting: Arc<AtomicBool>,
+    writer: Sender<Envelope>,
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        let now_empty = self.tracker.complete(self.seq);
+        if now_empty && !self.accepting.load(Ordering::Acquire) {
+            let _ = self.writer.try_send(Envelope {
+                command: Command::Wake,
+                _custody: None,
+                _permit: None,
+            });
         }
+    }
+}
+
+impl PrepareTracker {
+    fn begin_guard(
+        self: &Arc<Self>,
+        accepting: Arc<AtomicBool>,
+        writer: Sender<Envelope>,
+    ) -> PrepareGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_seq = state
+            .next_seq
+            .checked_add(1)
+            .expect("prepare sequence overflow");
+        let seq = state.next_seq;
+        state.in_flight.insert(seq);
+        drop(state);
+        PrepareGuard {
+            tracker: Arc::clone(self),
+            seq,
+            accepting,
+            writer,
+        }
+    }
+
+    fn complete(&self, seq: u64) -> bool {
+        let empty = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight.remove(&seq);
+            state.in_flight.is_empty()
+        };
+        self.changed.notify_waiters();
+        empty
+    }
+
+    fn watermark(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+    }
+
+    fn is_empty(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .is_empty()
+    }
+
+    async fn wait_up_to(&self, watermark: u64) {
+        if watermark == 0 {
+            return;
+        }
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state
+                    .in_flight
+                    .first()
+                    .is_none_or(|&oldest| oldest > watermark)
+                {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CheckpointState {
+    requested: bool,
+    pending_converge: bool,
+    paused: bool,
+    running: bool,
+    conn_open: bool,
+    closed: bool,
+}
+
+/// Coordinates purely non-blocking background WAL PASSIVE checkpoints triggered from the
+/// writer's wal_hook. Never acquires WAL_WRITE_LOCK (never runs RESTART/FULL/TRUNCATE in
+/// the background); when a long reader blocks full convergence, backs off commit re-triggers
+/// and automatically re-probes PASSIVE upon reader release or bounded timer backoff.
+struct CheckpointCoordinator {
+    next_trigger_pages: AtomicI32,
+    last_seen_pages: AtomicI32,
+    needs_converge: AtomicBool,
+    active_reads: AtomicUsize,
+    #[cfg(test)]
+    checkpoint_attempts: AtomicU64,
+    state: Mutex<CheckpointState>,
+    wake: Condvar,
+    idle: Condvar,
+}
+
+struct ActiveReadGuard<'a> {
+    coordinator: &'a CheckpointCoordinator,
+}
+
+impl Drop for ActiveReadGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.coordinator.active_reads.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.coordinator.notify_all_readers_idle();
+        }
+    }
+}
+
+struct CheckpointPauseGuard<'a> {
+    coordinator: &'a CheckpointCoordinator,
+}
+
+impl Drop for CheckpointPauseGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.paused = false;
+        self.coordinator.wake.notify_one();
+    }
+}
+
+/// RAII worker exit guard ensuring any normal return or unwind closes the checkpoint
+/// SQLite handle, clears running/conn_open, marks closed, and wakes pause_and_wait()
+/// callers so writer shutdown/VACUUM can never deadlock.
+struct CheckpointWorkerGuard<'a> {
+    coordinator: &'a CheckpointCoordinator,
+    connection: Option<Connection>,
+}
+
+impl Drop for CheckpointWorkerGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.connection.take());
+        self.coordinator
+            .needs_converge
+            .store(false, Ordering::Release);
+        let mut guard = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.conn_open = false;
+        guard.pending_converge = false;
+        guard.closed = true;
+        self.coordinator.idle.notify_all();
+        self.coordinator.wake.notify_all();
+    }
+}
+
+impl CheckpointCoordinator {
+    fn new() -> Self {
+        Self {
+            next_trigger_pages: AtomicI32::new(WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES),
+            last_seen_pages: AtomicI32::new(0),
+            needs_converge: AtomicBool::new(false),
+            active_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            checkpoint_attempts: AtomicU64::new(0),
+            state: Mutex::new(CheckpointState::default()),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn enter_read(&self) -> ActiveReadGuard<'_> {
+        self.active_reads.fetch_add(1, Ordering::AcqRel);
+        ActiveReadGuard { coordinator: self }
+    }
+
+    fn on_wal_commit(&self, pages: i32) {
+        let prev = self.last_seen_pages.swap(pages, Ordering::Relaxed);
+        if pages < prev && pages < WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES {
+            self.next_trigger_pages
+                .store(WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES, Ordering::Relaxed);
+            return;
+        }
+        let threshold = self.next_trigger_pages.load(Ordering::Relaxed);
+        if pages < threshold {
+            return;
+        }
+        let _ = self.next_trigger_pages.compare_exchange(
+            threshold,
+            pages.saturating_add(WAL_PASSIVE_CHECKPOINT_RETRY_STRIDE_PAGES),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed && !guard.requested {
+            guard.requested = true;
+            self.wake.notify_one();
+        }
+    }
+
+    /// Wake a stalled PASSIVE checkpoint only when active_reads drops to 0 (the last
+    /// in-flight pool reader released its snapshot). Short reads completing while another
+    /// long reader still pins WAL do NOT bypass converge_backoff.
+    fn notify_all_readers_idle(&self) {
+        if !self.needs_converge.load(Ordering::Acquire) {
+            return;
+        }
+        if self.active_reads.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed && guard.pending_converge && !guard.requested {
+            guard.requested = true;
+            self.wake.notify_one();
+        }
+    }
+
+    fn pause_and_wait(&self) -> CheckpointPauseGuard<'_> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = true;
+        self.wake.notify_one();
+        while !guard.closed && (guard.running || guard.conn_open) {
+            guard = self.idle.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        CheckpointPauseGuard { coordinator: self }
+    }
+
+    fn close(&self) {
+        self.needs_converge.store(false, Ordering::Release);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed {
+            guard.closed = true;
+            self.wake.notify_all();
+            self.idle.notify_all();
+        }
+    }
+}
+
+fn open_checkpoint_connection(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let _ = conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    );
+    conn.busy_timeout(Duration::ZERO)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
+    conn.pragma_update(None, "temp_store", "FILE")?;
+    conn.pragma_update(None, "cache_size", -4096_i64)?;
+    Ok(conn)
+}
+
+fn checkpoint_loop(
+    coordinator: Arc<CheckpointCoordinator>,
+    path: PathBuf,
+    authority: Arc<ConnectionAuthority>,
+) {
+    let mut worker = CheckpointWorkerGuard {
+        coordinator: &coordinator,
+        connection: None,
+    };
+    let mut converge_backoff = WAL_CONVERGE_RETRY_INITIAL;
+    let mut no_progress_stride = WAL_PASSIVE_CHECKPOINT_RETRY_STRIDE_PAGES;
+    let mut last_checkpointed: i32 = 0;
+    let mut consecutive_errors: u32 = 0;
+
+    loop {
+        {
+            let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.closed {
+                    return;
+                }
+                if guard.paused {
+                    if worker.connection.is_some() {
+                        drop(guard);
+                        worker.connection = None;
+                        guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.conn_open = false;
+                        coordinator.idle.notify_all();
+                        continue;
+                    }
+                    guard = coordinator
+                        .wake
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if guard.requested {
+                    guard.requested = false;
+                    guard.running = true;
+                    break;
+                }
+                if guard.pending_converge {
+                    let (next_guard, wait_res) = coordinator
+                        .wake
+                        .wait_timeout(guard, converge_backoff)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() && !guard.closed && !guard.paused {
+                        guard.running = true;
+                        break;
+                    }
+                    continue;
+                }
+                guard = coordinator
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        #[cfg(test)]
+        coordinator
+            .checkpoint_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        let outcome: Result<(i32, i32), StoreError> = (|| {
+            authority.validate()?;
+            if worker.connection.is_none() {
+                worker.connection = Some(open_checkpoint_connection(&path)?);
+            }
+            let conn = worker
+                .connection
+                .as_ref()
+                .expect("checkpoint connection initialized");
+            let (log, checkpointed) =
+                conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    let _busy: i32 = row.get(0)?;
+                    let log: i32 = row.get(1)?;
+                    let checkpointed: i32 = row.get(2)?;
+                    Ok((log, checkpointed))
+                })?;
+            Ok((log, checkpointed))
+        })();
+
+        let mut next_pending_converge = false;
+        match outcome {
+            Ok((log, checkpointed)) => {
+                consecutive_errors = 0;
+                if log <= 0 || checkpointed >= log {
+                    last_checkpointed = 0;
+                    no_progress_stride = WAL_PASSIVE_CHECKPOINT_RETRY_STRIDE_PAGES;
+                    converge_backoff = WAL_CONVERGE_RETRY_INITIAL;
+                    coordinator
+                        .next_trigger_pages
+                        .store(WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES, Ordering::Relaxed);
+                } else {
+                    next_pending_converge = true;
+                    if checkpointed <= last_checkpointed {
+                        no_progress_stride = (no_progress_stride.saturating_mul(2))
+                            .min(WAL_PASSIVE_CHECKPOINT_MAX_STRIDE_PAGES);
+                        converge_backoff = (converge_backoff * 2).min(WAL_CONVERGE_RETRY_MAX);
+                    } else {
+                        no_progress_stride = WAL_PASSIVE_CHECKPOINT_RETRY_STRIDE_PAGES;
+                        converge_backoff = WAL_CONVERGE_RETRY_INITIAL;
+                    }
+                    last_checkpointed = checkpointed;
+                    coordinator
+                        .next_trigger_pages
+                        .store(log.saturating_add(no_progress_stride), Ordering::Relaxed);
+                }
+            }
+            Err(err) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if !matches!(err, StoreError::ConnectionClosed) {
+                    eprintln!("event-log background wal_checkpoint(PASSIVE) failed: {err}");
+                }
+                worker.connection = None;
+                let seen = coordinator.last_seen_pages.load(Ordering::Relaxed);
+                no_progress_stride = (no_progress_stride.saturating_mul(2))
+                    .min(WAL_PASSIVE_CHECKPOINT_MAX_STRIDE_PAGES);
+                coordinator.next_trigger_pages.store(
+                    seen.max(WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES)
+                        .saturating_add(no_progress_stride),
+                    Ordering::Relaxed,
+                );
+                if consecutive_errors < WAL_CONSECUTIVE_ERROR_LIMIT {
+                    next_pending_converge = true;
+                    converge_backoff = (converge_backoff * 2).min(WAL_CONVERGE_RETRY_MAX);
+                }
+            }
+        }
+
+        coordinator
+            .needs_converge
+            .store(next_pending_converge, Ordering::Release);
+        let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.conn_open = worker.connection.is_some();
+        guard.pending_converge = next_pending_converge;
+        coordinator.idle.notify_all();
     }
 }
 type ReadOperation =
@@ -348,12 +1004,16 @@ struct ReadJob {
 struct Admission {
     accepting: Arc<AtomicBool>,
     reads: Arc<ReadDispatcher>,
+    preparations: Option<Sender<Preparation>>,
     writer: Sender<Envelope>,
 }
 impl Admission {
     fn stop(&self) {
         self.accepting.store(false, Ordering::Release);
         self.reads.close();
+        if let Some(preparations) = &self.preparations {
+            preparations.close();
+        }
         let _ = self.writer.try_send(Envelope {
             command: Command::Wake,
             _custody: None,
@@ -400,6 +1060,7 @@ pub enum StorageRefTable {
     AgentContentPins,
     AgentHistoryContentRefs,
     AgentQueueEvents,
+    AgentArchiveContentPins,
     AgentQueueContentPins,
     AgentStandaloneCellEvents,
     AgentStandaloneCellPins,
@@ -426,6 +1087,7 @@ impl StorageRefTable {
             "agent_content_pins" => Some(Self::AgentContentPins),
             "agent_history_content_refs" => Some(Self::AgentHistoryContentRefs),
             "agent_queue_events" => Some(Self::AgentQueueEvents),
+            "agent_archive_content_pins" => Some(Self::AgentArchiveContentPins),
             "agent_queue_content_pins" => Some(Self::AgentQueueContentPins),
             "agent_standalone_cell_events" => Some(Self::AgentStandaloneCellEvents),
             "agent_standalone_cell_pins" => Some(Self::AgentStandaloneCellPins),
@@ -644,6 +1306,7 @@ pub struct OwnedConnection {
     changes: watch::Receiver<()>,
     write_generation: Arc<AtomicU64>,
     storage_feed: Arc<Mutex<StorageChangeFeed>>,
+    checkpoint: Option<Arc<CheckpointCoordinator>>,
     custody: Option<Custody>,
 }
 #[derive(Clone)]
@@ -652,6 +1315,8 @@ pub(crate) struct WriterIngress {
     failures: Arc<AtomicU64>,
     capacity: Arc<Semaphore>,
     preparations: Option<Sender<Preparation>>,
+    prepare_tracker: Arc<PrepareTracker>,
+    accepting: Arc<AtomicBool>,
     custody: Option<Custody>,
 }
 impl WriterIngress {
@@ -676,26 +1341,36 @@ impl WriterIngress {
         let pending =
             crate::writeback::Pending::new(statement, commits, reply, self.failures.clone());
         if off_thread && let Some(preparations) = &self.preparations {
-            let (prepared, ready) = oneshot::channel();
-            self.jobs
-                .send(Envelope {
-                    command: Command::Write(PreparedWrite::Preparing(ready)),
-                    _custody: self.custody.clone(),
-                    _permit: Some(permit.clone()),
-                })
-                .await
-                .map_err(|_| StoreError::ConnectionClosed)?;
+            let jobs = self.jobs.clone();
+            let custody = self.custody.clone();
+            let prepare_guard = self
+                .prepare_tracker
+                .begin_guard(self.accepting.clone(), self.jobs.clone());
             preparations
                 .try_send(Box::new(move || {
-                    let _permit = permit;
-                    let _ = prepared.send(Some(pending.prepare().into_request()));
+                    let _prepare_guard = prepare_guard;
+                    if jobs.is_closed() {
+                        pending.fail_before_writer(StoreError::ConnectionClosed);
+                        return;
+                    }
+                    let request = pending.prepare().into_request();
+                    if let Err(async_channel::SendError(Envelope {
+                        command: Command::Write(unsent),
+                        ..
+                    })) = jobs.send_blocking(Envelope {
+                        command: Command::Write(request),
+                        _custody: custody,
+                        _permit: Some(permit),
+                    }) {
+                        unsent.fail_before_writer(StoreError::ConnectionClosed);
+                    }
                 }))
                 .map_err(|_| StoreError::ConnectionClosed)?;
         } else {
             let request = pending.prepare().into_request();
             self.jobs
                 .send(Envelope {
-                    command: Command::Write(PreparedWrite::Ready(request)),
+                    command: Command::Write(request),
                     _custody: self.custody.clone(),
                     _permit: Some(permit),
                 })
@@ -709,6 +1384,10 @@ impl WriterIngress {
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
+        // Wait for all previously accepted off-thread preparations to finish enqueueing into
+        // the writer FIFO so query_barrier() and serialized run() observe them in FIFO order.
+        let watermark = self.prepare_tracker.watermark();
+        self.prepare_tracker.wait_up_to(watermark).await;
         let permit = self
             .capacity
             .clone()
@@ -820,6 +1499,7 @@ impl OwnedConnection {
             changes: self.changes.clone(),
             write_generation: self.write_generation.clone(),
             storage_feed: self.storage_feed.clone(),
+            checkpoint: self.checkpoint.clone(),
             custody: self.custody.clone(),
         }
     }
@@ -873,13 +1553,14 @@ impl OwnedConnection {
         initialize: impl FnOnce(&mut Connection) -> Result<(), StoreError> + Send + 'static,
         existing: Option<Connection>,
     ) -> Result<Self, StoreError> {
+        let instance_id = new_instance_id();
         let read_on_owner = !options.worker_pool
             || options.local()
             || matches!(authority, ConnectionAuthority::Inspection { .. });
         let use_preparers =
             options.worker_pool && !matches!(authority, ConnectionAuthority::Inspection { .. });
         let temporary = options.path.as_os_str().is_empty();
-        let (jobs, receiver) = async_channel::bounded(WRITE_CAPACITY);
+        let (jobs, receiver) = async_channel::bounded(WRITE_CAPACITY + pure_reader_count() + 8);
         let (preparations, preparation_receiver) = if use_preparers {
             let (tx, rx) = async_channel::bounded::<Preparation>(WRITE_CAPACITY);
             (Some(tx), Some(rx))
@@ -891,6 +1572,10 @@ impl OwnedConnection {
         } else {
             pure_reader_count()
         };
+        let use_async_checkpoint = !read_on_owner && !options.read_only && !options.local();
+        let checkpoint_coordinator =
+            use_async_checkpoint.then(|| Arc::new(CheckpointCoordinator::new()));
+        let writer_checkpoint = checkpoint_coordinator.clone();
         let reads = Arc::new(ReadDispatcher::new(reader_count));
         let accepting = Arc::new(AtomicBool::new(true));
         let physical_released = Arc::new(AtomicBool::new(false));
@@ -904,9 +1589,12 @@ impl OwnedConnection {
         let writer_storage_feed = storage_feed.clone();
         let (ready, initialized) = oneshot::channel();
         let (closed, completion) = oneshot::channel();
+        let prepare_tracker = Arc::new(PrepareTracker::default());
+        let writer_prepare_tracker = prepare_tracker.clone();
         let admission = Arc::new(Admission {
             accepting: accepting.clone(),
             reads: reads.clone(),
+            preparations: preparations.clone(),
             writer: jobs.clone(),
         });
         let writer = WriterIngress {
@@ -914,6 +1602,8 @@ impl OwnedConnection {
             failures,
             capacity,
             preparations: preparations.clone(),
+            prepare_tracker,
+            accepting: accepting.clone(),
             custody: None,
         };
         let close_receipt = async move {
@@ -928,8 +1618,11 @@ impl OwnedConnection {
             .spawn(move || {
                 let authority = Arc::new(authority);
                 let initialized_connection = authority.validate().and_then(|()| match existing {
-                    Some(connection) => Ok(connection),
-                    None => options.open(),
+                    Some(connection) => {
+                        register_instance_id(&connection, instance_id)?;
+                        Ok(connection)
+                    }
+                    None => options.open(instance_id),
                 });
                 let mut connection = match initialized_connection {
                     Ok(connection) => connection,
@@ -972,6 +1665,49 @@ impl OwnedConnection {
                 let mut startup_error = None;
                 let mut readers = Vec::new();
                 let mut preparers = Vec::new();
+                let mut checkpoint_worker = None;
+                if let Some(coordinator) = writer_checkpoint.clone() {
+                    if let Err(error) = connection.pragma_update(None, "wal_autocheckpoint", 0) {
+                        startup_error.get_or_insert(error.into());
+                    } else {
+                        let hook_coord = coordinator.clone();
+                        if let Err(error) = connection.wal_hook(Some(
+                            move |_wal: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
+                                hook_coord.on_wal_commit(pages);
+                                Ok(())
+                            },
+                        )) {
+                            startup_error.get_or_insert(error.into());
+                        } else {
+                            let ckpt_path = options.path.clone();
+                            let ckpt_authority = authority.clone();
+                            match std::thread::Builder::new()
+                                .name("runtime-sqlite-checkpoint".into())
+                                .spawn(move || {
+                                    checkpoint_loop(coordinator, ckpt_path, ckpt_authority);
+                                }) {
+                                Ok(thread) => checkpoint_worker = Some(thread),
+                                Err(error) => {
+                                    let _ = connection.wal_hook(
+                                        None::<
+                                            fn(
+                                                &mut rusqlite::hooks::Wal,
+                                                std::ffi::c_int,
+                                            )
+                                                -> rusqlite::Result<()>,
+                                        >,
+                                    );
+                                    let _ = connection.pragma_update(
+                                        None,
+                                        "wal_autocheckpoint",
+                                        WAL_PASSIVE_CHECKPOINT_THRESHOLD_PAGES,
+                                    );
+                                    startup_error.get_or_insert(StoreError::Io(error));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(preparation_receiver) = preparation_receiver {
                     for _ in 0..prepare_thread_count() {
                         let input = preparation_receiver.clone();
@@ -992,18 +1728,28 @@ impl OwnedConnection {
                     }
                 }
                 if !read_on_owner {
+                    let per_reader_cache_kib = memory_budget().pool_reader_cache_kib(reader_count);
                     for index in 0..reader_count {
                         let dispatcher = reads.clone();
                         let output = jobs.clone();
                         let authority = authority.clone();
-                        let options = options.clone();
+                        let mut options = options.clone();
+                        options.reader_cache_kib = Some(per_reader_cache_kib);
                         let read_accepting = accepting.clone();
+                        let read_checkpoint = writer_checkpoint.clone();
 
                         match std::thread::Builder::new()
                             .name("runtime-sqlite-reader".into())
                             .spawn(move || {
                                 let result = catch_unwind(AssertUnwindSafe(|| {
-                                    read_loop(index, &dispatcher, options, authority)
+                                    read_loop(
+                                        index,
+                                        &dispatcher,
+                                        options,
+                                        authority,
+                                        instance_id,
+                                        read_checkpoint.as_deref(),
+                                    )
                                 }))
                                 .unwrap_or_else(|_| Err("database reader panicked".into()));
                                 if result.is_err() {
@@ -1037,7 +1783,10 @@ impl OwnedConnection {
                 let mut transfer = None;
                 let mut retained = Vec::new();
                 loop {
-                    if !accepting.load(Ordering::Acquire) && remaining_readers == 0 {
+                    if !accepting.load(Ordering::Acquire)
+                        && remaining_readers == 0
+                        && writer_prepare_tracker.is_empty()
+                    {
                         receiver.close();
                     }
                     let envelope = match pending
@@ -1068,10 +1817,8 @@ impl OwnedConnection {
                                 (clean, Some(reply))
                             }
                             Command::Write(first) => {
-                                let mut group = Vec::new();
-                                if let Some(request) = first.resolve() {
-                                    group.push(request);
-                                }
+                                let mut group = Vec::with_capacity(8);
+                                group.push(first);
                                 while group.len() < WRITE_CAPACITY {
                                     match receiver.try_recv() {
                                         Ok(Envelope {
@@ -1085,9 +1832,7 @@ impl OwnedConnection {
                                             if let Some(permit) = _permit {
                                                 permits.push(permit);
                                             }
-                                            if let Some(request) = next.resolve() {
-                                                group.push(request);
-                                            }
+                                            group.push(next);
                                         }
                                         Ok(other) => {
                                             pending = Some(other);
@@ -1096,17 +1841,13 @@ impl OwnedConnection {
                                         Err(_) => break,
                                     }
                                 }
-                                if group.is_empty() {
-                                    (true, None)
-                                } else {
-                                    let (clean, finish) = crate::writeback::commit(
-                                        &mut connection,
-                                        group,
-                                        &|| authority.validate(),
-                                        &changed,
-                                    );
-                                    (clean, Some(Box::new(finish) as Reply))
-                                }
+                                let (clean, finish) = crate::writeback::commit(
+                                    &mut connection,
+                                    group,
+                                    &|| authority.validate(),
+                                    &changed,
+                                );
+                                (clean, Some(Box::new(finish) as Reply))
                             }
                             Command::Wake => (true, None),
                             Command::ReaderClosed(result) => {
@@ -1115,12 +1856,18 @@ impl OwnedConnection {
                                     failure.get_or_insert(error);
                                     accepting.store(false, Ordering::Release);
                                     reads.close();
+                                    if let Some(preparations) = &preparations {
+                                        preparations.close();
+                                    }
                                 }
                                 (true, None)
                             }
                             Command::Take(reply) => {
                                 accepting.store(false, Ordering::Release);
                                 reads.close();
+                                if let Some(preparations) = &preparations {
+                                    preparations.close();
+                                }
                                 transfer = Some(reply);
                                 (true, None)
                             }
@@ -1167,27 +1914,45 @@ impl OwnedConnection {
                         break;
                     }
                 }
-                // Stop all producers before joining readers; writer never waits for a live read job.
+                // Stop all producers before joining workers; writer never waits for a live read job.
                 reads.close();
-                drop(pending.take());
-                while let Ok(envelope) = receiver.try_recv() {
-                    drop(envelope);
+                if let Some(preparations) = &preparations {
+                    preparations.close();
+                }
+                let fail_unexecuted = |envelope: Envelope| {
+                    if let Command::Write(unsent) = envelope.command {
+                        unsent.fail_before_writer(StoreError::ConnectionClosed);
+                    }
+                };
+                if let Some(envelope) = pending.take() {
+                    fail_unexecuted(envelope);
                 }
                 receiver.close();
+                while let Ok(envelope) = receiver.try_recv() {
+                    fail_unexecuted(envelope);
+                }
                 drop(receiver);
                 for reader in readers {
                     if reader.join().is_err() {
                         failure.get_or_insert("database reader panicked".into());
                     }
                 }
-                if let Some(preparations) = &preparations {
-                    preparations.close();
-                }
                 for preparer in preparers {
                     if preparer.join().is_err() {
                         failure.get_or_insert("database preparation worker panicked".into());
                     }
                 }
+                if let Some(coordinator) = writer_checkpoint {
+                    coordinator.close();
+                }
+                if let Some(worker) = checkpoint_worker
+                    && worker.join().is_err()
+                {
+                    failure.get_or_insert("database checkpoint worker panicked".into());
+                }
+                let _ = connection.wal_hook(
+                    None::<fn(&mut rusqlite::hooks::Wal, std::ffi::c_int) -> rusqlite::Result<()>>,
+                );
                 let _ =
                     connection.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
                 writer_physical_released.store(true, Ordering::Release);
@@ -1216,7 +1981,7 @@ impl OwnedConnection {
             })?;
         match initialized.await.unwrap_or(Err(StoreError::Initialization)) {
             Ok(writer_identity) => Ok(Self {
-                instance_id: NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                instance_id,
                 admission,
                 writer_identity,
                 physical_released,
@@ -1227,6 +1992,7 @@ impl OwnedConnection {
                 changes,
                 write_generation,
                 storage_feed,
+                checkpoint: checkpoint_coordinator,
                 custody: None,
             }),
             Err(cause) => {
@@ -1280,7 +2046,9 @@ impl OwnedConnection {
     pub(crate) async fn vacuum_and_reset_storage_feed(&self) -> Result<(), StoreError> {
         let feed = Arc::clone(&self.storage_feed);
         let generation = Arc::clone(&self.write_generation);
+        let checkpoint = self.checkpoint.clone();
         self.run(move |connection| {
+            let _checkpoint_pause = checkpoint.as_deref().map(CheckpointCoordinator::pause_and_wait);
             connection.execute_batch("VACUUM;")?;
             let mut pending = PendingStorageChanges {
                 requires_full_rescan: true,
@@ -1305,6 +2073,64 @@ impl OwnedConnection {
             Ok(())
         })
         .await
+    }
+    /// Run a best-effort TRUNCATE checkpoint on the writer while pausing the background
+    /// PASSIVE checkpoint worker so they never contend on WAL_CKPT_LOCK.
+    pub(crate) async fn checkpoint_truncate_best_effort(&self) -> Result<(), StoreError> {
+        let checkpoint = self.checkpoint.clone();
+        self.run(move |connection| {
+            let _checkpoint_pause = checkpoint
+                .as_deref()
+                .map(CheckpointCoordinator::pause_and_wait);
+            let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Release excess SQLite page-cache memory on the writer and all already-opened reader
+    /// connections after bulk maintenance (e.g. compact_storage) without touching unopened slots.
+    pub(crate) async fn shrink_memory_all(&self) -> Result<(), StoreError> {
+        self.require_open()?;
+        self.run(|connection| {
+            let _ = connection.execute_batch("PRAGMA shrink_memory;");
+            Ok(())
+        })
+        .await?;
+        if self.read_on_owner {
+            return Ok(());
+        }
+        let reader_count = self.admission.reads.reader_count();
+        if reader_count == 0 {
+            return Ok(());
+        }
+        let mut receivers = Vec::with_capacity(reader_count);
+        let mut jobs = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let (reply, receiver) = oneshot::channel();
+            receivers.push(receiver);
+            jobs.push(ReadJob {
+                open: false,
+                cancelled: None,
+                _custody: self.custody.clone(),
+                run: Box::new(move |db, _valid| {
+                    if let Some(conn) = db.as_mut() {
+                        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                    }
+                    (
+                        true,
+                        Box::new(move || {
+                            let _ = reply.send(());
+                        }),
+                    )
+                }),
+            });
+        }
+        self.admission.reads.enqueue_targeted_all(jobs)?;
+        for receiver in receivers {
+            let _ = receiver.await;
+        }
+        Ok(())
     }
     pub(crate) fn request_shutdown(&self) {
         self.admission.stop();
@@ -1429,6 +2255,8 @@ fn read_loop(
     dispatcher: &ReadDispatcher,
     mut options: OpenOptions,
     authority: Arc<ConnectionAuthority>,
+    instance_id: u64,
+    checkpoint: Option<&CheckpointCoordinator>,
 ) -> Result<(), String> {
     options.create = false;
     options.read_only = true;
@@ -1457,17 +2285,23 @@ fn read_loop(
         };
         if valid.is_ok() && open && connection.is_none() {
             valid = (|| {
-                let db = options.open()?;
+                let db = options.open(instance_id)?;
                 connection = Some(db);
                 Ok(())
             })();
         }
+        let _read_guard = if open {
+            checkpoint.map(CheckpointCoordinator::enter_read)
+        } else {
+            None
+        };
         let (clean, notify) = match catch_unwind(AssertUnwindSafe(|| run(&mut connection, valid))) {
             Ok((clean, notify)) => (clean, Some(notify)),
             Err(_) => (false, None),
         };
         if !clean && let Some(db) = connection.take() {
             let result = close(db, &authority, _custody.into_iter().collect());
+            drop(_read_guard);
             if let Some(notify) = notify {
                 notify();
             }
@@ -1475,12 +2309,16 @@ fn read_loop(
             continue;
         }
         drop(_custody);
+        drop(_read_guard);
         if let Some(notify) = notify {
             notify();
         }
     }
     if let Some(db) = connection {
         close(db, &authority, Vec::new())?;
+        if let Some(ckpt) = checkpoint {
+            ckpt.notify_all_readers_idle();
+        }
     }
     Ok(())
 }
@@ -1912,5 +2750,697 @@ mod shared_slot_tests {
         let reopened = slot.acquire(open).await.unwrap();
         reopened.run(|_| Ok(())).await.unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn off_thread_prepare_does_not_head_of_line_block_ready_writes() {
+        struct SlowPrepareWrite {
+            entered: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            release: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+        impl crate::writeback::Statement for SlowPrepareWrite {
+            type Value = i64;
+            type Output = i64;
+            const PREPARE_OFF_THREAD: bool = true;
+            fn prepare(self) -> Result<Self, StoreError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                connection: &Connection,
+            ) -> Result<crate::writeback::Prepared<i64>, StoreError> {
+                connection.execute("INSERT INTO kv(v) VALUES ('slow')", [])?;
+                Ok(crate::writeback::Prepared {
+                    value: connection.last_insert_rowid(),
+                    changed: true,
+                    notification: crate::writeback::Notification::NONE,
+                })
+            }
+            fn committed(value: i64) -> i64 {
+                value
+            }
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+
+        struct FastReadyWrite(i64);
+        impl crate::writeback::Statement for FastReadyWrite {
+            type Value = i64;
+            type Output = i64;
+            const PREPARE_OFF_THREAD: bool = false;
+            fn execute(
+                &self,
+                connection: &Connection,
+            ) -> Result<crate::writeback::Prepared<i64>, StoreError> {
+                connection.execute("INSERT INTO kv(v) VALUES (?1)", [self.0])?;
+                Ok(crate::writeback::Prepared {
+                    value: self.0,
+                    changed: true,
+                    notification: crate::writeback::Notification::NONE,
+                })
+            }
+            fn committed(value: i64) -> i64 {
+                value
+            }
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hol.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        let commits = crate::commits::CommitHub::new();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow_conn = conn.cloned();
+        let slow_notice = commits.notice();
+        let slow_task = tokio::spawn(async move {
+            slow_conn
+                .write(
+                    SlowPrepareWrite {
+                        entered: Arc::new(std::sync::Mutex::new(Some(entered_tx))),
+                        release: Arc::new(std::sync::Mutex::new(Some(release_rx))),
+                    },
+                    slow_notice,
+                )
+                .await
+        });
+
+        // Wait until the slow off-thread write is actively blocked inside prepare().
+        entered_rx.await.unwrap();
+
+        // Ready writes submitted after the slow write must commit immediately without waiting.
+        for i in 1..=8 {
+            let committed = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                conn.write(FastReadyWrite(i), commits.notice()),
+            )
+            .await
+            .expect("ready write must not be head-of-line blocked by slow prepare")
+            .unwrap();
+            assert_eq!(committed, i);
+        }
+
+        assert!(
+            !slow_task.is_finished(),
+            "slow write should still be blocked in prepare"
+        );
+        release_tx.send(()).unwrap();
+        let slow_id = slow_task.await.unwrap().unwrap();
+        assert!(slow_id > 8);
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_passive_checkpoint_decouples_wal_autocheckpoint_and_tunes_reader_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal_ckpt.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000; CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        let writer_autockpt: i64 = conn
+            .run(|db| Ok(db.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(
+            writer_autockpt, 0,
+            "worker-pool writer must disable synchronous wal_autocheckpoint"
+        );
+
+        let budget = memory_budget();
+        let reader_cache: i64 = conn
+            .read(|db| Ok(db.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(
+            (-budget.reader_max_kib..=-budget.reader_min_kib).contains(&reader_cache),
+            "reader pool cache_size must be in [-{} KiB, -{} KiB], got {reader_cache}",
+            budget.reader_max_kib,
+            budget.reader_min_kib
+        );
+
+        // Write > 18 MiB (> 4000 4 KiB pages) across transactions to cross the async WAL watermark.
+        let chunk = vec![0xA5u8; 512 * 1024];
+        for _ in 0..40 {
+            let payload = chunk.clone();
+            conn.run(move |db| {
+                db.execute("INSERT INTO blobs(b) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Wait for the background checkpoint thread to flush pages into the main DB file.
+        let mut flushed = false;
+        for _ in 0..60 {
+            let main_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            if main_len >= 12 * 1024 * 1024 {
+                flushed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            flushed,
+            "background PASSIVE checkpoint worker must flush WAL frames to main DB"
+        );
+
+        // VACUUM and TRUNCATE must coordinate cleanly with the background checkpoint worker.
+        conn.vacuum_and_reset_storage_feed().await.unwrap();
+        conn.checkpoint_truncate_best_effort().await.unwrap();
+        conn.shrink_memory_all().await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn off_thread_prepare_respects_run_barrier_fifo_and_shutdown_drain() {
+        struct SlowOffThreadInsert {
+            label: &'static str,
+            entered: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            release: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+        impl crate::writeback::Statement for SlowOffThreadInsert {
+            type Value = ();
+            type Output = ();
+            const PREPARE_OFF_THREAD: bool = true;
+            fn prepare(self) -> Result<Self, StoreError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                connection: &Connection,
+            ) -> Result<crate::writeback::Prepared<()>, StoreError> {
+                connection.execute("INSERT INTO items(name) VALUES (?1)", [self.label])?;
+                Ok(crate::writeback::Prepared {
+                    value: (),
+                    changed: true,
+                    notification: crate::writeback::Notification::NONE,
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fifo_barrier.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        let commits = crate::commits::CommitHub::new();
+
+        // Part A: query_barrier (conn.run) issued after an accepted slow off-thread write
+        // must wait for that preparation to enqueue & commit and observe its row.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let c1 = conn.cloned();
+        let n1 = commits.notice();
+        let slow_write = tokio::spawn(async move {
+            c1.write(
+                SlowOffThreadInsert {
+                    label: "barrier-visible",
+                    entered: Arc::new(std::sync::Mutex::new(Some(entered_tx))),
+                    release: Arc::new(std::sync::Mutex::new(Some(release_rx))),
+                },
+                n1,
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+
+        let c_barrier = conn.cloned();
+        let barrier_task = tokio::spawn(async move {
+            c_barrier
+                .run(|db| {
+                    let count: i64 = db.query_row(
+                        "SELECT COUNT(*) FROM items WHERE name = 'barrier-visible'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok(count)
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !barrier_task.is_finished(),
+            "run/query_barrier must wait for previously accepted off-thread preparation"
+        );
+
+        release_tx.send(()).unwrap();
+        slow_write.await.unwrap().unwrap();
+        let observed = barrier_task.await.unwrap().unwrap();
+        assert_eq!(
+            observed, 1,
+            "query_barrier must observe the accepted off-thread write"
+        );
+
+        // Part B: shutdown/close while an accepted off-thread write is still preparing
+        // must drain and commit it rather than dropping it with OperationUnknown.
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let c2 = conn.cloned();
+        let n2 = commits.notice();
+        let drain_write = tokio::spawn(async move {
+            c2.write(
+                SlowOffThreadInsert {
+                    label: "drained-on-shutdown",
+                    entered: Arc::new(std::sync::Mutex::new(Some(entered2_tx))),
+                    release: Arc::new(std::sync::Mutex::new(Some(release2_rx))),
+                },
+                n2,
+            )
+            .await
+        });
+        entered2_rx.await.unwrap();
+
+        let shutdown_task = tokio::spawn(async move { conn.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown must wait for accepted in-flight preparation to drain"
+        );
+
+        release2_tx.send(()).unwrap();
+        drain_write.await.unwrap().unwrap();
+        shutdown_task.await.unwrap().unwrap();
+
+        // Verify the drained row persisted durably on disk.
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let count: i64 = verify_conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE name = 'drained-on-shutdown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_converges_after_long_reader_release_and_guard_prevents_panic_deadlock() {
+        // Part A: RAII CheckpointWorkerGuard clears running/conn_open and wakes pause_and_wait()
+        // even if the background worker thread unwinds via panic.
+        let coord = Arc::new(CheckpointCoordinator::new());
+        {
+            let mut guard = coord.state.lock().unwrap();
+            guard.running = true;
+            guard.conn_open = true;
+        }
+        let coord_worker = Arc::clone(&coord);
+        let handle = std::thread::spawn(move || {
+            let _worker_guard = CheckpointWorkerGuard {
+                coordinator: &coord_worker,
+                connection: None,
+            };
+            std::thread::sleep(Duration::from_millis(20));
+            panic!("simulated checkpoint worker panic");
+        });
+        let paused = coord.pause_and_wait();
+        drop(paused);
+        assert!(
+            handle.join().is_err(),
+            "worker panic must propagate to join()"
+        );
+        {
+            let guard = coord.state.lock().unwrap();
+            assert!(guard.closed);
+            assert!(!guard.running);
+            assert!(!guard.conn_open);
+        }
+
+        // Part B: Long reader blocks PASSIVE checkpoint, then releases with zero further writes;
+        // background worker must converge WAL frames into the main DB via backoff retry.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("converge.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000; CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        // Pin an old WAL snapshot using an external read transaction.
+        let reader_pin =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader_pin
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM blobs;")
+            .unwrap();
+
+        let chunk = vec![0x5Au8; 512 * 1024];
+        for _ in 0..40 {
+            let payload = chunk.clone();
+            conn.run(move |db| {
+                db.execute("INSERT INTO blobs(b) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Give the initial PASSIVE attempt a moment to observe the pinned reader.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Release the long reader without issuing any more writes.
+        reader_pin.execute_batch("COMMIT;").unwrap();
+        drop(reader_pin);
+
+        // Background worker must automatically converge WAL frames to main DB.
+        let mut converged = false;
+        for _ in 0..60 {
+            let main_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            if main_len >= 16 * 1024 * 1024 {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            converged,
+            "background checkpoint worker must converge after long reader releases without extra writes"
+        );
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_tier_budgets_and_standalone_readonly_cache_size_stay_bounded() {
+        let low = MemoryBudget::for_memory(Some(8 * GIB), false);
+        assert_eq!(low.tier, MemoryTier::Low);
+        assert_eq!(low.reader_pool_total_kib, 64 * 1024);
+        assert_eq!(low.pack_cache_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(low.standalone_reader_kib, 4 * 1024);
+
+        let ci = MemoryBudget::for_memory(Some(64 * GIB), true);
+        assert_eq!(ci.tier, MemoryTier::Low);
+        assert_eq!(ci.reader_pool_total_kib, 64 * 1024);
+
+        let med = MemoryBudget::for_memory(Some(12 * GIB), false);
+        assert_eq!(med.tier, MemoryTier::Medium);
+        assert_eq!(med.reader_pool_total_kib, 128 * 1024);
+
+        let high = MemoryBudget::for_memory(Some(32 * GIB), false);
+        assert_eq!(high.tier, MemoryTier::High);
+        assert_eq!(high.reader_pool_total_kib, 192 * 1024);
+        assert_eq!(high.pack_cache_max_bytes, 192 * 1024 * 1024);
+        assert_eq!(high.standalone_reader_kib, 8 * 1024);
+        assert!(high.pool_reader_cache_kib(8) * 8 <= high.reader_pool_total_kib as i64);
+
+        // Standalone non-pooled read-only open must use 4-8 MiB, never the 32 MiB pool size.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("standalone.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch("CREATE TABLE t(x INT);").unwrap();
+        }
+        let ro = OwnedConnection::open(
+            OpenOptions::file(&db_path).read_only(true),
+            ConnectionAuthority::Temporary,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        let ro_cache: i64 = ro
+            .run(|db| Ok(db.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(
+            (-8192..=-4096).contains(&ro_cache),
+            "standalone read-only cache_size must stay in [-8 MiB, -4 MiB], got {ro_cache}"
+        );
+        ro.close().await.unwrap();
+    }
+
+    #[test]
+    fn parse_cgroup_memory_paths_walks_parent_hierarchy_and_inherits_ancestor_limit() {
+        let proc_v2 = "0::/kubepods.slice/kubepods-burstable.slice/pod123\n";
+        let paths_v2 = parse_cgroup_memory_paths(proc_v2);
+        assert_eq!(
+            paths_v2[..4],
+            [
+                PathBuf::from(
+                    "/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/pod123/memory.max"
+                ),
+                PathBuf::from("/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/memory.max"),
+                PathBuf::from("/sys/fs/cgroup/kubepods.slice/memory.max"),
+                PathBuf::from("/sys/fs/cgroup/memory.max"),
+            ]
+        );
+
+        let proc_v1 = "12:cpu,cpuacct:/docker/abc\n8:memory:/docker/abc\n0::/\n";
+        let paths_v1 = parse_cgroup_memory_paths(proc_v1);
+        assert_eq!(
+            paths_v1[..3],
+            [
+                PathBuf::from("/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes"),
+                PathBuf::from("/sys/fs/cgroup/memory/docker/memory.limit_in_bytes"),
+                PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            ]
+        );
+
+        // Leaf memory.max = "max", intermediate parent sets 6 GiB, root sets 16 GiB -> inherits 6 GiB.
+        let tmp = tempfile::tempdir().unwrap();
+        let v2_root = tmp.path().join("v2");
+        let v1_root = tmp.path().join("v1");
+        let parent_dir = v2_root.join("kubepods.slice");
+        let leaf_dir = parent_dir.join("pod123");
+        std::fs::create_dir_all(&leaf_dir).unwrap();
+        std::fs::write(v2_root.join("memory.max"), format!("{}\n", 16 * GIB)).unwrap();
+        std::fs::write(parent_dir.join("memory.max"), format!("{}\n", 6 * GIB)).unwrap();
+        std::fs::write(leaf_dir.join("memory.max"), "max\n").unwrap();
+
+        let paths =
+            parse_cgroup_memory_paths_under("0::/kubepods.slice/pod123\n", &v2_root, &v1_root);
+        assert_eq!(read_min_cgroup_memory_limit(&paths), Some(6 * GIB));
+    }
+
+    #[tokio::test]
+    async fn high_water_wal_with_pinned_reader_never_blocks_foreground_writes_and_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("high_water_passive.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000; CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB); CREATE TABLE tiny(id INTEGER PRIMARY KEY, v INT);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        // Pin an old WAL snapshot with an active reader on the reader pool itself so we test both
+        // non-blocking foreground writes above 16,384 WAL pages and immediate reader-release convergence.
+        let (pin_entered_tx, pin_entered_rx) = tokio::sync::oneshot::channel();
+        let (pin_release_tx, pin_release_rx) = std::sync::mpsc::channel();
+        let pin_conn = conn.cloned();
+        let pin_task = tokio::spawn(async move {
+            pin_conn
+                .read(move |db| {
+                    let tx = db.unchecked_transaction()?;
+                    let _: i64 = tx.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
+                    let _ = pin_entered_tx.send(());
+                    let _ = pin_release_rx.recv();
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+        });
+        pin_entered_rx.await.unwrap();
+
+        // Push WAL past 16,384 4 KiB pages (~68 MiB) while the long reader holds the old snapshot.
+        let chunk = vec![0x3Cu8; 1024 * 1024];
+        for _ in 0..70 {
+            let payload = chunk.clone();
+            conn.run(move |db| {
+                db.execute("INSERT INTO blobs(b) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Foreground tiny writes above 16,384 WAL pages must stay fast (no RESTART WAL_WRITE_LOCK stall).
+        let mut max_write = Duration::ZERO;
+        for i in 0..20 {
+            let t0 = std::time::Instant::now();
+            conn.run(move |db| {
+                db.execute("INSERT INTO tiny(v) VALUES (?1)", [i])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            max_write = max_write.max(t0.elapsed());
+        }
+        assert!(
+            max_write < Duration::from_millis(150),
+            "foreground write stalled behind background checkpoint while reader pinned WAL: max={max_write:?}"
+        );
+
+        // Release the long reader with zero further writes; PASSIVE worker must wake & converge WAL.
+        pin_release_tx.send(()).unwrap();
+        pin_task.await.unwrap().unwrap();
+
+        let mut converged = false;
+        for _ in 0..80 {
+            let main_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            if main_len >= 60 * 1024 * 1024 {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            converged,
+            "background PASSIVE checkpoint must converge >64 MiB WAL after pinned reader releases"
+        );
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn short_reads_during_pinned_long_reader_do_not_bypass_converge_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("short_reads_backoff.sqlite");
+        let conn = OwnedConnection::open(
+            OpenOptions::file(&db_path).create(true).worker_pool(true),
+            ConnectionAuthority::Temporary,
+            |db| {
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000; CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB);",
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        let (pin_entered_tx, pin_entered_rx) = tokio::sync::oneshot::channel();
+        let (pin_release_tx, pin_release_rx) = std::sync::mpsc::channel();
+        let pin_conn = conn.cloned();
+        let pin_task = tokio::spawn(async move {
+            pin_conn
+                .read(move |db| {
+                    let tx = db.unchecked_transaction()?;
+                    let _: i64 = tx.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
+                    let _ = pin_entered_tx.send(());
+                    let _ = pin_release_rx.recv();
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+        });
+        pin_entered_rx.await.unwrap();
+
+        // Cross the 4,000-page watermark so the checkpoint worker enters pending_converge.
+        let chunk = vec![0x77u8; 512 * 1024];
+        for _ in 0..40 {
+            let payload = chunk.clone();
+            conn.run(move |db| {
+                db.execute("INSERT INTO blobs(b) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let ckpt = conn.checkpoint.as_ref().expect("checkpoint coordinator");
+        // Wait for the initial blocked PASSIVE attempt to record needs_converge = true.
+        for _ in 0..40 {
+            if ckpt.needs_converge.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            ckpt.needs_converge.load(Ordering::Acquire),
+            "pinned long reader must put checkpoint worker into pending_converge"
+        );
+
+        let attempts_before = ckpt.checkpoint_attempts.load(Ordering::Relaxed);
+        // Issue 24 sequential short reads while the long reader still pins WAL.
+        // Because active_reads never drops to 0, short reads must NOT wake the worker each time.
+        for _ in 0..24 {
+            let _: i64 = conn
+                .read(|db| Ok(db.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?))
+                .await
+                .unwrap();
+        }
+        let attempts_after_short_reads = ckpt.checkpoint_attempts.load(Ordering::Relaxed);
+        assert!(
+            attempts_after_short_reads.saturating_sub(attempts_before) <= 2,
+            "24 short reads while a long reader is active must not trigger a wakeup storm: before={attempts_before}, after={attempts_after_short_reads}"
+        );
+
+        // Release the long reader (active_reads drops to 0) -> immediate wake & convergence.
+        pin_release_tx.send(()).unwrap();
+        pin_task.await.unwrap().unwrap();
+
+        let mut converged = false;
+        for _ in 0..40 {
+            if !ckpt.needs_converge.load(Ordering::Acquire) {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            converged,
+            "releasing the last active reader must immediately wake and converge PASSIVE checkpoint"
+        );
+        conn.close().await.unwrap();
     }
 }
