@@ -183,9 +183,18 @@ pub(super) async fn dispatched_tool(
     }
     Ok(name.map(|name| (name, title)))
 }
+fn run_backend_of(spec: &BackendSpec) -> Option<RunBackend> {
+    match spec {
+        BackendSpec::Model { .. } => Some(RunBackend::Model),
+        BackendSpec::Executor { .. } => Some(RunBackend::Executor),
+        BackendSpec::Realtime { .. } | BackendSpec::Historical {} => None,
+    }
+}
+
 pub(super) fn project(
     item: &HistoryItem,
     turn_id: String,
+    opened_backend: Option<RunBackend>,
     external_settlement: Option<ToolSettlement>,
     dispatched: Option<DispatchedTool>,
     foreground_model: bool,
@@ -193,7 +202,9 @@ pub(super) fn project(
 ) -> Result<Delivery, String> {
     let run = item.recorded.run;
     let fact = match &item.recorded.fact {
-        Fact::RunAdmitted { .. } => DeliveryFact::Opened,
+        Fact::RunAdmitted { .. } => DeliveryFact::Opened {
+            backend: opened_backend,
+        },
         Fact::ModelObserved {
             attempt,
             index,
@@ -455,12 +466,18 @@ pub(super) async fn watch(
                 let mut events: Vec<Delivery> = Vec::with_capacity(page.items.len());
                 for item in page.items {
                     let run = item.recorded.run;
-                    let turn_id = match events.last() {
-                        Some(event) if event.run_id == run => event.turn_id.clone(),
+                    let needs_backend = matches!(item.recorded.fact, Fact::RunAdmitted { .. });
+                    let (turn_id, opened_backend) = match events.last() {
+                        Some(event) if event.run_id == run && !needs_backend => {
+                            (event.turn_id.clone(), None)
+                        }
                         _ => {
                             let source =
                                 history.run_source(run).await.map_err(|e| e.to_string())?;
-                            source.spec.turn_id
+                            let backend = needs_backend
+                                .then(|| run_backend_of(&source.spec.backend))
+                                .flatten();
+                            (source.spec.turn_id, backend)
                         }
                     };
                     let external_settlement = if matches!(
@@ -512,6 +529,7 @@ pub(super) async fn watch(
                     events.push(project(
                         &item,
                         turn_id,
+                        opened_backend,
                         external_settlement,
                         dispatched,
                         foreground_model,
@@ -725,6 +743,37 @@ mod tests {
     }
 
     #[test]
+    fn project_run_admitted_carries_frozen_backend() {
+        let run = RunId::new();
+        let item = history_item(
+            run,
+            1,
+            Fact::RunAdmitted {
+                spec: ContentRef {
+                    digest: "sha256:00".into(),
+                    bytes: 2,
+                },
+            },
+        );
+        let projected = project(
+            &item,
+            "turn-1".into(),
+            Some(RunBackend::Executor),
+            None,
+            None,
+            true,
+            false,
+        )
+        .expect("project RunAdmitted");
+        assert!(matches!(
+            projected.fact,
+            DeliveryFact::Opened {
+                backend: Some(RunBackend::Executor)
+            }
+        ));
+    }
+
+    #[test]
     fn project_tool_admitted_emits_tool_dispatched_and_preserves_approved_decision_transcript_changed()
      {
         let run = RunId::new();
@@ -737,6 +786,7 @@ mod tests {
         let dispatched = project(
             &admitted,
             "turn-1".into(),
+            None,
             None,
             Some(("Shell".into(), Some(Text::plain("Run cargo test")))),
             true,
@@ -756,7 +806,7 @@ mod tests {
             _ => panic!("expected DeliveryFact::ToolDispatched"),
         }
 
-        let fallback = project(&admitted, "turn-1".into(), None, None, true, false)
+        let fallback = project(&admitted, "turn-1".into(), None, None, None, true, false)
             .expect("project ToolAdmitted without folded call metadata");
         assert!(matches!(fallback.fact, DeliveryFact::TranscriptChanged));
 
@@ -780,7 +830,7 @@ mod tests {
                 },
             },
         );
-        let decision_delivery = project(&decided, "turn-1".into(), None, None, true, false)
+        let decision_delivery = project(&decided, "turn-1".into(), None, None, None, true, false)
             .expect("project ToolDecided Approved");
         assert!(matches!(
             decision_delivery.fact,
@@ -798,7 +848,7 @@ mod tests {
         let proj = |seq, fact, fg, stopped| {
             let mut item = history_item(run, seq, fact);
             item.scope.step = Some(step);
-            project(&item, "t".into(), None, None, fg, stopped)
+            project(&item, "t".into(), None, None, None, fg, stopped)
                 .unwrap()
                 .fact
         };

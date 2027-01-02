@@ -15,13 +15,13 @@ use std::{
 };
 
 use nsh_base::input;
-use nsh_core::prelude::*;
+use nsh_core::{LineHeight, prelude::*};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSTextField, NSTextInputClient,
-        NSTextView, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSScrollView, NSTextField,
+        NSTextInputClient, NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -39,6 +39,7 @@ fn note(event: String) {
 fn Page() -> impl IntoElement {
     let step = signal(STEP.load(Ordering::SeqCst));
     let val = signal(String::new());
+    let stale_val = signal(String::new());
     let log = signal(String::new());
     set_interval(Duration::from_millis(5), move || {
         let now = STEP.load(Ordering::SeqCst);
@@ -48,6 +49,8 @@ fn Page() -> impl IntoElement {
                 nsh_core::i18n::set_locale(nsh_core::platform::Locale::parse("ja"));
             } else if now == 4 {
                 val.set(String::new());
+            } else if now == 6 {
+                stale_val.set("stale".to_owned());
             }
         }
         let now = EVENTS.lock().unwrap().join(", ");
@@ -88,6 +91,50 @@ fn Page() -> impl IntoElement {
                 }),
         )
         .child(field("b"))
+        .child(
+            input()
+                .test_id("area")
+                .multiline(true)
+                .w(px(240.0))
+                .h(px(64.0))
+                .p(px(6.0))
+                .placeholder(move || {
+                    if step.get() >= 5 {
+                        "area second".to_owned()
+                    } else {
+                        "area first".to_owned()
+                    }
+                })
+                .line_height(move || {
+                    LineHeight::Points(px(if step.get() >= 5 { 26.0 } else { 20.0 }))
+                })
+                .text_color(move || {
+                    if step.get() >= 5 {
+                        AdaptiveColor::from(rgb(0x2563eb))
+                    } else {
+                        AdaptiveColor::from(rgb(0x111111))
+                    }
+                })
+                .selected_range(move || if step.get() >= 5 { (0, 0) } else { (1, 1) }),
+        )
+        .child(
+            input()
+                .test_id("area_stale")
+                .multiline(true)
+                .w(px(240.0))
+                .h(px(48.0))
+                .p(px(6.0))
+                .placeholder("default color hint")
+                .value(move || stale_val.get())
+                .text_color(move || {
+                    if step.get() >= 6 {
+                        AdaptiveColor::from(rgb(0x2563eb))
+                    } else {
+                        AdaptiveColor::from(rgb(0x111111))
+                    }
+                })
+                .selected_range(move || if step.get() >= 6 { (0, 0) } else { (1, 1) }),
+        )
         .child(text(move || format!("events: {}", log.get())).text_color(rgb(0x111111)))
 }
 
@@ -110,6 +157,17 @@ fn field(root: &NSView, id: &str) -> Option<Retained<NSTextField>> {
     })?
     .downcast::<NSTextField>()
     .ok()
+}
+
+fn area(root: &NSView, id: &str) -> Option<Retained<NSTextView>> {
+    let input = find(root, &|v| {
+        v.accessibilityIdentifier()
+            .is_some_and(|s| s.to_string() == id)
+    })?;
+    let scroller = find(&input, &|v| v.downcast_ref::<NSScrollView>().is_some())?
+        .downcast::<NSScrollView>()
+        .ok()?;
+    scroller.documentView()?.downcast::<NSTextView>().ok()
 }
 
 fn settle() {
@@ -380,6 +438,154 @@ pub(super) fn run() {
         settle();
     }
     shot(&root, "left");
+
+    // Multiline Editor::Area: restyling (placeholder, text color, line height)
+    // and setSelection while IME marked text is active must not interrupt or
+    // commit the marked text, and must flush once composition commits.
+    let tv = area(&root, "area").expect("multiline area did not mount");
+    assert!(window.makeFirstResponder(Some(&tv)));
+    settle();
+    let seed = NSString::from_str("a");
+    // SAFETY: NSTextInputClient insertion on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*tv,
+            insertText: &*seed,
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    settle();
+    let marked = NSString::from_str("ni");
+    // SAFETY: NSTextInputClient marked text on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*tv,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0),
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    assert!(tv.hasMarkedText(), "area marked text did not start");
+    let area_marked = tv.markedRange();
+    let area_sel = tv.selectedRange();
+    assert_eq!(area_marked, NSRange::new(1, 2));
+
+    STEP.store(5, Ordering::SeqCst);
+    for _ in 0..10 {
+        settle();
+    }
+    assert!(
+        tv.hasMarkedText(),
+        "restyle/setSelection during multiline composition interrupted IME marked text"
+    );
+    assert_eq!(tv.markedRange(), area_marked);
+    assert_eq!(tv.selectedRange(), area_sel);
+
+    let committed = NSString::from_str("你");
+    // SAFETY: NSTextInputClient commit on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*tv,
+            insertText: &*committed,
+            replacementRange: area_marked
+        ]
+    };
+    until(
+        "deferred multiline style and selection did not flush after IME commit",
+        || {
+            !tv.hasMarkedText()
+                && tv.selectedRange() == NSRange::new(0, 0)
+                && tv
+                    .defaultParagraphStyle()
+                    .is_some_and(|p| ((p.minimumLineHeight() + p.lineSpacing()) - 26.0).abs() < 0.5)
+        },
+    );
+
+    // Stale InputValue + paired SetSelection deferred during IME composition
+    // must both be discarded when the user's commit advances edit_count, and
+    // default placeholder color (no explicit placeholderColor) must follow
+    // text color changes.
+    let stale_tv = area(&root, "area_stale").expect("stale multiline area did not mount");
+    assert!(window.makeFirstResponder(Some(&stale_tv)));
+    settle();
+    let seed = NSString::from_str("a");
+    // SAFETY: NSTextInputClient insertion on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*stale_tv,
+            insertText: &*seed,
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    settle();
+    let marked = NSString::from_str("ni");
+    // SAFETY: NSTextInputClient marked text on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*stale_tv,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0),
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    assert!(
+        stale_tv.hasMarkedText(),
+        "area_stale marked text did not start"
+    );
+    let stale_marked = stale_tv.markedRange();
+
+    // Batch sends InputValue("stale") + SetSelection(0, 0) + textColor(#2563eb).
+    STEP.store(6, Ordering::SeqCst);
+    for _ in 0..8 {
+        settle();
+    }
+    assert!(
+        stale_tv.hasMarkedText(),
+        "stale value+selection batch interrupted area_stale IME marked text"
+    );
+
+    let committed = NSString::from_str("你");
+    // SAFETY: NSTextInputClient commit on the active multiline NSTextView.
+    let _: () = unsafe {
+        msg_send![
+            &*stale_tv,
+            insertText: &*committed,
+            replacementRange: stale_marked
+        ]
+    };
+    for _ in 0..8 {
+        settle();
+    }
+    assert!(!stale_tv.hasMarkedText());
+    assert_eq!(stale_tv.string().to_string(), "a你");
+    assert_eq!(
+        stale_tv.selectedRange(),
+        NSRange::new(2, 0),
+        "stale paired SetSelection pulled caret back after IME commit"
+    );
+    let stale_container = find(&root, &|v| {
+        v.accessibilityIdentifier()
+            .is_some_and(|s| s.to_string() == "area_stale")
+    })
+    .expect("area_stale container");
+    let placeholder_label = find(&stale_container, &|v| {
+        v.downcast_ref::<NSTextField>().is_some()
+    })
+    .expect("area_stale placeholder label")
+    .downcast::<NSTextField>()
+    .unwrap();
+    let placeholder_rgb = placeholder_label
+        .textColor()
+        .expect("placeholder textColor")
+        .colorUsingColorSpace(&nsh_platform_macos::objc2_app_kit::NSColorSpace::sRGBColorSpace())
+        .expect("sRGB placeholder color");
+    assert!(
+        placeholder_rgb.blueComponent() > placeholder_rgb.redComponent() + 0.4,
+        "default placeholder color did not follow text color update: r={}, g={}, b={}",
+        placeholder_rgb.redComponent(),
+        placeholder_rgb.greenComponent(),
+        placeholder_rgb.blueComponent()
+    );
 
     surface.stop();
     window.close();

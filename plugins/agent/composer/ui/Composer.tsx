@@ -54,6 +54,7 @@ import {
   type PromptHistorySelection,
 } from '../../../../products/maka/workbench/app/promptHistory';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
+import { composerHasShelf, type ComposerDetailsVisibility } from './composerShelf';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
@@ -790,17 +791,13 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (err) rows.push(err);
     return rows;
   };
-  const detailsVisibleSession = signal<string | null>(null);
-  const hasShelf = () => {
-    if (shelfStatuses().length > 0) return true;
-    const current = props.session();
-    if (current === null) return false;
-    const goal = current.goal?.view()?.current;
-    if (goal && !goal.dismissed) return true;
-    if (current.sends().length > 0) return true;
-    if (current.queue.snapshot()?.entries.some((entry) => entry.kind === 'followup')) return true;
-    return detailsVisibleSession() === current.sessionId;
-  };
+  const detailsVisible = signal<ComposerDetailsVisibility | null>(null);
+  const hasShelf = () =>
+    composerHasShelf({
+      shelfStatusCount: shelfStatuses().length,
+      session: props.session(),
+      detailsVisible: detailsVisible(),
+    });
 
   return (
     <View
@@ -940,11 +937,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 <ComposerDetails
                   session={owner}
                   statuses={shelfStatuses}
-                  onVisibleChange={(visible) => {
-                    if (visible) {
-                      detailsVisibleSession.set(owner.sessionId);
-                    } else if (untracked(detailsVisibleSession) === owner.sessionId) {
-                      detailsVisibleSession.set(null);
+                  onVisibleAccessor={(read) => {
+                    if (read) {
+                      detailsVisible.set({ sessionId: owner.sessionId, read });
+                    } else if (untracked(detailsVisible)?.sessionId === owner.sessionId) {
+                      detailsVisible.set(null);
                     }
                   }}
                 />

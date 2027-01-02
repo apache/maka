@@ -29,7 +29,7 @@ import type { createRelayJournal, Pending } from './relayJournal';
 export type Editor =
   | { kind: 'quick' }
   | { kind: 'call' }
-  | { kind: 'note'; initial: string; resolve(text: string | null): void };
+  | { kind: 'note'; initial: string; targetKey?: string; resolve(text: string | null): void };
 
 export function createRelayInput(
   current: () => Editor | null,
@@ -44,10 +44,10 @@ export function createRelayInput(
     edit(kind: 'quick' | 'call' = 'quick') {
       if (!current()) set({ kind });
     },
-    editNote(initial: string) {
+    editNote(initial: string, targetKey?: string) {
       const previous = current();
       return new Promise<string | null>((resolve) => {
-        set({ kind: 'note', initial, resolve });
+        set({ kind: 'note', initial, targetKey, resolve });
         if (previous?.kind === 'note') previous.resolve(null);
       });
     },

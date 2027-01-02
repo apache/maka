@@ -639,10 +639,14 @@ import {
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   createTranscriptRecovery,
+  createWatchStreamProgressTracker,
+  nextRunBackendOnExecution,
+  nextRunBackendOnOpened,
   transcriptErrorMessage,
   type SessionHistoryCache,
   type TranscriptRecoveryRun,
   type TranscriptState,
+  type WatchStreamProgressTracker,
 } from './sessionPoolCore';
 
 type HistoryNavigation =
@@ -2098,14 +2102,9 @@ export function Conversation(props: ConversationProps) {
     props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
-  // The turn whose answer just started below its work, for the moment before the work folds.
-  const foldingTurn = signal<string | null>(null);
   const turnExpanded = (turn: TurnPresentation) => {
     const fold = workFold(turn);
-    return (
-      fold === 'unavailable' ||
-      (turnState(turn.turnKey).expanded() ?? (fold === 'open' || foldingTurn() === turn.turnKey))
-    );
+    return fold === 'unavailable' || (turnState(turn.turnKey).expanded() ?? fold === 'open');
   };
   // Showing something in a folded turn opens it; an open turn keeps folding by default.
   const unfoldTurn = (turn: TurnPresentation) => {
@@ -2833,28 +2832,6 @@ export function Conversation(props: ConversationProps) {
     turnState(turn.turnKey).expanded() === null &&
     (work.some((entry) => groupStates.get(entry.key)?.open()) ||
       (historyFollowPaused() && visibleTurns().has(turn.turnKey)));
-  // The answer takes its place below the work first, so that folding moves it up from there.
-  let foldedTurn: string | null = null;
-  let foldTimer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(foldTimer));
-  const foldsInSight = (turn: TurnPresentation) => {
-    if (
-      platform.idiom === 'terminal' ||
-      reduceMotion() ||
-      !turn.active ||
-      turnState(turn.turnKey).expanded() !== null ||
-      foldedTurn === turn.turnKey
-    )
-      return false;
-    foldedTurn = turn.turnKey;
-    foldingTurn.set(turn.turnKey);
-    clearTimeout(foldTimer);
-    foldTimer = setTimeout(() => {
-      animateDisclosure();
-      foldingTurn.set(null);
-    }, 80);
-    return true;
-  };
   effect(() => {
     const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
@@ -2870,7 +2847,6 @@ export function Conversation(props: ConversationProps) {
             unfoldTurn(turn);
             continue;
           }
-          if (untracked(() => foldsInSight(turn))) continue;
           for (const entry of work) groupStates.get(entry.key)?.open.set(false);
         }
         expandedByTurn.set(turn.turnKey, expanded);
@@ -4899,20 +4875,27 @@ export function Conversation(props: ConversationProps) {
     return task;
   };
 
-  const deliver = (page: any): { advanced: boolean; changed: boolean } => {
+  const deliver = (
+    page: any,
+    streamProgress: WatchStreamProgressTracker,
+  ): { advanced: boolean; changed: boolean } => {
     if (page.kind === 'queue') {
       if (page.queue.revision >= (queued()?.revision ?? -1)) queued.set(page.queue);
-      return { advanced: false, changed: false };
+      return { advanced: streamProgress.noteQueue(page.queue.revision), changed: false };
     }
     if (page.kind === 'interactions') {
       interactionsFromStream = true;
       if (page.pending.revision >= interactions().revision) interactions.set(page.pending);
-      return { advanced: false, changed: false };
+      return { advanced: streamProgress.noteInteractions(page.pending.revision), changed: false };
     }
     if (page.kind === 'preview') {
+      const nextKey =
+        page.page.kind === 'cut'
+          ? `${page.page.hostEpoch}/${page.page.runId}/${page.page.stepId}/${page.page.attemptId}:${page.page.revision}`
+          : null;
       overlay.page(page.page);
       publishOverlay();
-      return { advanced: false, changed: false };
+      return { advanced: streamProgress.notePreview(nextKey), changed: false };
     }
     if (page.kind !== 'events') return { advanced: false, changed: false };
     latestKnown = Math.max(latestKnown, page.through);
@@ -4926,13 +4909,19 @@ export function Conversation(props: ConversationProps) {
       switch (fact.kind) {
         case 'opened':
           if (event.sequence > runThrough) {
+            const nextBackend = nextRunBackendOnOpened({
+              currentRunId: runId(),
+              currentRunBackend: runBackend(),
+              openedRunId: event.runId,
+              openedBackend: fact.backend ?? null,
+            });
             predictionTriggerTurn = null;
             lastCompletedTurn.set(null);
             messagePrediction.source(null, 'live');
             run.set('admitted');
             latestRunId.set(event.runId);
             runId.set(event.runId);
-            runBackend.set(null);
+            runBackend.set(nextBackend);
             runTurn.set(event.turnId);
             requestMetadata(
               rows().find((row) => row.position?.kind === 'live' && row.turnId === event.turnId),
@@ -5538,6 +5527,7 @@ export function Conversation(props: ConversationProps) {
       if (!alive) return;
       if (!preserveNavigationError && !historyDestination.failed) error.set('');
       transcriptStatus.set({ kind: 'live' });
+      const streamProgress = createWatchStreamProgressTracker();
       // Replay from the older of the observed fence and the first visible page.
       for (;;) {
         const page = await stream.next();
@@ -5548,7 +5538,7 @@ export function Conversation(props: ConversationProps) {
             : new UiError('Live updates ended.');
         let outcome = { advanced: false, changed: false };
         batch(() => {
-          outcome = deliver(page);
+          outcome = deliver(page, streamProgress);
         });
         recoveryRun.noteWatchPage(page.kind, outcome.advanced, outcome.changed);
       }
@@ -5590,6 +5580,7 @@ export function Conversation(props: ConversationProps) {
     isCancelled: isObservationCancelled,
     formatError: (reason) => errorText(reason, 'Could not load conversation history.'),
     endedMessage: () => ({ key: 'Live updates ended.' }),
+    transientGraceMs: 400,
   });
   const startTranscript = () => transcriptRecovery.start();
   const retryTranscript = (owner: string) => {
@@ -6703,8 +6694,15 @@ export function Conversation(props: ConversationProps) {
       }
     } else {
       // No live handle does not prove failure: a durable wait/blocker remains active.
+      const nextBackend = nextRunBackendOnExecution({
+        currentRunId: runId(),
+        currentRunBackend: runBackend(),
+        executionRunId: value.runId,
+      });
       latestRunId.set(value.runId);
       runId.set(value.runId);
+      runBackend.set(nextBackend);
+      if (nextBackend === null && pendingObserve === null) void observe().catch(report);
       runTurn.set(value.turnId);
       switch (value.state.kind) {
         case 'admitted':
@@ -6963,7 +6961,11 @@ export function Conversation(props: ConversationProps) {
     const failure = transcriptError();
     if (failure !== null) return { kind: 'transcript', message: failure };
     if (transcriptStatus().kind === 'closing' || (ready() && transcriptStatus().kind !== 'live'))
-      return { kind: 'transcript', message: tr('Reconnecting updates… Your draft is kept.') };
+      return {
+        kind: 'transcript',
+        message: tr('Reconnecting updates… Your draft is kept.'),
+        transient: true,
+      };
     if (!ready())
       return {
         kind: 'draft',

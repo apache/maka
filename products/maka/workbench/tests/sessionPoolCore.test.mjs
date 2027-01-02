@@ -23,7 +23,11 @@ import {
   createSessionHistoryCache,
   createStableProjectionCache,
   createTranscriptRecovery,
+  createWatchStreamProgressTracker,
+  nextRunBackendOnExecution,
+  nextRunBackendOnOpened,
   nextTranscriptRetryAfterHistoryFollow,
+  nextTranscriptRetryAfterWatchPage,
   transcriptErrorMessage,
   EMPTY_HOT_POOL,
   evictHotSession,
@@ -552,4 +556,224 @@ test('history follow restores retry budget only on watermark advance or real met
     assert.deepEqual(budgetsPerAttempt, ['immediate', 'delayed', 'manual', 'immediate', 'delayed']);
     recovery.dispose();
   }
+});
+
+test('nextTranscriptRetryAfterWatchPage restores immediate budget on real queue/interactions/preview progress only', () => {
+  for (const kind of ['events', 'queue', 'interactions', 'preview']) {
+    assert.equal(nextTranscriptRetryAfterWatchPage('manual', kind, false, false), 'manual');
+    assert.equal(nextTranscriptRetryAfterWatchPage('manual', kind, true, true), 'manual');
+    assert.equal(nextTranscriptRetryAfterWatchPage('manual', kind, true, false), 'immediate');
+  }
+  assert.equal(nextTranscriptRetryAfterWatchPage('manual', 'unknown', true, false), 'manual');
+});
+
+test('createTranscriptRecovery silent transientGraceMs absorbs one transient drop without flashing failed state', async () => {
+  const statuses = [];
+  const failures = [];
+  const delays = [];
+  let attempts = 0;
+  let openDone = Promise.withResolvers();
+
+  const recovery = createTranscriptRecovery({
+    open: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('database is locked');
+      await openDone.promise;
+    },
+    onStatus: (state) => statuses.push(state),
+    onDisconnect: () => {},
+    onFailure: (msg) => failures.push(msg),
+    isCancelled: () => false,
+    formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+    endedMessage: () => 'Live updates ended.',
+    transientGraceMs: 400,
+    delayMs: 2000,
+    scheduleDelay: (ms, onDone) => {
+      delays.push({ ms, onDone });
+      return () => {};
+    },
+  });
+
+  recovery.start();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 1);
+  assert.equal(failures.length, 0);
+  assert.equal(
+    statuses.some((state) => state.kind === 'failed'),
+    false,
+  );
+  assert.equal(delays.length, 1);
+  assert.equal(delays[0].ms, 400);
+
+  delays.shift().onDone();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 2);
+  assert.equal(failures.length, 0);
+  assert.equal(
+    statuses.some((state) => state.kind === 'failed'),
+    false,
+  );
+  recovery.dispose();
+  openDone.resolve();
+});
+
+test('createTranscriptRecovery surfaces persistent failure after transientGraceMs and stays bounded', async () => {
+  const statuses = [];
+  const failures = [];
+  const delays = [];
+  let attempts = 0;
+
+  const recovery = createTranscriptRecovery({
+    open: async () => {
+      attempts += 1;
+      throw new Error('host unreachable');
+    },
+    onStatus: (state) => statuses.push(state),
+    onDisconnect: () => {},
+    onFailure: (msg) => failures.push(msg),
+    isCancelled: () => false,
+    formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+    endedMessage: () => 'Live updates ended.',
+    transientGraceMs: 400,
+    delayMs: 2000,
+    scheduleDelay: (ms, onDone) => {
+      delays.push({ ms, onDone });
+      return () => {};
+    },
+  });
+
+  recovery.start();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 1);
+  assert.equal(failures.length, 0);
+  assert.equal(delays.length, 1);
+  assert.equal(delays[0].ms, 400);
+
+  // Silent grace retry still fails -> immediately surfaces failed state and schedules bounded retry.
+  delays.shift().onDone();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 2);
+  assert.deepEqual(failures, ['host unreachable']);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'host unreachable' });
+  assert.equal(delays.length, 1);
+  assert.equal(delays[0].ms, 2000);
+
+  // Final automatic retry fails -> stops at manual Retry.
+  delays.shift().onDone();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 3);
+  assert.equal(delays.length, 0);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'host unreachable' });
+  recovery.dispose();
+});
+
+test('per-stream watch snapshot baselines prevent infinite retry resets across reconnecting streams', async () => {
+  const statuses = [];
+  const delays = [];
+  let attempts = 0;
+  let globalQueueRev = 10;
+  let globalInteractionsRev = 20;
+
+  const recovery = createTranscriptRecovery({
+    open: async (run) => {
+      attempts += 1;
+      const streamProgress = createWatchStreamProgressTracker();
+      // Even if background work increments queue/interactions between streams,
+      // the first snapshot on each new stream only establishes its baseline.
+      globalQueueRev += 1;
+      globalInteractionsRev += 1;
+      run.noteWatchPage('queue', streamProgress.noteQueue(globalQueueRev), false);
+      run.noteWatchPage(
+        'interactions',
+        streamProgress.noteInteractions(globalInteractionsRev),
+        false,
+      );
+      run.noteWatchPage('preview', streamProgress.notePreview(`1/r1/s1/a1:${attempts}`), false);
+      throw run.retryBudget() === 'immediate'
+        ? new Error('client subscription cancelled')
+        : new Error('Live updates ended.');
+    },
+    onStatus: (state) => statuses.push(state),
+    onDisconnect: () => {},
+    isCancelled: (reason) =>
+      reason instanceof Error && reason.message === 'client subscription cancelled',
+    formatError: (reason) => (reason instanceof Error ? reason.message : String(reason)),
+    endedMessage: () => 'Live updates ended.',
+    scheduleDelay: (ms, onDone) => {
+      delays.push({ ms, onDone });
+      return () => {};
+    },
+  });
+
+  recovery.start();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 2);
+  assert.equal(delays.length, 1);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+
+  delays.shift().onDone();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(attempts, 3);
+  assert.equal(delays.length, 0);
+  assert.deepEqual(statuses.at(-1), { kind: 'failed', message: 'Live updates ended.' });
+  recovery.dispose();
+
+  // Within a single live stream, advancing revisions after baseline restores immediate budget.
+  const tracker = createWatchStreamProgressTracker();
+  assert.equal(tracker.noteQueue(5), false);
+  assert.equal(tracker.noteQueue(5), false);
+  assert.equal(tracker.noteQueue(6), true);
+  assert.equal(tracker.noteInteractions(2), false);
+  assert.equal(tracker.noteInteractions(3), true);
+  assert.equal(tracker.notePreview('1/r/s/a:1'), false);
+  assert.equal(tracker.notePreview('1/r/s/a:2'), true);
+});
+
+test('runBackend helpers use authoritative opened backend or same-run cache without guessing from session preference', () => {
+  // Authoritative admitted backend on opened takes effect immediately for a new run.
+  assert.equal(
+    nextRunBackendOnOpened({
+      currentRunId: 'run-1',
+      currentRunBackend: 'model',
+      openedRunId: 'run-2',
+      openedBackend: 'executor',
+    }),
+    'executor',
+  );
+  // Same run without openedBackend retains confirmed runBackend.
+  assert.equal(
+    nextRunBackendOnOpened({
+      currentRunId: 'run-1',
+      currentRunBackend: 'executor',
+      openedRunId: 'run-1',
+      openedBackend: null,
+    }),
+    'executor',
+  );
+  // New run without openedBackend must stay null rather than guessing.
+  assert.equal(
+    nextRunBackendOnOpened({
+      currentRunId: 'run-1',
+      currentRunBackend: 'model',
+      openedRunId: 'run-2',
+      openedBackend: null,
+    }),
+    null,
+  );
+  assert.equal(
+    nextRunBackendOnExecution({
+      currentRunId: 'run-1',
+      currentRunBackend: 'executor',
+      executionRunId: 'run-1',
+    }),
+    'executor',
+  );
+  assert.equal(
+    nextRunBackendOnExecution({
+      currentRunId: 'run-1',
+      currentRunBackend: 'model',
+      executionRunId: 'run-2',
+    }),
+    null,
+  );
 });

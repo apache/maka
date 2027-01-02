@@ -259,10 +259,12 @@ test('moving focus from quick reply to successive notes never releases the windo
     },
   );
   input.edit();
-  const first = input.editNote('one');
-  const second = input.editNote('two');
+  const first = input.editNote('one', 'message:s1:10');
+  assert.equal(editor.targetKey, 'message:s1:10');
+  const second = input.editNote('two', 'message:s1:11');
   assert.equal(await first, null);
   assert.equal(editor.initial, 'two');
+  assert.equal(editor.targetKey, 'message:s1:11');
   assert.deepEqual(transitions, [true]);
   input.release('approved');
   assert.equal(await second, 'approved');

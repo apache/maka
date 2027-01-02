@@ -80,6 +80,10 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// The inputs whose value from JS this batch deferred because an IME
+    /// composition was active: a selection JS set in the same batch pairs with
+    /// that deferred value and is dropped if the value becomes stale.
+    deferred_values: Vec<NodeId>,
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
@@ -168,6 +172,7 @@ impl Mounter {
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
             stale_values: Vec::new(),
+            deferred_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             selection_dirty: Cell::new(false),
             unfocused: RefCell::default(),
@@ -587,6 +592,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.stale_values.clear();
+        self.deferred_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
@@ -1141,11 +1147,12 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                let stale = self
-                    .get(*id)
-                    .is_some_and(|view| crate::text_input::value(view, text, *count));
-                if stale {
-                    self.stale_values.push(*id);
+                if let Some(view) = self.get(*id) {
+                    match crate::text_input::value(view, text, *count) {
+                        crate::text_input::ValueResult::Applied => {}
+                        crate::text_input::ValueResult::Stale => self.stale_values.push(*id),
+                        crate::text_input::ValueResult::Deferred => self.deferred_values.push(*id),
+                    }
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -1266,7 +1273,11 @@ impl Mounter {
                 if let Some(view) = view
                     && !self.stale_values.contains(&id)
                 {
-                    crate::text_input::set_selection(view, *start, *end);
+                    if self.deferred_values.contains(&id) {
+                        crate::text_input::set_selection_for_pending_value(view, *start, *end);
+                    } else {
+                        crate::text_input::set_selection(view, *start, *end);
+                    }
                 }
             }
             Command::SetSelectionAt(at) => {

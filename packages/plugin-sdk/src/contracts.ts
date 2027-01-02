@@ -78807,9 +78807,19 @@ export const contracts: {
                         type: 'string',
                         const: 'opened',
                       },
+                      backend: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentRunBackend',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                     },
-                    required: ['kind'],
                     additionalProperties: false,
+                    required: ['kind'],
                   },
                   {
                     type: 'object',
@@ -79170,6 +79180,12 @@ export const contracts: {
                     required: ['kind', 'failed'],
                   },
                 ],
+              },
+              AgentRunBackend: {
+                description:
+                  'Execution kind frozen at admission, independent of the next-turn preference.',
+                type: 'string',
+                enum: ['model', 'executor'],
               },
               StepId: {
                 type: 'string',
