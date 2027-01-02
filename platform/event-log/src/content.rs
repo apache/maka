@@ -288,7 +288,13 @@ pub fn encode_solid(bytes: &[u8], level: i32) -> Result<EncodedContent<'_>, Stor
     }
     let logical = i64::try_from(bytes.len())
         .map_err(|_| StoreError::InvalidTransition("content byte length overflow".into()))?;
-    let compressed = zstd::bulk::compress(bytes, level)?;
+    let compressed = if level == packs::PACK_ZSTD_LEVEL {
+        packs::compress_pack_level(bytes)?
+    } else if level == ZSTD_LEVEL {
+        with_compressor(|compressor| compressor.compress(bytes))?
+    } else {
+        zstd::bulk::compress(bytes, level)?
+    };
     if compressed.len() < bytes.len() {
         Ok(EncodedContent {
             payload: Cow::Owned(compressed),
@@ -1315,11 +1321,22 @@ fn decode_joined_loose(
     }
 }
 
-pub fn read(
+fn is_repack_miss_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            )
+    )
+}
+
+fn read_joined_snapshot_by_digest(
     connection: &rusqlite::Connection,
     digest: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    type ReadRow = (
+    type JoinedReadRow = (
         Vec<u8>,
         i64,
         Option<i64>,
@@ -1328,7 +1345,7 @@ pub fn read(
         Option<Vec<u8>>,
         Option<i64>,
     );
-    let row: Option<ReadRow> = match connection.prepare_cached(
+    let row: Option<JoinedReadRow> = match connection.prepare_cached(
         "SELECT c.payload, c.encoding, c.logical_bytes, p.payload, p.logical_bytes,
                 l.payload, l.inner_encoding
          FROM contents c
@@ -1352,54 +1369,20 @@ pub fn read(
         Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
             if msg.contains("loose_contents") || msg.contains("loose_id") =>
         {
-            match connection.prepare_cached(
-                "SELECT c.payload, c.encoding, c.logical_bytes, p.payload, p.logical_bytes
-                 FROM contents c
-                 LEFT JOIN content_packs p ON p.id = c.pack_id
-                 WHERE c.content_sha256 = ?",
-            ) {
-                Ok(mut stmt) => stmt
-                    .query_row([digest], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            None,
-                            None,
-                        ))
-                    })
-                    .optional()?,
-                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                    if msg.contains("content_packs") || msg.contains("pack_id") =>
-                {
-                    connection
-                        .prepare_cached(
-                            "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
-                        )?
-                        .query_row([digest], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
-                        })
-                        .optional()?
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-            if msg.contains("content_packs") || msg.contains("pack_id") =>
-        {
             connection
                 .prepare_cached(
-                    "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
+                    "SELECT c.payload, c.encoding, c.logical_bytes, p.payload, p.logical_bytes
+                     FROM contents c
+                     LEFT JOIN content_packs p ON p.id = c.pack_id
+                     WHERE c.content_sha256 = ?",
                 )?
                 .query_row([digest], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
                         row.get(2)?,
-                        None,
-                        None,
+                        row.get(3)?,
+                        row.get(4)?,
                         None,
                         None,
                     ))
@@ -1417,41 +1400,124 @@ pub fn read(
             pack_logical,
             loose_payload,
             loose_enc,
-        )| {
-            match encoding {
-                ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
-                    let expected = logical_bytes
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| {
-                            StoreError::InvalidTransition(
-                                "compressed content row missing valid logical_bytes".into(),
-                            )
-                        })?;
-                    Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
-                }
-                ENCODING_PACKED => {
-                    let expected = logical_bytes
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| {
-                            StoreError::InvalidTransition(
-                                "packed content row missing valid logical_bytes".into(),
-                            )
-                        })?;
-                    packs::decode_packed_from_pack_payload(
-                        &payload,
-                        Some(expected),
-                        pack_payload.as_deref(),
-                        pack_logical,
-                    )
-                }
-                ENCODING_LOOSE => {
-                    Ok(decode_joined_loose(loose_payload, loose_enc, logical_bytes)?.to_vec())
-                }
-                _ => decode(payload, encoding, logical_bytes),
+        )| match encoding {
+            ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+                let expected = logical_bytes
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        StoreError::InvalidTransition(
+                            "compressed content row missing valid logical_bytes".into(),
+                        )
+                    })?;
+                Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
             }
+            ENCODING_PACKED => {
+                let expected = logical_bytes
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        StoreError::InvalidTransition(
+                            "packed content row missing valid logical_bytes".into(),
+                        )
+                    })?;
+                if let Some(slice) = packs::try_get_cached_pack_slice(&payload, Some(expected))? {
+                    return Ok(slice.as_slice().to_vec());
+                }
+                Ok(packs::decode_packed_slice_from_pack_payload(
+                    &payload,
+                    Some(expected),
+                    pack_payload.as_deref(),
+                    pack_logical,
+                )?
+                .as_slice()
+                .to_vec())
+            }
+            ENCODING_LOOSE => {
+                Ok(decode_joined_loose(loose_payload, loose_enc, logical_bytes)?.to_vec())
+            }
+            _ => decode(payload, encoding, logical_bytes),
         },
     )
     .transpose()
+}
+
+pub fn read(
+    connection: &rusqlite::Connection,
+    digest: &str,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    type ReadMetaRow = (Vec<u8>, i64, Option<i64>, Option<Vec<u8>>, Option<i64>);
+    let row: Option<ReadMetaRow> = match connection.prepare_cached(
+        "SELECT c.payload, c.encoding, c.logical_bytes, l.payload, l.inner_encoding
+         FROM contents c
+         LEFT JOIN loose_contents l ON l.id = c.loose_id
+         WHERE c.content_sha256 = ?",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_row([digest], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("loose_contents") || msg.contains("loose_id") =>
+        {
+            connection
+                .prepare_cached(
+                    "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
+                )?
+                .query_row([digest], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None))
+                })
+                .optional()?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let Some((payload, encoding, logical_bytes, loose_payload, loose_enc)) = row else {
+        return Ok(None);
+    };
+    match encoding {
+        ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "compressed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            Ok(Some(
+                decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec(),
+            ))
+        }
+        ENCODING_PACKED => {
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "packed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            if let Some(slice) = packs::try_get_cached_pack_slice(&payload, Some(expected))? {
+                return Ok(Some(slice.as_slice().to_vec()));
+            }
+            match packs::load_pack_slice_with_conn(connection, &payload, Some(expected)) {
+                Ok(slice) => Ok(Some(slice.as_slice().to_vec())),
+                Err(err) if connection.is_autocommit() && is_repack_miss_error(&err) => {
+                    // Concurrent repack + orphan sweep relocated this row between autocommit
+                    // lookups; re-read atomically in a single SQL snapshot.
+                    read_joined_snapshot_by_digest(connection, digest)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        ENCODING_LOOSE => Ok(Some(
+            decode_joined_loose(loose_payload, loose_enc, logical_bytes)?.to_vec(),
+        )),
+        _ => Ok(Some(decode(payload, encoding, logical_bytes)?)),
+    }
 }
 
 /// Random-access streaming reader over an `ENCODING_ZSTD_SEEKABLE` SQLite Blob.
@@ -1641,11 +1707,14 @@ impl Seek for SeekableZstdReader<'_> {
 /// Read/seek handle over a `contents` row:
 /// - `Raw`: zero-copy SQLite incremental Blob I/O (`encoding = 0`).
 /// - `Decoded`: in-memory single-frame decoded bytes (`encoding = 1`, `<= 64 KiB`).
+/// - `Packed`: zero-copy slice into an immutable decompressed content pack in `PackCache`
+///   (`encoding = 4`).
 /// - `Seekable`: SQLite incremental Blob I/O + on-demand `<= 64 KiB` frame decompression
 ///   (`encoding = 2`, `> 64 KiB`).
 pub enum ContentReader<'c> {
     Raw(rusqlite::blob::Blob<'c>),
     Decoded(Cursor<Arc<[u8]>>),
+    Packed(Cursor<packs::PackedSlice>),
     Seekable(SeekableZstdReader<'c>),
 }
 
@@ -1655,6 +1724,7 @@ impl ContentReader<'_> {
         match self {
             Self::Raw(blob) => u64::try_from(blob.len()).unwrap_or(0),
             Self::Decoded(cursor) => cursor.get_ref().len() as u64,
+            Self::Packed(cursor) => cursor.get_ref().len() as u64,
             Self::Seekable(reader) => reader.table.total_decompressed,
         }
     }
@@ -1667,7 +1737,7 @@ impl ContentReader<'_> {
     pub fn close(self) -> Result<(), rusqlite::Error> {
         match self {
             Self::Raw(blob) => blob.close(),
-            Self::Decoded(_) => Ok(()),
+            Self::Decoded(_) | Self::Packed(_) => Ok(()),
             Self::Seekable(reader) => reader.blob.close(),
         }
     }
@@ -1678,6 +1748,7 @@ impl Read for ContentReader<'_> {
         match self {
             Self::Raw(blob) => blob.read(buf),
             Self::Decoded(cursor) => cursor.read(buf),
+            Self::Packed(cursor) => cursor.read(buf),
             Self::Seekable(reader) => reader.read(buf),
         }
     }
@@ -1688,6 +1759,7 @@ impl Seek for ContentReader<'_> {
         match self {
             Self::Raw(blob) => blob.seek(pos),
             Self::Decoded(cursor) => cursor.seek(pos),
+            Self::Packed(cursor) => cursor.seek(pos),
             Self::Seekable(reader) => reader.seek(pos),
         }
     }
@@ -1697,11 +1769,12 @@ impl Seek for ContentReader<'_> {
 ///
 /// For both raw (`encoding = 0`) and seekable zstd (`encoding = 2`) rows, this opens a
 /// SQLite incremental Blob handle directly without reading the full `payload` into RAM.
-pub fn open_by_id<'c>(
+fn open_joined_snapshot_by_id<'c>(
     connection: &'c rusqlite::Connection,
     id: i64,
+    expected_sha256: &str,
 ) -> Result<ContentReader<'c>, StoreError> {
-    type OpenRow = (
+    type JoinedOpenRow = (
         i64,
         Option<Vec<u8>>,
         Option<i64>,
@@ -1710,7 +1783,7 @@ pub fn open_by_id<'c>(
         Option<Vec<u8>>,
         Option<i64>,
     );
-    let (encoding, payload, logical_bytes, pack_payload, pack_logical, loose_payload, loose_enc): OpenRow =
+    let (encoding, payload, logical_bytes, pack_payload, pack_logical, loose_payload, loose_enc): JoinedOpenRow =
         match connection.prepare_cached(
             "SELECT c.encoding,
                     CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
@@ -1722,9 +1795,9 @@ pub fn open_by_id<'c>(
              FROM contents c
              LEFT JOIN content_packs p ON p.id = c.pack_id
              LEFT JOIN loose_contents l ON l.id = c.loose_id
-             WHERE c.id = ?1",
+             WHERE c.id = ?1 AND c.content_sha256 = ?2",
         ) {
-            Ok(mut stmt) => stmt.query_row([id], |row| {
+            Ok(mut stmt) => stmt.query_row(params![id, expected_sha256], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -1738,17 +1811,18 @@ pub fn open_by_id<'c>(
             Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
                 if msg.contains("loose_contents") || msg.contains("loose_id") =>
             {
-                match connection.prepare_cached(
-                    "SELECT c.encoding,
-                            CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
-                            c.logical_bytes,
-                            CASE WHEN c.encoding = 4 THEN p.payload ELSE NULL END,
-                            CASE WHEN c.encoding = 4 THEN p.logical_bytes ELSE NULL END
-                     FROM contents c
-                     LEFT JOIN content_packs p ON p.id = c.pack_id
-                     WHERE c.id = ?1",
-                ) {
-                    Ok(mut stmt) => stmt.query_row([id], |row| {
+                connection
+                    .prepare_cached(
+                        "SELECT c.encoding,
+                                CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
+                                c.logical_bytes,
+                                CASE WHEN c.encoding = 4 THEN p.payload ELSE NULL END,
+                                CASE WHEN c.encoding = 4 THEN p.logical_bytes ELSE NULL END
+                         FROM contents c
+                         LEFT JOIN content_packs p ON p.id = c.pack_id
+                         WHERE c.id = ?1 AND c.content_sha256 = ?2",
+                    )?
+                    .query_row(params![id, expected_sha256], |row| {
                         Ok((
                             row.get(0)?,
                             row.get(1)?,
@@ -1758,30 +1832,6 @@ pub fn open_by_id<'c>(
                             None,
                             None,
                         ))
-                    })?,
-                    Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                        if msg.contains("content_packs") || msg.contains("pack_id") =>
-                    {
-                        connection
-                            .prepare_cached(
-                                "SELECT encoding, CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
-                            )?
-                            .query_row([id], |row| {
-                                Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
-                            })?
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                if msg.contains("content_packs") || msg.contains("pack_id") =>
-            {
-                connection
-                    .prepare_cached(
-                        "SELECT encoding, CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
-                    )?
-                    .query_row([id], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
                     })?
             }
             Err(err) => return Err(err.into()),
@@ -1821,13 +1871,145 @@ pub fn open_by_id<'c>(
                         "packed content row missing valid logical_bytes".into(),
                     )
                 })?;
-            let decoded = packs::decode_packed_from_pack_payload(
+            if let Some(slice) = packs::try_get_cached_pack_slice(&bytes, Some(expected))? {
+                return Ok(ContentReader::Packed(Cursor::new(slice)));
+            }
+            let slice = packs::decode_packed_slice_from_pack_payload(
                 &bytes,
                 Some(expected),
                 pack_payload.as_deref(),
                 pack_logical,
             )?;
-            Ok(ContentReader::Decoded(Cursor::new(Arc::from(decoded))))
+            Ok(ContentReader::Packed(Cursor::new(slice)))
+        }
+        ENCODING_LOOSE => {
+            let decoded = decode_joined_loose(loose_payload, loose_enc, logical_bytes)?;
+            Ok(ContentReader::Decoded(Cursor::new(decoded)))
+        }
+        ENCODING_ZSTD_SEEKABLE => {
+            let blob = connection.blob_open("main", "contents", "payload", id, true)?;
+            Ok(ContentReader::Seekable(SeekableZstdReader::open(
+                blob,
+                logical_bytes,
+            )?))
+        }
+        other => Err(StoreError::InvalidTransition(format!(
+            "unsupported content encoding {other}"
+        ))),
+    }
+}
+
+pub fn open_by_id<'c>(
+    connection: &'c rusqlite::Connection,
+    id: i64,
+) -> Result<ContentReader<'c>, StoreError> {
+    type OpenMetaRow = (
+        i64,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
+    let (encoding, payload, logical_bytes, content_sha256, loose_payload, loose_enc): OpenMetaRow =
+        match connection.prepare_cached(
+            "SELECT c.encoding,
+                    CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
+                    c.logical_bytes,
+                    CASE WHEN c.encoding = 4 THEN c.content_sha256 ELSE NULL END,
+                    CASE WHEN c.encoding = 5 THEN l.payload ELSE NULL END,
+                    CASE WHEN c.encoding = 5 THEN l.inner_encoding ELSE NULL END
+             FROM contents c
+             LEFT JOIN loose_contents l ON l.id = c.loose_id
+             WHERE c.id = ?1",
+        ) {
+            Ok(mut stmt) => stmt.query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("loose_contents") || msg.contains("loose_id") =>
+            {
+                connection
+                    .prepare_cached(
+                        "SELECT encoding,
+                                CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END,
+                                logical_bytes,
+                                CASE WHEN encoding = 4 THEN content_sha256 ELSE NULL END
+                         FROM contents
+                         WHERE id = ?1",
+                    )?
+                    .query_row([id], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            None,
+                            None,
+                        ))
+                    })?
+            }
+            Err(err) => return Err(err.into()),
+        };
+    match encoding {
+        ENCODING_RAW => {
+            if logical_bytes.is_some() {
+                return Err(StoreError::InvalidTransition(
+                    "raw content row must not carry logical_bytes".into(),
+                ));
+            }
+            let blob = connection.blob_open("main", "contents", "payload", id, true)?;
+            Ok(ContentReader::Raw(blob))
+        }
+        ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+            let bytes = payload.ok_or_else(|| {
+                StoreError::InvalidTransition("compressed content row payload is missing".into())
+            })?;
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "compressed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            let decoded = decode_single_frame_cached(&bytes, encoding, Some(expected))?;
+            Ok(ContentReader::Decoded(Cursor::new(decoded)))
+        }
+        ENCODING_PACKED => {
+            let bytes = payload.ok_or_else(|| {
+                StoreError::InvalidTransition("packed content row payload is missing".into())
+            })?;
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "packed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            if let Some(slice) = packs::try_get_cached_pack_slice(&bytes, Some(expected))? {
+                return Ok(ContentReader::Packed(Cursor::new(slice)));
+            }
+            match packs::load_pack_slice_with_conn(connection, &bytes, Some(expected)) {
+                Ok(slice) => Ok(ContentReader::Packed(Cursor::new(slice))),
+                Err(err) if connection.is_autocommit() && is_repack_miss_error(&err) => {
+                    let digest = content_sha256.ok_or_else(|| {
+                        StoreError::InvalidTransition(
+                            "packed content row missing content_sha256".into(),
+                        )
+                    })?;
+                    // Concurrent repack + orphan sweep relocated this row; re-read atomically
+                    // while asserting content_sha256 matches to prevent rowid-reuse ABA.
+                    open_joined_snapshot_by_id(connection, id, &digest)
+                }
+                Err(err) => Err(err),
+            }
         }
         ENCODING_LOOSE => {
             let decoded = decode_joined_loose(loose_payload, loose_enc, logical_bytes)?;

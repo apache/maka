@@ -22,10 +22,10 @@ import type { ClientDraftAttachment } from '../../../../packages/plugin-sdk/src/
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../composer/ui/DraftQuotes';
-import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { InlineCallout } from '../../../shared/ui/FeedbackKit';
 import { sendBlockNotice } from '../../composer/ui/sendBlockNotice';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { CompactInputBar } from '../../../../products/maka/workbench/app/QuickBar';
+import { tr } from '../../../shared/ui/locale';
+import { CompactInputBar } from '../../../shared/ui/QuickBar';
 import {
   FONT_SIZES,
   FONT_WEIGHTS,

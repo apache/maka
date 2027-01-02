@@ -22,7 +22,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 pub const ENCODING_PACKED: i64 = 4;
 pub const PACK_POINTER_BYTES: usize = 20;
@@ -35,8 +38,46 @@ pub const PACK_MIN_LOGICAL_BACKGROUND: usize = 512 * 1024;
 pub const PACK_MIN_ROWS_COMPACT: usize = 16;
 pub const PACK_MIN_LOGICAL_COMPACT: usize = 16 * 1024;
 
-const PACK_CACHE_MAX_ENTRIES: usize = 64;
-const PACK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const PACK_CACHE_SHARDS: usize = 16;
+const PACK_COMPRESSOR_SLOTS: usize = 2;
+
+static PACK_COMPRESSOR_POOL: OnceLock<
+    [Mutex<Option<zstd::bulk::Compressor<'static>>>; PACK_COMPRESSOR_SLOTS],
+> = OnceLock::new();
+static PACK_COMPRESSOR_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Compress pack payloads using a bounded 2-slot Zstd-9 compressor pool so Tokio
+/// spawn_blocking worker threads cannot multiply ~10.5 MiB ZSTD_CCtx allocations.
+/// Discards and rebuilds the slot's compressor on error to avoid state pollution.
+pub(crate) fn compress_pack_level(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let pool = PACK_COMPRESSOR_POOL.get_or_init(|| std::array::from_fn(|_| Mutex::new(None)));
+    let start = PACK_COMPRESSOR_NEXT.fetch_add(1, Ordering::Relaxed) % PACK_COMPRESSOR_SLOTS;
+    let mut acquired = None;
+    for offset in 0..PACK_COMPRESSOR_SLOTS {
+        if let Ok(guard) = pool[(start + offset) % PACK_COMPRESSOR_SLOTS].try_lock() {
+            acquired = Some(guard);
+            break;
+        }
+    }
+    let mut slot = match acquired {
+        Some(guard) => guard,
+        None => pool[start].lock().unwrap_or_else(|e| e.into_inner()),
+    };
+    if slot.is_none() {
+        *slot = Some(zstd::bulk::Compressor::new(PACK_ZSTD_LEVEL)?);
+    }
+    match slot
+        .as_mut()
+        .expect("pack compressor initialized")
+        .compress(bytes)
+    {
+        Ok(out) => Ok(out),
+        Err(err) => {
+            *slot = None;
+            Err(err)
+        }
+    }
+}
 
 type PackCacheKey = (i64, u32);
 
@@ -225,10 +266,92 @@ impl PackCache {
     }
 }
 
-static PACK_CACHE: OnceLock<PackCache> = OnceLock::new();
+struct ShardedPackCache {
+    shards: [PackCache; PACK_CACHE_SHARDS],
+}
 
-fn pack_cache() -> &'static PackCache {
-    PACK_CACHE.get_or_init(|| PackCache::with_limits(PACK_CACHE_MAX_ENTRIES, PACK_CACHE_MAX_BYTES))
+impl ShardedPackCache {
+    fn with_limits(total_entries: usize, total_bytes: usize) -> Self {
+        let per_shard_entries = (total_entries / PACK_CACHE_SHARDS).max(1);
+        let per_shard_bytes = (total_bytes / PACK_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| {
+                PackCache::with_limits(per_shard_entries, per_shard_bytes)
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard_index(key: PackCacheKey) -> usize {
+        // pack_id is SQLite AUTOINCREMENT (monotonically sequential), so modulo-16
+        // stripes contiguous pack ranges perfectly evenly across all 16 shards.
+        (key.0 as usize) & (PACK_CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, key: PackCacheKey) -> Option<Arc<[u8]>> {
+        self.shards[Self::shard_index(key)].get(key)
+    }
+
+    fn get_or_load<F>(&self, key: PackCacheKey, load: F) -> io::Result<Arc<[u8]>>
+    where
+        F: FnOnce() -> io::Result<Arc<[u8]>>,
+    {
+        self.shards[Self::shard_index(key)].get_or_load(key, load)
+    }
+}
+
+static PACK_CACHE: OnceLock<ShardedPackCache> = OnceLock::new();
+
+fn pack_cache() -> &'static ShardedPackCache {
+    PACK_CACHE.get_or_init(|| {
+        let budget = crate::connection::memory_budget();
+        ShardedPackCache::with_limits(budget.pack_cache_max_entries, budget.pack_cache_max_bytes)
+    })
+}
+
+/// Zero-copy slice into an immutable decompressed content pack held in PackCache.
+#[derive(Clone, Debug)]
+pub struct PackedSlice {
+    pack: Arc<[u8]>,
+    offset: usize,
+    len: usize,
+}
+
+impl PackedSlice {
+    pub(crate) fn new(pack: Arc<[u8]>, offset: usize, len: usize) -> io::Result<Self> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pack slice overflow"))?;
+        if end > pack.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "content pack slice exceeds pack bounds",
+            ));
+        }
+        Ok(Self { pack, offset, len })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.pack[self.offset..self.offset + self.len]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsRef<[u8]> for PackedSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,13 +518,10 @@ pub(crate) fn decode_packed_with_conn(
     Ok(slice_pack(&pack, ptr)?)
 }
 
-/// Decode a packed slice using a pack payload joined in the caller's own SQL snapshot.
-pub(crate) fn decode_packed_from_pack_payload(
+fn parse_and_validate_ptr(
     ptr_bytes: &[u8],
     expected_logical: Option<usize>,
-    pack_payload: Option<&[u8]>,
-    pack_logical: Option<i64>,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<PackPointer, StoreError> {
     let ptr = PackPointer::decode(ptr_bytes)?;
     if let Some(expected) = expected_logical
         && ptr.len != expected
@@ -411,6 +531,42 @@ pub(crate) fn decode_packed_from_pack_payload(
             ptr.len
         )));
     }
+    Ok(ptr)
+}
+
+/// Fast-path lookup into the sharded in-memory pack cache without touching content_packs.
+pub(crate) fn try_get_cached_pack_slice(
+    ptr_bytes: &[u8],
+    expected_logical: Option<usize>,
+) -> Result<Option<PackedSlice>, StoreError> {
+    let ptr = parse_and_validate_ptr(ptr_bytes, expected_logical)?;
+    let Some(pack) = pack_cache().get((ptr.pack_id, ptr.tag)) else {
+        return Ok(None);
+    };
+    Ok(Some(PackedSlice::new(pack, ptr.offset, ptr.len)?))
+}
+
+/// Cache-miss path: singleflight load of content_packs by pack_id and verify pack_tag.
+/// Returns io::ErrorKind::NotFound or InvalidData if a concurrent repack + orphan sweep
+/// removed the old pack before this autocommit lookup ran.
+pub(crate) fn load_pack_slice_with_conn(
+    conn: &Connection,
+    ptr_bytes: &[u8],
+    expected_logical: Option<usize>,
+) -> Result<PackedSlice, StoreError> {
+    let ptr = parse_and_validate_ptr(ptr_bytes, expected_logical)?;
+    let pack = load_pack_from_conn(conn, ptr, true)?;
+    Ok(PackedSlice::new(pack, ptr.offset, ptr.len)?)
+}
+
+/// Decode a zero-copy packed slice using a pack payload joined in the caller's own SQL snapshot.
+pub(crate) fn decode_packed_slice_from_pack_payload(
+    ptr_bytes: &[u8],
+    expected_logical: Option<usize>,
+    pack_payload: Option<&[u8]>,
+    pack_logical: Option<i64>,
+) -> Result<PackedSlice, StoreError> {
+    let ptr = parse_and_validate_ptr(ptr_bytes, expected_logical)?;
     let pack = pack_cache().get_or_load((ptr.pack_id, ptr.tag), || {
         let (compressed, logical_bytes) = match (pack_payload, pack_logical) {
             (Some(c), Some(lb)) => (c, lb),
@@ -423,7 +579,7 @@ pub(crate) fn decode_packed_from_pack_payload(
         };
         decompress_pack(compressed, logical_bytes, ptr.tag)
     })?;
-    Ok(slice_pack(&pack, ptr)?)
+    Ok(PackedSlice::new(pack, ptr.offset, ptr.len)?)
 }
 
 pub(crate) struct PackCandidateRow {
@@ -698,7 +854,7 @@ pub(crate) fn build_pack(candidates: PackCandidates) -> Result<Option<PreparedPa
     if raw_buf.is_empty() || entries.is_empty() {
         return Ok(None);
     }
-    let compressed = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
+    let compressed = compress_pack_level(&raw_buf)?;
     let new_total = compressed
         .len()
         .saturating_add(entries.len().saturating_mul(PACK_POINTER_BYTES));
@@ -937,7 +1093,7 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
             }
             let can_pack = file_backed && pending.len() >= 16 && !raw_buf.is_empty();
             let ptrs = if can_pack {
-                let comp = zstd::bulk::compress(raw_buf, PACK_ZSTD_LEVEL)?;
+                let comp = compress_pack_level(raw_buf)?;
                 let new_sz = comp.len() + pending.len() * PACK_POINTER_BYTES;
                 if new_sz.saturating_mul(10) < (*stored_sum).saturating_mul(9) {
                     Some(insert_app_pack(c, raw_buf.len(), &comp, slices)?)
@@ -1098,7 +1254,7 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
             }
             let can_pack = file_backed && pending.len() >= 16 && !raw_buf.is_empty();
             let ptrs = if can_pack {
-                let comp = zstd::bulk::compress(raw_buf, PACK_ZSTD_LEVEL)?;
+                let comp = compress_pack_level(raw_buf)?;
                 let new_sz = comp.len() + slices.len() * PACK_POINTER_BYTES;
                 if new_sz.saturating_mul(10) < (*stored_sum).saturating_mul(9) {
                     Some(insert_app_pack(c, raw_buf.len(), &comp, slices)?)
@@ -1401,7 +1557,7 @@ pub(crate) fn fetch_app_pack_candidates(
 
 /// Pure CPU zstd compression for an app-table pack (safe to run off the SQLite writer thread).
 pub(crate) fn build_app_pack(candidates: AppPackCandidates) -> Result<PreparedAppPack, StoreError> {
-    let comp = zstd::bulk::compress(&candidates.raw_buf, PACK_ZSTD_LEVEL)?;
+    let comp = compress_pack_level(&candidates.raw_buf)?;
     let worth_packing = (comp.len() + candidates.slices.len() * PACK_POINTER_BYTES)
         .saturating_mul(10)
         < candidates.stored_sum.saturating_mul(9);
@@ -1481,8 +1637,8 @@ pub(crate) struct RepackCandidates {
 }
 
 pub(crate) enum RepackFetch {
-    Done,
-    AdvancedOnly,
+    Done { reset_cursor: bool },
+    AdvanceCursor(i64),
     Ready(RepackCandidates),
 }
 
@@ -1495,9 +1651,12 @@ pub(crate) struct PreparedRepack {
 
 /// Fetch one bounded batch of fragmented content_packs (owned_by_apps = 0) whose live rows
 /// occupy < 50% of the pack's logical bytes, returning raw compressed payloads for off-thread work.
-pub(crate) fn fetch_repack_candidates(conn: &mut Connection) -> Result<RepackFetch, StoreError> {
+/// Pure read-only: cursor updates are returned to the caller for a short writer transaction.
+pub(crate) fn fetch_repack_candidates(conn: &Connection) -> Result<RepackFetch, StoreError> {
     if !has_pack_tables(conn)? {
-        return Ok(RepackFetch::Done);
+        return Ok(RepackFetch::Done {
+            reset_cursor: false,
+        });
     }
     let cursor: i64 = conn
         .prepare_cached("SELECT repack_cursor_pack_id FROM content_pack_state WHERE singleton = 1")?
@@ -1523,13 +1682,9 @@ pub(crate) fn fetch_repack_candidates(conn: &mut Connection) -> Result<RepackFet
         .collect::<rusqlite::Result<_>>()?
     };
     if packs.is_empty() {
-        if cursor > 0 {
-            conn.execute(
-                "UPDATE content_pack_state SET repack_cursor_pack_id = 0 WHERE singleton = 1",
-                [],
-            )?;
-        }
-        return Ok(RepackFetch::Done);
+        return Ok(RepackFetch::Done {
+            reset_cursor: cursor > 0,
+        });
     }
 
     let mut sparse_packs: Vec<SparsePackInput> = Vec::new();
@@ -1589,11 +1744,7 @@ pub(crate) fn fetch_repack_candidates(conn: &mut Connection) -> Result<RepackFet
     }
 
     if sparse_packs.is_empty() {
-        conn.execute(
-            "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
-            [next_cursor],
-        )?;
-        return Ok(RepackFetch::AdvancedOnly);
+        return Ok(RepackFetch::AdvanceCursor(next_cursor));
     }
 
     Ok(RepackFetch::Ready(RepackCandidates {
@@ -1601,6 +1752,17 @@ pub(crate) fn fetch_repack_candidates(conn: &mut Connection) -> Result<RepackFet
         acc_live_bytes,
         next_cursor,
     }))
+}
+
+/// Persist an updated repack_cursor_pack_id in a minimal writer transaction.
+pub(crate) fn set_repack_cursor(conn: &mut Connection, next_cursor: i64) -> Result<(), StoreError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
+        [next_cursor],
+    )?;
+    tx.commit().map_err(StoreError::CommitUnknown)?;
+    Ok(())
 }
 
 /// Pure CPU decompress + re-compress of sparse packs (safe to run off the SQLite writer thread).
@@ -1628,7 +1790,7 @@ pub(crate) fn build_repack(candidates: RepackCandidates) -> Result<PreparedRepac
     }
 
     let compressed = if !raw_buf.is_empty() {
-        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
+        let comp = compress_pack_level(&raw_buf)?;
         if comp.len() < old_stored_sum || old_pack_count >= 2 {
             Some(comp)
         } else {
@@ -2288,5 +2450,115 @@ mod tests {
             let actual = crate::content::read(&conn, sha).unwrap().unwrap();
             assert_eq!(&actual, expected);
         }
+    }
+
+    #[test]
+    fn sharded_pack_cache_distributes_shards_and_enforces_byte_budget() {
+        let cache = ShardedPackCache::with_limits(PACK_CACHE_SHARDS * 4, PACK_CACHE_SHARDS * 64);
+        let mut shards_hit = std::collections::HashSet::new();
+        for i in 1..=64i64 {
+            let key = (i, (i as u32).wrapping_mul(2654435761));
+            shards_hit.insert(ShardedPackCache::shard_index(key));
+            let val = cache
+                .get_or_load(key, || Ok(Arc::from(vec![i as u8; 16])))
+                .unwrap();
+            assert_eq!(val.len(), 16);
+        }
+        assert!(
+            shards_hit.len() >= PACK_CACHE_SHARDS / 2,
+            "expected keys to spread across shards, only hit {}",
+            shards_hit.len()
+        );
+        // Oversized entry exceeding per-shard budget must still return data without caching.
+        let big = cache
+            .get_or_load((999, 1), || Ok(Arc::from(vec![7u8; 128])))
+            .unwrap();
+        assert_eq!(big.len(), 128);
+        assert!(cache.get((999, 1)).is_none());
+    }
+
+    #[test]
+    fn mixed_archive_with_high_entropy_prefix_still_compresses_without_blowup() {
+        // Simulate a mixed ZIP_STORED archive where an incompressible 256 KiB high-entropy PNG
+        // sits at the front followed by an 8 MiB highly compressible CSV body.
+        let mut mixed = Vec::with_capacity(256 * 1024 + 8 * 1024 * 1024);
+        mixed.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x89PNG\r\n\x1a\n");
+        let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+        while mixed.len() < 256 * 1024 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            mixed.extend_from_slice(&seed.to_le_bytes());
+        }
+        mixed.truncate(256 * 1024);
+        let csv_row = b"2027-01-02T12:00:00Z,session-alpha,metric_name,123456,ok,steady_state\n";
+        while mixed.len() < 256 * 1024 + 8 * 1024 * 1024 {
+            mixed.extend_from_slice(csv_row);
+        }
+
+        // encode() must compress the trailing 8 MiB CSV rather than bailing out on the first frame.
+        let enc = crate::content::encode(&mixed).unwrap();
+        assert_eq!(enc.encoding, crate::content::ENCODING_ZSTD_SEEKABLE);
+        assert!(
+            enc.payload.len() < 512 * 1024,
+            "mixed archive should compress to < 512 KiB (mostly raw 256 KiB prefix + tiny CSV), got {} bytes",
+            enc.payload.len()
+        );
+
+        // encode_solid() (using bounded Zstd-9 pool) must likewise compress cleanly.
+        let solid = crate::content::encode_solid(&mixed, PACK_ZSTD_LEVEL).unwrap();
+        assert_eq!(solid.encoding, crate::content::ENCODING_ZSTD);
+        assert!(
+            solid.payload.len() < 512 * 1024,
+            "encode_solid on mixed archive must compress to < 512 KiB, got {} bytes",
+            solid.payload.len()
+        );
+
+        // content::put() and prepare_stream() roundtrip through SQLite with zero blowup.
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::initialize_connection(&conn, crate::ROOT_MIGRATIONS, None).unwrap();
+        let sha = format!("sha256:{}", hex::encode(Sha256::digest(&mixed)));
+        let id = crate::content::put(&conn, &sha, &mixed).unwrap();
+        let (db_enc, stored_len): (i64, i64) = conn
+            .query_row(
+                "SELECT encoding, length(payload) FROM contents WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(db_enc, crate::content::ENCODING_ZSTD_SEEKABLE);
+        assert!(
+            stored_len < 512 * 1024,
+            "stored mixed archive must be < 512 KiB, got {stored_len} bytes"
+        );
+        assert_eq!(crate::content::read(&conn, &sha).unwrap().unwrap(), mixed);
+
+        let mut cursor = std::io::Cursor::new(mixed.as_slice());
+        let mut seek_out = Vec::new();
+        let seek_len = crate::content::write_seekable_if_smaller(
+            &sha,
+            mixed.len() as u64,
+            &mut cursor,
+            &mut seek_out,
+        )
+        .unwrap()
+        .expect("mixed archive must produce smaller seekable stream");
+        assert!(seek_len < 512 * 1024);
+
+        // Empty (0-byte) stream edge case on write_seekable_if_smaller.
+        let empty_sha = format!("sha256:{}", hex::encode(Sha256::digest([])));
+        let mut empty_cursor = std::io::Cursor::new(&[][..]);
+        let mut empty_out = Vec::new();
+        assert_eq!(
+            crate::content::write_seekable_if_smaller(
+                &empty_sha,
+                0,
+                &mut empty_cursor,
+                &mut empty_out
+            )
+            .unwrap(),
+            None
+        );
+        assert!(empty_out.is_empty());
     }
 }

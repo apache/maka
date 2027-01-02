@@ -818,11 +818,28 @@ export interface UiTheme {
   resolved?(): UiResolvedTheme;
 }
 
+export interface UiToastAction {
+  readonly label: string;
+  readonly primary?: boolean;
+  readonly dismissOnPress?: boolean;
+  onPress(): void;
+}
+
+export interface UiToastDetails {
+  readonly label?: string;
+  readonly text: string;
+}
+
 export interface UiToastOptions {
+  readonly id?: string;
   readonly tone?: 'danger' | 'warning' | 'info';
   readonly title?: string;
   readonly message: string;
   readonly durationMs?: number;
+  readonly details?: UiToastDetails;
+  readonly persistent?: boolean;
+  readonly dismissible?: boolean;
+  readonly actions?: readonly UiToastAction[];
 }
 
 export interface UiIconProps {
@@ -837,6 +854,8 @@ export interface UiIconProps {
  */
 export interface UiOverlays<Element = unknown> {
   toast(input: UiToastOptions): void;
+  /** Dismisses an active toast notification by id if supported by the UI root. */
+  dismissToast?(id: string): void;
   /** Reactive check for whether any modal dialog/sheet is currently open in the UI root. */
   hasOpenModal?(insideDialog?: boolean): boolean;
   /** Registers an open modal surface with the UI root; returns a release callback. */
@@ -869,6 +888,7 @@ export interface UiToolkit<Element = unknown> {
   readonly contractVersion?: 1;
   readonly theme: UiTheme;
   icon(name: string, props?: UiIconProps): Element;
+  hasIcon?(name: string): boolean;
   toast(input: UiToastOptions): void;
   readonly overlays?: UiOverlays<Element>;
   readonly shared?: UiSharedContext;

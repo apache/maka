@@ -31,7 +31,7 @@ pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
 pub mod remote_access;
-pub use client::{CallChannelOpener, Channel, Client, LocalCall, OpenChannel};
+pub use client::{CallChannelOpener, Channel, Client, InboundPeerWatcher, LocalCall, OpenChannel};
 pub use discovery::Registration;
 pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 
@@ -1154,6 +1154,33 @@ impl Host {
                     .clone()
                     .run_link(self.clone(), root_id, name, initiator, stream)
                     .await;
+                Ok(())
+            }
+            Request::WatchInboundPeers => {
+                authority.local()?;
+                let mut rx = self.subscribe_inbound_peers();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = self.stop.cancelled() => break,
+                        result = input.read_opt::<SessionControl>() => {
+                            let _ = result;
+                            break;
+                        }
+                        event = rx.recv() => match event {
+                            Ok(peer_id) => {
+                                if wire::write(&mut output, &Response::InboundPeerConnected { peer_id }).await.is_err() {
+                                    break;
+                                }
+                                if tokio::io::AsyncWriteExt::flush(&mut output).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
                 Ok(())
             }
             Request::OpenRootStream { channel } => {

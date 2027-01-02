@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
+import { cleanup, host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
+import { MakaUiProvider, registerHostUiRuntime } from '@maka-agent/ui';
 import { defaultBakaAppearance, type BakaAppearance } from '../../app/bakaAppearance';
 import {
   deriveBakaWorkerPills,
@@ -47,7 +48,9 @@ import { createRootCatalog } from '../../app/rootCatalog';
 import type { RootInfo, ScopedSessionRef } from '../../app/scopedRoots';
 import { UiError } from '../../app/text';
 import { selectBakaOnRoot } from '../../app/sidebarMultiComputer';
-import { BakaNavigationProvider, Header } from '../../app/ui';
+import { BakaNavigationProvider } from '../../app/bakaNavigation';
+import { Header } from '../../app/WorkbenchHeader';
+import { workbenchUiRuntime } from '../../app/uiRuntime';
 import {
   canDockPreview,
   DEFAULT_SIDEBAR_WIDTH,
@@ -127,6 +130,7 @@ function task(id: string, title: string, bucket: WorkItem['bucket']): WorkItem {
 }
 
 function Fixture() {
+  cleanup(registerHostUiRuntime(workbenchUiRuntime));
   installWorkbenchLocaleCatalog();
   const baseNow = Date.now();
   const side = signal<{ ref?: ScopedSessionRef; render(): JSX.Element } | null>(null);
@@ -865,4 +869,8 @@ function Fixture() {
   );
 }
 
-mount(Fixture);
+mount(() => (
+  <MakaUiProvider runtime={workbenchUiRuntime}>
+    <Fixture />
+  </MakaUiProvider>
+));

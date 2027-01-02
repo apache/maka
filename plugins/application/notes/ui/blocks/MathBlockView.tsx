@@ -19,8 +19,7 @@
 
 import { effect, keymap, signal, Text, View } from 'nsh';
 import { Input, TextView, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -28,6 +27,7 @@ import {
   lookRadius,
   resolveButtonRecipe,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 
 export interface MathBlockCallbacks {
@@ -119,7 +119,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon
+            <UiIcon
               name="calculator"
               size={12}
               color={theme().surfaces.group.foregrounds.accentText}

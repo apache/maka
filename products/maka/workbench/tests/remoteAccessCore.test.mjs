@@ -334,11 +334,41 @@ test('buildUnifiedDevices merges paired devices and server members, hides self a
   assert.ok(linux);
   assert.equal(linux.kind, 'computer');
   assert.equal(linux.name, 'Linux Devbox');
+  assert.equal(linux.hasNativeRoute, true);
   assert.deepEqual(
     linux.revokeActions.map((a) => a.kind),
     ['server-host'],
   );
   assert.ok(linux.updateAction);
+
+  const noRouteResult = buildUnifiedDevices({
+    pairedDevices: [],
+    builtinDirectory: {
+      instanceId: 'builtin-no-route',
+      hosts: [
+        {
+          rootId: 'win-root',
+          peerId: 'win-host-peer',
+          displayName: 'Windows PC',
+          online: true,
+          relayUrls: [],
+          version: '0.4.0',
+          contractMismatch: false,
+          updateSupported: false,
+        },
+      ],
+      devices: [],
+    },
+    externalDirectory: null,
+    serverDevices: null,
+    selfHostPeerId: 'self-host-peer',
+    selfDevicePeerId: 'self-device-peer',
+    canRevokeBuiltin: false,
+    canRevokeExternal: false,
+  });
+  assert.equal(noRouteResult.length, 1);
+  assert.equal(noRouteResult[0].online, true);
+  assert.equal(noRouteResult[0].hasNativeRoute, false);
 });
 
 test('classifyRemoteError maps low-level failures to actionable categories and keeps raw detail', () => {

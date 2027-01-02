@@ -880,7 +880,7 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
     ...actionTokens(fill === 'accent' ? accent : text, content, dark),
     brand: accent,
-    highlight: dark ? '#ffffff11' : mix(content, '#ffffff', 0.6),
+    highlight: dark ? '#ffffff18' : mix(content, '#ffffff', 0.6),
   };
 }
 

@@ -20,7 +20,7 @@
 import { mount, Scroll, View } from 'nsh';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { SpecView } from '../../app/SpecView';
-import { C } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 installWorkbenchLocaleCatalog();
 
@@ -170,10 +170,15 @@ const wideSingleLineSpec = JSON.stringify({
 });
 
 mount(() => (
-  <Scroll style={{ flex: 1, width: '100%', backgroundColor: C.background }}>
+  <Scroll style={{ flex: 1, width: '100%', backgroundColor: useResolvedTheme().colors.background }}>
     <View
       testID="spec-statusline-root"
-      style={{ width: '100%', padding: 20, gap: 16, backgroundColor: C.background }}
+      style={{
+        width: '100%',
+        padding: 20,
+        gap: 16,
+        backgroundColor: useResolvedTheme().colors.background,
+      }}
     >
       <View testID="narrow-zh" style={{ width: 640 }}>
         <SpecView source={() => zhTwoColSpec} streaming={() => false} />

@@ -45,7 +45,7 @@ import {
   type Placement,
   type PopoverProps as BasePopoverProps,
 } from 'nsh/base';
-import { proportionalLineHeight, type ResolvedTheme } from '../tokens/index.ts';
+import { MOTION_TW, proportionalLineHeight, type ResolvedTheme } from '../tokens/index.ts';
 import { resolveThemeCornerRadius } from '../runtime/contract.ts';
 import { UiIcon, useResolvedTheme, useUiOverlays, useUiShared } from '../runtime/context.tsx';
 import { resolveFloatingSurfaceStyle, resolveMenuItemRecipe } from './recipes.ts';
@@ -63,8 +63,39 @@ function dropdownTransformOrigin(placement: Placement = 'bottom', align: Align =
   return align === 'end' ? '100% 100%' : align === 'center' ? '100% 50%' : '100% 0%';
 }
 
+function dropdownOriginClass(placement: Placement = 'bottom', align: Align = 'start'): string {
+  if (placement === 'bottom') {
+    return align === 'end'
+      ? 'origin-top-right'
+      : align === 'center'
+        ? 'origin-top'
+        : 'origin-top-left';
+  }
+  if (placement === 'top') {
+    return align === 'end'
+      ? 'origin-bottom-right'
+      : align === 'center'
+        ? 'origin-bottom'
+        : 'origin-bottom-left';
+  }
+  if (placement === 'right') {
+    return align === 'end'
+      ? 'origin-bottom-left'
+      : align === 'center'
+        ? 'origin-left'
+        : 'origin-top-left';
+  }
+  return align === 'end'
+    ? 'origin-bottom-right'
+    : align === 'center'
+      ? 'origin-right'
+      : 'origin-top-right';
+}
+
 /**
  * Shared enter/exit transition and transformOrigin styles for floating popups (Popover, Menu, Select).
+ * Includes `popupClass` so spreading onto `nsh/base` Popover/Menu/ContextMenu applies enter motion
+ * and transformOrigin directly, while `popupEndingStyle` overrides exit duration to `overlayExit` (150ms).
  * Respects terminal and reducedMotion by omitting animations cleanly.
  */
 export function dropdownMotionConfig(
@@ -72,6 +103,7 @@ export function dropdownMotionConfig(
   placement: Placement = 'bottom',
   align: Align = 'start',
 ): {
+  popupClass?: string;
   popupTransitionStyle: ViewStyle;
   popupStartingStyle?: ViewStyle;
   popupEndingStyle?: ViewStyle;
@@ -90,6 +122,7 @@ export function dropdownMotionConfig(
           ? { translate: [dist, 0] }
           : { translate: [0, -dist] };
   return {
+    popupClass: `${dropdownOriginClass(placement, align)} transition-[opacity,transform] duration-${m.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`,
     popupTransitionStyle: {
       transformOrigin: dropdownTransformOrigin(placement, align),
       transition: `opacity ${m.overlayEnter}ms ${m.ease}, transform ${m.overlayEnter}ms ${m.ease}`,

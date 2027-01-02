@@ -19,16 +19,16 @@
 
 import type { JSX, Signal } from 'nsh';
 import { DestructiveActionPattern } from '@maka-agent/ui';
-import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import {
   SettingsBody,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
   SettingsSegmented,
-} from '../../../products/maka/workbench/app/SettingsPage';
-import { tr } from '../../../products/maka/workbench/app/locale';
-import { errorText, renderText } from '../../../products/maka/workbench/app/text';
+} from '../../shared/ui/SettingsKit';
+import { tr } from '../../shared/ui/locale';
+import { errorText, renderText } from '../../shared/ui/text';
 import { isPinned, LIMITS, type HistoryEntry, type Limit } from './history';
 
 export type History = {

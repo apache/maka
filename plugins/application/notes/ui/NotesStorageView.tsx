@@ -19,9 +19,9 @@
 
 import { batch, cleanup, computed, signal, Text, View } from 'nsh';
 import type { StoragePluginViewInput } from '../../../../packages/plugin-sdk/src/index.js';
-import { Icon, type IconName } from '../../../../products/maka/workbench/app/Icon';
-import { SettingsSkeleton } from '../../../../products/maka/workbench/app/Loading';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+type IconName = string;
+import { SettingsSkeleton } from '../../../shared/ui/Loading';
+import { tr } from '../../../shared/ui/locale';
 import {
   SettingsBody,
   SettingsButton,
@@ -29,13 +29,9 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
-} from '../../../../products/maka/workbench/app/SettingsPage';
-import {
-  formatRelativeTime,
-  formatStorageBytes,
-} from '../../../../products/maka/workbench/app/storageSettingsState';
-import { createText, errorText } from '../../../../products/maka/workbench/app/text';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
+} from '../../../shared/ui/SettingsKit';
+import { formatRelativeTime, formatStorageBytes } from '../../../shared/ui/storageSettingsState';
+import { createText, errorText } from '../../../shared/ui/text';
 import {
   Button,
   FONT_SIZES,
@@ -46,6 +42,8 @@ import {
   resolveFocusRingStyle,
   resolveSheetStyle,
   useResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import {
   formatNoteUri,
@@ -263,14 +261,14 @@ export function NotesStorageView(props: {
         if (!alive) return;
         const kept = requestedIds.length - res.deletedIds.length;
         if (res.deletedIds.length === 0) {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message: tr(
               'No attachments were removed — they are now referenced by a personal note or already deleted.',
             ),
           });
         } else if (!refreshed) {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message: tr(
               'Removed {count} attachment(s) · freed {size}, but the list could not be refreshed.',
@@ -281,7 +279,7 @@ export function NotesStorageView(props: {
             ),
           });
         } else if (kept > 0) {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message: tr(
               'Removed {count} attachment(s) · freed {size} · {kept} newly referenced kept',
@@ -293,7 +291,7 @@ export function NotesStorageView(props: {
             ),
           });
         } else {
-          toast.show({
+          overlays.toast({
             tone: 'info',
             message: tr('Removed {count} attachment(s) · freed {size}', {
               count: res.deletedIds.length,
@@ -313,6 +311,7 @@ export function NotesStorageView(props: {
     })();
   };
 
+  const overlays = useUiOverlays();
   const theme = () => useResolvedTheme();
   const r = (n: number) => (theme().terminal ? 0 : lookRadius(theme().look, n));
   const caption = () => ({
@@ -522,10 +521,14 @@ export function NotesStorageView(props: {
                               }}
                             >
                               <If when={checked()}>
-                                <Icon name="check" size={12} color={primaryCheckBtn().iconColor} />
+                                <UiIcon
+                                  name="check"
+                                  size={12}
+                                  color={primaryCheckBtn().iconColor}
+                                />
                               </If>
                             </Button>
-                            <Icon
+                            <UiIcon
                               name={assetIcon(asset().mimeType)}
                               size={16}
                               color={theme().surfaces.panel.foregrounds.muted}

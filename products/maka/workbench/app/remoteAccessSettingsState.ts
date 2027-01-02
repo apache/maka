@@ -176,6 +176,7 @@ type ServerHostEntry = {
   peerId: string;
   displayName: string;
   online: boolean;
+  relayUrls?: readonly unknown[];
   version: string | null;
   contractMismatch: boolean;
   updateSupported: boolean;

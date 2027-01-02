@@ -174,7 +174,13 @@ export function BakaMemberStrip({ work, item }: TaskProps) {
   const theme = () => useResolvedTheme();
   return (
     <If when={item().members.length > 1}>
-      <Scroll horizontal scrollbar={false} focusable={false} style={{ flexShrink: 0 }}>
+      <Scroll
+        horizontal
+        scrollbar={false}
+        focusable={false}
+        fadingEdgeLength={12}
+        style={{ flexShrink: 0 }}
+      >
         <View
           style={{
             flexDirection: 'row',

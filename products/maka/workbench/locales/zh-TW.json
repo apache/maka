@@ -5534,5 +5534,8 @@
   "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "Apple Silicon Metal GPU（下載約 4.38 GB，量化後佔用約 2.3 GB）",
   "Apple Silicon Metal GPU highest-accuracy recognition": "Apple Silicon Metal GPU 旗艦高精度辨識",
   "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "跨平台 CPU（下載約 4.38 GB，量化後佔用約 2.3 GB · 速度較慢，建議 16 GB 記憶體）",
-  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "跨平台 CPU 旗艦高精度辨識（速度較慢，建議 16 GB 記憶體）"
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "跨平台 CPU 旗艦高精度辨識（速度較慢，建議 16 GB 記憶體）",
+  "No route": "尚無路由",
+  "Unreachable": "無法連線",
+  "Online on Maka Server, waiting for a relay route.": "在 Maka Server 上線中，正在等待中繼路由。"
 }

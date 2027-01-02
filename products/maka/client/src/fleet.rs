@@ -28,10 +28,10 @@ use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
 };
 use maka_remote_client::{
-    DeviceIdentity, FleetRouter, MirrorRequest, PendingOperationJournal, RemoteCallHandle,
-    RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, ServerConnection,
-    ServerDirectorySnapshot, ServerEnrollment, ServerPeerId, ServerReadError, TlsTrust,
-    sign_device_enrollment_proof,
+    DeviceIdentity, FleetRouter, HostReachability, MirrorRequest, PendingOperationJournal,
+    RemoteCallHandle, RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId,
+    ServerConnectFailure, ServerConnection, ServerDirectorySnapshot, ServerEnrollment,
+    ServerPeerId, ServerReadError, TlsTrust, sign_device_enrollment_proof,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,14 +45,26 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
+use tokio::sync::{Mutex, OnceCell, mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 const WORKBENCH_SCOPE: &str = "workbench";
-const RECONNECT_GRACE: Duration = Duration::from_secs(4);
+// Strictly exceeds ServerDirectory::DIAL_TIMEOUT (5s) plus initial fast retry so transient drops
+// remain visibly Reconnecting instead of flickering straight to Offline on the first dial attempt.
+const RECONNECT_GRACE: Duration = Duration::from_secs(12);
+const EPHEMERAL_UNAUTHORIZED_COOLDOWN: Duration = Duration::from_secs(15);
 // Strictly exceeds Client's 3s inner read-drain timeout so outer teardown does not abort it first.
 const REMOTE_APPLICATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn dial_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(1),
+        2 => Duration::from_secs(3),
+        3 => Duration::from_secs(6),
+        _ => Duration::from_secs(15),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
@@ -148,8 +160,16 @@ enum EphemeralState {
         instance_id: String,
     },
     Attached(EphemeralAttachment),
-    /// This Desktop's identity was rejected/revoked (HTTP 401/403) by this specific built-in
-    /// server instance. Stops repeated invite minting until a new server instance starts.
+    /// Transient credential failure (HTTP 401) during built-in enrollment. Suppresses tight
+    /// invite-minting loops during the cooldown window, then automatically retries.
+    RetryBackoff {
+        instance_id: String,
+        reason: String,
+        retry_after: Instant,
+    },
+    /// This Desktop's identity was explicitly revoked (HTTP 403) by this specific built-in
+    /// server instance. Never auto-mints new join tokens until the server instance changes
+    /// or the user explicitly disconnects/re-pairs.
     Rejected {
         instance_id: String,
         reason: String,
@@ -175,22 +195,31 @@ pub struct FleetClient {
     server_epoch: AtomicU64,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
+    peer_host_roots: StdMutex<BTreeMap<ServerPeerId, RootId>>,
+    roots_changed: watch::Sender<u64>,
     reconnect_tx: mpsc::Sender<()>,
     reconnect_rx: StdMutex<Option<mpsc::Receiver<()>>>,
     shutdown: CancellationToken,
     anchors: TaskTracker,
 }
 
+fn bump_roots_changed(tx: &watch::Sender<u64>) {
+    tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+}
+
 fn clear_server_managed_remotes_locked(
     remotes: &StdMutex<BTreeMap<RootId, Registration>>,
     server_epoch: &AtomicU64,
     revoked: &StdMutex<HashSet<RootId>>,
+    peer_host_roots: &StdMutex<BTreeMap<ServerPeerId, RootId>>,
+    roots_changed: &watch::Sender<u64>,
 ) {
     // Hold remotes lock while advancing server_epoch and clearing server-managed entries
     // so directory publication (apply_directory_if_current) and dial installation are
     // strictly serialized against rejection/disconnect cleanup.
     let mut roots = remotes.lock().unwrap();
     server_epoch.fetch_add(1, Ordering::AcqRel);
+    let before = roots.len();
     roots.retain(|_, root| {
         if root.server_peer.is_some() {
             if let Some(connection) = root.connection.take() {
@@ -202,6 +231,10 @@ fn clear_server_managed_remotes_locked(
         }
     });
     revoked.lock().unwrap().clear();
+    peer_host_roots.lock().unwrap().clear();
+    if roots.len() != before {
+        bump_roots_changed(roots_changed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +278,11 @@ fn apply_directory_if_current(
             continue;
         }
         let id: RootId = host.root_id.clone().into();
+        if revoked.contains(&id) {
+            continue;
+        }
         let now = Instant::now();
+        let reachability = host.reachability();
         let root = roots.entry(id.clone()).or_insert_with(|| Registration {
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
@@ -254,13 +291,17 @@ fn apply_directory_if_current(
             last_relay_urls: host.relay_urls.clone(),
             dial_failures: 0,
             next_dial_at: None,
-            disconnected: if host.online {
-                DisconnectedState::Connecting
-            } else {
-                DisconnectedState::Offline
+            disconnected: match reachability {
+                HostReachability::NativeRouteReady => DisconnectedState::Connecting,
+                HostReachability::ControlOnly | HostReachability::Offline => {
+                    DisconnectedState::Offline
+                }
             },
             last_error: None,
-            server_connect_failure: None,
+            server_connect_failure: match reachability {
+                HostReachability::ControlOnly => Some(ServerConnectFailure::NoNativeRoute),
+                HostReachability::Offline | HostReachability::NativeRouteReady => None,
+            },
             endpoints: Vec::new(),
             connection: None,
         });
@@ -268,12 +309,10 @@ fn apply_directory_if_current(
         let route_changed = peer_changed
             || root.last_relay_urls != host.relay_urls
             || (!root.server_online && host.online);
-        if route_changed || !host.online {
-            root.server_connect_failure = None;
-        }
-        if (peer_changed || !host.online)
-            && let Some(connection) = root.connection.take()
-        {
+        // Only tear down an active data-plane connection when the remote identity changed
+        // (revocation/removal is already handled above). Transient control-plane heartbeat
+        // jitter (!host.online) must never kill a healthy QUIC session.
+        if peer_changed && let Some(connection) = root.connection.take() {
             connection.stop.cancel();
         }
         root.name.clone_from(&host.display_name);
@@ -281,22 +320,49 @@ fn apply_directory_if_current(
         root.server_online = host.online;
         root.update_supported = host.capabilities.iter().any(|cap| cap == "host-update");
         root.last_relay_urls.clone_from(&host.relay_urls);
-        if route_changed {
+        if root.connection.is_some() {
             root.dial_failures = 0;
             root.next_dial_at = None;
+            root.server_connect_failure = None;
+            continue;
         }
-        if !host.online {
-            root.disconnected = DisconnectedState::Offline;
-            root.dial_failures = 0;
-            root.next_dial_at = None;
-        } else if root.connection.is_none() {
-            let due = root.next_dial_at.is_none_or(|at| now >= at);
-            if due {
+        match reachability {
+            HostReachability::Offline => {
+                root.disconnected = DisconnectedState::Offline;
+                root.dial_failures = 0;
+                root.next_dial_at = None;
+                root.server_connect_failure = None;
+                root.last_error = None;
+            }
+            HostReachability::ControlOnly => {
+                // Control-plane heartbeat is live, but the Host has no connected native relay yet.
+                // Do not spin on NoNativeRoute dials; clear backoff so we dial immediately once
+                // the Host publishes a relay route.
                 if !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
                 {
-                    root.disconnected = DisconnectedState::Connecting;
+                    root.disconnected = DisconnectedState::Offline;
                 }
-                to_dial.push((id, host.clone()));
+                root.dial_failures = 0;
+                root.next_dial_at = None;
+                root.server_connect_failure = Some(ServerConnectFailure::NoNativeRoute);
+                root.last_error =
+                    Some("Host is online on Maka Server, waiting for a native relay route".into());
+            }
+            HostReachability::NativeRouteReady => {
+                if route_changed {
+                    root.dial_failures = 0;
+                    root.next_dial_at = None;
+                    root.server_connect_failure = None;
+                    root.last_error = None;
+                }
+                let due = root.next_dial_at.is_none_or(|at| now >= at);
+                if due {
+                    if !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+                    {
+                        root.disconnected = DisconnectedState::Connecting;
+                    }
+                    to_dial.push((id, host.clone()));
+                }
             }
         }
     }
@@ -644,6 +710,7 @@ impl Drop for RemoteRoot {
 impl FleetClient {
     pub fn new(local: Client) -> Self {
         let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        let (roots_changed, _) = watch::channel(0u64);
         let shutdown = CancellationToken::new();
         let wsl = crate::wsl::WslManager::new(reconnect_tx.clone(), shutdown.clone());
         Self {
@@ -656,11 +723,17 @@ impl FleetClient {
             server_epoch: AtomicU64::new(0),
             server_update: Mutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
+            peer_host_roots: StdMutex::new(BTreeMap::new()),
+            roots_changed,
             reconnect_tx,
             reconnect_rx: StdMutex::new(Some(reconnect_rx)),
             shutdown,
             anchors: TaskTracker::new(),
         }
+    }
+
+    pub fn subscribe_roots_changed(&self) -> watch::Receiver<u64> {
+        self.roots_changed.subscribe()
     }
 
     pub fn set_wsl_provider(&self, provider: Arc<dyn crate::wsl::WslProvider>) {
@@ -714,8 +787,97 @@ impl FleetClient {
         })
     }
 
-    /// Prompt all active QUIC peer endpoints to refresh routes (e.g. after sleep resume or
-    /// Wi-Fi change) and immediately re-run directory sync to recover disconnected peers.
+    /// True when at least one server-managed remote root with an active route is inside its
+    /// Reconnecting grace window (excludes WSL and ControlOnly empty-relay hosts).
+    pub fn has_reconnecting_server_roots(&self) -> bool {
+        let now = Instant::now();
+        self.remotes.lock().unwrap().values().any(|root| {
+            root.connection.is_none()
+                && root.server_peer.is_some()
+                && root.server_online
+                && !root.last_relay_urls.is_empty()
+                && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+        })
+    }
+
+    /// Delay until the next Reconnecting remote root's scheduled dial backoff becomes due
+    /// (within its grace window), or None if no root has a scheduled retry before grace expires.
+    /// Deliberately excludes WSL roots and ControlOnly/unscheduled roots (next_dial_at == None)
+    /// so directory refresh failures or empty relay lists never trigger a 200ms HTTP storm.
+    pub fn next_reconnecting_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut best: Option<Duration> = None;
+        let roots = self.remotes.lock().unwrap();
+        for root in roots.values() {
+            if root.connection.is_some() {
+                continue;
+            }
+            if let DisconnectedState::Reconnecting { until } = root.disconnected
+                && now < until
+                && let Some(due) = root.next_dial_at
+                && due < until
+            {
+                let delay = due
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(200));
+                best = Some(best.map_or(delay, |cur| cur.min(delay)));
+            }
+        }
+        best
+    }
+
+    /// Called when the local Host accepts an authorized inbound connection from peer_id.
+    /// Clears dial backoff for the corresponding remote Root (if currently disconnected)
+    /// and immediately triggers a directory refresh + dial.
+    pub fn note_inbound_peer_connected(&self, peer_id: &str) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let mapped_root = self
+            .peer_host_roots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(peer, _)| peer.as_str() == peer_id)
+            .map(|(_, root)| root.clone());
+        let now = Instant::now();
+        let woke = {
+            let mut roots = self.remotes.lock().unwrap();
+            let target_id = mapped_root.filter(|id| roots.contains_key(id)).or_else(|| {
+                roots.iter().find_map(|(id, root)| {
+                    root.server_peer
+                        .as_ref()
+                        .is_some_and(|p| p.as_str() == peer_id)
+                        .then(|| id.clone())
+                })
+            });
+            if let Some(root) = target_id.and_then(|id| roots.get_mut(&id))
+                && root.connection.is_none()
+            {
+                root.dial_failures = 0;
+                root.next_dial_at = None;
+                root.server_connect_failure = None;
+                if root.server_online
+                    && !root.last_relay_urls.is_empty()
+                    && !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+                {
+                    root.disconnected = DisconnectedState::Connecting;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            bump_roots_changed(&self.roots_changed);
+            let _ = self.reconnect_tx.try_send(());
+        }
+        woke
+    }
+
+    /// Prompt all active QUIC peer endpoints, control relay endpoints, and pooled idle endpoints
+    /// to refresh routes (e.g. after sleep resume or Wi-Fi change) and immediately re-run
+    /// directory sync to recover disconnected peers.
     pub async fn notify_network_change(&self) -> Result<()> {
         if self.shutdown.is_cancelled() {
             return Ok(());
@@ -727,10 +889,16 @@ impl FleetClient {
             .values()
             .filter_map(|root| root.connection.as_ref().map(|conn| conn.calls.clone()))
             .collect();
+        let server = self.active_server().await.ok().flatten().map(|(s, _)| s);
         let mut tasks = tokio::task::JoinSet::new();
         for calls in active_handles {
             tasks.spawn(async move {
                 calls.network_change().await;
+            });
+        }
+        if let Some(server) = server {
+            tasks.spawn(async move {
+                let _ = server.notify_network_change().await;
             });
         }
         while self
@@ -749,15 +917,6 @@ impl FleetClient {
                 root.dial_failures = 0;
                 root.next_dial_at = None;
             }
-        }
-        if let Ok(Some((server, _))) = self.active_server().await {
-            let _ = self
-                .shutdown
-                .run_until_cancelled(server.reprobe_fastest())
-                .await;
-        }
-        if self.shutdown.is_cancelled() {
-            return Ok(());
         }
         self.refresh_directory().await
     }
@@ -856,7 +1015,9 @@ impl FleetClient {
             EphemeralState::Attached(ephemeral) => {
                 return Ok(Some((ephemeral.connection, Some(ephemeral.instance_id))));
             }
-            EphemeralState::Connecting { .. } | EphemeralState::Rejected { .. } => {
+            EphemeralState::Connecting { .. }
+            | EphemeralState::RetryBackoff { .. }
+            | EphemeralState::Rejected { .. } => {
                 // Built-in server is actively attaching or rejected this Desktop: do not fall back
                 // to a persisted external server while built-in mode is active.
                 return Ok(None);
@@ -881,7 +1042,8 @@ impl FleetClient {
                 EphemeralState::Attached(ephemeral) => {
                     Ok((ephemeral.connection, ephemeral.instance_id, true))
                 }
-                EphemeralState::Rejected { reason, .. } => Err(reason),
+                EphemeralState::Rejected { reason, .. }
+                | EphemeralState::RetryBackoff { reason, .. } => Err(reason),
                 EphemeralState::Detached | EphemeralState::Connecting { .. } => {
                     Err("Built-in Maka Server is not attached to this Desktop".into())
                 }
@@ -914,32 +1076,82 @@ impl FleetClient {
         Ok((conn, actual_id, is_builtin))
     }
 
-    fn reject_ephemeral_if_auth_failed(&self, instance_id: &str, err: &ServerReadError) {
+    fn reject_ephemeral_if_auth_failed(
+        &self,
+        instance_id: &str,
+        enrollment_id: Uuid,
+        err: &ServerReadError,
+    ) {
         if err.is_auth_rejected() {
             let reason = format!(
                 "This Desktop client is no longer authorized on the built-in Maka Server ({err})"
             );
-            let transitioned = {
-                let mut guard = self.ephemeral_server.lock().unwrap();
-                match &*guard {
-                    EphemeralState::Attached(a) if a.instance_id == instance_id => {
+            self.apply_ephemeral_auth_failure(
+                instance_id,
+                enrollment_id,
+                err.is_unauthorized(),
+                reason,
+            );
+        }
+    }
+
+    fn apply_ephemeral_auth_failure(
+        &self,
+        instance_id: &str,
+        enrollment_id: Uuid,
+        unauthorized: bool,
+        reason: String,
+    ) {
+        let detached_conn = {
+            let mut guard = self.ephemeral_server.lock().unwrap();
+            match &*guard {
+                EphemeralState::Attached(a)
+                    if a.instance_id == instance_id
+                        && a.connection.enrollment_id() == enrollment_id =>
+                {
+                    let old = a.connection.clone();
+                    // Fence by enrollment_id so a delayed 401/403 from an earlier enrollment on
+                    // the same built-in instance can never tear down a freshly re-enrolled
+                    // connection. On 401, enter an immediately-elapsed RetryBackoff instead of
+                    // Detached so builtin_attach_state() allows immediate re-enrollment while
+                    // active_server() preserves built-in ownership (never falling back to a
+                    // persisted external Server). On 403 (explicit device revocation), stay
+                    // Rejected for this instance until disconnect_builtin_server() or instance change.
+                    if unauthorized {
+                        *guard = EphemeralState::RetryBackoff {
+                            instance_id: instance_id.to_owned(),
+                            reason,
+                            retry_after: Instant::now(),
+                        };
+                    } else {
                         *guard = EphemeralState::Rejected {
                             instance_id: instance_id.to_owned(),
                             reason,
                         };
-                        true
                     }
-                    _ => false,
+                    Some(old)
                 }
-            };
-            if transitioned {
-                self.clear_server_managed_remotes();
+                _ => None,
+            }
+        };
+        if let Some(old) = detached_conn {
+            self.clear_server_managed_remotes();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    old.close_endpoints().await;
+                });
             }
         }
     }
 
     fn clear_server_managed_remotes(&self) {
-        clear_server_managed_remotes_locked(&self.remotes, &self.server_epoch, &self.revoked);
+        clear_server_managed_remotes_locked(
+            &self.remotes,
+            &self.server_epoch,
+            &self.revoked,
+            &self.peer_host_roots,
+            &self.roots_changed,
+        );
     }
 
     pub async fn prepare_companion_device_join(
@@ -1027,6 +1239,13 @@ impl FleetClient {
                 instance_id: rejected_id,
                 reason,
             } if rejected_id == instance_id => BuiltinAttachState::Rejected(reason.clone()),
+            EphemeralState::RetryBackoff {
+                instance_id: rejected_id,
+                reason,
+                retry_after,
+            } if rejected_id == instance_id && Instant::now() < *retry_after => {
+                BuiltinAttachState::Rejected(reason.clone())
+            }
             _ => BuiltinAttachState::Detached,
         }
     }
@@ -1044,9 +1263,15 @@ impl FleetClient {
         }
         // Evict any prior instance slot before enrolling the new instance so a 401/403 from
         // the new instance is always recorded and late responses from the old instance cannot overwrite it.
-        *self.ephemeral_server.lock().unwrap() = EphemeralState::Connecting {
-            instance_id: instance_id.clone(),
-        };
+        let previous = std::mem::replace(
+            &mut *self.ephemeral_server.lock().unwrap(),
+            EphemeralState::Connecting {
+                instance_id: instance_id.clone(),
+            },
+        );
+        if let EphemeralState::Attached(old) = previous {
+            old.connection.close_endpoints().await;
+        }
         self.clear_server_managed_remotes();
         let identity = self.device_identity().await?;
         let server = match ServerConnection::enroll_ephemeral(&identity, input).await {
@@ -1055,7 +1280,15 @@ impl FleetClient {
                 let mut guard = self.ephemeral_server.lock().unwrap();
                 if matches!(&*guard, EphemeralState::Connecting { instance_id: cur } if cur == &instance_id)
                 {
-                    if err.is_auth_rejected() {
+                    if err.is_unauthorized() {
+                        *guard = EphemeralState::RetryBackoff {
+                            instance_id,
+                            reason: format!(
+                                "This Desktop client could not authenticate to the built-in Maka Server ({err})"
+                            ),
+                            retry_after: Instant::now() + EPHEMERAL_UNAUTHORIZED_COOLDOWN,
+                        };
+                    } else if err.is_auth_rejected() {
                         *guard = EphemeralState::Rejected {
                             instance_id,
                             reason: format!(
@@ -1063,7 +1296,15 @@ impl FleetClient {
                             ),
                         };
                     } else {
-                        *guard = EphemeralState::Detached;
+                        // Preserve built-in server ownership across transient non-auth errors
+                        // (e.g. HTTP 500 / connection reset during re-auth) so active_server()
+                        // never falls back to a persisted external Server while built-in mode
+                        // is running; retry_after == now lets the next sync retry immediately.
+                        *guard = EphemeralState::RetryBackoff {
+                            instance_id,
+                            reason: format!("Could not reach the built-in Maka Server ({err})"),
+                            retry_after: Instant::now(),
+                        };
                     }
                 }
                 drop(guard);
@@ -1071,26 +1312,35 @@ impl FleetClient {
                 return Err(error(err));
             }
         };
-        let mut guard = self.ephemeral_server.lock().unwrap();
-        if matches!(&*guard, EphemeralState::Connecting { instance_id: cur } if cur == &instance_id)
-        {
-            *guard = EphemeralState::Attached(EphemeralAttachment {
-                instance_id,
-                connection: server,
-            });
+        let superseded = {
+            let mut guard = self.ephemeral_server.lock().unwrap();
+            if matches!(&*guard, EphemeralState::Connecting { instance_id: cur } if cur == &instance_id)
+            {
+                *guard = EphemeralState::Attached(EphemeralAttachment {
+                    instance_id,
+                    connection: server,
+                });
+                None
+            } else {
+                Some(server)
+            }
+        };
+        if let Some(unused) = superseded {
+            unused.close_endpoints().await;
         }
         Ok(())
     }
 
     pub async fn disconnect_builtin_server(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let had = !matches!(
-            std::mem::replace(
-                &mut *self.ephemeral_server.lock().unwrap(),
-                EphemeralState::Detached,
-            ),
-            EphemeralState::Detached
+        let prev = std::mem::replace(
+            &mut *self.ephemeral_server.lock().unwrap(),
+            EphemeralState::Detached,
         );
+        let had = !matches!(prev, EphemeralState::Detached);
+        if let EphemeralState::Attached(ephemeral) = prev {
+            ephemeral.connection.close_endpoints().await;
+        }
         if had {
             self.clear_server_managed_remotes();
         }
@@ -1125,6 +1375,7 @@ impl FleetClient {
             EphemeralState::Attached(ephemeral) => Some(ephemeral.instance_id.clone()),
             EphemeralState::Detached
             | EphemeralState::Connecting { .. }
+            | EphemeralState::RetryBackoff { .. }
             | EphemeralState::Rejected { .. } => None,
         };
         let identity = self.device_identity().await?;
@@ -1138,9 +1389,10 @@ impl FleetClient {
 
     pub async fn server_directory(&self, scope: ServerScope) -> Result<ScopedDirectorySnapshot> {
         let (server, instance_id, is_builtin) = self.server_for_scope(scope).await?;
+        let enrollment_id = server.enrollment_id();
         let snapshot = server.snapshot().await.map_err(|err| {
             if is_builtin {
-                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                self.reject_ephemeral_if_auth_failed(&instance_id, enrollment_id, &err);
             }
             error(err)
         })?;
@@ -1244,12 +1496,13 @@ impl FleetClient {
         let (server, instance_id, is_builtin) = self
             .server_for_instance(scope, expected_instance_id)
             .await?;
+        let enrollment_id = server.enrollment_id();
         server
             .revoke_host(root_id, purge_mirror)
             .await
             .map_err(|err| {
                 if is_builtin {
-                    self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                    self.reject_ephemeral_if_auth_failed(&instance_id, enrollment_id, &err);
                 }
                 error(err)
             })
@@ -1264,9 +1517,10 @@ impl FleetClient {
         let (server, instance_id, is_builtin) = self
             .server_for_instance(scope, expected_instance_id)
             .await?;
+        let enrollment_id = server.enrollment_id();
         server.revoke_device(peer_id).await.map_err(|err| {
             if is_builtin {
-                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                self.reject_ephemeral_if_auth_failed(&instance_id, enrollment_id, &err);
             }
             error(err)
         })
@@ -1277,9 +1531,10 @@ impl FleetClient {
             .active_server()
             .await?
             .ok_or("Maka Server is not configured")?;
+        let enrollment_id = server.enrollment_id();
         server.mirror(request).await.map_err(|err| {
             if let Some(id) = instance_id.as_deref() {
-                self.reject_ephemeral_if_auth_failed(id, &err);
+                self.reject_ephemeral_if_auth_failed(id, enrollment_id, &err);
             }
             error(err)
         })
@@ -1313,6 +1568,7 @@ impl FleetClient {
         let Some((server, instance_id)) = self.active_server().await? else {
             return Ok(());
         };
+        let enrollment_id = server.enrollment_id();
         let Some(directory_result) = self.shutdown.run_until_cancelled(server.directory()).await
         else {
             return Ok(());
@@ -1321,7 +1577,7 @@ impl FleetClient {
             Ok(directory) => Arc::new(directory),
             Err(err) => {
                 if let Some(id) = instance_id.as_deref() {
-                    self.reject_ephemeral_if_auth_failed(id, &err);
+                    self.reject_ephemeral_if_auth_failed(id, enrollment_id, &err);
                 } else if err.is_auth_rejected() {
                     server.clear_relay_grants().await;
                 }
@@ -1329,12 +1585,16 @@ impl FleetClient {
             }
         };
         let revoked_set: HashSet<RootId> = directory.revoked.iter().cloned().collect();
+        if self.server_epoch.load(Ordering::Acquire) == expected_epoch {
+            *self.peer_host_roots.lock().unwrap() = directory.device_host_roots().clone();
+        }
         let to_dial = self.apply_directory_snapshot(
             expected_epoch,
             &self.local.source().state_domain,
             &directory.hosts,
             &revoked_set,
         )?;
+        bump_roots_changed(&self.roots_changed);
         if to_dial.is_empty() {
             return Ok(());
         }
@@ -1398,14 +1658,14 @@ impl FleetClient {
                             root.last_error = Some(err_msg.clone());
                             root.server_connect_failure = Some(error.server_connect_failure());
                             root.dial_failures = root.dial_failures.saturating_add(1);
-                            let shift = root.dial_failures.saturating_sub(1).min(3);
-                            let backoff = Duration::from_secs((5u64 << shift).min(30));
+                            let backoff = dial_backoff(root.dial_failures);
                             root.next_dial_at = Some(now + backoff);
                             let in_grace = !is_revoked
                                 && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until);
                             if !in_grace {
                                 root.disconnected = DisconnectedState::Offline;
                             }
+                            bump_roots_changed(&self.roots_changed);
                         }
                     }
                     if should_log {
@@ -1545,8 +1805,10 @@ impl FleetClient {
         {
             old.stop.cancel();
         }
+        bump_roots_changed(&self.roots_changed);
         let registry = Arc::downgrade(&self.remotes);
         let reconnect_tx = self.reconnect_tx.clone();
+        let roots_changed = self.roots_changed.clone();
         self.anchors.spawn(async move {
             let (disconnected, faulted) = tokio::select! {
                 biased;
@@ -1582,6 +1844,7 @@ impl FleetClient {
                     } else {
                         root.disconnected = DisconnectedState::Offline;
                     }
+                    bump_roots_changed(&roots_changed);
                 }
             }
             if should_reconnect {
@@ -1651,11 +1914,29 @@ impl FleetClient {
     }
 
     pub async fn close_remotes(&self) {
+        let ephemeral_conn = match std::mem::replace(
+            &mut *self.ephemeral_server.lock().unwrap(),
+            EphemeralState::Detached,
+        ) {
+            EphemeralState::Attached(ephemeral) => Some(ephemeral.connection),
+            _ => None,
+        };
+        let external_conn = self
+            .server
+            .get()
+            .and_then(|cell| cell.lock().unwrap().take())
+            .map(|ext| ext.connection);
         {
             let mut remotes = self.remotes.lock().unwrap();
             self.shutdown.cancel();
             remotes.clear();
             self.anchors.close();
+        }
+        if let Some(conn) = ephemeral_conn {
+            conn.close_endpoints().await;
+        }
+        if let Some(conn) = external_conn {
+            conn.close_endpoints().await;
         }
         self.wsl.close_all().await;
         self.anchors.wait().await;
@@ -3056,6 +3337,555 @@ mod tests {
         client_ep.close().await;
         server_ep.close().await;
         server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    fn test_server_host_entry(
+        root_id: &str,
+        peer_id: &str,
+        online: bool,
+        relay_urls: Vec<maka_remote_client::RelayEndpoint>,
+    ) -> maka_remote_client::ServerHostEntry {
+        maka_remote_client::ServerHostEntry {
+            root_id: root_id.to_owned().try_into().unwrap(),
+            peer_id: peer_id.to_owned().try_into().unwrap(),
+            display_name: "Remote Mac".into(),
+            relay_urls,
+            capabilities: vec!["native-peer".into()],
+            last_heartbeat_at_ms: Some(1_000),
+            authorization_id: None,
+            joined_at_ms: 1_000,
+            revoked_at_ms: None,
+            revision: 1,
+            online,
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_offline_does_not_teardown_healthy_connection_while_peer_change_and_revoke_do()
+     {
+        let dir = private_tempdir();
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let remote_id: RootId = "2".repeat(64).parse().unwrap();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_peer = server_id.public_key().to_string();
+        let server_ep = maka_remote_transport::PeerEndpoint::bind_alpn(
+            &server_id,
+            &[],
+            false,
+            vec![maka_remote_transport::HOST_ALPN.to_vec()],
+        )
+        .await
+        .unwrap();
+        let remote_id_s = remote_id.to_string();
+        let accept_ep = server_ep.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = accept_ep.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut reader = wire::Reader::new(&mut recv);
+            let _: Opening = reader.read().await.unwrap();
+            let connected = test_connected(&remote_id_s, Uuid::new_v4(), Uuid::new_v4());
+            wire::write(&mut send, &Response::Connected(connected))
+                .await
+                .unwrap();
+            let _ = reader.read_opt::<SessionControl>().await;
+        });
+
+        let relay = maka_remote_client::RelayEndpoint {
+            url: "https://relay.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let host_online =
+            test_server_host_entry(remote_id.as_str(), &server_peer, true, vec![relay.clone()]);
+        let epoch = fleet.server_epoch.load(Ordering::Acquire);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_online),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(to_dial.len(), 1);
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, false).await;
+        assert!(fleet.root(&remote_id).is_ok());
+
+        // Control-plane 90s heartbeat flap (!host.online) must NOT tear down the live QUIC connection.
+        let host_offline =
+            test_server_host_entry(remote_id.as_str(), &server_peer, false, vec![relay.clone()]);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_offline),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert!(to_dial.is_empty());
+        assert!(
+            fleet.root(&remote_id).is_ok(),
+            "!host.online control-plane jitter must keep healthy QUIC connection alive"
+        );
+
+        // Peer identity change MUST tear down the stale connection and queue a fresh dial.
+        let rotated_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let host_rotated =
+            test_server_host_entry(remote_id.as_str(), &rotated_peer, true, vec![relay]);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_rotated),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(to_dial.len(), 1);
+        assert!(
+            fleet.root(&remote_id).is_err(),
+            "peer_changed must tear down old connection"
+        );
+
+        // Revocation must remove the entry completely.
+        let revoked = HashSet::from([remote_id.clone()]);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_rotated),
+                &revoked,
+            )
+            .unwrap();
+        assert!(to_dial.is_empty());
+        assert!(!fleet.remotes.lock().unwrap().contains_key(&remote_id));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_only_empty_relays_skips_dial_and_recovers_immediately_on_route_publish() {
+        let dir = private_tempdir();
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let remote_id: RootId = "3".repeat(64).parse().unwrap();
+        let peer_id = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let epoch = fleet.server_epoch.load(Ordering::Acquire);
+
+        // Host is online on control plane but currently has no native relay route (relay_urls: []).
+        let host_no_route = test_server_host_entry(remote_id.as_str(), &peer_id, true, vec![]);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_no_route),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert!(
+            to_dial.is_empty(),
+            "ControlOnly host with relay_urls: [] must not wastefully dial NoNativeRoute"
+        );
+        let roots = fleet.roots().await.unwrap();
+        let info = roots.iter().find(|r| r.root_id == remote_id).unwrap();
+        assert_eq!(info.state, RootConnectionState::Offline);
+        assert_eq!(
+            info.server_connect_failure.map(ServerConnectFailure::code),
+            Some("noNativeRoute")
+        );
+
+        // Once the Host publishes a relay route, Fleet must clear the error and dial immediately.
+        let relay = maka_remote_client::RelayEndpoint {
+            url: "https://relay.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let host_ready = test_server_host_entry(remote_id.as_str(), &peer_id, true, vec![relay]);
+        let to_dial = fleet
+            .apply_directory_snapshot(
+                epoch,
+                &fleet.local.source().state_domain,
+                std::slice::from_ref(&host_ready),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(to_dial.len(), 1);
+        let roots = fleet.roots().await.unwrap();
+        let info = roots.iter().find(|r| r.root_id == remote_id).unwrap();
+        assert_eq!(info.state, RootConnectionState::Connecting);
+        assert!(info.server_connect_failure.is_none());
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_backoff_and_grace_window_schedule_fast_retry_within_grace() {
+        assert!(
+            RECONNECT_GRACE > maka_remote_client::ServerDirectory::DIAL_TIMEOUT,
+            "RECONNECT_GRACE must exceed DIAL_TIMEOUT so the first attempt does not expire grace"
+        );
+        assert_eq!(dial_backoff(1), Duration::from_secs(1));
+        assert_eq!(dial_backoff(2), Duration::from_secs(3));
+        assert_eq!(dial_backoff(3), Duration::from_secs(6));
+        assert_eq!(dial_backoff(4), Duration::from_secs(15));
+        assert_eq!(dial_backoff(10), Duration::from_secs(15));
+
+        let dir = private_tempdir();
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let remote_id: RootId = "remote-backoff-1".parse().unwrap();
+        let peer_id: ServerPeerId = DeviceIdentity::generate()
+            .unwrap()
+            .public_key()
+            .to_string()
+            .try_into()
+            .unwrap();
+        let now = Instant::now();
+        fleet.remotes.lock().unwrap().insert(
+            remote_id.clone(),
+            Registration {
+                server_peer: Some(peer_id),
+                server_online: true,
+                update_supported: false,
+                last_relay_urls: vec![maka_remote_client::RelayEndpoint {
+                    url: "https://relay.example.test:443".into(),
+                    quic_port: None,
+                    cert_sha256: None,
+                }],
+                dial_failures: 1,
+                next_dial_at: Some(now + dial_backoff(1)),
+                disconnected: DisconnectedState::Reconnecting {
+                    until: now + RECONNECT_GRACE,
+                },
+                last_error: Some("transient".into()),
+                server_connect_failure: Some(ServerConnectFailure::TimedOut),
+                name: "Remote Win".into(),
+                endpoints: Vec::new(),
+                connection: None,
+            },
+        );
+        let delay = fleet
+            .next_reconnecting_delay()
+            .expect("first backoff (1s) must fit cleanly inside RECONNECT_GRACE (12s)");
+        assert!(delay <= Duration::from_secs(1));
+        assert!(fleet.has_reconnecting_server_roots());
+
+        // ControlOnly (empty relay_urls) or unscheduled (next_dial_at: None) Reconnecting roots
+        // must NEVER return a 200ms busy-loop delay.
+        {
+            let mut remotes = fleet.remotes.lock().unwrap();
+            let reg = remotes.get_mut(&remote_id).unwrap();
+            reg.next_dial_at = None;
+            reg.last_relay_urls.clear();
+        }
+        assert_eq!(
+            fleet.next_reconnecting_delay(),
+            None,
+            "unscheduled/ControlOnly Reconnecting roots must not spin at 200ms"
+        );
+        assert!(
+            !fleet.has_reconnecting_server_roots(),
+            "ControlOnly empty-relay roots must not trigger directory error retry loops"
+        );
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_attached_401_recovers_while_403_stays_rejected_without_minting_loop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = private_tempdir();
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        // Minimal loopback HTTP server: 200 OK (E1), then transient 500 during re-auth,
+        // then 200 OK (E2).
+        let mock_server = tokio::spawn(async move {
+            for status in ["200 OK", "500 Internal Server Error", "200 OK"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = if status.starts_with("200") {
+                    r#"{"deviceToken":"ephemeral-dev-token","serverUrls":[]}"#
+                } else {
+                    r#"{"error":"temporary failure"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let instance_id = "builtin-instance-1";
+        let enroll = |token: &str| ServerEnrollment {
+            server_url: server_url.clone(),
+            server_urls: Vec::new(),
+            invite_token: token.into(),
+            cert_sha256: None,
+            device_name: "Test Mac".into(),
+            allow_insecure_http: true,
+        };
+
+        // Configure a persisted external server alongside the built-in server to prove
+        // transient 401 re-auth never falls back to external while built-in mode is active.
+        let external_url = "https://external.example.test";
+        fleet
+            .adopt_server_membership(
+                external_url.into(),
+                Vec::new(),
+                None,
+                "external-token".into(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. Attach ephemeral built-in server (enrollment E1), then simulate HTTP 401 on E1:
+        //    builtin_attach_state must allow immediate re-enrollment, while active_server()
+        //    must return None instead of falling back to the persisted external Server.
+        fleet
+            .connect_builtin_server(instance_id.into(), enroll("invite-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Attached
+        );
+        let (conn_e1, active_inst1) = fleet.active_server().await.unwrap().unwrap();
+        assert_eq!(active_inst1.as_deref(), Some(instance_id));
+        let e1 = conn_e1.enrollment_id();
+
+        fleet.apply_ephemeral_auth_failure(instance_id, e1, true, "401 unauthorized".into());
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Detached,
+            "401 on an attached ephemeral session must permit immediate re-enrollment"
+        );
+        assert!(
+            fleet.active_server().await.unwrap().is_none(),
+            "waiting for built-in 401 re-auth must NOT fall back to persisted external Server"
+        );
+
+        // 1b. If the re-auth enrollment attempt hits a transient HTTP 500 / network error,
+        //     built-in ownership must STILL be preserved (active_server() stays None instead of
+        //     falling back to external Server) while allowing immediate retry on the next sync.
+        assert!(
+            fleet
+                .connect_builtin_server(instance_id.into(), enroll("invite-500"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Detached,
+            "transient 500 during built-in re-auth must allow immediate retry"
+        );
+        assert!(
+            fleet.active_server().await.unwrap().is_none(),
+            "transient 500 during built-in re-auth must NOT fall back to persisted external Server"
+        );
+
+        // 2. Re-attach succeeds with a new enrollment E2 (E2 != E1). A delayed 401 or 403 from
+        //    an in-flight request carrying old enrollment E1 must NOT tear down E2 or wipe
+        //    server-managed remote roots.
+        fleet
+            .connect_builtin_server(instance_id.into(), enroll("invite-2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Attached
+        );
+        let (conn_e2, _) = fleet.active_server().await.unwrap().unwrap();
+        let e2 = conn_e2.enrollment_id();
+        assert_ne!(e1, e2, "re-enrollment must mint a distinct enrollment_id");
+
+        let remote_id: RootId = "b".repeat(64).parse().unwrap();
+        let host_peer_str = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let entry = test_server_host_entry(remote_id.as_str(), &host_peer_str, true, vec![]);
+        let epoch = fleet.server_epoch.load(Ordering::Acquire);
+        fleet
+            .apply_directory_snapshot(epoch, "local-mac", &[entry], &HashSet::new())
+            .unwrap();
+        assert!(fleet.remotes.lock().unwrap().contains_key(&remote_id));
+
+        fleet.apply_ephemeral_auth_failure(instance_id, e1, true, "stale 401 from E1".into());
+        fleet.apply_ephemeral_auth_failure(instance_id, e1, false, "stale 403 from E1".into());
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Attached,
+            "stale 401/403 from old enrollment E1 must not tear down active enrollment E2"
+        );
+        assert!(
+            fleet.remotes.lock().unwrap().contains_key(&remote_id),
+            "stale 401/403 from old enrollment E1 must not clear server-managed remotes"
+        );
+
+        // 3. HTTP 403 on current enrollment E2 (explicit device revocation):
+        //    must stay permanently Rejected for this instance_id (no join_tokens minting loop),
+        //    not fall back to external Server, and only clear on a new instance_id or explicit
+        //    disconnect_builtin_server().
+        fleet.apply_ephemeral_auth_failure(instance_id, e2, false, "403 forbidden".into());
+        assert!(matches!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Rejected(_)
+        ));
+        assert!(
+            fleet.active_server().await.unwrap().is_none(),
+            "rejected built-in server must not fall back to external Server"
+        );
+        assert!(
+            fleet
+                .connect_builtin_server(instance_id.into(), enroll("invite-3"))
+                .await
+                .is_err(),
+            "revoked instance_id must stay rejected and refuse re-enrollment"
+        );
+        assert_eq!(
+            fleet.builtin_attach_state("builtin-instance-2", &server_url),
+            BuiltinAttachState::Detached,
+            "a new server instance_id must be allowed to attach"
+        );
+        fleet.disconnect_builtin_server().await.unwrap();
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Detached
+        );
+        let (ext_conn, ext_inst) = fleet
+            .active_server()
+            .await
+            .unwrap()
+            .expect("disconnecting built-in server must restore external Server fallback");
+        assert!(ext_inst.is_none());
+        assert_eq!(
+            ext_conn.server_url().trim_end_matches('/'),
+            external_url.trim_end_matches('/')
+        );
+
+        // 3. Transient enrollment 401 uses bounded RetryBackoff then recovers once cooldown elapses.
+        *fleet.ephemeral_server.lock().unwrap() = EphemeralState::RetryBackoff {
+            instance_id: instance_id.into(),
+            reason: "401 invite expired".into(),
+            retry_after: Instant::now() + Duration::from_secs(15),
+        };
+        assert!(matches!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Rejected(_)
+        ));
+        *fleet.ephemeral_server.lock().unwrap() = EphemeralState::RetryBackoff {
+            instance_id: instance_id.into(),
+            reason: "401 invite expired".into(),
+            retry_after: Instant::now() - Duration::from_secs(1),
+        };
+        assert_eq!(
+            fleet.builtin_attach_state(instance_id, &server_url),
+            BuiltinAttachState::Detached
+        );
+
+        mock_server.await.unwrap();
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_peer_connection_clears_backoff_and_wakes_disconnected_host_only() {
+        let dir = private_tempdir();
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let mut reconnect_rx = fleet.take_reconnect_rx().unwrap();
+        let roots_rx = fleet.subscribe_roots_changed();
+
+        let remote_id: RootId = "remote-win-1".parse().unwrap();
+        let host_peer: ServerPeerId = DeviceIdentity::generate()
+            .unwrap()
+            .public_key()
+            .to_string()
+            .try_into()
+            .unwrap();
+        let desktop_device_peer: ServerPeerId = DeviceIdentity::generate()
+            .unwrap()
+            .public_key()
+            .to_string()
+            .try_into()
+            .unwrap();
+        let phone_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+
+        fleet
+            .peer_host_roots
+            .lock()
+            .unwrap()
+            .insert(desktop_device_peer.clone(), remote_id.clone());
+        fleet.remotes.lock().unwrap().insert(
+            remote_id.clone(),
+            Registration {
+                server_peer: Some(host_peer),
+                server_online: true,
+                update_supported: false,
+                last_relay_urls: vec![maka_remote_client::RelayEndpoint {
+                    url: "https://relay.example.test:443".into(),
+                    quic_port: None,
+                    cert_sha256: None,
+                }],
+                dial_failures: 4,
+                next_dial_at: Some(Instant::now() + Duration::from_secs(15)),
+                disconnected: DisconnectedState::Offline,
+                last_error: Some("timed out".into()),
+                server_connect_failure: Some(ServerConnectFailure::TimedOut),
+                name: "Windows PC".into(),
+                endpoints: Vec::new(),
+                connection: None,
+            },
+        );
+
+        // Unknown phone peer must not wake Fleet.
+        assert!(!fleet.note_inbound_peer_connected(&phone_peer));
+        assert!(reconnect_rx.try_recv().is_err());
+
+        // Authorized desktop peer mapped to Windows PC must clear backoff, flip to Connecting,
+        // emit roots_changed, and wake reconnect_rx immediately.
+        assert!(fleet.note_inbound_peer_connected(desktop_device_peer.as_str()));
+        assert!(reconnect_rx.try_recv().is_ok());
+        assert!(roots_rx.has_changed().unwrap());
+
+        let roots = fleet.roots().await.unwrap();
+        let info = roots.iter().find(|r| r.root_id == remote_id).unwrap();
+        assert_eq!(info.state, RootConnectionState::Connecting);
+        assert!(info.server_connect_failure.is_none());
+        {
+            let reg = fleet.remotes.lock().unwrap();
+            let entry = reg.get(&remote_id).unwrap();
+            assert_eq!(entry.dial_failures, 0);
+            assert!(entry.next_dial_at.is_none());
+        }
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
         local_server.await.unwrap();
     }
 }

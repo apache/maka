@@ -40,6 +40,8 @@ export type ModalHeaderProps = {
   description?: string;
   icon?: JSX.Element;
   trailing?: JSX.Element;
+  /** When true, allows long titles (e.g. destructive confirmation targets) to wrap without clamping. */
+  wrapTitle?: boolean;
   onClose?: () => void;
   closeLabel?: string;
   closeDisabled?: boolean;
@@ -63,7 +65,7 @@ export function ModalHeader(props: ModalHeaderProps): JSX.Element {
             lineHeight: proportionalLineHeight(titleSize(), theme().terminal),
             fontWeight: FONT_WEIGHTS.semibold,
             color: theme().colors.text,
-            numberOfLines: 2,
+            ...(props.wrapTitle ? {} : { numberOfLines: 2 }),
           }}
         >
           {props.title}

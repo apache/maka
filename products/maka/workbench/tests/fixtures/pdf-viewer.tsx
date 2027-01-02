@@ -18,7 +18,7 @@
  */
 
 import { mount, signal, Text, View } from 'nsh';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 import { formatMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { createCurrentFile, CurrentFile, type CurrentFileModel } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';

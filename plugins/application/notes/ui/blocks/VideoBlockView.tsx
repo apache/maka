@@ -29,8 +29,7 @@ import {
   type VideoRef,
 } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
-import { Icon } from '../../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -41,6 +40,7 @@ import {
   resolveButtonRecipe,
   resolveSurfaceStatusForeground,
   useResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 import { formatTimestamp, normalizeVideoSrcInput, type VideoMarker } from '../markdownCodec';
 
@@ -399,7 +399,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
           when={src().length > 0}
           else={
             <View style={{ padding: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="play" size={14} color={theme().surfaces.group.foregrounds.muted} />
+              <UiIcon name="play" size={14} color={theme().surfaces.group.foregrounds.muted} />
               <Input
                 value={urlDraft()}
                 onChange={({ value }) => urlDraft.set(value)}
@@ -454,7 +454,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
+                <UiIcon name="trash" size={14} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
           }
@@ -519,7 +519,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                         gap: 6,
                       }}
                     >
-                      <Icon name="play" size={14} color={loadBtn().iconColor} />
+                      <UiIcon name="play" size={14} color={loadBtn().iconColor} />
                       <Text
                         style={{
                           ...caption(),
@@ -632,7 +632,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   justifyContent: 'center',
                 }}
               >
-                <Icon
+                <UiIcon
                   name={paused() ? 'play' : 'pause'}
                   size={14}
                   color={theme().surfaces.group.foregrounds.text}
@@ -723,7 +723,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   gap: 4,
                 }}
               >
-                <Icon name="pin" size={12} color={theme().surfaces.group.foregrounds.secondary} />
+                <UiIcon name="pin" size={12} color={theme().surfaces.group.foregrounds.secondary} />
                 <Text
                   style={{
                     ...caption(),
@@ -765,7 +765,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   gap: 4,
                 }}
               >
-                <Icon
+                <UiIcon
                   name="camera"
                   size={13}
                   color={theme().surfaces.group.foregrounds.accentText}
@@ -792,7 +792,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
+                <UiIcon name="trash" size={13} color={theme().surfaces.group.foregrounds.muted} />
               </Button>
             </View>
 
@@ -948,7 +948,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="close" size={12} color={theme().surfaces.inline.foregrounds.muted} />
+                  <UiIcon
+                    name="close"
+                    size={12}
+                    color={theme().surfaces.inline.foregrounds.muted}
+                  />
                 </Button>
               </View>
             </If>
@@ -1072,7 +1076,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                         justifyContent: 'center',
                       }}
                     >
-                      <Icon
+                      <UiIcon
                         name="close"
                         size={10}
                         color={theme().surfaces.inline.foregrounds.muted}

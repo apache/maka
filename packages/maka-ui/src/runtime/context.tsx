@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { colorScheme, context, platform, reduceMotion, Text, type Context, type JSX } from 'nsh';
+import {
+  colorScheme,
+  context,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  type Context,
+  type JSX,
+} from 'nsh';
 import { type ResolvedTheme } from '../tokens/index.ts';
 import {
   createRuntimeRegistry,
@@ -115,6 +125,16 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
     idiom: () => platform.idiom,
   });
   const toast = () => {};
+  const openModalCount = signal(0);
+  const trackModalSurface = () => {
+    let released = false;
+    openModalCount.set(untracked(openModalCount) + 1);
+    return () => {
+      if (released) return;
+      released = true;
+      openModalCount.set(Math.max(0, untracked(openModalCount) - 1));
+    };
+  };
   cachedDefaultRuntime = {
     contractVersion: UI_RUNTIME_CONTRACT_VERSION,
     theme: createUiThemeAdapter(resolved),
@@ -122,8 +142,9 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
     toast,
     overlays: {
       toast,
-      hasOpenModal: () => false,
-      trackModalSurface: () => () => {},
+      dismissToast: () => {},
+      hasOpenModal: () => openModalCount() > 0,
+      trackModalSurface,
       holdHoverSidebar: () => () => {},
     },
     shared: {
@@ -192,7 +213,7 @@ export function useResolvedTheme(): ResolvedTheme {
 export function useUiOverlays(): Required<
   Pick<
     UiRuntimeOverlays<JSX.Element>,
-    'toast' | 'hasOpenModal' | 'trackModalSurface' | 'holdHoverSidebar'
+    'toast' | 'dismissToast' | 'hasOpenModal' | 'trackModalSurface' | 'holdHoverSidebar'
   >
 > &
   Pick<UiRuntimeOverlays<JSX.Element>, 'renderOverlay'> {
@@ -200,6 +221,7 @@ export function useUiOverlays(): Required<
   const overlays = runtime.overlays;
   return {
     toast: (input) => (overlays?.toast ? overlays.toast(input) : runtime.toast(input)),
+    dismissToast: (id) => overlays?.dismissToast?.(id),
     hasOpenModal: (insideDialog) => overlays?.hasOpenModal?.(insideDialog) ?? false,
     trackModalSurface: () => overlays?.trackModalSurface?.() ?? (() => {}),
     holdHoverSidebar: () => overlays?.holdHoverSidebar?.() ?? (() => {}),
