@@ -19,7 +19,7 @@
 
 import { mount, signal, Text, View } from 'nsh';
 import { delayed } from '../../app/delayed';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 function Fixture() {
   const workerFrame = signal<{ activity: 'idle' | 'working'; seq: number }>({

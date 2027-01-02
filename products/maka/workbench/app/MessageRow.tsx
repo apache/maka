@@ -86,6 +86,7 @@ import {
   resolveReadingTextStyle,
   resolveSecondaryTextStyle,
   resolveThemeNominalRadius,
+  useDelayedLoading,
   useResolvedTheme,
 } from '@maka-agent/ui';
 import { appearance } from './appearance';
@@ -115,8 +116,7 @@ import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
-import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, ThinkingPeek } from './Loading';
+import { LoadingIndicator, ThinkingPeek } from './Loading';
 import { useHost } from './host';
 import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
@@ -136,6 +136,7 @@ const raisedShadowStyle = () => {
     t.colors,
     t.dark,
     t.terminal,
+    t.highContrast,
   );
   return shadow ? { boxShadow: shadow } : {};
 };
@@ -225,10 +226,10 @@ function FullAgentMessage(props: {
       },
     );
   });
-  const showLoading = delayed(() => body() === null && !failure(), LOADING_DELAY_MS);
+  const showLoading = useDelayedLoading(() => body() === null && !failure());
   return (
     <If
-      when={body() !== null || !!failure()}
+      when={(body() !== null || !!failure()) && !showLoading()}
       else={
         <If when={showLoading()}>
           <LoadingIndicator

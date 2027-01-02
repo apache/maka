@@ -24,7 +24,16 @@ import { AgentLoader, ThinkingPeek, WaitIndicator, type AgentLoaderState } from 
 import { MarkdownBody } from '../../app/MarkdownBody';
 import { SideHeader } from '../../app/SideQuestionCard';
 import { StreamText } from '../../app/StreamText';
-import { Button, C, captionTextStyle, codeTextStyle } from '../../app/ui';
+import { Button, FONT_SIZES, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
+const captionTextStyle = () => ({
+  fontSize: FONT_SIZES.secondary,
+  lineHeight: proportionalLineHeight(FONT_SIZES.secondary, useResolvedTheme().terminal),
+});
+const codeTextStyle = () => ({
+  fontFamily: 'monospace',
+  fontSize: FONT_SIZES.code,
+  lineHeight: proportionalLineHeight(FONT_SIZES.code, useResolvedTheme().terminal),
+});
 
 const ANSWER_CHUNKS = [
   'Streamed answers glide in at a **steady pace**. 中文内容会按单字带闭合标点顺滑出现。\n\n',
@@ -216,40 +225,47 @@ function StreamRevealHarness() {
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: C.panel, padding: 16, gap: 12 }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: useResolvedTheme().colors.background,
+        padding: 16,
+        gap: 12,
+      }}
+    >
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
         <Button accessibilityLabel="Replay stream" onPress={startReplay}>
-          <Text style={captionTextStyle}>Replay</Text>
+          <Text style={captionTextStyle()}>Replay</Text>
         </Button>
         <Button accessibilityLabel="Fast first chunk" onPress={startFastWait}>
-          <Text style={captionTextStyle}>Fast</Text>
+          <Text style={captionTextStyle()}>Fast</Text>
         </Button>
         <Button accessibilityLabel="Owner handoff" onPress={startOwnerHandoff}>
-          <Text style={captionTextStyle}>Handoff</Text>
+          <Text style={captionTextStyle()}>Handoff</Text>
         </Button>
         <Button accessibilityLabel="Live code fence" onPress={startCodeFenceLive}>
-          <Text style={captionTextStyle}>Fence</Text>
+          <Text style={captionTextStyle()}>Fence</Text>
         </Button>
         <Button accessibilityLabel="Live pause and emoji" onPress={startLivePauseAndEmoji}>
-          <Text style={captionTextStyle}>PauseEmoji</Text>
+          <Text style={captionTextStyle()}>PauseEmoji</Text>
         </Button>
         <Button
           accessibilityLabel="Replace side title"
           onPress={() => sideTitle.set('Title changes')}
         >
-          <Text style={captionTextStyle}>SideTitle</Text>
+          <Text style={captionTextStyle()}>SideTitle</Text>
         </Button>
         <Button accessibilityLabel="Wait reentry" onPress={startWaitReentry}>
-          <Text style={captionTextStyle}>WaitReentry</Text>
+          <Text style={captionTextStyle()}>WaitReentry</Text>
         </Button>
         <Button accessibilityLabel="SoftEdge async" onPress={startSoftEdgeAsync}>
-          <Text style={captionTextStyle}>SoftAsync</Text>
+          <Text style={captionTextStyle()}>SoftAsync</Text>
         </Button>
         <Button accessibilityLabel="Cycle loader" onPress={cycleLoader}>
-          <Text style={captionTextStyle}>CycleLoader</Text>
+          <Text style={captionTextStyle()}>CycleLoader</Text>
         </Button>
         <Button accessibilityLabel="Single number" onPress={startSingleNumber}>
-          <Text style={captionTextStyle}>Number</Text>
+          <Text style={captionTextStyle()}>Number</Text>
         </Button>
       </View>
 
@@ -263,7 +279,7 @@ function StreamRevealHarness() {
           style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
         >
           <AgentLoader state={loaderState} size={20} />
-          <Text style={captionTextStyle}>{`Loader: ${loaderState()}`}</Text>
+          <Text style={captionTextStyle()}>{`Loader: ${loaderState()}`}</Text>
         </View>
         <If when={showFirstReply()}>
           <MarkdownBody
@@ -336,8 +352,8 @@ function StreamRevealHarness() {
           <StreamText
             text={terminalText}
             active={terminalRunning}
-            color={() => C.text}
-            style={{ ...codeTextStyle, userSelect: 'text' }}
+            color={() => useResolvedTheme().colors.text}
+            style={{ ...codeTextStyle(), userSelect: 'text' }}
           />
         </If>
       </Scroll>

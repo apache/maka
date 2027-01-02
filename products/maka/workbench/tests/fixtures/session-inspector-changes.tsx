@@ -25,7 +25,7 @@ import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { currentLocale } from '../../app/locale';
 import { SessionInspector } from '../../app/SessionInspector';
 import { createResources } from '../../app/stage/resources';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 function Fixture() {
   installWorkbenchLocaleCatalog();

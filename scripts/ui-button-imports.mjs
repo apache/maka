@@ -32,7 +32,6 @@ const SCAN_DIRS = [
 ];
 const ALLOWED = new Set([
   'packages/maka-ui/src/components/Button.tsx',
-  'products/maka/workbench/app/ui.tsx',
   'products/maka/mobile-core/app/ui/Button.tsx',
   // Cross-shell shared components receive theme tokens from either workbench or ios-shell.
   'plugins/shared/MirrorBrowser.tsx',
@@ -40,8 +39,8 @@ const ALLOWED = new Set([
 ]);
 
 /**
- * Ratchet allowlist for Workbench Settings files still awaiting migration off legacy
- * `products/maka/workbench/app/ui.tsx`. Every Settings file across both plugins and
+ * Ratchet allowlist for Workbench Settings files still awaiting migration off the removed
+ * legacy workbench `ui.tsx` entrypoint. Every Settings file across both plugins and
  * workbench must import from `@maka-agent/ui` instead.
  *
  * Wave 1 (PR 5) reduced Settings legacy `ui.tsx` consumers from 31 (9 plugin + 22 workbench)
@@ -114,7 +113,6 @@ const GUARDED_PRODUCTION_ROOT_RE =
 /** Returns true if relPath is any non-test production source file forbidden from importing legacy ui.tsx. */
 export function isLegacyUiGuardedFile(relPath) {
   const normalized = relPath.replace(/\\/gu, '/');
-  if (normalized === LEGACY_UI_CANONICAL_PATH + '.tsx') return false;
   if (/(?:^|\/)(?:tests|fixtures)\//u.test(normalized)) return false;
   return GUARDED_PRODUCTION_ROOT_RE.test(normalized);
 }
@@ -354,7 +352,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       [
         "Direct `Button` imports from `nsh/base` bypass Maka's default interaction feedback:",
         ...violations.map((file) => `  - ${file}`),
-        'Import `Button` from `@maka-agent/ui` (or `products/maka/workbench/app/ui.tsx` / `products/maka/mobile-core/app/ui`).',
+        'Import `Button` from `@maka-agent/ui` (or `products/maka/mobile-core/app/ui`).',
       ].join('\n'),
     );
   }

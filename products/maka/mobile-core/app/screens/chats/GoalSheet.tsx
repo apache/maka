@@ -850,7 +850,14 @@ function GoalMetric(props: { label: string; value: string }) {
       style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}
     >
       <Text style={{ ...type.subheadlineMedium, color: token('foreground') }}>{props.label}</Text>
-      <Text style={{ ...type.subheadline, color: token('foreground'), flexShrink: 1 }}>
+      <Text
+        style={{
+          ...type.subheadline,
+          color: token('foreground'),
+          flexShrink: 1,
+          fontVariant: ['tabular-nums'],
+        }}
+      >
         {props.value}
       </Text>
     </View>
