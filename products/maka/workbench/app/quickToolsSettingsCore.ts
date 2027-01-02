@@ -177,21 +177,22 @@ export interface GlobalShortcutAdapter {
   unregister(shortcut: string): void;
 }
 
-function parseRawJsonObject(raw: string | null): Record<string, unknown> {
+export function parseScreenshotObject(raw: string | null): Record<string, unknown> {
   if (raw === null) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Fall back to defaults when on-disk JSON is corrupt.
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TypeError('Invalid screenshot preferences');
   }
-  return {};
+  return parsed as Record<string, unknown>;
 }
 
 function parseScreenshotPreferences(raw: string | null): QuickToolsScreenshotPreferences {
-  const parsed = parseRawJsonObject(raw);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseScreenshotObject(raw);
+  } catch {
+    return { ...DEFAULT_SCREENSHOT_PREFERENCES };
+  }
   return {
     color: SCREENSHOT_COLORS.includes(parsed.color as ScreenshotInkColor)
       ? (parsed.color as ScreenshotInkColor)
@@ -336,7 +337,7 @@ export async function writeQuickToolsPreferences(
     const key = keys.screenshot;
     const before = await storage.getItem(key);
     const value = JSON.stringify({
-      ...parseRawJsonObject(before),
+      ...parseScreenshotObject(before),
       color: next.screenshot.color,
       size: next.screenshot.size,
       pictureBoxes: next.screenshot.pictureBoxes,

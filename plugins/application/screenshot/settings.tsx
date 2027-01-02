@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { parseScreenshotObject } from '../../../products/maka/workbench/app/quickToolsSettingsCore';
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
 import {
@@ -70,9 +71,7 @@ const defaults: Preferences = {
 };
 
 /** What was stored, each value kept only when it is one this version understands. */
-function parse(stored: string | null): Preferences {
-  if (stored === null) return defaults;
-  const value = JSON.parse(stored) as Partial<Record<keyof Preferences, unknown>>;
+function parse(value: Record<string, unknown>): Preferences {
   return {
     folder: typeof value.folder === 'string' ? value.folder : defaults.folder,
     color: COLORS.includes(value.color as never) ? (value.color as string) : defaults.color,
@@ -91,46 +90,52 @@ export type ScreenshotSettings = {
 export function createSettings(): ScreenshotSettings {
   const current = signal(defaults);
   const failure = signal<unknown>(null);
-  // A change made before the stored preferences arrive wins over them.
-  let changed = false;
-  Storage.getItem(KEY).then(
-    (stored) => {
-      if (changed) return;
-      try {
-        current.set(parse(stored));
-      } catch (reason) {
-        failure.set(reason);
-      }
-    },
-    (reason) => failure.set(reason),
-  );
-  const stopExternal = subscribeQuickToolsExternalApply((next) => {
-    changed = true;
-    current.set({
-      ...current(),
-      color: next.screenshot.color,
-      size: next.screenshot.size,
-      pictureBoxes: next.screenshot.pictureBoxes,
+  let committed = defaults;
+  const pending: Partial<Preferences>[] = [];
+  const refresh = () => current.set(Object.assign({}, committed, ...pending));
+  let external: Partial<Preferences> = {};
+  let saving = Storage.getItem(KEY)
+    .then((stored) => {
+      committed = { ...parse(parseScreenshotObject(stored)), ...external };
+      refresh();
+    })
+    .catch((reason) => {
+      failure.set(reason);
     });
-  });
-  cleanup(stopExternal);
-  let saving: Promise<void> = Promise.resolve();
+  cleanup(
+    subscribeQuickToolsExternalApply((next) => {
+      external = next.screenshot;
+      committed = { ...committed, ...external };
+      refresh();
+    }),
+  );
   return {
     current,
     failure,
     change(patch) {
-      changed = true;
-      const next = { ...current(), ...patch };
-      current.set(next);
-      const value = JSON.stringify(next);
-      const touchedWhitelisted =
-        patch.color !== undefined || patch.size !== undefined || patch.pictureBoxes !== undefined;
-      saving = saving
-        .then(async () => {
-          await Storage.setItem(KEY, value);
-          if (touchedWhitelisted) notifyQuickToolsLocalChange('screenshot');
-        })
-        .catch((reason) => failure.set(reason));
+      pending.push(patch);
+      refresh();
+      saving = saving.then(async () => {
+        try {
+          const stored = parseScreenshotObject(await Storage.getItem(KEY));
+          committed = parse(stored);
+          await Storage.setItem(KEY, JSON.stringify({ ...stored, ...patch }));
+          committed = { ...committed, ...patch };
+          failure.set(null);
+          if (
+            patch.color !== undefined ||
+            patch.size !== undefined ||
+            patch.pictureBoxes !== undefined
+          ) {
+            notifyQuickToolsLocalChange('screenshot');
+          }
+        } catch (reason) {
+          failure.set(reason);
+        } finally {
+          pending.shift();
+          refresh();
+        }
+      });
     },
   };
 }
