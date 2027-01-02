@@ -505,6 +505,7 @@ enum MockMode {
     SlowFirstTurn,
     SingleTurnRecord { recorded: Arc<Mutex<Vec<Value>>> },
     Unauthorized401,
+    TruncatedFirstTurn,
 }
 
 fn usage_with_cache(input: u64, output: u64, cached: Option<u64>) -> Usage {
@@ -638,6 +639,16 @@ async fn start_mock_provider_with_host_sync(
                     "authentication_error",
                     "invalid api key",
                 )),
+                MockMode::TruncatedFirstTurn => {
+                    if call_idx == 1 {
+                        TurnPlan::new().push(TurnEvent::TruncateEof)
+                    } else {
+                        TurnPlan::new()
+                            .push_text("Done after a retry.")
+                            .with_usage(usage_with_cache(100, 20, Some(20)))
+                            .finish(FinishReason::Stop)
+                    }
+                }
             })
             }
         })
@@ -916,7 +927,7 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
 }
 
 #[tokio::test]
-async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_validation() {
+async fn guest_run_max_steps_stops_run_retires_host_and_passes_validation() {
     let env = IsolatedEnv::new(true);
     let mock_server = start_mock_provider_with_host_sync(
         MockMode::MaxStepsSlowSecondTurn,
@@ -946,24 +957,18 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
     );
     let stopped_summary_usage = &stopped["evidence"]["hostUsage"]["summary"];
     let calls = stopped["evidence"]["modelCalls"].as_array().unwrap();
-    let settled_calls = stopped_summary_usage["models"]["calls"].as_u64().unwrap();
-    let pending_models = stopped_summary_usage["pending"]["models"].as_u64().unwrap();
-    assert_eq!(calls.len() as u64, settled_calls);
-    assert_eq!(settled_calls + pending_models, 2);
+    assert_eq!(
+        stopped_summary_usage["pending"],
+        json!({"models": 0, "tools": 0})
+    );
+    assert_eq!(stopped_summary_usage["models"]["calls"], 2);
+    assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["outcome"], "success");
     assert_eq!(calls[0]["inputTokens"], 80);
     assert_eq!(calls[0]["cacheReadTokens"], 20);
     assert_eq!(calls[0]["outputTokens"], 20);
-    match calls.as_slice() {
-        [_] => assert_eq!(pending_models, 1),
-        [_, aborted] => {
-            assert_eq!(aborted["outcome"], "aborted");
-            assert_eq!(aborted["inputTokens"], Value::Null);
-            let duration_ms = aborted["durationMs"].as_f64().unwrap();
-            assert!(duration_ms.is_finite() && duration_ms >= 0.0);
-        }
-        _ => panic!("expected one or two model calls"),
-    }
+    assert_eq!(calls[1]["outcome"], "unknown");
+    assert_eq!(calls[1]["inputTokens"], Value::Null);
     env.assert_host_retired(true);
 
     let (run_out, stopped_summary_path) = env.run_harbor(
@@ -1238,6 +1243,27 @@ async fn guest_run_forwards_thinking_level_and_settles_complete_metering() {
 }
 
 #[tokio::test]
+async fn guest_run_completes_after_an_interrupted_model_call_is_retried() {
+    let env = IsolatedEnv::new(true);
+    let mock_server = start_mock_provider(MockMode::TruncatedFirstTurn).await;
+
+    let (guest_json, _, _) = env
+        .run_guest_live(&mock_server.base_url(), None, None)
+        .await;
+    let completed = &guest_json["completed"];
+    assert!(completed.is_object());
+    assert_eq!(completed["settlement"]["metering"], "lower_bound");
+    let outcomes: Vec<_> = completed["evidence"]["modelCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["outcome"])
+        .collect();
+    assert_eq!(outcomes, ["unknown", "success"]);
+    assert_eq!(env.retire_live_hosts().await, 1);
+}
+
+#[tokio::test]
 async fn guest_run_enforces_pre_start_timeout() {
     let env = IsolatedEnv::new(true);
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1295,6 +1321,10 @@ async fn guest_run_mid_run_timeout_stops_execution_and_retires_host() {
     );
     assert_eq!(mid_stopped["settlement"]["metering"], "lower_bound");
     assert!(mid_stopped["settlement"].get("inputTokens").is_none());
+    assert_eq!(
+        mid_stopped["evidence"]["modelCalls"][0]["outcome"],
+        "aborted"
+    );
     env.assert_host_retired(true);
 }
 

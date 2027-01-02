@@ -226,6 +226,11 @@ fn outcome(value: Outcome) -> &'static str {
         Outcome::Unknown => "unknown",
     }
 }
+fn stopped_before(c: &Connection, run: RunId, sequence: u64) -> Result<bool, StoreError> {
+    Ok(c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN agent_facts f ON f.id=r.stop_request AND f.run=r.run WHERE r.run=?1 AND f.sequence<?2)")?
+        .query_row(params![run.to_string(), integer(sequence)?], |r| r.get(0))?)
+}
 fn settle(
     c: &Connection,
     id: &str,
@@ -487,6 +492,20 @@ pub(crate) fn index_fact_with_external(
                     ..Default::default()
                 },
             )?;
+        }
+        Fact::ModelInterrupted { attempt, .. } => {
+            let id = model_id(run, *attempt);
+            let mut result = previous(c, &id)?;
+            if result.completed_at.is_none() {
+                let status = if stopped_before(c, run, sequence)? {
+                    Outcome::Aborted
+                } else {
+                    Outcome::Unknown
+                };
+                result.completed_at = Some(record.at.0);
+                result.outcome = Some(outcome(status).into());
+                version(c, &id, sequence, result)?;
+            }
         }
         Fact::ToolAdmitted { tool } => {
             provider_tool(c, spec, run, tool, sequence, record.at)?;
