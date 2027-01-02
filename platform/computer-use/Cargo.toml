@@ -88,7 +88,7 @@ tracing-subscriber.workspace = true
 tiny-skia = { version = "0.12.0", features = ["png-format"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Ole", "Win32_Graphics_Dwm"], optional = true }
+windows = { version = "0.62.2", features = ["Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Ole", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_Graphics_Dwm"], optional = true }
 platform-windows = { git = "https://github.com/maka-agent/cua", rev = "8ae6e4dd73d9afac6183806d8508193c0e2089b9", optional = true }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx"], optional = true }
 

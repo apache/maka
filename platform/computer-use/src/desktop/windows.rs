@@ -27,11 +27,20 @@ use platform_windows::{
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{ERROR_ACCESS_DENIED, HWND, RECT},
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute},
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             Ole::*,
+            RemoteDesktop::{
+                WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+                WTSConnectState, WTSDisconnected, WTSFreeMemory, WTSINFOEXW,
+                WTSQuerySessionInformationW, WTSSessionInfoEx,
+            },
+            StationsAndDesktops::{
+                CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+                GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+            },
         },
         UI::{
             Accessibility::{CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement},
@@ -149,6 +158,136 @@ pub(super) fn process_instance_id(pid: u32) -> Option<u64> {
         )
     };
     (ok != 0).then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputDesktopProbe<'a> {
+    Named(&'a str),
+    AccessDenied,
+    Unknown,
+}
+
+fn classify_session_state(
+    disconnected: bool,
+    locked: bool,
+    desktop: InputDesktopProbe<'_>,
+) -> Option<SessionBlock> {
+    if disconnected {
+        return Some(SessionBlock::Disconnected);
+    }
+    if locked {
+        return Some(SessionBlock::Locked);
+    }
+    match desktop {
+        InputDesktopProbe::AccessDenied => Some(SessionBlock::SecureDesktop),
+        InputDesktopProbe::Named(name) if name.eq_ignore_ascii_case("winlogon") => {
+            Some(SessionBlock::SecureDesktop)
+        }
+        _ => None,
+    }
+}
+
+struct WtsBuffer(*mut u16);
+
+impl Drop for WtsBuffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer came from `WTSQuerySessionInformationW`.
+            unsafe { WTSFreeMemory(self.0.cast()) };
+        }
+    }
+}
+
+fn query_wts_disconnected() -> bool {
+    let mut ptr = windows::core::PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Output buffer is owned by WTS and freed by `WtsBuffer::drop`.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut ptr,
+            &mut bytes,
+        )
+    };
+    let _guard = WtsBuffer(ptr.0);
+    if ok.is_err() || ptr.is_null() || (bytes as usize) < size_of::<i32>() {
+        return false;
+    }
+    // SAFETY: Verified non-null and at least `size_of::<i32>()` bytes.
+    let state = unsafe { *ptr.0.cast::<i32>() };
+    state == WTSDisconnected.0
+}
+
+fn query_wts_locked() -> bool {
+    let mut ptr = windows::core::PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Output buffer is owned by WTS and freed by `WtsBuffer::drop`.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut ptr,
+            &mut bytes,
+        )
+    };
+    let _guard = WtsBuffer(ptr.0);
+    if ok.is_err() || ptr.is_null() || (bytes as usize) < size_of::<WTSINFOEXW>() {
+        return false;
+    }
+    // SAFETY: Verified non-null and at least `size_of::<WTSINFOEXW>()` bytes.
+    let info = unsafe { &*ptr.0.cast::<WTSINFOEXW>() };
+    if info.Level != 1 {
+        return false;
+    }
+    // SAFETY: `Level == 1` selects the `WTSInfoExLevel1` union arm.
+    let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+    flags == WTS_SESSIONSTATE_LOCK as i32
+}
+
+fn probe_input_desktop_name() -> Result<Option<String>, windows::core::Error> {
+    // SAFETY: Requests read-only object inspection on the active input desktop.
+    let desk = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }?;
+    let mut needed = 0u32;
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a fixed UTF-16 stack buffer sized in bytes for `GetUserObjectInformationW`.
+    let res = unsafe {
+        GetUserObjectInformationW(
+            desk.into(),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            Some(&mut needed),
+        )
+    };
+    // SAFETY: `desk` was opened by `OpenInputDesktop`.
+    let _ = unsafe { CloseDesktop(desk) };
+    if res.is_err() {
+        return Ok(None);
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(String::from_utf16_lossy(&buf[..len])))
+}
+
+pub(super) fn session_block() -> Option<SessionBlock> {
+    let disconnected = query_wts_disconnected();
+    if disconnected {
+        return Some(SessionBlock::Disconnected);
+    }
+    let locked = query_wts_locked();
+    if locked {
+        return Some(SessionBlock::Locked);
+    }
+    match probe_input_desktop_name() {
+        Ok(Some(name)) => classify_session_state(false, false, InputDesktopProbe::Named(&name)),
+        Ok(None) => None,
+        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            classify_session_state(false, false, InputDesktopProbe::AccessDenied)
+        }
+        Err(_) => classify_session_state(false, false, InputDesktopProbe::Unknown),
+    }
 }
 
 pub(super) fn apps() -> Vec<InstalledApp> {
@@ -697,6 +836,42 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn session_state_classification_prioritizes_disconnect_lock_and_secure_desktop() {
+        assert_eq!(
+            classify_session_state(true, false, InputDesktopProbe::Named("Default")),
+            Some(SessionBlock::Disconnected)
+        );
+        assert_eq!(
+            classify_session_state(false, true, InputDesktopProbe::Named("Winlogon")),
+            Some(SessionBlock::Locked)
+        );
+        assert_eq!(
+            classify_session_state(false, true, InputDesktopProbe::AccessDenied),
+            Some(SessionBlock::Locked)
+        );
+        assert_eq!(
+            classify_session_state(false, false, InputDesktopProbe::AccessDenied),
+            Some(SessionBlock::SecureDesktop)
+        );
+        assert_eq!(
+            classify_session_state(false, false, InputDesktopProbe::Named("Winlogon")),
+            Some(SessionBlock::SecureDesktop)
+        );
+        assert_eq!(
+            classify_session_state(false, false, InputDesktopProbe::Named("winlogon")),
+            Some(SessionBlock::SecureDesktop)
+        );
+        assert_eq!(
+            classify_session_state(false, false, InputDesktopProbe::Named("Default")),
+            None
+        );
+        assert_eq!(
+            classify_session_state(false, false, InputDesktopProbe::Unknown),
+            None
+        );
     }
 
     #[test]
