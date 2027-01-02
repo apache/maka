@@ -507,6 +507,8 @@ export function RecallSearch(props: {
   };
   const close = () => {
     if (!alive) return;
+    // The component remains mounted during the dialog exit transition.
+    if (timer !== undefined) cancel();
     if (platform.idiom === 'terminal') {
       props.close();
       return;

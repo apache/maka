@@ -829,3 +829,22 @@ fn recall_search_blocks_keyboard_navigation_and_submit_during_initial_loading_ho
     app.press_key("return").unwrap();
     app.wait_for("Recall opened:sess-alpha").unwrap();
 }
+
+#[test]
+fn recall_search_does_not_subscribe_during_exit() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open recall search]").unwrap();
+    app.press("role:button[Open recall search]").unwrap();
+    app.run_for(Duration::from_millis(900)).unwrap();
+    app.type_text("id:recall-search", "whiteboard").unwrap();
+
+    // The 250 ms debounce expires during the 150 ms exit transition.
+    app.run_for(Duration::from_millis(180)).unwrap();
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    assert!(!app.screen().matches("id:recall-search").unwrap());
+    assert!(app.shows("Recall subscriptions:0"));
+}

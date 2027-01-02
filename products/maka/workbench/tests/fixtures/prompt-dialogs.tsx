@@ -57,6 +57,7 @@ function Fixture() {
   const dismissibleModalOpen = signal(false);
   const roomSchedulesOpen = signal(false);
   const recallOpen = signal(false);
+  const recallSubscriptions = signal(0);
   const recallOpened = signal('');
   const mutexPhase = signal<'idle' | 'loading' | 'empty' | 'failed'>('idle');
   const mutexLoading = useDelayedLoading(() => mutexPhase() === 'loading');
@@ -168,6 +169,9 @@ function Fixture() {
       return null;
     },
     async subscribe(endpoint: string, method: string) {
+      if (endpoint === 'agent' && method === 'recall') {
+        recallSubscriptions.set(recallSubscriptions() + 1);
+      }
       if (endpoint === 'agent' && method === 'watchSchedules') {
         let sent = false;
         return {
@@ -599,6 +603,7 @@ function Fixture() {
           onClose={() => roomSchedulesOpen.set(false)}
         />
         <Text>{'Recall opened:' + recallOpened()}</Text>
+        <Text>{'Recall subscriptions:' + recallSubscriptions()}</Text>
         <If when={recallOpen()}>
           <RecallSearch
             origin={null}
