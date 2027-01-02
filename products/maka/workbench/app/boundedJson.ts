@@ -17,23 +17,4 @@
  * under the License.
  */
 
-export async function boundedJson(response: Response, limit: number): Promise<unknown> {
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new Error('Unexpected HTTP status ' + response.status);
-  }
-  const tooLarge = () => new Error('Response exceeded ' + limit + ' bytes');
-  if (Number(response.headers.get('content-length')) > limit) {
-    await response.body.cancel();
-    throw tooLarge();
-  }
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let size = 0;
-  let text = '';
-  for await (const chunk of response.body) {
-    size += chunk.byteLength;
-    if (size > limit) throw tooLarge();
-    text += decoder.decode(chunk, { stream: true });
-  }
-  return JSON.parse(text + decoder.decode());
-}
+export * from '../../../../plugins/shared/boundedJson.ts';

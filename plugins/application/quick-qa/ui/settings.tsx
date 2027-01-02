@@ -18,15 +18,15 @@
  */
 
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { searchLabels, tr } from '../../../../products/maka/workbench/app/locale';
-import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
+import { searchLabels, tr } from '../../../shared/ui/locale';
+import { SettingsAnchor } from '../../../shared/ui/SettingsAnchor';
 import {
   SettingsBody,
   SettingsProblem,
   SettingsSection,
   SettingsSwitch,
-} from '../../../../products/maka/workbench/app/SettingsPage';
-import { errorText, renderText } from '../../../../products/maka/workbench/app/text';
+} from '../../../shared/ui/SettingsKit';
+import { errorText, renderText } from '../../../shared/ui/text';
 import type { QuickQaStore } from './store';
 
 export function quickQaSettingsSearch(): readonly SettingsSearchItem[] {

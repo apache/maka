@@ -1070,6 +1070,7 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
     ] {
         let entry = item(&items, site.root(), session);
         assert_eq!(entry["mode"], mode, "{entry}");
+        assert_eq!(entry["bucket"], "done", "{entry}");
         assert_eq!(entry["members"].as_array().unwrap().len(), 1);
         assert_eq!(entry["members"][0]["title"], "Review");
         assert_eq!(entry["members"][0]["adopted"], false);
@@ -1188,6 +1189,7 @@ async fn scenario(a: &Site, b: &Site, manager: Manager<'_>) {
     let group_id = grouped[0]["id"].as_str().unwrap();
     assert!(group.contains(group_id), "{group}");
     assert_eq!(grouped[0]["mode"], "delegated");
+    assert_eq!(grouped[0]["bucket"], "done", "{grouped:?}");
     a.call(
         CHANGE,
         json!({"kind":"set_mode","id":group_id,"mode":"direct"}),

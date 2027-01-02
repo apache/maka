@@ -22,7 +22,7 @@ import type {
   SettingsPageInput,
   SettingsSearchItem,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
+import { SettingsAnchor } from '../../../shared/ui/SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -32,7 +32,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSegmented,
-} from '../../../../products/maka/workbench/app/SettingsPage';
+} from '../../../shared/ui/SettingsKit';
 import { FONT_WEIGHTS, proportionalLineHeight, useResolvedTheme } from '@maka-agent/ui';
 import {
   ChannelAccountActions,

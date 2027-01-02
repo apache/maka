@@ -30,13 +30,9 @@ import {
   type JSX,
 } from 'nsh';
 import { AlertDialog, ContextMenu, Input, MenuItem } from 'nsh/base';
-import {
-  createDropSession,
-  DragGhostOverlay,
-} from '../../../../products/maka/workbench/app/dragDrop';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
-import { Icon, type IconName } from '../../../../products/maka/workbench/app/Icon';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { createDropSession, DragGhostOverlay } from '../../../shared/ui/dragDrop';
+type IconName = string;
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -45,6 +41,7 @@ import {
   Tooltip,
   dropdownMotionConfig,
   lookRadius,
+  proportionalLineHeight,
   resolveButtonRecipe,
   resolveDividerColor,
   resolveFloatingSurfaceStyle,
@@ -54,6 +51,8 @@ import {
   resolveSurfaceStatusForeground,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
+  useUiOverlays,
 } from '@maka-agent/ui';
 import type { OutlineHeading } from './markdownCodec';
 import {
@@ -425,13 +424,14 @@ function treeAction(theme: () => ResolvedTheme, icon: IconName, label: string, s
       hoverStyle={hoverStyle()}
       focusStyle={hoverStyle()}
     >
-      <Icon name={icon} size={13} color={color()} />
+      <UiIcon name={icon} size={13} color={color()} />
       <Text style={{ ...captionText(theme()), color: color() }}>{label}</Text>
     </MenuItem>
   );
 }
 
 export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element }) {
+  const overlays = useUiOverlays();
   const theme = () => useResolvedTheme();
   const fullscreen = props.children !== undefined;
   const surface = fullscreen ? ('canvas' as const) : ('floating' as const);
@@ -536,7 +536,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
       await action();
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
-      toast.show({
+      overlays.toast({
         tone: 'danger',
         message: /notes_(folder_)?already_exists/.test(message)
           ? tr('This name is already in use.')
@@ -773,7 +773,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   gap: 6,
                 }}
               >
-                <Icon
+                <UiIcon
                   name={item.icon}
                   size={13}
                   color={item.selected() ? selectedQuietBtn().iconColor : fg().secondary}
@@ -795,7 +795,17 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   <If
                     when={item.pill}
                     else={
-                      <Text style={{ ...captionText(theme()), fontSize: 11, color: fg().muted }}>
+                      <Text
+                        style={{
+                          fontSize: theme().typography.fontSizes.small,
+                          lineHeight: proportionalLineHeight(
+                            theme().typography.fontSizes.small,
+                            theme().terminal,
+                          ),
+                          fontVariant: ['tabular-nums'],
+                          color: fg().muted,
+                        }}
+                      >
                         {item.trailingText()}
                       </Text>
                     }
@@ -813,8 +823,12 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                     >
                       <Text
                         style={{
-                          ...captionText(theme()),
-                          fontSize: 10,
+                          fontSize: theme().typography.fontSizes.caption,
+                          lineHeight: proportionalLineHeight(
+                            theme().typography.fontSizes.caption,
+                            theme().terminal,
+                          ),
+                          fontVariant: ['tabular-nums'],
                           color: item.selected()
                             ? selectedQuietBtn().foregroundColor
                             : fg().secondary,
@@ -842,7 +856,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
           backgroundColor: surfStates().quiet,
         }}
       >
-        <Icon name="search" size={12} color={fg().muted} />
+        <UiIcon name="search" size={12} color={fg().muted} />
         <Input
           value={filterQuery()}
           onChange={({ value }) => setFilterQuery(value)}
@@ -872,7 +886,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
               justifyContent: 'center',
             }}
           >
-            <Icon name="close" size={11} color={fg().muted} />
+            <UiIcon name="close" size={11} color={fg().muted} />
           </Button>
         </If>
       </View>
@@ -907,7 +921,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                 gap: 4,
               }}
             >
-              <Icon
+              <UiIcon
                 name={filtersExpanded() ? 'down' : 'right'}
                 size={10}
                 color={activeMetaCount() > 0 ? selectedQuietBtn().iconColor : fg().muted}
@@ -1242,7 +1256,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                 justifyContent: 'center',
               }}
             >
-              <Icon name="folder" size={13} color={fg().secondary} />
+              <UiIcon name="folder" size={13} color={fg().secondary} />
             </Button>
             <Button
               emphasis="quiet"
@@ -1261,7 +1275,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                 justifyContent: 'center',
               }}
             >
-              <Icon name="plus" size={13} color={fg().secondary} />
+              <UiIcon name="plus" size={13} color={fg().secondary} />
             </Button>
           </View>
         </View>
@@ -1319,12 +1333,12 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                               cursor: dragged() ? 'grabbing' : 'grab',
                             }}
                           >
-                            <Icon
+                            <UiIcon
                               name={folderRow().collapsed ? 'right' : 'down'}
                               size={11}
                               color={hovered() ? fg().accentText : fg().muted}
                             />
-                            <Icon
+                            <UiIcon
                               name={folderRow().collapsed ? 'folder' : 'folderOpen'}
                               size={13}
                               color={hovered() ? fg().accentText : fg().secondary}
@@ -1470,7 +1484,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         }}
                       >
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Icon
+                          <UiIcon
                             name="note"
                             size={13}
                             color={selected() ? selectedQuietBtn().iconColor : fg().muted}
@@ -1688,7 +1702,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         gap: 6,
                       }}
                     >
-                      <Icon
+                      <UiIcon
                         name="markdown"
                         size={13}
                         color={selected() ? selectedQuietBtn().iconColor : fg().muted}
@@ -1731,12 +1745,12 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                         gap: 5,
                       }}
                     >
-                      <Icon
+                      <UiIcon
                         name={folderRow().collapsed ? 'right' : 'down'}
                         size={11}
                         color={fg().muted}
                       />
-                      <Icon
+                      <UiIcon
                         name={folderRow().collapsed ? 'folder' : 'folderOpen'}
                         size={13}
                         color={fg().muted}
@@ -1917,7 +1931,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                       gap: 6,
                     }}
                   >
-                    <Icon
+                    <UiIcon
                       name={
                         entry().status === 'missing'
                           ? entry().canCreate === false
@@ -1989,7 +2003,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                               gap: 6,
                             }}
                           >
-                            <Icon name="note" size={10} color={fg().accentText} />
+                            <UiIcon name="note" size={10} color={fg().accentText} />
                             <Text
                               style={[
                                 { ...captionText(theme()), color: fg().secondary, flex: 1 },
@@ -2041,7 +2055,7 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                     gap: 6,
                   }}
                 >
-                  <Icon name="note" size={12} color={fg().muted} />
+                  <UiIcon name="note" size={12} color={fg().muted} />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text
                       style={[

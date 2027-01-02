@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { parseScreenshotObject } from '../../../../plugins/shared/screenshotPreferences.ts';
 import {
   INPUT_SOURCE_STORAGE_KEYS,
   KEEP_INPUT_SOURCE_VALUE,
@@ -175,15 +176,6 @@ export interface StorageBackend {
 export interface GlobalShortcutAdapter {
   register(shortcut: string, onPress: () => void): Promise<boolean>;
   unregister(shortcut: string): void;
-}
-
-export function parseScreenshotObject(raw: string | null): Record<string, unknown> {
-  if (raw === null) return {};
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new TypeError('Invalid screenshot preferences');
-  }
-  return parsed as Record<string, unknown>;
 }
 
 function parseScreenshotPreferences(raw: string | null): QuickToolsScreenshotPreferences {

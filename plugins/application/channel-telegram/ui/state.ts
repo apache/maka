@@ -23,7 +23,7 @@ import type {
   UiOperation,
   UiService,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   DEFAULT_TELEGRAM_API_BASE_URL,
   TELEGRAM_CHANNEL_KIND,

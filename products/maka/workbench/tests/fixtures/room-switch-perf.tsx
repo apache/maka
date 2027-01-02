@@ -32,7 +32,7 @@ import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { RoomReactionStrip } from '../../app/RoomReactions';
 import { createRoomWorkspace } from '../../app/RoomWorkspace';
 import { DEFAULT_SCROLL_POSITION_KEY_PREFIX } from '../../app/sessionScrollPositionCore';
-import { C } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 const BASE_TIME = 1_760_000_000_000;
 const WORKSPACE_PATH = '/work/maka';
@@ -943,9 +943,24 @@ function Fixture() {
 
   return (
     <HostProvider value={stubHost}>
-      <View style={{ flex: 1, backgroundColor: C.surface, flexDirection: 'column' }}>
-        <View style={{ paddingHorizontal: 12, paddingVertical: 4, backgroundColor: C.surface }}>
-          <Text testID="room-metrics" style={{ fontSize: 11, color: C.muted }}>
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: useResolvedTheme().colors.surface,
+          flexDirection: 'column',
+        }}
+      >
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 4,
+            backgroundColor: useResolvedTheme().colors.surface,
+          }}
+        >
+          <Text
+            testID="room-metrics"
+            style={{ fontSize: 11, color: useResolvedTheme().colors.muted }}
+          >
             {metricSummary()}
           </Text>
         </View>
@@ -954,7 +969,7 @@ function Fixture() {
             style={{
               width: 240,
               borderRightWidth: 1,
-              borderRightColor: C.lineSoft,
+              borderRightColor: useResolvedTheme().colors.lineSoft,
               padding: 8,
             }}
           >

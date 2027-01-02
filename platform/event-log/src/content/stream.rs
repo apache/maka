@@ -344,6 +344,30 @@ fn prepare_large_stream(
     skip_raw: bool,
 ) -> Result<Option<PreparedStreamContent>, StoreError> {
     let length = size as usize;
+    if length == 0 {
+        if reader.read(&mut [0_u8; 1])? != 0 {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream exceeds its declared byte length".into(),
+            ));
+        }
+        if format!("sha256:{}", hex::encode(Sha256::digest([]))) != digest {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream does not match its declared digest".into(),
+            ));
+        }
+        if skip_raw {
+            return Ok(None);
+        }
+        return Ok(Some(PreparedStreamContent {
+            digest: digest.to_owned(),
+            size: 0,
+            payload: PreparedPayload::Inline {
+                bytes: Vec::new(),
+                encoding: ENCODING_RAW,
+                logical_bytes: None,
+            },
+        }));
+    }
     let bytes = length as u64;
     let num_frames = length.div_ceil(SEEKABLE_FRAME_BYTES);
     let table_body_len = num_frames
@@ -356,6 +380,11 @@ fn prepare_large_stream(
         .checked_add(table_body_len)
         .ok_or_else(|| StoreError::InvalidTransition("seekable footer length overflow".into()))?;
 
+    let mut hash = Sha256::new();
+    let mut chunk_buf = vec![0_u8; SEEKABLE_FRAME_BYTES];
+    let mut staged = StagingSink::new();
+    let mut remaining = length;
+
     let mut archive_compressor = if skip_raw {
         let mut compressor = zstd::bulk::Compressor::new(super::ZSTD_LEVEL)?;
         compressor.include_checksum(true)?;
@@ -363,11 +392,8 @@ fn prepare_large_stream(
     } else {
         None
     };
-    let mut hash = Sha256::new();
-    let mut chunk_buf = vec![0_u8; SEEKABLE_FRAME_BYTES];
-    let mut staged = StagingSink::new();
+
     let mut entries: Vec<(u32, u32)> = Vec::with_capacity(num_frames);
-    let mut remaining = length;
     while remaining > 0 {
         let take = chunk_buf.len().min(remaining);
         reader.read_exact(&mut chunk_buf[..take])?;

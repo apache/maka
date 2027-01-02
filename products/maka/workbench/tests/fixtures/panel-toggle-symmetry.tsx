@@ -34,7 +34,8 @@ import { createHost, HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { RoomTimeline } from '../../app/RoomWorkspace';
 import { createResources } from '../../app/stage/resources';
-import { Button, C, Header } from '../../app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
+import { Header } from '../../app/WorkbenchHeader';
 
 type Scene = 'stage' | 'room-guest' | 'room-members' | 'sources';
 
@@ -95,7 +96,14 @@ function StageToggleScene() {
 
   return (
     <HostProvider value={host}>
-      <View style={{ flex: 1, backgroundColor: C.background, gap: 8, padding: 8 }}>
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: useResolvedTheme().colors.background,
+          gap: 8,
+          padding: 8,
+        }}
+      >
         <Header
           title="Stage Toggle"
           workspace="/workspace/demo"
@@ -217,7 +225,7 @@ function RoomGuestScene() {
 
   return (
     <HostProvider value={host}>
-      <View style={{ flex: 1, backgroundColor: C.background }}>
+      <View style={{ flex: 1, backgroundColor: useResolvedTheme().colors.background }}>
         <View style={{ flexDirection: 'row', gap: 6, padding: 4 }}>
           <Button
             onPress={() => {
@@ -266,7 +274,10 @@ function RoomGuestScene() {
             />
           </View>
           <If when={sideId() !== null}>
-            <View testID="guest-side-pane" style={{ width: 260, backgroundColor: C.surface }}>
+            <View
+              testID="guest-side-pane"
+              style={{ width: 260, backgroundColor: useResolvedTheme().colors.surface }}
+            >
               <Text>{`Side:${sideId()}`}</Text>
             </View>
           </If>
@@ -412,14 +423,23 @@ function RoomMembersScene() {
   };
 
   return (
-    <View style={{ flex: 1, flexDirection: 'row', backgroundColor: C.background }}>
+    <View
+      style={{
+        flex: 1,
+        flexDirection: 'row',
+        backgroundColor: useResolvedTheme().colors.background,
+      }}
+    >
       <View style={{ flex: 1, minWidth: 0 }}>
         <RoomView
           host={host}
           runtime={context.runtime}
           input={input}
           renderSide={(sideInput) => (
-            <View testID="room-side-pane" style={{ width: 280, backgroundColor: C.surface }}>
+            <View
+              testID="room-side-pane"
+              style={{ width: 280, backgroundColor: useResolvedTheme().colors.surface }}
+            >
               <Text>{`Side:${sideInput.sessionId()}`}</Text>
             </View>
           )}
@@ -640,7 +660,7 @@ function SourcesScene() {
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: C.background }}>
+    <View style={{ flex: 1, backgroundColor: useResolvedTheme().colors.background }}>
       {session.render({ context, runtime: context.runtime, input })}
     </View>
   );
@@ -650,7 +670,7 @@ mount(() => {
   installWorkbenchLocaleCatalog();
   const scene = signal<Scene>('stage');
   return (
-    <View style={{ flex: 1, backgroundColor: C.background }}>
+    <View style={{ flex: 1, backgroundColor: useResolvedTheme().colors.background }}>
       <View style={{ flexDirection: 'row', gap: 6, padding: 6 }}>
         <Button onPress={() => scene.set('stage')}>Scene:stage</Button>
         <Button onPress={() => scene.set('room-guest')}>Scene:room-guest</Button>

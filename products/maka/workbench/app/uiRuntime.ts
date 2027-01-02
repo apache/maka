@@ -85,10 +85,15 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
   UiRuntimeContract<JSX.Element> {
   const showToast: UiToolkit<JSX.Element>['toast'] = (input) => {
     getToastStore().show({
+      id: input.id,
       tone: input.tone,
       title: input.title,
       message: input.message,
       durationMs: input.durationMs,
+      details: input.details,
+      persistent: input.persistent,
+      dismissible: input.dismissible,
+      actions: input.actions ? [...input.actions] : undefined,
     });
   };
 
@@ -101,6 +106,7 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
       lineWidth: () => workbenchResolvedTheme().geometry.lineWidth,
       resolved: workbenchResolvedTheme,
     },
+    hasIcon: isIconName,
     icon(name, props) {
       const resolved = isIconName(name) ? name : 'app';
       return Icon({
@@ -121,6 +127,7 @@ export function createWorkbenchUiRuntime(): UiToolkit<JSX.Element> &
     toast: showToast,
     overlays: {
       toast: showToast,
+      dismissToast: (id) => getToastStore().dismiss(id),
       hasOpenModal: hasOpenModalSurface,
       trackModalSurface: trackOpenModalSurface,
       holdHoverSidebar: acquireSidebarHoverHold,

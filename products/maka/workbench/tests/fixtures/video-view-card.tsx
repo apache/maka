@@ -29,7 +29,7 @@ import { HostProvider, type Host } from '../../app/host';
 import { viewRuntimeContext } from '../../app/plugins/viewContext';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { ToolCard } from '../../app/ToolCard';
-import { Button, C } from '../../app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
 
 const sessionId = 'session-video-view-test';
 
@@ -237,12 +237,19 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <viewRuntimeContext.Provider value={plugins}>
-        <View style={{ padding: 20, gap: 12, backgroundColor: C.bg, width: '100%' }}>
+        <View
+          style={{
+            padding: 20,
+            gap: 12,
+            backgroundColor: useResolvedTheme().colors.background,
+            width: '100%',
+          }}
+        >
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Button accessibilityLabel="Bump fence" onPress={() => through.set(through() + 20)}>
-              <Text style={{ color: C.text }}>Bump fence</Text>
+              <Text style={{ color: useResolvedTheme().colors.text }}>Bump fence</Text>
             </Button>
-            <Text style={{ color: C.muted }}>{`fence=${through()}`}</Text>
+            <Text style={{ color: useResolvedTheme().colors.muted }}>{`fence=${through()}`}</Text>
           </View>
           <ToolCard
             row={() => makeRow(cloudTool, 'vv-cloud')}

@@ -5534,5 +5534,8 @@
   "Apple Silicon Metal GPU (~4.38 GB download, ~2.3 GB on disk)": "Apple Silicon Metal GPU(다운로드 약 4.38 GB · 디스크 약 2.3 GB)",
   "Apple Silicon Metal GPU highest-accuracy recognition": "Apple Silicon Metal GPU 최고 정확도 인식",
   "Cross-platform CPU (~4.38 GB download, ~2.3 GB on disk · slower, 16 GB RAM recommended)": "크로스 플랫폼 CPU(다운로드 약 4.38 GB · 디스크 약 2.3 GB · 느림, 16 GB RAM 권장)",
-  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "크로스 플랫폼 CPU 최고 정확도 인식(느림, 16 GB RAM 권장)"
+  "Cross-platform CPU highest-accuracy recognition (slower, 16 GB RAM recommended)": "크로스 플랫폼 CPU 최고 정확도 인식(느림, 16 GB RAM 권장)",
+  "No route": "경로 없음",
+  "Unreachable": "연결 불가",
+  "Online on Maka Server, waiting for a relay route.": "Maka Server에 온라인 상태이며 릴레이 경로를 기다리는 중입니다."
 }

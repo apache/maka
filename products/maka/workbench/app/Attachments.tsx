@@ -435,7 +435,12 @@ export function StagedAttachments(props: {
       }
       style={[{ flexShrink: 0 }, { pointerEvents: strip.open() ? 'auto' : 'none' }]}
     >
-      <Scroll horizontal accessibilityLabel={tr('Draft attachments')} style={{ flexShrink: 0 }}>
+      <Scroll
+        horizontal
+        fadingEdgeLength={12}
+        accessibilityLabel={tr('Draft attachments')}
+        style={{ flexShrink: 0 }}
+      >
         <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
           <Each of={strip.displayed()} key={(file) => file.id}>
             {(file) => {
@@ -674,7 +679,12 @@ export function DraftAttachments(props: {
           { pointerEvents: strip.open() ? 'auto' : 'none' },
         ]}
       >
-        <Scroll horizontal accessibilityLabel={tr('Draft attachments')} style={{ flexShrink: 0 }}>
+        <Scroll
+          horizontal
+          fadingEdgeLength={12}
+          accessibilityLabel={tr('Draft attachments')}
+          style={{ flexShrink: 0 }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
             <Each of={strip.displayed()} key={(file) => file.id}>
               {(file) => {
@@ -942,6 +952,7 @@ export function HistoryAttachments(props: {
   return (
     <Scroll
       horizontal
+      fadingEdgeLength={12}
       onScrollIntent={props.userScroll}
       accessibilityLabel={tr('Message attachments')}
       style={{ flexShrink: 0, maxWidth: '100%' }}
@@ -1096,6 +1107,7 @@ export function ArtifactAttachments(props: {
   return (
     <Scroll
       horizontal
+      fadingEdgeLength={12}
       onScrollIntent={props.userScroll}
       accessibilityLabel={tr('Message attachments')}
       style={{ flexShrink: 0 }}

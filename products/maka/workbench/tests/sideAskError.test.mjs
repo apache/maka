@@ -20,10 +20,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const wbText = await import('../app/text-value.ts');
-const pluginText = await import('../app/text-value.ts?bundle=plugin');
-const wbLifecycle = await import('../app/sessionLifecycleErrors.ts');
-const pluginLifecycle = await import('../app/sessionLifecycleErrors.ts?bundle=plugin');
+const wbText = await import('../../../../plugins/shared/ui/text-value.ts');
+const pluginText = await import('../../../../plugins/shared/ui/text-value.ts?bundle=plugin');
+const wbLifecycle = await import('../../../../plugins/shared/ui/sessionLifecycleErrors.ts');
+const pluginLifecycle = await import(
+  '../../../../plugins/shared/ui/sessionLifecycleErrors.ts?bundle=plugin'
+);
 
 test('forkRejectionError translates reachable fork rejections and falls back on unknown reasons', () => {
   const cases = [

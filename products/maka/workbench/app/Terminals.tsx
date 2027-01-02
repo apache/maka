@@ -137,7 +137,12 @@ export function PersonalTerminals(props: {
           }
         >
           <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center', flexShrink: 0 }}>
-            <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
+            <Scroll
+              horizontal
+              focusable={false}
+              fadingEdgeLength={12}
+              style={{ flex: 1, minWidth: 0 }}
+            >
               <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
                 <Each of={tabs()} key={(tab) => tab.id}>
                   {(tab) => {

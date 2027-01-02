@@ -20,11 +20,7 @@
 import { cleanup, computed, effect, signal } from 'nsh';
 import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
 import type { AgentHistoryRequestsOutput_AgentHistoryRequest as HistoryRequest } from '../../../../packages/plugin-sdk/src/generated/methods.js';
-import {
-  historyRowThrough,
-  historyTurnKey,
-  type Row,
-} from '../../../../products/maka/workbench/app/history';
+import { historyRowThrough, historyTurnKey, type Row } from '../../../shared/ui/history';
 import type { ScopedTrajectoryRequest } from '../../../../products/maka/workbench/app/trajectory';
 
 type Trace = { through: number; finished: boolean; requests: HistoryRequest[] };

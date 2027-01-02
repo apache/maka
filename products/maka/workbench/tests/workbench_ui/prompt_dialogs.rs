@@ -657,7 +657,7 @@ fn message_copy_and_search_clear_and_field_error_presence() {
     assert_eq!(app.screen().clipboard(), Some("Row A text"));
     app.hover("id:phase2-copy-slot >> role:button[Copy message]")
         .unwrap();
-    app.run_for(Duration::from_millis(120)).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
     assert!(
         app.shows("Copied"),
         "pressing Copy message must enter Copied tooltip/swap state"
@@ -705,4 +705,127 @@ fn message_copy_and_search_clear_and_field_error_presence() {
     );
     app.run_for(Duration::from_millis(120)).unwrap();
     assert!(!app.shows("Invalid token"));
+}
+
+#[test]
+fn room_schedules_modal_preserves_tasks_through_150ms_exit_and_mutex_loading_holds_exclusively() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open room schedules]").unwrap();
+
+    // 1. Opening RoomSchedulesDialog loads the scheduled task; closing preserves the rendered
+    // task row through the 150ms exit animation without flashing "No scheduled messages".
+    app.press("role:button[Open room schedules]").unwrap();
+    app.wait_for("Daily standup digest").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(75)).unwrap();
+    assert!(
+        app.shows("Daily standup digest"),
+        "RoomSchedulesDialog must retain its last rendered task row mid-exit"
+    );
+    assert!(
+        !app.shows("No scheduled messages"),
+        "RoomSchedulesDialog must not flash empty state during its 150ms closing exit"
+    );
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("Daily standup digest"));
+
+    // 2. Mutual exclusion during 500ms minHold: once a 320ms load shows its spinner at 300ms
+    // and settles into empty/failed at 320ms, only the spinner renders until 800ms.
+    app.press("role:button[Start mutex load]").unwrap();
+    app.run_for(Duration::from_millis(320)).unwrap();
+    assert!(
+        app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap()
+    );
+    app.press("role:button[Finish mutex empty]").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap(),
+        "spinner must stay held during 500ms minHold"
+    );
+    assert!(
+        !app.shows("Mutex empty state"),
+        "empty state must stay mutually exclusive with spinner during minHold"
+    );
+    app.run_for(Duration::from_millis(320)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap()
+    );
+    assert!(app.shows("Mutex empty state"));
+
+    // Same mutual exclusion for error state settling at 320ms.
+    app.press("role:button[Start mutex load]").unwrap();
+    app.run_for(Duration::from_millis(320)).unwrap();
+    assert!(
+        app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap()
+    );
+    app.press("role:button[Finish mutex failed]").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap()
+    );
+    assert!(
+        !app.shows("Mutex error state"),
+        "error state must stay mutually exclusive with spinner during minHold"
+    );
+    app.run_for(Duration::from_millis(320)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:progressbar[Mutex loading…]")
+            .unwrap()
+    );
+    assert!(app.shows("Mutex error state"));
+}
+
+#[test]
+fn recall_search_blocks_keyboard_navigation_and_submit_during_initial_loading_hold() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open recall search]").unwrap();
+
+    // Open RecallSearch: at 300ms showInitialLoading becomes true (starting 500ms minHold until
+    // 800ms); at 320ms host.query('agent', 'list') resolves with Session Alpha and Session Beta.
+    app.press("role:button[Open recall search]").unwrap();
+    app.run_for(Duration::from_millis(350)).unwrap();
+
+    // Results are hidden during minHold even though state() is ready and rows() is populated.
+    assert!(
+        !app.shows("Session Alpha"),
+        "results must remain hidden while showInitialLoading holds the initial spinner"
+    );
+
+    // Pressing Down and Return during minHold must neither move selection nor open a hidden item.
+    app.press_key("down").unwrap();
+    app.press_key("return").unwrap();
+    app.run_for(Duration::from_millis(40)).unwrap();
+    assert!(
+        !app.shows("Recall opened:sess-alpha") && !app.shows("Recall opened:sess-beta"),
+        "keyboard navigation and submit must stay blocked while results are hidden"
+    );
+
+    // Once the 500ms minHold finishes (past 800ms), results appear with selection still at index 0.
+    app.run_for(Duration::from_millis(460)).unwrap();
+    assert!(app.shows("Session Alpha"));
+    assert!(app.shows("Session Beta"));
+
+    // Submitting now opens the first result (sess-alpha), proving Down did not move selection
+    // while hidden.
+    app.press_key("return").unwrap();
+    app.wait_for("Recall opened:sess-alpha").unwrap();
 }

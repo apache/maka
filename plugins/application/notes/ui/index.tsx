@@ -29,8 +29,8 @@ import {
   type UiHost,
   type UiToolProps,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { createHost, HostProvider } from '../../../shared/ui/host';
+import { tr } from '../../../shared/ui/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
 import { NotesToolCard, type NotesToolMethod } from './NotesToolCard';

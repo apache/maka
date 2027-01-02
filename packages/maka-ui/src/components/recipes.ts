@@ -318,6 +318,7 @@ export function resolveButtonRecipe(
                 c,
                 theme.dark,
                 false,
+                theme.highContrast,
               ) ?? undefined)
             : undefined,
         focusRingColor,
@@ -376,8 +377,14 @@ export function resolveButtonRecipe(
         foregroundColor: solid.foreground,
         iconColor: solid.foreground,
         boxShadow:
-          resolveElevationShadow(1, theme.isCustomLook ? theme.look : null, c, theme.dark, false) ??
-          undefined,
+          resolveElevationShadow(
+            1,
+            theme.isCustomLook ? theme.look : null,
+            c,
+            theme.dark,
+            false,
+            theme.highContrast,
+          ) ?? undefined,
         focusRingColor,
         focusBorderColor,
         pressScale,
@@ -411,6 +418,7 @@ export function resolveButtonRecipe(
               c,
               theme.dark,
               false,
+              theme.highContrast,
             ) ?? undefined)
           : undefined,
       focusRingColor,
@@ -1092,6 +1100,7 @@ export function resolveSurfaceStyle(
         theme.colors,
         theme.dark,
         false,
+        theme.highContrast,
       ) ?? undefined;
   }
 
@@ -1642,7 +1651,10 @@ export function resolveFloatingSurfaceStyle(
     ...(options.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
     backgroundColor: theme.surfaces.floating.background,
     borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
+    borderColor:
+      theme.highContrast || theme.geometry.lineWidth > 1
+        ? theme.surfaces.floating.border
+        : theme.colors.lineSoft,
     borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'floating' }),
     ...(theme.terminal || !theme.surfaces.floating.boxShadow
       ? {}
@@ -1855,8 +1867,15 @@ export function resolveComposerFieldStyle(
   if (!theme.terminal) {
     if (standalone) {
       boxShadow =
-        resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false) ?? undefined;
-    } else if (theme.geometry.elevation === 'lifted') {
+        resolveElevationShadow(
+          1,
+          theme.look,
+          theme.colors,
+          theme.dark,
+          false,
+          theme.highContrast,
+        ) ?? undefined;
+    } else if (theme.geometry.elevation === 'lifted' && !theme.highContrast) {
       const highlight = darkBackground(theme.colors.background)
         ? withAlpha('#ffffff', 0.05)
         : theme.colors.highlight;
@@ -1944,7 +1963,7 @@ export function resolveSidebarSelectedRowStyle(theme: ResolvedTheme): {
   const lifted = theme.geometry.elevation === 'lifted';
   const level1Shadow =
     lifted && !high
-      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false, theme.highContrast)
       : undefined;
   let boxShadow: string;
   if (lifted && sheetDark && !high) {
@@ -2237,7 +2256,14 @@ export function resolveComposerTrayStyle(
 } {
   if (theme.terminal || !hasShelf) return {};
   const lineW = theme.geometry.lineWidth;
-  const shadow = resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false);
+  const shadow = resolveElevationShadow(
+    1,
+    theme.look,
+    theme.colors,
+    theme.dark,
+    false,
+    theme.highContrast,
+  );
   const trayBg =
     darkBackground(theme.surfaces.canvas.background) !== theme.dark
       ? theme.surfaces.group.background
@@ -2276,7 +2302,7 @@ export function resolveRaisedControlStyle(theme: ResolvedTheme): {
   const lifted = theme.geometry.elevation === 'lifted';
   const level1 =
     lifted && !high
-      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false, theme.highContrast)
       : undefined;
   let boxShadow: string;
   if (ownShadow) {
@@ -2789,8 +2815,14 @@ export function resolveInteractiveSurfaceTextColors(
 /**
  * Inset panel shadow framing the primary content panel inside the desktop chrome.
  */
-export function resolveInsetPanelShadow(theme: Pick<ResolvedTheme, 'dark'>): string {
-  return theme.dark ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
+export function resolveInsetPanelShadow(
+  theme: Pick<ResolvedTheme, 'dark'> & Partial<Pick<ResolvedTheme, 'highContrast' | 'geometry'>>,
+): string {
+  if (!theme.dark) return '0 1px 2px #0c121c0e';
+  const suppressTop =
+    Boolean(theme.highContrast) ||
+    (theme.geometry !== undefined && theme.geometry.elevation !== 'lifted');
+  return suppressTop ? '0 2px 8px #00000038' : 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038';
 }
 
 /**

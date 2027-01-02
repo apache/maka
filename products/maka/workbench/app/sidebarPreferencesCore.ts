@@ -17,42 +17,4 @@
  * under the License.
  */
 
-export type SidebarSortMode = 'project' | 'group' | 'time';
-
-export const SIDEBAR_PREFERENCES_STORAGE_KEY = 'sidebar-preferences';
-export type SidebarPreferences = {
-  sortMode: SidebarSortMode;
-  conversationsCollapsed: boolean;
-};
-
-export const sidebarDefaults: SidebarPreferences = {
-  sortMode: 'project',
-  conversationsCollapsed: false,
-};
-
-export interface SidebarPreferenceStorage {
-  getItem(key: string): Promise<string | null>;
-  setItem(key: string, value: string): Promise<void>;
-}
-
-export async function loadSidebarPreferencesFromStorage(
-  store: SidebarPreferenceStorage,
-): Promise<SidebarPreferences> {
-  const raw = await store.getItem(SIDEBAR_PREFERENCES_STORAGE_KEY);
-  if (raw === null) return sidebarDefaults;
-  let saved: Partial<SidebarPreferences> | null;
-  try {
-    saved = JSON.parse(raw);
-  } catch (reason) {
-    if (!(reason instanceof SyntaxError)) throw reason;
-    saved = sidebarDefaults;
-  }
-  const mode = saved?.sortMode;
-  const preferences: SidebarPreferences = {
-    sortMode: mode === 'group' || mode === 'time' ? mode : 'project',
-    conversationsCollapsed: saved?.conversationsCollapsed === true,
-  };
-  const current = JSON.stringify(preferences);
-  if (current !== raw) await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, current);
-  return preferences;
-}
+export * from '../../../../plugins/shared/sidebarPreferencesCore.ts';

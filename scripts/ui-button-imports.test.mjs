@@ -104,7 +104,6 @@ test('detects legacy workbench/app/ui.tsx imports in guarded Settings and plugin
     true,
   );
   assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/App.tsx'), true);
-  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ui.tsx'), false);
   assert.equal(
     isLegacyUiGuardedFile('products/maka/workbench/tests/fixtures/whats-new.tsx'),
     false,
@@ -477,7 +476,7 @@ test('Wave 11 final ratchet locks 100% of all non-test production directories in
   ]) {
     assert.equal(isLegacyUiGuardedFile(guarded), true, guarded);
   }
-  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ui.tsx'), false);
+  assert.equal(isLegacyUiGuardedFile('products/maka/workbench/app/ui.tsx'), true);
   assert.equal(
     isLegacyUiGuardedFile('products/maka/workbench/tests/fixtures/prompt-dialogs.tsx'),
     false,

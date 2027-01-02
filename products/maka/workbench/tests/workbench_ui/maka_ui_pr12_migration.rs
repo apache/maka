@@ -128,7 +128,16 @@ fn pr12_wave8_migrated_baka_computer_room_and_quick_components_work_end_to_end_i
     app.wait_for("text:nav:rooms|mode:direct|mem:worker-1|ch:1|q:q2|qran:1|rst:0|snew:1|wsl:1")
         .unwrap();
 
-    // 7. BakaRestart opens confirmation dialog and cancels cleanly
+    // 7. ComputerSwitcher popover distinguishes Reconnecting, No route, Unreachable, Access denied, and Offline
+    app.press("id:pr12-computer-switcher").unwrap();
+    app.wait_for("text:Reconnecting…").unwrap();
+    app.wait_for("text:No route").unwrap();
+    app.wait_for("text:Unreachable").unwrap();
+    app.wait_for("text:Access denied").unwrap();
+    app.wait_for("text:Offline").unwrap();
+    app.press("id:pr12-computer-switcher").unwrap();
+
+    // 8. BakaRestart opens confirmation dialog and cancels cleanly
     app.press("label:Start Baka over").unwrap();
     app.wait_for("text:Start Baka over?").unwrap();
     app.press("label:Cancel").unwrap();

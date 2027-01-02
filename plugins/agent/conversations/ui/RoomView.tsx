@@ -39,9 +39,9 @@ import {
   createPreviewDialog,
 } from '../../../../products/maka/workbench/app/Workbench';
 import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
-import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
+import { HostProvider, type Host } from '../../../shared/ui/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 import {
   bindStageShortcuts,

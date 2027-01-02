@@ -20,19 +20,18 @@
 import { colorScheme, platform, Text, View } from 'nsh';
 import {
   alphaHex,
-  contrast,
   controlWellRadius,
   darkBackground,
   FONT_SIZES,
   FONT_WEIGHTS,
   lookChoice,
-  lookElevation,
   lookRadius,
   lookShadow,
   PILL,
   resolveElevationShadow,
   resolveSansFont,
   resolveSegmentedThumbStyle,
+  resolveSidebarSelectedRowStyle,
   resolveTheme,
   stateOverlayAlpha,
   type Look,
@@ -41,8 +40,6 @@ import {
 } from '@maka-agent/ui';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-
-const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
 
 function previewThemeFor(
   look: () => Look | null,
@@ -90,40 +87,13 @@ function previewHelpers(theme: () => ResolvedTheme) {
       t.colors,
       t.dark,
       t.terminal,
+      t.highContrast,
     );
     return shadow ? { boxShadow: shadow } : {};
   };
   const floatingElevation = () => theme().surfaces.floating.boxShadow ?? undefined;
   const segmentedThumbStyle = () => resolveSegmentedThumbStyle(theme());
-  const sidebarSelectedRowStyle = () => {
-    const t = theme();
-    if (t.terminal) return { backgroundColor: t.colors.raised };
-    const darkInk = darkBackground(t.colors.background);
-    const inked = (alpha: number) => `${t.colors.text}${alphaHex(alpha)}`;
-    if (
-      contrast(t.surfaces.sheet.background, t.surfaces.canvas.background) <
-      SIDEBAR_SHEET_MIN_CONTRAST
-    ) {
-      return {
-        backgroundColor: inked(stateOverlayAlpha('selected', darkInk, t.highContrast)),
-        boxShadow: `inset 0 0 0 1px ${t.highContrast ? t.colors.line : inked(darkInk ? 0.06 : 0.055)}`,
-      };
-    }
-    const ring = `inset 0 0 0 1px ${t.highContrast ? t.colors.line : inked(darkInk ? 0.09 : 0.05)}`;
-    const own = controlShadow();
-    const lit = lookElevation(t.look) === 'lifted';
-    const boxShadow =
-      'boxShadow' in own && own.boxShadow
-        ? `${ring}, ${own.boxShadow}`
-        : lit
-          ? darkInk
-            ? `inset 0 1px 0 ${t.colors.highlight}, ${ring}`
-            : t.highContrast
-              ? `${ring}, 0 1px 2px ${inked(0.06)}`
-              : ring
-          : ring;
-    return { backgroundColor: t.surfaces.sheet.background, boxShadow };
-  };
+  const sidebarSelectedRowStyle = () => resolveSidebarSelectedRowStyle(theme());
   const codeStyle = () => ({
     fontFamily: 'monospace' as const,
     fontSize: FONT_SIZES.secondary,

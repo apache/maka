@@ -19,8 +19,8 @@
 
 import { Clipboard, signal } from 'nsh';
 import type { UiService } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { pairingQr } from '../../../../products/maka/workbench/app/pairingQr';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { pairingQr } from '../../../shared/pairingQr';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   DEFAULT_ILINK_BASE_URL,
   ILINK_CONTEXT_EXPIRED_DETAIL,

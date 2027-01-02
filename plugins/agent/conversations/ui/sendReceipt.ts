@@ -24,8 +24,8 @@ import type {
   Receipt,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
 import { sameValue } from '../../../shared/value.ts';
-import { messageBytes } from '../../../../products/maka/workbench/app/history.ts';
-import { message, type UiText } from '../../../../products/maka/workbench/app/text-value.ts';
+import { messageBytes } from '../../../shared/ui/history.ts';
+import { message, type UiText } from '../../../shared/ui/text-value.ts';
 
 export function sendRequiresProjectMcpCheck(
   selection: { backend?: AgentBackendPreference },

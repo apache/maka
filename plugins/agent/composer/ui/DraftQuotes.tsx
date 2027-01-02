@@ -21,9 +21,9 @@ import { effect, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { summarizeTextExcerpt } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { summarizeTextExcerpt } from '../../../shared/ui/bakaTranscriptCore';
 import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import {
   Button,
   FONT_SIZES,
@@ -33,6 +33,7 @@ import {
   resolveThemeNominalRadius,
   useResolvedTheme,
   type ResolvedTheme,
+  UiIcon,
 } from '@maka-agent/ui';
 const SINGLE_LINE_TEXT = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 const bodyStyleOf = (t: ResolvedTheme) => ({
@@ -43,7 +44,6 @@ const captionStyleOf = (t: ResolvedTheme) => ({
   fontSize: FONT_SIZES.secondary,
   lineHeight: t.terminal ? 16 : 20,
 });
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
 const quoteKey = (quote: QuoteRef) =>
@@ -356,7 +356,7 @@ export function DraftQuotes(props: {
                   activeStyle={{ backgroundColor: theme().surfaces.sheet.states.press }}
                   focusStyle={resolveFocusRingStyle(theme())}
                 >
-                  <Icon name="reply" size={13} color={theme().colors.secondary} />
+                  <UiIcon name="reply" size={13} color={theme().colors.secondary} />
                   <Text
                     style={[
                       {

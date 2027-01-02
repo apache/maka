@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { MakaUiProvider } from '@maka-agent/ui';
+import { MakaUiProvider, useResolvedTheme } from '@maka-agent/ui';
 import { mount, signal, Text, View } from 'nsh';
 import { DesktopCapsule, desktopGlass } from '../../app/BakaCapsule';
 import { realtime } from '../../app/bakaRealtime';
@@ -33,7 +33,6 @@ import { createRelayInput, type Editor } from '../../app/floating/voiceRelay';
 import { createHost, HostProvider, uiHost } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { C, lineWidth } from '../../app/ui';
 import { workbenchUiRuntime } from '../../app/uiRuntime';
 
 function Fixture() {
@@ -70,7 +69,14 @@ function Fixture() {
   return (
     <HostProvider value={boundHost}>
       <MakaUiProvider runtime={workbenchUiRuntime}>
-        <View style={{ flex: 1, padding: 24, gap: 16, backgroundColor: C.background }}>
+        <View
+          style={{
+            flex: 1,
+            padding: 24,
+            gap: 16,
+            backgroundColor: useResolvedTheme().colors.background,
+          }}
+        >
           <Text>fixture-ready:{ready() ? 'yes' : 'no'}</Text>
           <Text>
             call-state:{realtime.session() ?? 'none'}:{realtime.muted() ? 'muted' : 'live'}:
@@ -168,7 +174,7 @@ function Fixture() {
             <If when={expanded()}>
               <View
                 style={{
-                  marginLeft: glassInset - lineWidth(),
+                  marginLeft: glassInset - useResolvedTheme().geometry.lineWidth,
                   width: 364 - 2 * glassInset,
                   paddingBottom: glassInset,
                 }}
