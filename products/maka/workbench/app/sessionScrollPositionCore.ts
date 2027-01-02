@@ -316,6 +316,8 @@ export function createSessionScrollPositionStore(
   const activeWrites = new Map<string, Promise<void>>();
   const dirtySessions = new Set<string>();
 
+  const needsRetry = (sessionId: string) =>
+    dirtySessions.has(sessionId) && !activeWrites.has(sessionId);
   const storageKey = (sessionId: string) => keyPrefix + sessionId;
   const bumpGeneration = (sessionId: string) => {
     const next = (generations.get(sessionId) ?? 0) + 1;
@@ -426,7 +428,7 @@ export function createSessionScrollPositionStore(
       if (!sessionId) return false;
       const normalized = normalizeReadingPosition(next);
       const current = cache.get(sessionId);
-      if (sameSessionReadingPosition(current, normalized)) return false;
+      if (sameSessionReadingPosition(current, normalized) && !needsRetry(sessionId)) return false;
       bumpGeneration(sessionId);
       cache.set(sessionId, normalized);
       enqueueWrite(sessionId, { kind: 'set', value: normalized });
@@ -434,7 +436,7 @@ export function createSessionScrollPositionStore(
     },
     clear(sessionId: string): boolean {
       if (!sessionId) return false;
-      if (cache.has(sessionId) && cache.get(sessionId) === null) return false;
+      if (cache.get(sessionId) === null && !needsRetry(sessionId)) return false;
       bumpGeneration(sessionId);
       cache.set(sessionId, null);
       enqueueWrite(sessionId, { kind: 'remove' });
