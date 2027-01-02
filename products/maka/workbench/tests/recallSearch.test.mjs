@@ -24,6 +24,7 @@ import {
   mergeMatches,
   recallMatches,
   searchDestination,
+  searchSubject,
   taskMatches,
 } from '../app/recallSearchCore.ts';
 
@@ -231,4 +232,27 @@ test('recent search ranks navigable tasks by update time before limiting board r
     taskMatches(snapshot, ['build'], false, () => true).map((hit) => hit.item),
     tasks,
   );
+});
+
+test('all suppresses an owner title matching any standalone task regardless of board order', () => {
+  const build = { title: 'Build', members: [], updatedAt: 14 };
+  const docs = { title: 'Build docs', members: [], updatedAt: 13 };
+  const titles = recallMatches({ titles: [conversation], passages: [] }, 'all');
+  for (const items of [
+    [build, docs],
+    [docs, build],
+  ]) {
+    for (const recent of [true, false]) {
+      const tasks = taskMatches(
+        { rootId: 'desk', sessionId: conversation.id, items },
+        recent ? null : ['build'],
+        recent,
+        () => true,
+      );
+      assert.deepEqual(
+        mergeMatches('desk', tasks, titles, recent).map(searchSubject),
+        recent ? [build, docs] : items,
+      );
+    }
+  }
 });

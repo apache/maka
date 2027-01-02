@@ -132,15 +132,17 @@ export function mergeMatches(
   recent: boolean,
 ): readonly SearchResult[] {
   if (!recent && tasks.length === 0) return results;
-  const taskTitles = new Map(
-    tasks
-      .filter((task) => task.ref.rootId === rootId)
-      .map(({ ref, item }) => [ref.sessionId, item.title]),
-  );
+  const taskTitles = new Map<string, Set<string>>();
+  for (const { ref, item } of tasks) {
+    if (ref.rootId !== rootId) continue;
+    const titles = taskTitles.get(ref.sessionId);
+    if (titles) titles.add(item.title);
+    else taskTitles.set(ref.sessionId, new Set([item.title]));
+  }
   const merged: SearchResult[] = [
     ...tasks,
     ...results.filter(
-      (row) => row.kind !== 'title' || taskTitles.get(row.session.id) !== row.session.title,
+      (row) => row.kind !== 'title' || !taskTitles.get(row.session.id)?.has(row.session.title),
     ),
   ];
   if (!recent) return merged;
