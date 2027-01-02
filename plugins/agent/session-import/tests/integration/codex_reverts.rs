@@ -38,6 +38,7 @@ const THREAD: &str = "019a0000-0000-7000-8000-000000000001";
 const PARENT: &str = "019a0000-0000-7000-8000-000000000002";
 const FIRST: &str = "019a0000-0000-7000-8000-00000000000a";
 const SECOND: &str = "019a0000-0000-7000-8000-00000000000b";
+const THIRD: &str = "019a0000-0000-7000-8000-00000000000c";
 
 struct Codex {
     directory: tempfile::TempDir,
@@ -383,6 +384,10 @@ async fn a_fork_imports_only_its_own_turns_after_a_revert() {
     // The turns of the fork stay readable when its parent is gone.
     std::fs::remove_file(codex.root().join(&parent.path)).unwrap();
     assert_eq!(
+        codex.import(THREAD, &restarted.path).await.unwrap(),
+        replies(&["anew"])
+    );
+    assert_eq!(
         codex.import(THREAD, &fork.path).await.unwrap(),
         replies(&["fork", "draft"])
     );
@@ -390,6 +395,72 @@ async fn a_fork_imports_only_its_own_turns_after_a_revert() {
         codex.import(THREAD, &kept.path).await.unwrap(),
         replies(&["fork", "again"])
     );
+    codex.close().await;
+}
+
+/// The parent was itself reverted, so the fork continues a rollout whose id isn't the parent's.
+#[tokio::test]
+async fn a_fork_of_a_reverted_thread_ends_where_codex_says_it_began() {
+    let codex = Codex::new().await;
+    let opening_parent = codex.write(&opening(1, PARENT), meta(PARENT), &["parent", "draft"]);
+    let parent = codex.write(
+        &revert(2, PARENT, FIRST),
+        based(PARENT, PARENT, opening_parent.ends[0]),
+        &["parent again"],
+    );
+    let forked = |rollout: &str, ordinal: u64, end: u64| {
+        let mut meta = based(THREAD, rollout, end);
+        meta["forked_from_id"] = json!(PARENT);
+        meta["forked_from_ordinal_exclusive"] = json!(5);
+        meta["history_base"]["end_ordinal_exclusive"] = json!(ordinal);
+        meta
+    };
+    let inherited = forked(FIRST, 5, parent.ends[0]);
+    let fork = codex.write(&opening(3, THREAD), inherited.clone(), &["fork", "draft"]);
+    let restarted = codex.write(&revert(4, THREAD, SECOND), inherited, &["anew"]);
+    for parent_exists in [true, false] {
+        if !parent_exists {
+            std::fs::remove_file(codex.root().join(&parent.path)).unwrap();
+        }
+        assert_eq!(
+            codex.import(THREAD, &restarted.path).await.unwrap(),
+            replies(&["anew"])
+        );
+    }
+
+    // Past the boundary, the missing rollout held turns of the fork itself.
+    let kept = codex.write(
+        &revert(5, THREAD, THIRD),
+        forked(THREAD, 8, fork.ends[0]),
+        &["again"],
+    );
+    assert_eq!(
+        codex.import(THREAD, &kept.path).await.unwrap(),
+        replies(&["fork", "again"])
+    );
+    std::fs::remove_file(codex.root().join(&fork.path)).unwrap();
+    assert!(codex.error(&kept.path).await.contains("base is missing"));
+    codex.close().await;
+}
+
+#[tokio::test]
+async fn the_latest_revert_is_found_when_the_local_clock_went_back() {
+    let codex = Codex::new().await;
+    let opening = codex.write(&opening(1, THREAD), meta(THREAD), &["one", "draft"]);
+    // File names have the local time, and daylight saving ended between these two.
+    let first = codex.write(
+        &format!("rollout-2026-11-01T01-55-00-{THREAD}_{FIRST}.jsonl"),
+        based(THREAD, THREAD, opening.ends[0]),
+        &["two", "second draft"],
+    );
+    let second = codex.write(
+        &format!("rollout-2026-11-01T01-05-00-{THREAD}_{SECOND}.jsonl"),
+        based(THREAD, FIRST, first.ends[0]),
+        &["three"],
+    );
+    let listed = codex.list(false).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, second.path);
     codex.close().await;
 }
 
@@ -432,6 +503,15 @@ async fn a_thread_with_unusable_history_fails_instead_of_losing_turns() {
 
     codex.write(&name, based(THREAD, FIRST, end), &["two"]);
     assert!(codex.error(&path).await.contains("loop"));
+
+    // Only a fork may continue another thread.
+    let other = codex.write(
+        &crate::codex_reverts::opening(1, PARENT),
+        meta(PARENT),
+        &["other"],
+    );
+    codex.write(&name, based(THREAD, PARENT, other.ends[0]), &["two"]);
+    assert!(codex.error(&path).await.contains("another thread"));
 
     codex.write(&name, based(PARENT, THREAD, end), &["two"]);
     assert!(codex.error(&path).await.contains("differs from selected"));

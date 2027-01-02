@@ -68,11 +68,33 @@ struct HeadMeta {
     id: Option<String>,
     session_id: Option<String>,
     history_base: Option<HistoryBase>,
+    /// The thread that this one was forked from.
+    forked_from_id: Option<String>,
+    /// Where the history of that thread ends. Codex began to record it after it had added reverts.
+    forked_from_ordinal_exclusive: Option<u64>,
+}
+impl HeadMeta {
+    /// The base of the rollout at `path`, unless everything before the rollout is from the thread
+    /// that `thread` was forked from. Codex reads this boundary the same way.
+    fn own_base(self, path: &str, thread: &str) -> Option<HistoryBase> {
+        let base = self.history_base?;
+        // A parent that was reverted, or is itself a fork, is continued by a rollout whose id isn't
+        // `parent`.
+        let inherited = self.forked_from_id.is_some_and(|parent| {
+            base.thread_id == parent
+                || opens(path, thread)
+                || self
+                    .forked_from_ordinal_exclusive
+                    .is_some_and(|end| base.end_ordinal_exclusive <= end)
+        });
+        (!inherited).then_some(base)
+    }
 }
 #[derive(Deserialize)]
 struct HistoryBase {
     /// A rollout, which has the id of its thread only if it opened the thread.
     thread_id: String,
+    end_ordinal_exclusive: u64,
     end_byte_offset: u64,
 }
 
@@ -84,26 +106,31 @@ impl Lineage {
         thread: &str,
     ) -> Result<Self, Error> {
         let mut lineage = Self::from(file);
-        // The base of an opening rollout is in the thread it was forked from, not in this one.
+        // Everything before an opening rollout is from the thread it was forked from.
         if opens(path, thread) || rollout_id(path, thread).is_none() {
             return Ok(lineage);
         }
         let paths = directory.with_reader(|reader| paths(&reader)).await??;
         let mut visited = vec![path.to_owned()];
-        let mut base = history_base(file, thread).await?;
+        let mut base = history_base(file, path, thread).await?;
         while let Some(HistoryBase {
             thread_id: rollout,
             end_byte_offset: end,
+            ..
         }) = base
         {
-            let path = paths
+            let Some(path) = paths
                 .iter()
-                .find(|path| names_rollout(path, &rollout))
-                .ok_or(Error::Invalid("Codex history base is missing"))?;
-            // A fork reverted to a point before it began. The rest belongs to its parent.
-            if rollout_id(path, thread) != Some(rollout.as_str()) {
-                break;
-            }
+                .find(|path| rollout_id(path, thread) == Some(rollout.as_str()))
+            else {
+                return Err(Error::Invalid(
+                    if paths.iter().any(|path| names_rollout(path, &rollout)) {
+                        "Codex history base belongs to another thread"
+                    } else {
+                        "Codex history base is missing"
+                    },
+                ));
+            };
             if visited.contains(path) {
                 return Err(Error::Invalid("Codex history bases form a loop"));
             }
@@ -114,9 +141,9 @@ impl Lineage {
                 end,
             };
             let file = earlier.open().await?;
-            let next = history_base(&file, thread).await;
+            let next = history_base(&file, path, thread).await;
             file.close().await?;
-            base = next?.filter(|_| !opens(path, thread));
+            base = next?;
             lineage.earlier.push(earlier);
         }
         lineage.earlier.reverse();
@@ -204,22 +231,27 @@ impl Earlier {
 }
 
 /// A file name does not prove what a rollout holds, so its first record must name the thread.
-async fn history_base(file: &PinnedFile, thread: &str) -> Result<Option<HistoryBase>, Error> {
+async fn history_base(
+    file: &PinnedFile,
+    path: &str,
+    thread: &str,
+) -> Result<Option<HistoryBase>, Error> {
     let line = file
         .with_reader(|reader| Ok(jsonl::first_line(reader, HEAD_BYTES)))
         .await??;
-    parse_history_base(&line, thread)
+    parse_history_base(&line, path, thread)
 }
-fn parse_history_base(line: &[u8], thread: &str) -> Result<Option<HistoryBase>, Error> {
+fn parse_history_base(line: &[u8], path: &str, thread: &str) -> Result<Option<HistoryBase>, Error> {
     let head: Head =
         serde_json::from_slice(line).map_err(|source| Error::Decode { line: 1, source })?;
     let meta = head.payload;
-    if head.kind != "session_meta" || meta.id.or(meta.session_id).as_deref() != Some(thread) {
+    let id = meta.id.as_deref().or(meta.session_id.as_deref());
+    if head.kind != "session_meta" || id != Some(thread) {
         return Err(Error::Invalid(
             "Codex session metadata differs from selected session",
         ));
     }
-    Ok(meta.history_base)
+    Ok(meta.own_base(path, thread))
 }
 
 fn stem(path: &str) -> Option<&str> {
@@ -285,6 +317,10 @@ pub(crate) struct Rollouts {
     latest: String,
 }
 impl Rollouts {
+    fn latest_key(&self) -> Option<(Uuid, &str)> {
+        let (_, rollout) = split_revert(stem(&self.latest)?)?;
+        Some((Uuid::try_parse(rollout).ok()?, name(&self.latest)))
+    }
     /// Visits the kept part of each rollout, newest first. `visit` gets a path and where that part
     /// ends, and returns the first line of the file.
     pub fn visit_kept(
@@ -297,11 +333,7 @@ impl Rollouts {
         for _ in 0..=self.paths.len() {
             let Some((path, end)) = next else { return };
             let Some(line) = visit(path, end) else { return };
-            // As in `Lineage::resolve`, the base of an opening rollout is in another thread.
-            let base = parse_history_base(&line, thread)
-                .ok()
-                .flatten()
-                .filter(|_| !opens(path, thread));
+            let base = parse_history_base(&line, path, thread).ok().flatten();
             next = base.and_then(|base| {
                 let path = self
                     .paths
@@ -317,12 +349,14 @@ impl Reverted {
         let paths = paths(reader)?;
         let mut threads = BTreeMap::<String, Rollouts>::new();
         for path in &paths {
-            if let Some((opening, _)) = stem(path).and_then(split_revert)
+            if let Some((opening, rollout)) = stem(path).and_then(split_revert)
                 && let Some(thread) = named_thread(opening)
             {
                 let rollouts = threads.entry(thread.to_owned()).or_default();
-                // The time in the name sorts the rollouts of a thread.
-                if name(&rollouts.latest) < name(path) {
+                // The time in a name is local, so it can go back. Rollout ids are UUIDv7, which
+                // sort by when Codex made them.
+                let latest = (Uuid::try_parse(rollout).unwrap_or_default(), name(path));
+                if rollouts.latest_key() < Some(latest) {
                     rollouts.latest = path.clone();
                 }
             }
