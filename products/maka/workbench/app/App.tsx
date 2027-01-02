@@ -213,6 +213,7 @@ import {
   supportsSsh,
 } from './rootClient';
 import { createRootWrites, rootWrite } from './rootWrites';
+import { createRootSyncErrorReporter } from './rootSyncErrors';
 import {
   creationTarget,
   runtimeAdmission,
@@ -786,6 +787,7 @@ function App(
       tone: 'danger',
       message: renderText(errorText(reason, 'Could not load computers.')),
     });
+  const directorySyncErrors = createRootSyncErrorReporter(reportRoots);
   const routeKey = 'maka.workbench.selectedRoot.' + localRootId;
   const wslEnvKey = 'maka.workbench.activeWslDistro.' + localRootId;
   const persistWslDistro = (distro: string | null) => {
@@ -1163,7 +1165,7 @@ function App(
     void refreshRoots().catch(reportRoots);
     return (directoryRefresh ??= Promise.resolve()
       .then(refreshDirectory)
-      .catch(reportRoots)
+      .then(directorySyncErrors.succeed, directorySyncErrors.fail)
       .then(refreshRoots)
       .finally(() => {
         directoryRefresh = undefined;
@@ -1246,7 +1248,7 @@ function App(
         if (hasRemote()) {
           void Promise.resolve()
             .then(notifyNetworkChange)
-            .catch(reportRoots)
+            .then(directorySyncErrors.succeed, directorySyncErrors.fail)
             .then(refreshRoots)
             .catch(reportRoots);
         } else if (hasMultiComputer()) {
