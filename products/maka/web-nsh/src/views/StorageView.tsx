@@ -418,7 +418,7 @@ export function StorageView() {
           />
           <SettingsRow
             label={tr('Active mirror data')}
-            description={formatBytes(overview()!.totalContentBytes)}
+            description={formatBytes(overview()!.mirrorActiveBytes)}
           />
           <If when={overview()!.mirrorReclaimableBytes > 0}>
             <SettingsRow
