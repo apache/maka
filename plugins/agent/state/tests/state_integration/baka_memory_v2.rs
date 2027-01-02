@@ -646,7 +646,7 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
 
     let (ru, _) = writer
         .write(CreateMemory {
-            content: "Проект использует Кириллицу для логов e\u{301}cole".into(),
+            content: "Проект использует Кириллицу для логов İSTANBUL ΟΣΛΟ ΦΩΣ e\u{301}cole".into(),
             pinned: false,
             source: MemorySource::User,
             source_session_id: None,
@@ -682,6 +682,13 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
         "кирил",
         "КИРИЛ",
         "éco",
+        "İSTANBUL",
+        "İST",
+        "İSTA",
+        "ΟΣ",
+        "ΟΣΛ",
+        "ΟΣΛΟ",
+        "φωσ",
         "E\u{301}CO",
     ] {
         let ru_hits = writer
@@ -698,7 +705,7 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
         assert_eq!(
             ru_hits.entries.len(),
             1,
-            "query '{q}' must hit Cyrillic record"
+            "query '{q}' must hit multilingual record"
         );
         assert_eq!(ru_hits.entries[0].id, ru.id);
         let recall = writer

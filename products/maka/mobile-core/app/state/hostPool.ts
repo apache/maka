@@ -817,7 +817,12 @@ function refreshDirectory() {
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
   const hosts = savedHosts();
   let retrying = false;
-  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
+  const directory = joinedServer()?.sync;
+  let refreshMirrors =
+    scopeRootId === null &&
+    (directory === 'unavailable' ||
+      directory === 'accessDenied' ||
+      !hosts.some((host) => host.mirrored));
   for (const { rootId, mirrored, ephemeral } of hosts) {
     if (ephemeral || (scopeRootId !== null && rootId !== scopeRootId)) continue;
     const state = hostConnectionState(rootId);

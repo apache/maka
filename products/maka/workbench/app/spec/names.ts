@@ -81,6 +81,11 @@ export const SPEC_COMPONENT_NAMES = [
   'Pagination',
   'ConfirmInput',
   'Link',
+  'FlowDiagram',
+  'SequenceTrace',
+  'BeforeAfter',
+  'WaterfallSpans',
+  'ExecutionSteps',
 ] as const;
 
 export type SpecComponentName = (typeof SPEC_COMPONENT_NAMES)[number];

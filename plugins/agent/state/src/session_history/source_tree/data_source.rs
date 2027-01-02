@@ -25,7 +25,11 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::RunAt(history.namespace.clone(), cut.clone(), run))
+                    .query_explicit_thaw_required(queries::RunAt(
+                        history.namespace.clone(),
+                        cut.clone(),
+                        run,
+                    ))
                     .await
             }
             Self::Snapshot(source) => source.run_source(run).await,
@@ -45,7 +49,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::RecoveryFailureAt(
+                    .query_explicit_thaw_required(queries::RecoveryFailureAt(
                         history.namespace.clone(),
                         cut.clone(),
                         recorded.run,
@@ -88,7 +92,7 @@ impl HistoryDataSource {
         let pair = match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(ExecutorViewAt(history.clone(), cut.clone(), run))
+                    .query_explicit_thaw_required(ExecutorViewAt(history.clone(), cut.clone(), run))
                     .await?
             }
             Self::Snapshot(snapshot) => snapshot.executor_view(run).await?,
@@ -104,7 +108,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::TerminatedAt(
+                    .query_explicit_thaw_required(queries::TerminatedAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -118,7 +122,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::FinalAttemptAt(
+                    .query_explicit_thaw_required(queries::FinalAttemptAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -138,7 +142,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::CompletedWorkAt {
+                    .query_explicit_thaw_required(queries::CompletedWorkAt {
                         namespace: history.namespace.clone(),
                         cut: cut.clone(),
                         run,
@@ -161,7 +165,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::ImageSourcesAt {
+                    .query_explicit_thaw_required(queries::ImageSourcesAt {
                         namespace: history.namespace.clone(),
                         cut: cut.clone(),
                         run,
@@ -182,7 +186,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::ReportedModelAt(
+                    .query_explicit_thaw_required(queries::ReportedModelAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -202,7 +206,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::ProjectedToolAt(
+                    .query_explicit_thaw_required(queries::ProjectedToolAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -222,7 +226,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::ProjectedCellAt(
+                    .query_explicit_thaw_required(queries::ProjectedCellAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -237,7 +241,12 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(RequestAt(history.namespace.clone(), cut.clone(), run, step))
+                    .query_explicit_thaw_required(RequestAt(
+                        history.namespace.clone(),
+                        cut.clone(),
+                        run,
+                        step,
+                    ))
                     .await
             }
             Self::Snapshot(source) => source.request(run, step).await,
@@ -251,7 +260,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::AllContentsAvailableAt(
+                    .query_explicit_thaw_required(queries::AllContentsAvailableAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -334,7 +343,7 @@ impl HistoryDataSource {
             }
             Self::Live { history, cut } => {
                 history
-                    .query_hot(LiveToolPositions(
+                    .query_explicit_thaw_required(LiveToolPositions(
                         history.namespace.clone(),
                         cut.clone(),
                         sql::ToolPositionWindow {
@@ -357,7 +366,7 @@ impl HistoryDataSource {
             Self::Snapshot(source) => source.resolve_tools(request).await,
             Self::Live { history, cut } => {
                 history
-                    .query_hot(queries::LiveToolStages(
+                    .query_explicit_thaw_required(queries::LiveToolStages(
                         history.clone(),
                         cut.clone(),
                         request,
@@ -422,7 +431,7 @@ impl HistoryDataSource {
             }
             Self::Live { history, cut } => {
                 history
-                    .query_hot(LivePositions(
+                    .query_explicit_thaw_required(LivePositions(
                         history.namespace.clone(),
                         cut.clone(),
                         anchor,
@@ -450,7 +459,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, .. } => {
                 match history
-                    .query_hot(CompactionDuration(
+                    .query_explicit_thaw_required(CompactionDuration(
                         self.clone(),
                         run,
                         summary_run,

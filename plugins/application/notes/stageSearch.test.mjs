@@ -24,7 +24,8 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 
-test('Notes stage keeps personal routes through a failed workspace scan and retries', async () => {
+test('Notes stage keeps personal routes through a failed workspace scan and retries', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('./ui/index.tsx', import.meta.url))],
     bundle: true,
@@ -44,6 +45,8 @@ test('Notes stage keeps personal routes through a failed workspace scan and retr
     });
   runInNewContext(outputFiles[0].text, {
     module,
+    setTimeout,
+    clearTimeout,
     TextEncoder,
     TextDecoder,
     require(id) {

@@ -65,6 +65,7 @@ import {
   isInvalidExplicitPrQuery,
   isLaunchpadWorkspaceAllowed,
   parseLaunchpadPrNumber,
+  readLaunchpadFiles,
   WORKSPACE_FILES_PACKAGE_ID,
 } from './stage/launchpadCore';
 import { orderWorktrees } from './WorktreePicker';
@@ -253,11 +254,8 @@ export function StageLaunchpad(props: {
           directory: null,
           query: q,
         });
-        const next = await sub.next();
+        const files = await readLaunchpadFiles(sub, () => alive && seq === searchSeq);
         if (!alive || seq !== searchSeq) return;
-        const files = (next?.entries ?? [])
-          .filter((e: AgentFileEntry) => e.kind === 'file')
-          .slice(0, 8);
         fileResults.set({ query: q, items: files });
       } catch {
         if (alive && seq === searchSeq) fileResults.set({ query: q, items: [] });

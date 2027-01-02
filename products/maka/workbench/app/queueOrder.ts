@@ -17,48 +17,8 @@
  * under the License.
  */
 
-import type {
-  AgentQueue,
-  AgentQueueAction,
-  AgentQueueEntry,
-} from '../../../../packages/plugin-sdk/src/index.js';
-
-export type QueueMove = { messageId: string; direction: -1 | 1; revision: number };
-
-export function visibleQueuedEntries(
-  queue: AgentQueue | null | undefined,
-): readonly AgentQueueEntry[] {
-  return (
-    queue?.entries.filter(
-      (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
-    ) ?? []
-  );
-}
-
-export function queueOrder(queue: AgentQueue | null | undefined) {
-  const entries = queue?.entries.filter((entry) => entry.kind === 'followup') ?? [];
-  const indices = new Map<string, number>();
-  for (const [index, entry] of entries.entries()) {
-    if (entry.origin == null) indices.set(entry.messageId, index);
-  }
-  const canMove = (messageId: string, direction: -1 | 1) => {
-    const index = indices.get(messageId);
-    if (index === undefined) return false;
-    const neighbor = entries[index + direction];
-    return neighbor !== undefined && neighbor.origin == null;
-  };
-  const move = ({
-    messageId,
-    direction,
-    revision,
-  }: QueueMove): Extract<AgentQueueAction, { kind: 'reorder' }> | null => {
-    if (revision !== queue?.revision || !canMove(messageId, direction)) return null;
-    const from = indices.get(messageId)!;
-    const to = from + direction;
-    const messageIds: [string, ...string[]] = [entries[0].messageId];
-    for (let i = 1; i < entries.length; i++) messageIds.push(entries[i].messageId);
-    [messageIds[from], messageIds[to]] = [messageIds[to], messageIds[from]];
-    return { kind: 'reorder', messageIds };
-  };
-  return { canMove, move };
-}
+export {
+  queueOrder,
+  visibleQueuedEntries,
+  type QueueMove,
+} from '../../../../plugins/shared/queueOrder.ts';

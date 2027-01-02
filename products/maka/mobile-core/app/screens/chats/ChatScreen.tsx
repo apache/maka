@@ -47,6 +47,7 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  type TextStyle,
   type ViewRef,
   untracked,
 } from 'nsh';
@@ -83,6 +84,7 @@ import { ApprovalDeck, type ApprovalReceipt, type PendingCardAnchor } from '../.
 import {
   formatQuietRunSummary,
   formatQuietTurnLabel,
+  substantiveActivityParts,
 } from '../../../../workbench/app/bakaQuietRuns';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
@@ -246,6 +248,7 @@ import {
   activityIncludesBodyRow,
   groupHistoryTurns,
   groupBakaActivity,
+  createOpeningPages,
   workerReceipt,
   detailsKey,
   detailsVisible,
@@ -629,6 +632,50 @@ function standaloneActivity(turn: DisplayTurn) {
   return turn.role === 'assistant' && !turn.baka && !turn.bodies.length && !turn.failures?.length;
 }
 
+function wakeTitle(count: number) {
+  return tr('Background work') + ' · ' + tr('turn.updates_count', { count });
+}
+
+function wakeDuration(ms: number | null) {
+  return ms !== null && ms >= 1000 ? formatDuration(ms).replaceAll(' ', '\u00a0') : '';
+}
+
+function WakeSummary(props: {
+  row: { child: boolean; title: string; stats: string; duration: string };
+}) {
+  const inlineStats = () => props.row.child && windowSize().width >= 360 * fontScale();
+  const muted = (): TextStyle => ({
+    ...type.footnote,
+    color: token('muted-foreground'),
+    fontVariant: ['tabular-nums'],
+  });
+  return (
+    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 8 }}>
+        <Text
+          style={{
+            ...muted(),
+            ...(!props.row.child ? { ...type.subheadlineMedium, color: token('foreground') } : {}),
+            flexGrow: 1,
+            flexBasis: 100 * fontScale(),
+            maxWidth: '100%',
+          }}
+        >
+          {props.row.title + (inlineStats() && props.row.stats ? ' · ' + props.row.stats : '')}
+        </Text>
+        <If when={props.row.duration}>
+          <Text style={{ ...muted(), numberOfLines: 1, flexShrink: 0, marginLeft: 'auto' }}>
+            {props.row.duration}
+          </Text>
+        </If>
+      </View>
+      <If when={!inlineStats() && props.row.stats}>
+        <Text style={muted()}>{props.row.stats}</Text>
+      </If>
+    </View>
+  );
+}
+
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
   live?: {
@@ -710,18 +757,18 @@ function CollapsibleActivity(props: {
         )
       : [],
   );
+  const activityLabels = {
+    toolsCount: (count: number) => tr('turn.tools_count', { count }),
+    messagesCount: (count: number) => tr('turn.agent_messages_count', { count }),
+    thoughtsCount: (count: number) => tr('turn.thoughts_count', { count }),
+    formatDuration,
+  };
   const summaryText = () => {
     const turn = props.history?.bakaTurn;
     if (turn?.quiet || turn?.wake) {
-      const labels = {
-        toolsCount: (count: number) => tr('turn.tools_count', { count }),
-        messagesCount: (count: number) => tr('turn.agent_messages_count', { count }),
-        thoughtsCount: (count: number) => tr('turn.thoughts_count', { count }),
-        formatDuration,
-      };
       if (turn.quiet)
         return formatQuietRunSummary(turn.quiet, {
-          ...labels,
+          ...activityLabels,
           backgroundWork: tr('Background work'),
           updatesCount: (count) => tr('turn.updates_count', { count }),
         });
@@ -729,7 +776,7 @@ function CollapsibleActivity(props: {
       return formatQuietTurnLabel(
         { ...metric, index, replied: false, expanded: expanded() },
         {
-          ...labels,
+          ...activityLabels,
           stepIndex: (index) => tr('turn.quiet_step_index', { index }),
           replied: '',
           working: tr('Working…'),
@@ -741,7 +788,7 @@ function CollapsibleActivity(props: {
       if (props.live.lightweight && !isPriorityWorkStatus(status)) return tr('Working…');
       return tr(status);
     }
-    if (props.history?.bakaTurn) return tr('Activity');
+    if (turn) return platform.os === 'ios' ? tr('Processing steps') : tr('Activity');
     const counts = summary();
     if (!counts?.tools) return platform.os === 'ios' ? tr('Activity') : tr('Thought process');
     return platform.os !== 'ios' && counts.thoughts
@@ -751,10 +798,33 @@ function CollapsibleActivity(props: {
       : tr('Used {count, plural, one {# tool} other {# tools}}', { count: counts.tools });
   };
 
+  const wakeRow = computed(() => {
+    const turn = props.history?.bakaTurn;
+    if (platform.os !== 'ios' || props.live || !turn) return;
+    const { quiet, wake } = turn;
+    if (wake) {
+      const { running, counts, elapsedMs } = wake.metric;
+      return {
+        child: true,
+        title: tr('turn.quiet_step_index', { index: wake.index + 1 }),
+        stats: running
+          ? tr('Working…')
+          : substantiveActivityParts(counts, activityLabels).join(' · '),
+        duration: wakeDuration(elapsedMs),
+      };
+    }
+    if (quiet && expanded()) {
+      return {
+        child: false,
+        title: wakeTitle(quiet.updates),
+        stats: substantiveActivityParts(quiet, activityLabels).join(' · '),
+        duration: wakeDuration(quiet.totalMs),
+      };
+    }
+  });
   const lightweight = () =>
     platform.os === 'ios' &&
-    !props.history?.bakaTurn &&
-    (props.live?.lightweight || (!props.live && !!props.history));
+    (props.live ? !props.history?.bakaTurn && props.live.lightweight : !!props.history);
   const elapsedText = () => {
     const start = props.live?.startedAt;
     const now = clock();
@@ -767,9 +837,8 @@ function CollapsibleActivity(props: {
   const displaySummary = () => {
     const quiet = props.history?.bakaTurn?.quiet;
     if (!quiet || !collapsedBaka()) return summaryText();
-    const { updates, totalMs } = quiet;
-    const text = tr('Background work') + ' · ' + tr('turn.updates_count', { count: updates });
-    return totalMs !== null && totalMs >= 1000 ? text + ' · ' + formatDuration(totalMs) : text;
+    const duration = wakeDuration(quiet.totalMs);
+    return wakeTitle(quiet.updates) + (duration ? ' · ' + duration : '');
   };
   const activityInset = () => {
     const turn = props.history?.bakaTurn;
@@ -780,7 +849,19 @@ function CollapsibleActivity(props: {
   };
   return (
     <If when={visible()}>
-      <View style={{ marginBottom: activityInset() }}>
+      <View
+        style={{
+          marginBottom: activityInset(),
+          ...(wakeRow()?.child
+            ? {
+                marginLeft: 4,
+                borderLeftWidth: 1,
+                borderLeftColor: token('separator'),
+                paddingLeft: 11,
+              }
+            : {}),
+        }}
+      >
         <View
           role={canExpand() ? 'button' : undefined}
           accessibilityLabel={label()}
@@ -788,7 +869,7 @@ function CollapsibleActivity(props: {
           onPress={canExpand() ? toggle : undefined}
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
-            alignSelf: 'flex-start',
+            alignSelf: wakeRow() ? 'stretch' : 'flex-start',
             maxWidth: props.history?.bakaTurn ? '100%' : undefined,
             minHeight: canExpand() ? spacing.rowMinHeight : 32,
             marginBottom:
@@ -798,7 +879,7 @@ function CollapsibleActivity(props: {
                   : -2
                 : 0,
             paddingHorizontal: lightweight() ? 0 : 10,
-            paddingVertical: 5,
+            paddingVertical: !props.live && collapsedBaka() ? 2 : 5,
             borderRadius: 8,
             borderCurve: 'continuous',
             backgroundColor: lightweight() ? 'transparent' : token('inline-card'),
@@ -810,18 +891,25 @@ function CollapsibleActivity(props: {
           <If
             when={props.live}
             else={
-              <Text
-                style={{
-                  ...type.footnote,
-                  color: token('muted-foreground'),
-                  ...(props.history?.bakaTurn ? { flexShrink: 1, minWidth: 0 } : {}),
-                  ...(collapsedBaka()
-                    ? { numberOfLines: 2, textOverflow: 'ellipsis' as const }
-                    : {}),
-                }}
+              <If
+                when={wakeRow()}
+                else={
+                  <Text
+                    style={{
+                      ...type.footnote,
+                      color: token('muted-foreground'),
+                      ...(props.history?.bakaTurn ? { flexShrink: 1, minWidth: 0 } : {}),
+                      ...(collapsedBaka()
+                        ? { numberOfLines: 2, textOverflow: 'ellipsis' as const }
+                        : {}),
+                    }}
+                  >
+                    {displaySummary()}
+                  </Text>
+                }
               >
-                {displaySummary()}
-              </Text>
+                {(row) => <WakeSummary row={row()} />}
+              </If>
             }
           >
             <ThinkingMark
@@ -4634,6 +4722,34 @@ export function ChatScreen(
       tuckedPin() && showContext() && transcriptLayout().headerTop === null
         ? transcriptLayout().listTop - contextHeight()
         : transcriptLayout().listTop;
+    const openingPages = createOpeningPages();
+    const atOpeningTail = () =>
+      inlineAvailable() &&
+      !props.covered &&
+      !ctrl.isRoom() &&
+      hostOnline() &&
+      followLatest() &&
+      awaySince() === null &&
+      !quoteJump() &&
+      !sectionOrigin();
+    effect(() => {
+      if (platform.os !== 'ios' || !atOpeningTail()) return;
+      const connection = liveFence()?.generation;
+      if (connection == null || ctrl.loading() || ctrl.error() || !hasMoreBefore()) return;
+      if (
+        loadingEarlier() ||
+        ctrl.earlierFailed() ||
+        bakaEarlierFailed() ||
+        (isBaka() && baka()?.generation !== connection)
+      )
+        return;
+      const signal = openingPages.next(connection, turns());
+      if (!signal) return;
+      void untracked(() =>
+        ctrl.loadEarlier(false, { signal, seek: { reached: () => true, current: atOpeningTail } }),
+      );
+    });
+
     const firstUnread = signal<string>();
     const roomForeground = () =>
       props.active() && lifecycle() === 'active' && !isPairingModalOpen();
@@ -4863,6 +4979,7 @@ export function ChatScreen(
       composerSheet.set(null);
       sectionRequest++;
       quoteJump.set(pending);
+      openingPages.preempt();
       try {
         const rows = turns();
         const position = keepOrigin ? await list.measureScrollPosition() : null;
@@ -6065,9 +6182,12 @@ export function ChatScreen(
               const next = turns()[index() + 1];
               if (next?.wake) return 2;
               const current = turnRow();
-              if (platform.os === 'ios' && current && next) {
-                if (standaloneActivity(current)) return next.baka ? 0 : 6;
-                if (standaloneActivity(next)) return 4;
+              if (platform.os === 'ios' && current) {
+                if (standaloneActivity(current)) {
+                  if (next) return next.baka ? 0 : 6;
+                  if (!compact() && !expandedTurns().has(current.activityKey)) return 4;
+                }
+                if (next && standaloneActivity(next)) return 4;
               }
               return transcriptGap;
             };

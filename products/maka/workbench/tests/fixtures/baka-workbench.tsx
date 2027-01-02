@@ -47,7 +47,8 @@ import { createRootCatalog } from '../../app/rootCatalog';
 import type { RootInfo, ScopedSessionRef } from '../../app/scopedRoots';
 import { UiError } from '../../app/text';
 import { selectBakaOnRoot } from '../../app/sidebarMultiComputer';
-import { BakaNavigationProvider, Header } from '../../app/ui';
+import { BakaNavigationProvider } from '../../app/bakaNavigation';
+import { Header } from '../../app/WorkbenchHeader';
 import {
   canDockPreview,
   DEFAULT_SIDEBAR_WIDTH,

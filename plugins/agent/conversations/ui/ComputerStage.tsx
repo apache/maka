@@ -35,13 +35,16 @@ import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   Button,
   FONT_SIZES,
+  StatusDot,
   resolveFloatingElevation,
   resolveFocusRingStyle,
   resolveOpaqueLayer,
   resolveReadableToneAcross,
   resolveReadableToneForeground,
+  resolveStatusDotColor,
   resolveThemeNominalRadius,
   useResolvedTheme,
+  withAlpha,
 } from '@maka-agent/ui';
 import { errorMessage } from '../../../../products/maka/workbench/app/text';
 import type {
@@ -49,17 +52,42 @@ import type {
   ComputerStageController,
   ComputerTarget,
 } from './computerStageController';
+import {
+  STAGE_PADDING,
+  TOOLBAR_GAP,
+  TOOLBAR_HEIGHT,
+  TOOLBAR_RESERVE,
+  TUCK_TAB_HEIGHT,
+  TUCK_TAB_PEEK,
+  TUCK_TAB_WIDTH,
+  clamp,
+  clampExpandedHome,
+  cornerForTuckedTab,
+  defaultTuckYRatio,
+  edgeForCorner,
+  expandedContentSize,
+  expandedFrontOrigin,
+  resolveExpandedPanEnd,
+  resolveTuckedPanEnd,
+  tuckTabPosition,
+  type StageSize,
+} from './computerStageGeometry';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 
-type Size = { width: number; height: number };
+type Size = StageSize;
+export type ComputerStageAttention = 'waiting' | 'error';
+
 const OFFSET_X = 18;
 const OFFSET_Y = 14;
+const SETTLE_SPRING = { mass: 1, stiffness: 240, damping: 24 } as const;
+const TUCK_SPRING = { mass: 1, stiffness: 290, damping: 28 } as const;
 
 export function ComputerStage(props: {
   controller: ComputerStageController;
   frameSize(targetId: string): Size | undefined;
   frameError(targetId: string): string | undefined;
   frameReady(targetId: string): boolean;
+  needsAttention?(): boolean;
   viewport: Size;
   renderFrame(target: () => ComputerTarget, selected: () => boolean): JSX.Element;
   onPresent(target: ComputerTarget): void;
@@ -103,7 +131,7 @@ export function ComputerStage(props: {
       stage.live() && stage.snapshot()?.mode === 'drive' ? 240 : 480,
       Math.max(240, Math.min(space.width * 0.42, space.height * 0.6)),
       Math.max(1, space.width - 48 - OFFSET_X * layers),
-      Math.max(1, space.height - 88 - OFFSET_Y * layers),
+      Math.max(1, space.height - 88 - TOOLBAR_RESERVE - OFFSET_Y * layers),
     );
     const items = new Map<string, Size & { depth: number }>();
     let width = 0;
@@ -125,66 +153,165 @@ export function ComputerStage(props: {
           .targets()
           .map((target) => props.frameError(target.id))
           .find(Boolean);
+  const attention = computed<ComputerStageAttention | null>(() => {
+    if (error() !== undefined) return 'error';
+    if (props.needsAttention?.()) return 'waiting';
+    return null;
+  });
   const present = () =>
     stage.finished()
       ? stage.hidden() || candidates().length > 0
       : stage.hidden() || candidates().length > 0 || error() !== undefined;
-  const content = computed(() =>
-    !present()
-      ? { width: 0, height: 0 }
-      : {
-          width: (stage.hidden() ? 128 : Math.max(layout().width, error() ? 320 : 128)) + 32,
-          height: stage.hidden()
-            ? 72
-            : layout().height + 32 + (error() ? 80 : candidates().length === 0 ? 40 : 0),
-        },
+  const expandedContent = computed<Size>(() =>
+    expandedContentSize({
+      layoutSize: { width: layout().width, height: layout().height },
+      viewport: props.viewport,
+      hasError: error() !== undefined,
+      hasCandidates: candidates().length > 0,
+    }),
   );
+  const tucked = computed(() => present() && stage.hidden());
+  const tuckEdge = computed(() => edgeForCorner(stage.corner()));
+  const tuckPeeking = computed(() => tucked() && (hovered() || focused()));
+  const tuckVisibleWidth = computed(() =>
+    tuckPeeking() ? TUCK_TAB_WIDTH + TUCK_TAB_PEEK : TUCK_TAB_WIDTH,
+  );
+  const effectiveTuckYRatio = computed(
+    () =>
+      stage.tuckYRatio() ??
+      defaultTuckYRatio(stage.corner(), props.viewport, expandedContent(), TUCK_TAB_HEIGHT),
+  );
+  const tabPosition = computed(() =>
+    tuckTabPosition(tuckEdge(), effectiveTuckYRatio(), props.viewport),
+  );
+  const expandedHome = (corner: ComputerCorner) =>
+    clampExpandedHome(corner, props.viewport, expandedContent());
   const offsetX = createAnimatedValue(0);
   const offsetY = createAnimatedValue(0);
   const left = () => stage.corner().endsWith('left');
   const bottom = () => stage.corner().startsWith('bottom');
-  const home = (corner: ComputerCorner) => ({
-    x: corner.endsWith('left') ? 8 : props.viewport.width - content().width - 8,
-    y: corner.startsWith('bottom') ? props.viewport.height - content().height - 8 : 8,
-  });
-  const front = (corner: ComputerCorner) => {
-    const origin = home(corner);
-    const size = layout().items.get(presented() ?? '');
-    return {
-      x: origin.x + (size && !corner.endsWith('left') ? layout().width - size.width : 0),
-      y: origin.y + (size && corner.startsWith('bottom') ? layout().height - size.height : 0),
-    };
-  };
-  const returnHome = () => {
+  const front = (corner: ComputerCorner) =>
+    expandedFrontOrigin({
+      corner,
+      viewport: props.viewport,
+      contentSize: expandedContent(),
+      layoutSize: { width: layout().width, height: layout().height },
+      frontSize: layout().items.get(presented() ?? ''),
+    });
+  const settleOffset = (
+    velocity?: { x?: number; y?: number },
+    spring: { mass: number; stiffness: number; damping: number } = SETTLE_SPRING,
+  ) => {
     if (reduceMotion()) {
       offsetX.set(0);
       offsetY.set(0);
-    } else {
-      void offsetX.spring(0, { mass: 1, stiffness: 185, damping: 18 });
-      void offsetY.spring(0, { mass: 1, stiffness: 185, damping: 18 });
+      return;
     }
+    void offsetX.spring(0, {
+      ...spring,
+      ...(velocity?.x !== undefined ? { velocity: velocity.x } : {}),
+    });
+    void offsetY.spring(0, {
+      ...spring,
+      ...(velocity?.y !== undefined ? { velocity: velocity.y } : {}),
+    });
+  };
+  const tuckFromButton = () => {
+    const currentCorner = stage.corner();
+    const edge = edgeForCorner(currentCorner);
+    const yRatio = defaultTuckYRatio(
+      currentCorner,
+      props.viewport,
+      expandedContent(),
+      TUCK_TAB_HEIGHT,
+    );
+    hovered.set(false);
+    focused.set(false);
+    stage.tuck({ yRatio });
+    if (reduceMotion()) {
+      offsetX.set(0);
+      offsetY.set(0);
+      return;
+    }
+    offsetX.set(edge === 'left' ? 24 : -24);
+    offsetY.set(0);
+    settleOffset(undefined, TUCK_SPRING);
+  };
+  const untuckFromTab = () => {
+    const prevTab = tabPosition();
+    const edge = tuckEdge();
+    const targetCorner = cornerForTuckedTab(edge, effectiveTuckYRatio(), props.viewport);
+    hovered.set(false);
+    focused.set(false);
+    stage.untuck(targetCorner);
+    if (reduceMotion()) {
+      offsetX.set(0);
+      offsetY.set(0);
+      return;
+    }
+    const nextSize = expandedContent();
+    const nextHome = expandedHome(stage.corner());
+    const slideX = Math.min(nextSize.width * 0.35, 96);
+    offsetX.set(edge === 'left' ? -slideX : slideX);
+    offsetY.set(
+      clamp(prevTab.y + TUCK_TAB_HEIGHT / 2 - (nextHome.y + nextSize.height / 2), -56, 56),
+    );
+    settleOffset(undefined, TUCK_SPRING);
   };
   cleanup(() => {
     void offsetX.stop();
     void offsetY.stop();
   });
   const controls = () => hovered() || focused() || stage.pinned();
-  const toolbarPosition = () => {
-    if (stage.hidden()) return { top: 0, right: 8 };
-    if (error() || candidates().length === 0) return { top: layout().height + 8, right: 8 };
+  const toolbarInteractive = () => error() !== undefined || ready().length === 0 || controls();
+  const needsHoverBridge = () => !tucked() && !stage.pinned() && hovered();
+  const toolbarMaxWidth = () => {
+    const innerWidth = Math.max(0, expandedContent().width - STAGE_PADDING * 2);
+    if (error() !== undefined || candidates().length === 0) return innerWidth;
     const card = layout().items.get(presented() ?? '');
-    if (!card) return { top: 8, right: 8 };
-    const { width, height } = layout();
+    return card ? Math.min(innerWidth, Math.max(120, card.width)) : innerWidth;
+  };
+  const toolbarBridgeStyle = (): ViewStyle => {
+    const hasCards = candidates().length > 0;
+    const gap = hasCards ? TOOLBAR_GAP : 0;
     return {
-      top: (bottom() ? height - card.height : 0) + 8,
-      right: content().width - 32 - (left() ? card.width : width) + 8,
-      maxWidth: Math.max(0, card.width - 16),
+      position: 'absolute',
+      top: bottom() ? undefined : layout().height,
+      bottom: bottom() ? layout().height : undefined,
+      left: left() ? 0 : undefined,
+      right: left() ? undefined : 0,
+      maxWidth: toolbarMaxWidth(),
+      paddingTop: bottom() ? 0 : gap,
+      paddingBottom: bottom() ? gap : 0,
+      zIndex: 6,
+      pointerEvents: !toolbarInteractive() ? 'none' : needsHoverBridge() ? 'auto' : 'box-none',
     };
   };
-  const floatingTone = (role: 'secondary' | 'accentText' | 'warning') => {
+  const multiCardBridgeStyle = (): ViewStyle | null => {
+    if (!needsHoverBridge() || candidates().length <= 1) return null;
+    const card = layout().items.get(presented() ?? '');
+    if (!card || card.height >= layout().height) return null;
+    return {
+      position: 'absolute',
+      top: bottom() ? undefined : card.height,
+      bottom: bottom() ? card.height : undefined,
+      left: left() ? 0 : undefined,
+      right: left() ? undefined : 0,
+      width: card.width,
+      height: layout().height - card.height,
+      zIndex: 0,
+      pointerEvents: 'auto',
+    };
+  };
+  const floatingTone = (role: 'text' | 'secondary' | 'accentText' | 'warning' | 'danger') => {
     const t = theme();
     const bg = t.surfaces.floating.background;
-    const raw = role === 'warning' ? t.colors.warning : t.surfaces.floating.foregrounds[role];
+    const raw =
+      role === 'warning'
+        ? t.colors.warning
+        : role === 'danger'
+          ? t.colors.danger
+          : t.surfaces.floating.foregrounds[role];
     return resolveReadableToneAcross(
       raw,
       [
@@ -195,50 +322,238 @@ export function ComputerStage(props: {
       { dark: t.dark, highContrast: t.highContrast },
     );
   };
+  const tuckAppearance = computed(() => {
+    const t = theme();
+    const att = attention();
+    const floatingBg = t.surfaces.floating.background;
+    const hoverBg = resolveOpaqueLayer(t.surfaces.floating.states.hover, floatingBg);
+    const pressBg = resolveOpaqueLayer(t.surfaces.floating.states.press, floatingBg);
+    const arrowColor = resolveReadableToneAcross(
+      t.surfaces.floating.foregrounds.text,
+      [floatingBg, hoverBg, pressBg],
+      { dark: t.dark, highContrast: t.highContrast },
+    );
+    if (!att) {
+      return {
+        backgroundColor: floatingBg,
+        hoverBackground: t.surfaces.floating.states.hover,
+        borderColor: t.colors.lineSoft,
+        arrowColor,
+        accentBarColor: null as string | null,
+      };
+    }
+    const semanticTone = att === 'error' ? 'danger' : 'warning';
+    const semanticColor = resolveStatusDotColor(t, semanticTone, 'floating');
+    const borderColor = withAlpha(semanticColor, t.dark ? 0.25 : 0.22);
+    return {
+      backgroundColor: floatingBg,
+      hoverBackground: t.surfaces.floating.states.hover,
+      borderColor,
+      arrowColor,
+      accentBarColor: semanticColor,
+    };
+  });
+  const tuckTabStyle = computed<ViewStyle>(() => {
+    const t = theme();
+    const edge = tuckEdge();
+    const radius = resolveThemeNominalRadius(t, 12);
+    const lw = t.geometry.lineWidth;
+    const look = tuckAppearance();
+    return {
+      position: 'relative',
+      width: tuckVisibleWidth(),
+      height: TUCK_TAB_HEIGHT,
+      minHeight: TUCK_TAB_HEIGHT,
+      paddingHorizontal: 0,
+      paddingVertical: 10,
+      paddingLeft: edge === 'right' ? 2 : 0,
+      paddingRight: edge === 'left' ? 2 : 0,
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      backgroundColor: look.backgroundColor,
+      borderTopWidth: lw,
+      borderBottomWidth: lw,
+      borderLeftWidth: edge === 'left' ? 0 : lw,
+      borderRightWidth: edge === 'right' ? 0 : lw,
+      borderColor: look.borderColor,
+      borderTopLeftRadius: edge === 'right' ? radius : 0,
+      borderBottomLeftRadius: edge === 'right' ? radius : 0,
+      borderTopRightRadius: edge === 'left' ? radius : 0,
+      borderBottomRightRadius: edge === 'left' ? radius : 0,
+      borderCurve: 'continuous',
+      transitionProperty: 'width',
+      transitionDuration: reduceMotion() ? 0 : 150,
+      transitionTimingFunction: 'ease-out',
+      ...(resolveFloatingElevation(t) ? { boxShadow: resolveFloatingElevation(t) } : {}),
+    };
+  });
+  const showTuckDot = computed(() => attention() !== null || stage.live());
+  const tuckAccessibilityLabel = () => {
+    const att = attention();
+    if (att === 'error') return tr('computer.attention_error');
+    if (att === 'waiting') return tr('computer.attention_waiting');
+    return tr('computer.expand_from_edge');
+  };
   const iconButton = (): ViewStyle => ({
-    width: 28,
-    height: 28,
-    minHeight: 28,
-    padding: 5,
+    width: 26,
+    height: 26,
+    minHeight: 26,
+    padding: 4,
+    flexShrink: 0,
     borderRadius: resolveThemeNominalRadius(theme(), 7),
+    borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',
   });
+  const containerStyle = computed<ViewStyle>(() => {
+    if (!present()) {
+      return {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        zIndex: 10,
+        width: 0,
+        height: 0,
+        padding: 0,
+        pointerEvents: 'box-none',
+      };
+    }
+    if (tucked()) {
+      const edge = tuckEdge();
+      return {
+        position: 'absolute',
+        left: edge === 'left' ? 0 : undefined,
+        right: edge === 'right' ? 0 : undefined,
+        top: tabPosition().y,
+        zIndex: 10,
+        translate: [offsetX, offsetY],
+        width: tuckVisibleWidth(),
+        height: TUCK_TAB_HEIGHT,
+        padding: 0,
+        pointerEvents: 'box-none',
+      };
+    }
+    const size = expandedContent();
+    const origin = expandedHome(stage.corner());
+    return {
+      position: 'absolute',
+      left: origin.x,
+      top: origin.y,
+      zIndex: 10,
+      translate: [offsetX, offsetY],
+      width: size.width,
+      height: size.height,
+      padding: STAGE_PADDING,
+      pointerEvents: 'box-none',
+    };
+  });
   return (
     <View
+      testID={tucked() ? 'computer-stage-tuck-container' : 'computer-stage-container'}
       accessibilityLabel={tr('computer.title')}
       pan={{ x: offsetX, y: offsetY }}
       onPanEnd={(event) => {
         if (event.cancelled) {
-          returnHome();
+          settleOffset(undefined, tucked() ? TUCK_SPRING : SETTLE_SPRING);
           return;
         }
-        const previous = home(stage.corner());
-        const previousFront = front(stage.corner());
-        const { x, y } = event.value as { x: number; y: number };
-        const toLeft = previous.x + x + content().width / 2 < props.viewport.width / 2;
-        const toBottom = previous.y + y + content().height / 2 > props.viewport.height / 2;
-        stage.corner.set(
-          toBottom ? (toLeft ? 'bottom left' : 'bottom right') : toLeft ? 'top left' : 'top right',
+        const panOffset = { x: event.value?.x ?? 0, y: event.value?.y ?? 0 };
+        const translation = event.translation;
+        const velocity = event.velocity;
+
+        if (tucked()) {
+          const prevTab = tabPosition();
+          const edge = tuckEdge();
+          const outcome = resolveTuckedPanEnd({
+            corner: stage.corner(),
+            yRatio: effectiveTuckYRatio(),
+            viewport: props.viewport,
+            panOffset,
+            translation,
+            velocity,
+          });
+          if (outcome.kind === 'untuck') {
+            hovered.set(false);
+            focused.set(false);
+            stage.untuck(outcome.corner);
+            const nextSize = expandedContent();
+            const nextHome = expandedHome(stage.corner());
+            offsetX.set(
+              clamp(
+                edge === 'left'
+                  ? prevTab.x + panOffset.x - nextHome.x
+                  : prevTab.x + panOffset.x + TUCK_TAB_WIDTH - (nextHome.x + nextSize.width),
+                -120,
+                120,
+              ),
+            );
+            offsetY.set(
+              clamp(
+                prevTab.y + panOffset.y + TUCK_TAB_HEIGHT / 2 - (nextHome.y + nextSize.height / 2),
+                -72,
+                72,
+              ),
+            );
+            settleOffset(
+              { x: clamp(velocity.x, -900, 900), y: clamp(velocity.y, -900, 900) },
+              TUCK_SPRING,
+            );
+            return;
+          }
+          stage.corner.set(outcome.corner);
+          stage.setTuckYRatio(outcome.yRatio);
+          const nextTab = tuckTabPosition(edge, outcome.yRatio, props.viewport);
+          offsetX.set(panOffset.x);
+          offsetY.set(prevTab.y + panOffset.y - nextTab.y);
+          settleOffset(
+            { x: clamp(velocity.x, -600, 600), y: clamp(velocity.y, -600, 600) },
+            TUCK_SPRING,
+          );
+          return;
+        }
+
+        const prevCorner = stage.corner();
+        const prevSize = expandedContent();
+        const prevHome = expandedHome(prevCorner);
+        const prevFront = front(prevCorner);
+        const outcome = resolveExpandedPanEnd({
+          corner: prevCorner,
+          viewport: props.viewport,
+          contentSize: prevSize,
+          panOffset,
+          translation,
+          velocity,
+        });
+        if (outcome.kind === 'tuck') {
+          const releaseCenterY = prevHome.y + panOffset.y + prevSize.height / 2;
+          hovered.set(false);
+          focused.set(false);
+          stage.tuck({ corner: outcome.corner, yRatio: outcome.yRatio });
+          const nextTab = tuckTabPosition(outcome.edge, outcome.yRatio, props.viewport);
+          offsetX.set(outcome.edge === 'left' ? -TUCK_TAB_WIDTH * 0.65 : TUCK_TAB_WIDTH * 0.65);
+          offsetY.set(clamp(releaseCenterY - (nextTab.y + TUCK_TAB_HEIGHT / 2), -48, 48));
+          settleOffset(
+            {
+              x: clamp(velocity.x * 0.25, -450, 450),
+              y: clamp(velocity.y * 0.25, -450, 450),
+            },
+            TUCK_SPRING,
+          );
+          return;
+        }
+
+        stage.corner.set(outcome.corner);
+        const nextFront = front(stage.corner());
+        offsetX.set(panOffset.x + prevFront.x - nextFront.x);
+        offsetY.set(panOffset.y + prevFront.y - nextFront.y);
+        settleOffset(
+          { x: clamp(velocity.x, -1200, 1200), y: clamp(velocity.y, -1200, 1200) },
+          SETTLE_SPRING,
         );
-        const next = front(stage.corner());
-        offsetX.set(x + previousFront.x - next.x);
-        offsetY.set(y + previousFront.y - next.y);
-        returnHome();
       }}
-      style={{
-        position: 'absolute',
-        top: bottom() ? undefined : 8,
-        bottom: bottom() ? 8 : undefined,
-        left: left() ? 8 : undefined,
-        right: left() ? undefined : 8,
-        zIndex: 10,
-        translate: [offsetX, offsetY],
-        width: content().width,
-        height: content().height,
-        padding: present() ? 16 : 0,
-        pointerEvents: 'box-none',
-      }}
+      style={containerStyle()}
     >
       <If when={present()}>
         <View
@@ -247,19 +562,82 @@ export function ComputerStage(props: {
           onFocus={() => focused.set(true)}
           onBlur={() => focused.set(false)}
           style={{
+            flexGrow: 1,
             maxWidth: '100%',
+            position: 'relative',
             pointerEvents: 'box-none',
           }}
         >
-          <If when={!stage.hidden() && candidates().length > 0}>
+          <If when={tucked()}>
+            <Button
+              testID="computer-stage-tuck-handle"
+              emphasis="bare"
+              accessibilityLabel={tuckAccessibilityLabel()}
+              tooltip={tuckAccessibilityLabel()}
+              tooltipPlacement={tuckEdge() === 'left' ? 'right' : 'left'}
+              onPress={inputAction(untuckFromTab, null)}
+              hitSlop={{
+                top: 10,
+                bottom: 10,
+                left: tuckEdge() === 'right' ? 14 : 0,
+                right: tuckEdge() === 'left' ? 14 : 0,
+              }}
+              style={tuckTabStyle()}
+              hoverStyle={{ backgroundColor: tuckAppearance().hoverBackground }}
+              activeStyle={{ opacity: 0.85 }}
+              focusStyle={resolveFocusRingStyle(theme())}
+            >
+              <If when={tuckAppearance().accentBarColor !== null}>
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: 14,
+                    bottom: 14,
+                    left: tuckEdge() === 'left' ? 0 : undefined,
+                    right: tuckEdge() === 'right' ? 0 : undefined,
+                    width: 2.5,
+                    borderRadius: 1.5,
+                    backgroundColor: tuckAppearance().accentBarColor ?? 'transparent',
+                    pointerEvents: 'none',
+                  }}
+                />
+              </If>
+              <If when={showTuckDot()}>
+                <StatusDot
+                  testID="computer-stage-tuck-dot"
+                  surface="floating"
+                  tone={
+                    attention() === 'error'
+                      ? 'danger'
+                      : attention() === 'waiting'
+                        ? 'warning'
+                        : 'accent'
+                  }
+                />
+              </If>
+              <Icon
+                name={tuckEdge() === 'left' ? 'right' : 'back'}
+                size={15}
+                color={tuckAppearance().arrowColor}
+              />
+            </Button>
+          </If>
+          <If when={!tucked() && candidates().length > 0}>
             <View
               style={{
                 width: layout().width,
                 height: layout().height,
-                position: 'relative',
+                position: 'absolute',
+                top: bottom() ? undefined : 0,
+                bottom: bottom() ? 0 : undefined,
+                left: left() ? 0 : undefined,
+                right: left() ? undefined : 0,
                 pointerEvents: 'box-none',
               }}
             >
+              <If when={multiCardBridgeStyle() !== null}>
+                <View style={multiCardBridgeStyle()!} />
+              </If>
               <Each
                 of={stage.targets()}
                 key={(target) => JSON.stringify([target.id, target.revision])}
@@ -292,6 +670,7 @@ export function ComputerStage(props: {
                   return (
                     <If when={size() !== undefined}>
                       <Button
+                        testID={selected() ? 'computer-stage-front-card' : undefined}
                         emphasis="bare"
                         accessibilityLabel={target().title}
                         onLayout={startEntrance}
@@ -311,8 +690,12 @@ export function ComputerStage(props: {
                           transform: [{ scale }],
                           padding: 0,
                           alignItems: 'stretch',
+                          overflow: 'hidden',
                           backgroundColor: theme().colors.background,
-                          borderRadius: resolveThemeNominalRadius(theme(), 16),
+                          borderWidth: theme().geometry.lineWidth,
+                          borderColor: theme().colors.lineSoft,
+                          borderRadius: resolveThemeNominalRadius(theme(), 14),
+                          borderCurve: 'continuous',
                           ...(theme().terminal || theme().geometry.elevation === 'flat'
                             ? {}
                             : {
@@ -324,14 +707,13 @@ export function ComputerStage(props: {
                           transitionDuration: reduceMotion() ? 0 : 200,
                           transitionTimingFunction: 'ease-out',
                         }}
-                        hoverStyle={{ opacity: 0.95 }}
-                        activeStyle={{ opacity: 0.85 }}
+                        hoverStyle={{ opacity: 0.96 }}
+                        activeStyle={{ opacity: 0.88 }}
                         focusStyle={resolveFocusRingStyle(theme())}
                       >
                         <View
                           style={{
                             flexGrow: 1,
-                            borderRadius: resolveThemeNominalRadius(theme(), 16),
                             overflow: 'hidden',
                             filter: visible() || reduceMotion() ? 'blur(0px)' : 'blur(18px)',
                             transitionProperty: 'filter',
@@ -348,180 +730,151 @@ export function ComputerStage(props: {
               </Each>
             </View>
           </If>
-          <If when={stage.finished() && stage.hidden()}>
-            <Button
-              emphasis="bare"
-              accessibilityLabel={tr('Preview')}
-              onPress={inputAction(stage.toggleHidden, null)}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 8,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingHorizontal: 12,
-                height: 34,
-                minHeight: 34,
-                borderRadius: resolveThemeNominalRadius(theme(), 17),
-                backgroundColor: theme().surfaces.floating.background,
-                borderWidth: theme().geometry.lineWidth,
-                borderColor: theme().colors.lineSoft,
-                ...(resolveFloatingElevation(theme())
-                  ? { boxShadow: resolveFloatingElevation(theme()) }
-                  : {}),
-              }}
-              hoverStyle={{ backgroundColor: theme().surfaces.floating.states.hover }}
-              activeStyle={{ opacity: 0.8 }}
-              focusStyle={resolveFocusRingStyle(theme())}
-            >
-              <Icon name="check" size={14} color={floatingTone('accentText')} />
-              <Text style={{ fontSize: FONT_SIZES.caption, color: floatingTone('secondary') }}>
-                {tr('computer.title')}
-              </Text>
-              <Icon name="expand" size={14} color={floatingTone('secondary')} />
-            </Button>
-          </If>
-          <If when={!stage.finished() || (!stage.hidden() && ready().length > 0)}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 2,
-                flexWrap: 'wrap',
-                position: 'absolute',
-                ...toolbarPosition(),
-                zIndex: 6,
-                padding: 4,
-                borderRadius: resolveThemeNominalRadius(theme(), 10),
-                // It floats over the conversation, so it is drawn as what floats is.
-                backgroundColor: theme().surfaces.floating.background,
-                borderWidth: theme().geometry.lineWidth,
-                borderColor: theme().colors.lineSoft,
-                ...(resolveFloatingElevation(theme())
-                  ? { boxShadow: resolveFloatingElevation(theme()) }
-                  : {}),
-                opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
-                transitionProperty: 'opacity',
-                transitionDuration: reduceMotion() ? 0 : 150,
-                justifyContent: 'flex-end',
-                pointerEvents:
-                  stage.hidden() || error() || ready().length === 0 || controls() ? 'auto' : 'none',
-              }}
-            >
-              <If when={!stage.finished() && (stage.hidden() || ready().length === 0 || error())}>
-                <View
-                  style={{
-                    maxWidth: 300,
-                    gap: 4,
-                    padding: 8,
-                  }}
-                >
-                  <Text
+          <If when={!tucked() && (!stage.finished() || ready().length > 0)}>
+            <View testID="computer-stage-toolbar-bridge" style={toolbarBridgeStyle()}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 2,
+                  maxWidth: '100%',
+                  minHeight: TOOLBAR_HEIGHT,
+                  padding: 3,
+                  paddingLeft: presented() !== null ? 8 : 3,
+                  borderRadius: resolveThemeNominalRadius(theme(), 10),
+                  borderCurve: 'continuous',
+                  // It floats over the conversation, so it is drawn as what floats is.
+                  backgroundColor: theme().surfaces.floating.background,
+                  borderWidth: theme().geometry.lineWidth,
+                  borderColor: theme().colors.lineSoft,
+                  ...(resolveFloatingElevation(theme())
+                    ? { boxShadow: resolveFloatingElevation(theme()) }
+                    : {}),
+                  opacity: toolbarInteractive() ? 1 : 0,
+                  transitionProperty: 'opacity',
+                  transitionDuration: reduceMotion() ? 0 : 150,
+                  justifyContent: 'flex-end',
+                  pointerEvents: toolbarInteractive() ? 'auto' : 'none',
+                }}
+              >
+                <If when={!stage.finished() && (ready().length === 0 || error())}>
+                  <View
                     style={{
-                      fontSize: FONT_SIZES.caption,
-                      color: error() ? floatingTone('warning') : floatingTone('secondary'),
+                      flexShrink: 1,
+                      minWidth: 0,
+                      gap: 4,
+                      paddingHorizontal: 6,
+                      paddingVertical: 4,
                     }}
                   >
-                    {tr(
-                      stage.hidden()
-                        ? 'computer.title'
-                        : error()
-                          ? 'computer.live_view_unavailable'
-                          : 'computer.waiting_for_live_frame',
-                    )}
-                  </Text>
-                  <If when={!stage.hidden() && error()}>
                     <Text
                       style={{
-                        fontSize: FONT_SIZES.micro,
-                        color: resolveReadableToneForeground(
-                          theme().surfaces.floating.foregrounds.secondary,
-                          theme().surfaces.floating.background,
-                          theme(),
-                        ),
-                        numberOfLines: 3,
+                        fontSize: FONT_SIZES.caption,
+                        color: error() ? floatingTone('warning') : floatingTone('secondary'),
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
                       }}
                     >
-                      {error()}
+                      {tr(
+                        error()
+                          ? 'computer.live_view_unavailable'
+                          : 'computer.waiting_for_live_frame',
+                      )}
                     </Text>
-                  </If>
-                </View>
-              </If>
-              <If when={!stage.finished() && !stage.hidden() && error()}>
-                <Button
-                  emphasis="quiet"
-                  accessibilityLabel={tr('computer.retry_live_view')}
-                  onPress={stage.retry}
-                  style={iconButton()}
-                  focusStyle={resolveFocusRingStyle(theme())}
-                >
-                  <Icon name="refresh" size={14} color={floatingTone('secondary')} />
-                </Button>
-              </If>
-              <If when={!stage.hidden() && presented() !== null}>
-                <Text
-                  style={{
-                    fontSize: FONT_SIZES.micro,
-                    color: floatingTone('secondary'),
-                    maxWidth: 120,
-                    flexShrink: 1,
-                    numberOfLines: 1,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {stage.targets().find((target) => target.id === presented())?.title}
-                </Text>
-                <If when={stage.live()}>
+                    <If when={error()}>
+                      <Text
+                        style={{
+                          fontSize: FONT_SIZES.micro,
+                          color: resolveReadableToneForeground(
+                            theme().surfaces.floating.foregrounds.secondary,
+                            theme().surfaces.floating.background,
+                            theme(),
+                          ),
+                          numberOfLines: 2,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {error()}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
+                <If when={!stage.finished() && error()}>
                   <Button
+                    testID="computer-stage-retry-button"
                     emphasis="quiet"
-                    accessibilityLabel={tr(
-                      stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target',
-                    )}
-                    onPress={inputAction(stage.togglePin, null)}
+                    accessibilityLabel={tr('computer.retry_live_view')}
+                    onPress={stage.retry}
                     style={iconButton()}
                     focusStyle={resolveFocusRingStyle(theme())}
                   >
-                    <Icon
-                      name="pin"
-                      size={14}
-                      color={
-                        stage.pinned() ? floatingTone('accentText') : floatingTone('secondary')
-                      }
-                    />
+                    <Icon name="refresh" size={14} color={floatingTone('secondary')} />
                   </Button>
-                  <If when={!stage.following()}>
+                </If>
+                <If when={presented() !== null}>
+                  <Text
+                    style={{
+                      fontSize: FONT_SIZES.micro,
+                      color: floatingTone('secondary'),
+                      maxWidth: 160,
+                      minWidth: 0,
+                      flexShrink: 1,
+                      paddingRight: 4,
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {stage.targets().find((target) => target.id === presented())?.title}
+                  </Text>
+                  <If when={stage.live()}>
                     <Button
                       emphasis="quiet"
-                      accessibilityLabel={tr('computer.follow_agent')}
-                      onPress={inputAction(stage.follow, null)}
+                      accessibilityLabel={tr(
+                        stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target',
+                      )}
+                      tooltip={tr(stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target')}
+                      onPress={inputAction(stage.togglePin, null)}
                       style={iconButton()}
                       focusStyle={resolveFocusRingStyle(theme())}
                     >
-                      <Icon name="play" size={14} color={floatingTone('secondary')} />
+                      <Icon
+                        name="pin"
+                        size={14}
+                        color={
+                          stage.pinned() ? floatingTone('accentText') : floatingTone('secondary')
+                        }
+                      />
                     </Button>
+                    <If when={!stage.following()}>
+                      <Button
+                        emphasis="quiet"
+                        accessibilityLabel={tr('computer.follow_agent')}
+                        tooltip={tr('computer.follow_agent')}
+                        onPress={inputAction(stage.follow, null)}
+                        style={iconButton()}
+                        focusStyle={resolveFocusRingStyle(theme())}
+                      >
+                        <Icon name="play" size={14} color={floatingTone('secondary')} />
+                      </Button>
+                    </If>
                   </If>
                 </If>
-              </If>
-              <Button
-                emphasis="quiet"
-                accessibilityLabel={tr(
-                  stage.finished()
-                    ? 'Collapse'
-                    : stage.hidden()
-                      ? 'computer.show_live_view'
-                      : 'computer.hide_live_view',
-                )}
-                onPress={inputAction(stage.toggleHidden, null)}
-                style={iconButton()}
-                focusStyle={resolveFocusRingStyle(theme())}
-              >
-                <Icon
-                  name={stage.hidden() ? 'expand' : 'close'}
-                  size={14}
-                  color={floatingTone('secondary')}
-                />
-              </Button>
+                <Button
+                  testID="computer-stage-tuck-button"
+                  emphasis="quiet"
+                  accessibilityLabel={tr('computer.tuck_to_edge')}
+                  tooltip={tr('computer.tuck_to_edge')}
+                  onPress={inputAction(tuckFromButton, null)}
+                  style={iconButton()}
+                  focusStyle={resolveFocusRingStyle(theme())}
+                >
+                  <Icon
+                    name={left() ? 'sidebarCollapse' : 'panelRightClose'}
+                    size={14}
+                    color={floatingTone('secondary')}
+                  />
+                </Button>
+              </View>
             </View>
           </If>
         </View>

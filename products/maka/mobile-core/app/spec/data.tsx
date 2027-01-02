@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Scroll, signal, Text, token, View } from 'nsh';
+import { computed, Scroll, signal, Text, token, View, windowSize } from 'nsh';
 import { Line, Plot } from 'nsh/base/plot';
 import type {
   SpecComponentRegistry,
@@ -79,7 +79,10 @@ function table({ props: p }: SpecElementRenderContext) {
         : undefined;
     });
     const flexible = fixed.filter((value) => value === undefined).length;
-    const remaining = width() - fixed.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+    const measuredWidth = width();
+    const availableWidth =
+      measuredWidth > 0 ? measuredWidth : Math.max(0, windowSize().width - spacing.pageX * 2);
+    const remaining = availableWidth - fixed.reduce<number>((sum, value) => sum + (value ?? 0), 0);
     const flexibleWidth = Math.max(spacing.rowMinHeight, remaining / (flexible || 1));
     return rawColumns.map((raw, i) => {
       const c = record(raw) ? raw : {};
@@ -190,7 +193,17 @@ function progress({ props: p, element }: SpecElementRenderContext) {
           <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
             {str(p().label)}
           </Text>
-          <Detail value={show() ? percent() : ''} />
+          <If when={show() && percent()}>
+            <Text
+              style={{
+                ...type.footnote,
+                color: token('muted-foreground'),
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              {percent()}
+            </Text>
+          </If>
         </View>
       </If>
       <View style={{ backgroundColor: token('surface-muted'), borderRadius: 4 }}>

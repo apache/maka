@@ -7448,6 +7448,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -8537,6 +8538,7 @@ dependencies = [
  "maka-web-api",
  "maka-workspace-api",
  "maka-workspace-support",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

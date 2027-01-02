@@ -30,10 +30,24 @@ import {
   remember,
   serializePinnedEntries,
   TEXT_FORMAT,
+  textEntryTitle,
   togglePin,
   trimHistory,
 } from './history.ts';
 import { createClipboardStore } from './store.ts';
+
+test('text titles collapse whitespace before the 200-unit cutoff', () => {
+  for (const text of [
+    '',
+    '\t\n'.repeat(1_000),
+    ' '.repeat(600) + 'a\r\n\tb\u00a0c ',
+    'x'.repeat(199) + ' '.repeat(500) + 'end',
+    'x'.repeat(199) + '😀',
+    'a  b '.repeat(1_000),
+  ]) {
+    assert.equal(textEntryTitle(text), text.replace(/\s+/g, ' ').trim().slice(0, 200));
+  }
+});
 
 function textEntry(id, text, copiedAt, extra = {}) {
   return {

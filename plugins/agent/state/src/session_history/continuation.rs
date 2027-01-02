@@ -32,11 +32,11 @@ pub struct ContinuationSource {
 
 impl SessionHistory {
     pub async fn successor(&self, source: RunId) -> Result<Option<RunId>, StoreError> {
-        self.query_hot(Successor(self.namespace.clone(), source))
+        self.query_explicit_thaw_required(Successor(self.namespace.clone(), source))
             .await
     }
     pub async fn ancestry_root(&self, run: RunId) -> Result<RunId, StoreError> {
-        self.query_hot(AncestryRoot(self.namespace.clone(), run))
+        self.query_explicit_thaw_required(AncestryRoot(self.namespace.clone(), run))
             .await
     }
     pub async fn continuation_source(
@@ -44,7 +44,7 @@ impl SessionHistory {
         source: RunId,
         through: u64,
     ) -> Result<ContinuationSource, StoreError> {
-        self.query_hot(ReadContinuationSource(
+        self.query_explicit_thaw_required(ReadContinuationSource(
             self.namespace.clone(),
             source,
             through,

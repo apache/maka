@@ -59,7 +59,8 @@ import {
   openHostBaka,
   type ScopedSession,
 } from '../../state/sessions';
-import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
+import { pendingForHost, pendingSummary } from '../../state/inbox';
+import { pendingBadge, pendingStatus } from '../inbox/pendingLabel';
 import { motion, spacing, type } from '../../theme/tokens';
 import { ActionButton, Icon, StatusDot, useLiquidGlass } from '../../ui';
 import { bakaReadTarget } from './chatListSelection';
@@ -69,15 +70,17 @@ export function chatsButton(onPress: () => void) {
 }
 
 export function pendingButton(onPress: () => void) {
-  const count = totalPendingCount();
-  const badge = count ? formatCount(count) : undefined;
+  const count = pendingSummary().count;
+  const badge = pendingBadge();
+  const status = pendingStatus();
   return {
     key: 'pending',
-    symbol: count ? 'tray.full.fill' : 'tray',
+    symbol: count ? 'tray.full.fill' : status ? 'tray.and.arrow.down' : 'tray',
     badge,
-    label:
-      badge && Number.parseInt(platform.version, 10) < 26
-        ? tr('Pending') + ' (' + badge + ')'
+    label: status
+      ? tr('Pending') + ' · ' + status
+      : count
+        ? tr('Pending') + ' (' + formatCount(count) + ')'
         : tr('Pending'),
     onPress,
   };
@@ -188,8 +191,6 @@ export function BakaTitle(props: {
   const avatarOpacity = () => (busyConnection() ? (reduceMotion() ? 0.65 : 0.6) : 1);
   const subtitle = () => ({
     ...type.caption,
-    fontSize: 10.5,
-    lineHeight: 14,
     letterSpacing: -0.25,
     color: token('glass-muted'),
     numberOfLines: 1,
@@ -246,10 +247,12 @@ export function BakaTitle(props: {
           label: '',
           inline: true,
           items: savedHosts().map((host) => {
-            const waiting = pendingCountForHost(host.rootId);
+            const waiting = pendingForHost(host.rootId);
             const status = [hostStatusText(host.rootId)];
             if (unreadElsewhere().has(host.rootId)) status.push(tr('Unread'));
-            if (waiting) status.push(tr('{count} waiting', { count: waiting }));
+            if (waiting.kind === 'ready' && waiting.count)
+              status.push(tr('{count} waiting', { count: waiting.count }));
+            if (waiting.kind === 'failed') status.push(tr('Could not sync Pending'));
             return {
               id: host.rootId,
               label: host.hostName,
@@ -274,7 +277,7 @@ export function BakaTitle(props: {
           ? [{ id: 'automations', label: tr('Automations'), icon: 'clock' }]
           : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
-        { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
+        { id: 'settings', label: tr('Settings'), icon: 'gearshape' },
       ]}
       onSelect={({ id }) => {
         if (id.startsWith('read:')) void markRead(id);

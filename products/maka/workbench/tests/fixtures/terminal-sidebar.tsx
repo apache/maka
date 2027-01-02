@@ -104,6 +104,7 @@ const page = () => ({
   revision: String(shells.map((s) => s.result.revision)),
 });
 let notifyList: (() => void) | undefined;
+const watchStreams = new Map<string, ReturnType<typeof stream>>();
 function exit(ref: string, code: number) {
   const index = shells.findIndex((s) => s.result.ref === ref);
   const shell = shells[index]!;
@@ -220,11 +221,37 @@ const host = {
       service === 'terminal' &&
       method === 'read' &&
       input.sessionId === sessionId &&
-      'ref' in input &&
-      input.ref === finished.result.ref
-    )
-      return completed(finished);
+      'ref' in input
+    ) {
+      const found = shells.find((s) => s.result.ref === input.ref);
+      if (found) return completed(found);
+    }
     if (service === 'terminal' && method === 'list') return completed(page());
+    if (service === 'terminal' && method === 'control') {
+      const ctrl = input as unknown as {
+        controller: { target: { ref: string }; controllerId: string };
+        sequence: number;
+        size?: { cols: number; rows: number };
+        input?: string;
+        actions?: Array<{ type: string; key?: string; modifiers?: string[] }>;
+      };
+      if (ctrl.size) fixture.post('resize', ctrl.size);
+      if ('input' in ctrl || 'actions' in ctrl) fixture.post('control', ctrl);
+      const ref = ctrl.controller.target.ref;
+      if (typeof ctrl.input === 'string') {
+        if (ctrl.input.includes('\r')) received.set(`${++keyboardEvents}: Enter reached ${ref}`);
+        if (ctrl.input.includes('\x03')) received.set(`Interrupt reached ${ref}`);
+        if (ctrl.input.includes('\x17')) received.set(`Word delete reached ${ref}`);
+      }
+      for (const action of ctrl.actions ?? []) {
+        if (action.type === 'key' && action.key === 'enter')
+          received.set(`${++keyboardEvents}: Enter reached ${ref}`);
+        if (action.type === 'key' && action.key === 'c' && action.modifiers?.includes('ctrl'))
+          received.set(`Interrupt reached ${ref}`);
+        if (action.type === 'paste' && gate && !delayed) await gate;
+      }
+      return completed({ sequence: ctrl.sequence, controllerId: ctrl.controller.controllerId });
+    }
     throw new Error(`Unexpected query ${service}.${method}`);
   },
   async subscribe(service: string, method: string, input: any) {
@@ -244,12 +271,24 @@ const host = {
         },
       };
     }
-    if (method === 'watch') return stream(shells.find((s) => s.result.ref === input.ref));
+    if (method === 'watch') {
+      const current = shells.find((s) => s.result.ref === input.ref);
+      const s = stream(current);
+      watchStreams.set(input.ref, s);
+      return {
+        ...s,
+        close() {
+          if (watchStreams.get(input.ref) === s) watchStreams.delete(input.ref);
+          return s.close();
+        },
+      };
+    }
     if (method === 'acquire') {
       fixture.post('acquire', input);
       const shell = shells.find((shell) => shell.result.ref === input.ref);
       if (!shell) throw new Error('Unknown terminal');
-      if (shell.initiator === 'agent') throw new Error('Agent terminal must remain read-only');
+      if (shell.initiator === 'agent' && !shell.result.awaitingInput)
+        throw new Error('Agent terminal must remain read-only');
       if (shell.result.status === 'starting') throw new Error('Terminal is not ready');
       if (shell.result.status !== 'running') throw new Error('Active PTY is not available');
       if (occupied || controlled.has(input.ref))
@@ -395,26 +434,6 @@ const host = {
             }
             break;
           }
-          case 'control': {
-            if (input.size) fixture.post('resize', input.size);
-            if ('input' in input || 'actions' in input) fixture.post('control', input);
-            const ref = input.controller.target.ref;
-            if (typeof input.input === 'string') {
-              if (input.input.includes('\r'))
-                received.set(`${++keyboardEvents}: Enter reached ${ref}`);
-              if (input.input.includes('\x03')) received.set(`Interrupt reached ${ref}`);
-              if (input.input.includes('\x17')) received.set(`Word delete reached ${ref}`);
-            }
-            for (const action of input.actions ?? []) {
-              if (action.type === 'key' && action.key === 'enter')
-                received.set(`${++keyboardEvents}: Enter reached ${ref}`);
-              if (action.type === 'key' && action.key === 'c' && action.modifiers?.includes('ctrl'))
-                received.set(`Interrupt reached ${ref}`);
-              if (action.type === 'paste' && gate && !delayed) await gate;
-            }
-            value = { sequence: input.sequence, controllerId: input.controller.controllerId };
-            break;
-          }
           case 'release':
             if (delayed === 'release' || delayed === 'failed-release') {
               const fail = delayed === 'failed-release';
@@ -462,6 +481,23 @@ function Fixture() {
   });
   fixture.on('failed-start-receipt', (value: boolean) => {
     failedStartReceipt = value;
+  });
+  fixture.on(
+    'agent-awaiting',
+    (payload: { ref: string; awaitingInput?: ResourceUpdate['result']['awaitingInput'] }) => {
+      const index = shells.findIndex((s) => s.result.ref === payload.ref);
+      if (index < 0) return;
+      const prev = shells[index]!;
+      const result = { ...prev.result };
+      if (payload.awaitingInput) result.awaitingInput = payload.awaitingInput;
+      else delete result.awaitingInput;
+      const updated: ResourceUpdate = { ...prev, result };
+      shells[index] = updated;
+      watchStreams.get(payload.ref)?.emit(updated);
+    },
+  );
+  fixture.on('open-agent-terminal', (ref: string) => {
+    void resources.openAgentTerminal({ sessionId, ref }, () => false);
   });
   const blocked = signal(false);
   fixture.on('blocked', (value: boolean) => blocked.set(value));

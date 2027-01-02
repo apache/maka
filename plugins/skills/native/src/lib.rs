@@ -1563,6 +1563,7 @@ mod plugin_skills_tests {
             ("references/layout-and-data.md", "**Card**"),
             ("references/charts-and-overlays.md", "**LineChart**"),
             ("references/forms-and-actions.md", "**Button**"),
+            ("references/engineering-primitives.md", "FlowDiagram"),
         ] {
             assert!(gen_instructions.contains(path));
             let res = call_skills(

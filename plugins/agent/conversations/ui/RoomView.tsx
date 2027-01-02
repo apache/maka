@@ -240,6 +240,9 @@ export function RoomView(props: {
     },
     openLink: resources.openLink,
     openAttachment: resources.openAttachment,
+    openFileSourceRef: resources.openFileSourceRef,
+    openDiffSourceRef: resources.openDiffSourceRef,
+    openOverlay: resources.openOverlay,
   });
   if (props.registerFind) {
     const canFind = () => input.visible() && !input.blocked?.();
@@ -344,6 +347,14 @@ export function RoomView(props: {
               resources={resources}
               docked={docked()}
               sidebarDocked={navigationDocked()}
+              openBesideSession={
+                canOpenSide() && !input.blocked()
+                  ? (targetSessionId) => {
+                      openBeside(targetSessionId);
+                      return true;
+                    }
+                  : undefined
+              }
             />
           )}
         </Each>

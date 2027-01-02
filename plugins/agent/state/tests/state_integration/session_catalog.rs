@@ -2384,10 +2384,20 @@ async fn cold_archived_historical_session_preserves_sort_order_across_v100_upgra
         vec!["s_mid", "s_cut", "s_src"]
     );
 
-    // Thaw s_cut by reading its history and verify sort order & activity_at stay identical.
     let cut_history = store.session_history(owner.clone(), "s_cut".into());
     let cut = cut_history.capture().await.unwrap();
     let _ = cut_history.latest(&cut).await.unwrap();
+    assert!(
+        data.query(ReadArchiveAndActivity(owner_json.clone(), "s_cut".into()))
+            .await
+            .unwrap()
+            .0
+    );
+    assert!(
+        maka_agent_state::cold_archive::ensure_thawed(&data, &owner, "s_cut")
+            .await
+            .unwrap()
+    );
     let (archived_after, activity_after) = data
         .query(ReadArchiveAndActivity(owner_json, "s_cut".into()))
         .await

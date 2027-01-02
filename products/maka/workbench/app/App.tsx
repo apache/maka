@@ -2608,8 +2608,8 @@ function App(
     rootId,
     roots,
     mentionWindow: rootCatalog.mentionWindow,
-    searchAgents: (rootId, query) =>
-      searchRoomAgents((input) => rootClient(rootId).query('agent', 'list', input), query),
+    searchAgents: (rootId, query, picker) =>
+      searchRoomAgents((input) => rootClient(rootId).query('agent', 'list', input), query, picker),
     async sessionMetadata(rootId, sessionIds) {
       if (sessionIds.length === 0) return [];
       const sessions = [];

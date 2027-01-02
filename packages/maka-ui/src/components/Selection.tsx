@@ -518,6 +518,7 @@ export function SegmentedControl<T extends string = string>(
                 borderColor: recipe().wellBorderColor,
               }
             : {}),
+          ...(recipe().wellBoxShadow ? { boxShadow: recipe().wellBoxShadow } : {}),
           ...(props.fullWidth ? { width: '100%' } : { alignSelf: 'flex-start' }),
         },
         props.style,
@@ -591,7 +592,7 @@ export function SegmentedControl<T extends string = string>(
                   {
                     fontSize: labelSize(),
                     lineHeight: proportionalLineHeight(labelSize(), theme().terminal),
-                    fontWeight: isSelected() ? FONT_WEIGHTS.medium : FONT_WEIGHTS.regular,
+                    fontWeight: FONT_WEIGHTS.medium,
                     color: isSelected()
                       ? recipe().selectedForegroundColor
                       : recipe().unselectedForegroundColor,
@@ -608,7 +609,7 @@ export function SegmentedControl<T extends string = string>(
                     fontSize: countSize(),
                     lineHeight: proportionalLineHeight(countSize(), theme().terminal),
                     fontVariant: ['tabular-nums'],
-                    color: theme().colors.muted,
+                    color: recipe().countColor,
                   }}
                 >
                   {String(option().count)}

@@ -1207,12 +1207,12 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
                     "slug": "unauthenticated-fallback",
                     "name": "Unauthenticated Fallback",
                     "provider": {
-                        "packageId": "maka.providers",
-                        "entryId": "maka.providers",
+                        "packageId": "maka.codex",
+                        "entryId": "maka.codex",
                         "scope": "profile",
-                        "name": "openai-compatible"
+                        "name": "chatgpt"
                     },
-                    "configuration": { "baseUrl": "http://127.0.0.1:1" },
+                    "configuration": { "baseUrl": "https://chatgpt.com/backend-api/codex" },
                     "enabled": true,
                     "enabledModelIds": [MODEL],
                     "modelOverrides": { MODEL: { "contextWindow": 128000, "codeMode": false } }
@@ -1225,17 +1225,29 @@ async fn fallback_model_unavailable_or_unauthorized_silently_returns_none() {
     else {
         panic!("expected committed unauthenticated connection");
     };
-    enable_predictions(
-        &fx,
-        false,
-        Some(ModelSelection {
-            host_root_id: None,
-            connection_id: unauth_conn.connection_id,
-            model_id: MODEL.into(),
-            service_tier: None,
-        }),
-    )
-    .await;
+    let unauth_selection = ModelSelection {
+        host_root_id: None,
+        connection_id: unauth_conn.connection_id,
+        model_id: MODEL.into(),
+        service_tier: None,
+    };
+    assert!(
+        matches!(
+            crate::model::Source::select(
+                fx.owner.configuration.clone(),
+                fx.owner.catalog.clone(),
+                fx.owner.credentials.clone(),
+                unauth_selection.clone(),
+                None,
+                session.clone(),
+                fx.owner.revision.clone(),
+            )
+            .await,
+            Err(RunError::AuthenticationRequired)
+        ),
+        "unauthenticated chatgpt fallback must fail with RunError::AuthenticationRequired"
+    );
+    enable_predictions(&fx, false, Some(unauth_selection)).await;
     assert!(predict(&fx, &session, &turn_id).await["suggestion"].is_null());
 
     return_401.store(true, Ordering::SeqCst);

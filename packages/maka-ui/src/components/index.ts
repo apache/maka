@@ -22,6 +22,7 @@ export * from './useDelayedLoading.ts';
 export * from './Tooltip.tsx';
 export * from './Button.tsx';
 export * from './Surface.tsx';
+export * from './ScrollFade.tsx';
 export * from './Layout.tsx';
 export * from './Indicators.tsx';
 export * from './TextField.tsx';

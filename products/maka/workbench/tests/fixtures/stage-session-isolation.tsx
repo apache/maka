@@ -18,7 +18,7 @@
  */
 
 import { cleanup, mount, signal, Text, View } from 'nsh';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { CurrentFile } from '../../app/CurrentFile';
 import { createHost, HostProvider, type Host } from '../../app/host';

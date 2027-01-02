@@ -90,7 +90,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<CurrentModelContext>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.query_hot(ReadCurrentContext(self.clone(), cut.clone()))
+            self.query_explicit_thaw_required(ReadCurrentContext(self.clone(), cut.clone()))
         })
         .await
     }
@@ -101,7 +101,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<SessionModelMetrics>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.query_hot(ReadMetrics(self.clone(), cut.clone()))
+            self.query_explicit_thaw_required(ReadMetrics(self.clone(), cut.clone()))
         })
         .await
     }
@@ -111,7 +111,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<ModelCalibrationSample>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.query_hot(ReadCalibration(self.clone(), cut.clone()))
+            self.query_explicit_thaw_required(ReadCalibration(self.clone(), cut.clone()))
         })
         .await
     }
@@ -198,7 +198,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .query_hot(ReadMainModelUsage(
+                    .query_explicit_thaw_required(ReadMainModelUsage(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -233,12 +233,14 @@ impl HistoryDataSource {
     ) -> Result<ModelRequestTracePage, StoreError> {
         let query = ReadRequestTraces(self.clone(), run, after, limit);
         match self {
-            Self::Live { history, .. } => match history.query_hot(query).await? {
-                IndexedRead::Ready(page) => Ok(page),
-                IndexedRead::NeedsRebuild(_) => Err(invalid(
-                    "live request traces unexpectedly requested snapshot rebuild",
-                )),
-            },
+            Self::Live { history, .. } => {
+                match history.query_explicit_thaw_required(query).await? {
+                    IndexedRead::Ready(page) => Ok(page),
+                    IndexedRead::NeedsRebuild(_) => Err(invalid(
+                        "live request traces unexpectedly requested snapshot rebuild",
+                    )),
+                }
+            }
             Self::Snapshot(snapshot) => snapshot.query_request_traces(query, stop).await,
         }
     }
@@ -251,12 +253,14 @@ impl HistoryDataSource {
     ) -> Result<Option<ModelRequestTrace>, StoreError> {
         let query = ReadRequestTraceByAttempt(self.clone(), run, attempt);
         match self {
-            Self::Live { history, .. } => match history.query_hot(query).await? {
-                IndexedRead::Ready(trace) => Ok(trace),
-                IndexedRead::NeedsRebuild(_) => Err(invalid(
-                    "live request trace lookup unexpectedly requested snapshot rebuild",
-                )),
-            },
+            Self::Live { history, .. } => {
+                match history.query_explicit_thaw_required(query).await? {
+                    IndexedRead::Ready(trace) => Ok(trace),
+                    IndexedRead::NeedsRebuild(_) => Err(invalid(
+                        "live request trace lookup unexpectedly requested snapshot rebuild",
+                    )),
+                }
+            }
             Self::Snapshot(snapshot) => snapshot.query_request_trace_by_attempt(query, stop).await,
         }
     }

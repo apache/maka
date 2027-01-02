@@ -34,6 +34,12 @@ import type { SelectionConversation } from './workspace-view.js';
 export type * from './composer-view.js';
 export * from './workspace-view.js';
 
+export interface RoomAgentPicker {
+  excluded: ReadonlySet<string>;
+  limit: number;
+  current(): boolean;
+}
+
 export interface RoomDirectory {
   rootId(): string;
   roots(): readonly {
@@ -42,7 +48,7 @@ export interface RoomDirectory {
     connected: boolean;
     endpoints: readonly string[];
   }[];
-  searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  searchAgents(rootId: string, query: string, picker?: RoomAgentPicker): Promise<AgentSession[]>;
   mentionWindow(rootId: string): Promise<{
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;

@@ -45,6 +45,7 @@ import { type Host, HostProvider } from '../../app/host';
 import type { Browsing, BrowserProject, BrowserScope, BrowserSession } from '../../app/browsing';
 import { Icon, isIconName } from '../../app/Icon';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+import { createSidebarPreferencesOwner } from '../../app/sidebarPreferences';
 import { WorkspaceBrowser } from '../../app/WorkspaceBrowser';
 
 type SidebarThemeMode = 'light' | 'dark' | 'paper-mixed';
@@ -168,6 +169,29 @@ function Fixture() {
   const visible = signal(true);
   nshHost.on('sidebar-visible', (value: unknown) => visible.set(value === true));
   const selected = signal<string | null>('s-selected');
+  const reopenedPreferences = signal('');
+  nshHost.on('queue-sidebar-change', async () => {
+    let saved: string | null = null;
+    let writes = 0;
+    const storage = {
+      getItem: async () => saved,
+      async setItem(_key: string, value: string): Promise<void> {
+        if (++writes === 1) {
+          owner.setConversationsCollapsed(true);
+          throw new Error('temporary write failure');
+        }
+        saved = value;
+      },
+    };
+    const owner = createSidebarPreferencesOwner(storage);
+    owner.setSortMode('time');
+    await owner.whenIdle().catch(() => {});
+    const reopened = createSidebarPreferencesOwner(storage);
+    await reopened.initialize();
+    reopenedPreferences.set(
+      `saved:${reopened.sortMode()}:${reopened.conversationsCollapsed()}:${writes}`,
+    );
+  });
   const beside = signal<string[]>([]);
   const sessions = signal<BrowserSession[]>([
     makeSession('s-selected', 'Selected conversation', baseNow - 60_000),
@@ -286,6 +310,9 @@ function Fixture() {
         >
           <Text>{'selected:' + (selected() ?? '')}</Text>
           <Text>{'beside:' + beside().join(',')}</Text>
+          <If when={reopenedPreferences()}>
+            <Text>{reopenedPreferences()}</Text>
+          </If>
           <Text testID="sidebar-theme-probe">{themeProbe()}</Text>
           <WorkspaceBrowser
             browsing={browsing}

@@ -335,7 +335,17 @@ impl super::driver::NativeDriver {
         } else {
             maka_agent_facts::memory::MemoryAdmission::Unknown
         };
-        if let Some(memory) = &memory {
+        if let Some(memory) = &memory
+            && !memory.entries.is_empty()
+        {
+            let target_catalog = target_tools.as_catalog();
+            let target_catalog = target_catalog.select(|name| {
+                selection.direct_only.contains(name) == target_catalog.is_direct_only(name)
+                    && selection
+                        .definitions
+                        .binary_search_by(|tool| tool.name.as_str().cmp(name))
+                        .is_ok()
+            });
             let system: Option<SystemPrompt> = owner
                 .run_content(view.run, &view.spec.system_prompt)
                 .await?;
@@ -346,7 +356,8 @@ impl super::driver::NativeDriver {
                     owner.tool_catalog.fixed_schema_tokens(
                         &source.accepted,
                         view.spec.tool_discovery,
-                        selection.definitions.iter(),
+                        self.access.resources_only(),
+                        &target_catalog,
                     ),
                 )
                 .map_err(RunError::InvalidInput)?;

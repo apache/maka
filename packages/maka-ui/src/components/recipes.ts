@@ -20,6 +20,7 @@
 import {
   FONT_SIZES,
   FONT_WEIGHTS,
+  MOTION_TW,
   PILL,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
@@ -31,19 +32,24 @@ import {
   contrast,
   controlWellRadius,
   darkBackground,
+  isSharpCornerLook,
   layeredColor,
   lookChoice,
   lookRadius,
   lookShadow,
   mix,
   outerConcentricRadius,
+  proportionalLineHeight,
   resolveElevationShadow,
   resolveStatusDot,
+  resolveSurfaceLightingShadow,
+  resolveWellSurfaceLevel,
   withAlpha,
   type CornerRadiusRole,
   type ResolvedTheme,
   type StatusDotTone,
   type SurfaceLevel,
+  type SurfaceVariant,
 } from '../tokens/index.ts';
 import { resolveThemeCornerRadius, resolveThemeNominalRadius } from '../runtime/contract.ts';
 
@@ -312,6 +318,7 @@ export function resolveButtonRecipe(
                 c,
                 theme.dark,
                 false,
+                theme.highContrast,
               ) ?? undefined)
             : undefined,
         focusRingColor,
@@ -370,8 +377,14 @@ export function resolveButtonRecipe(
         foregroundColor: solid.foreground,
         iconColor: solid.foreground,
         boxShadow:
-          resolveElevationShadow(1, theme.isCustomLook ? theme.look : null, c, theme.dark, false) ??
-          undefined,
+          resolveElevationShadow(
+            1,
+            theme.isCustomLook ? theme.look : null,
+            c,
+            theme.dark,
+            false,
+            theme.highContrast,
+          ) ?? undefined,
         focusRingColor,
         focusBorderColor,
         pressScale,
@@ -405,6 +418,7 @@ export function resolveButtonRecipe(
               c,
               theme.dark,
               false,
+              theme.highContrast,
             ) ?? undefined)
           : undefined,
       focusRingColor,
@@ -790,7 +804,7 @@ export function resolvePillRecipe(
   const size = options.size ?? 'md';
   const surface: SurfaceLevel = options.surface ?? 'panel';
   const height = size === 'sm' ? 20 : 24;
-  const borderRadius = theme.terminal ? 0 : capsuleRadius(height);
+  const borderRadius = theme.terminal || isSharpCornerLook(theme.look) ? 0 : capsuleRadius(height);
   const c = theme.colors;
   const isCanvas = surface === 'canvas';
   const canvasSurface = theme.surfaces.canvas;
@@ -922,6 +936,7 @@ export type SegmentedRecipe = {
   wellBackgroundColor: string;
   wellBorderColor: string | undefined;
   wellBorderWidth: number;
+  wellBoxShadow: string | undefined;
   wellRadius: number;
   segmentRadius: number;
   segmentMinHeight: number;
@@ -930,6 +945,7 @@ export type SegmentedRecipe = {
   selectedBoxShadow: string | undefined;
   selectedForegroundColor: string;
   unselectedForegroundColor: string;
+  countColor: string;
   hoverBackgroundColor: string;
   pressBackgroundColor: string;
 };
@@ -964,26 +980,61 @@ export function resolveSegmentedRecipe(
   const c = theme.colors;
   const segmentRadius = terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'control' });
   const wellRadius = terminal ? 0 : outerConcentricRadius(segmentRadius, wellPadding);
+  const well = resolveSurfaceStyle(theme, {
+    level: resolveWellSurfaceLevel(theme),
+    variant: 'well',
+    bordered: true,
+    radius: wellRadius,
+  });
+  const selectedBackgroundColor = terminal
+    ? c.raised
+    : theme.dark
+      ? theme.surfaces.inline.background
+      : theme.surfaces.sheet.background;
+  const hoverLayer = theme.states.hover;
+  const pressLayer = theme.states.press;
+  const wellBg = well.backgroundColor;
+  const hoverBg = terminal ? c.raised : resolveOpaqueLayer(hoverLayer, wellBg);
+  const pressBg = terminal ? c.pressed : resolveOpaqueLayer(pressLayer, wellBg);
+  const contrastCtx = { dark: theme.dark, highContrast: theme.highContrast };
+  const selectedForegroundColor = resolveReadableToneAcross(
+    c.text,
+    [selectedBackgroundColor],
+    contrastCtx,
+  );
+  const unselectedForegroundColor = resolveReadableToneAcross(
+    c.secondary,
+    [wellBg, hoverBg, pressBg],
+    contrastCtx,
+  );
+  const countColor = resolveReadableToneAcross(
+    c.muted,
+    [wellBg, selectedBackgroundColor, hoverBg, pressBg],
+    contrastCtx,
+  );
 
   return {
     wellPadding,
-    wellBackgroundColor: terminal ? c.surface : withAlpha(c.text, theme.dark ? 0.08 : 0.055),
-    wellBorderColor: terminal ? c.line : undefined,
-    wellBorderWidth: terminal ? theme.geometry.lineWidth : 0,
+    wellBackgroundColor: wellBg,
+    wellBorderColor: well.borderColor,
+    wellBorderWidth: well.borderWidth,
+    wellBoxShadow: well.boxShadow,
     wellRadius,
     segmentRadius,
     segmentMinHeight: terminal ? 22 : size === 'sm' ? 24 : 28,
-    selectedBackgroundColor: terminal ? c.raised : theme.surfaces.sheet.background,
+    selectedBackgroundColor,
     selectedBoxShadow: resolveSegmentedThumbShadow(theme),
-    selectedForegroundColor: c.text,
-    unselectedForegroundColor: c.secondary,
-    hoverBackgroundColor: theme.states.hover,
-    pressBackgroundColor: theme.states.press,
+    selectedForegroundColor,
+    unselectedForegroundColor,
+    countColor,
+    hoverBackgroundColor: hoverLayer,
+    pressBackgroundColor: pressLayer,
   };
 }
 
 export type SurfaceStyleOptions = {
   level: SurfaceLevel;
+  variant?: SurfaceVariant;
   lifted?: boolean;
   bordered?: boolean;
   radius?: CornerRadiusRole | number;
@@ -1011,8 +1062,11 @@ export function resolveSurfaceStyle(
   theme: ResolvedTheme,
   options: SurfaceStyleOptions,
 ): ResolvedSurfaceStyle {
+  const variant: SurfaceVariant = options.variant ?? 'default';
   const recipe = theme.surfaces[options.level];
-  const bordered = options.bordered ?? (options.level !== 'canvas' && options.level !== 'panel');
+  const bordered =
+    options.bordered ??
+    (variant !== 'default' || (options.level !== 'canvas' && options.level !== 'panel'));
   const radiusRole: CornerRadiusRole =
     typeof options.radius === 'number'
       ? { kind: 'concentric', outer: options.radius, inset: 0 }
@@ -1028,7 +1082,17 @@ export function resolveSurfaceStyle(
         : resolveThemeCornerRadius(theme, radiusRole);
 
   let boxShadow: string | undefined = recipe.boxShadow ?? undefined;
-  if (options.level === 'sheet' && options.lifted && !theme.terminal) {
+  if (variant === 'well' || variant === 'tile') {
+    boxShadow =
+      resolveSurfaceLightingShadow(
+        variant,
+        theme.isCustomLook ? theme.look : null,
+        theme.colors,
+        theme.dark,
+        theme.highContrast,
+        theme.terminal,
+      ) ?? undefined;
+  } else if (options.level === 'sheet' && options.lifted && !theme.terminal) {
     boxShadow =
       resolveElevationShadow(
         1,
@@ -1036,12 +1100,19 @@ export function resolveSurfaceStyle(
         theme.colors,
         theme.dark,
         false,
+        theme.highContrast,
       ) ?? undefined;
   }
 
+  const borderColor = bordered
+    ? variant !== 'default' && theme.highContrast
+      ? theme.colors.line
+      : recipe.border
+    : undefined;
+
   return {
     backgroundColor: recipe.background,
-    borderColor: bordered ? recipe.border : undefined,
+    borderColor,
     borderWidth: bordered ? recipe.borderWidth : 0,
     borderRadius,
     boxShadow,
@@ -1126,6 +1197,11 @@ export function resolveSwitchRecipe(
   const thumbSize = trackHeight - trackPadding * 2;
   const travel = trackWidth - trackPadding * 2 - thumbSize;
   const thumbTranslateX = options.checked ? (options.rtl ? -travel : travel) : 0;
+  const sharp = theme.terminal || isSharpCornerLook(theme.look);
+  const trackRadius = sharp ? 0 : capsuleRadius(trackHeight);
+  const thumbRadius = sharp
+    ? 0
+    : concentricRadius(capsuleRadius(trackHeight), trackPadding, capsuleRadius(thumbSize));
   const c = theme.colors;
   const panelBg = theme.surfaces.panel.background;
   const groupBg = theme.surfaces.group.background;
@@ -1139,15 +1215,11 @@ export function resolveSwitchRecipe(
       trackWidth,
       trackHeight,
       trackPadding,
-      trackRadius: capsuleRadius(trackHeight),
+      trackRadius,
       trackBackgroundColor: c.accent,
       trackBorderColor: undefined,
       thumbSize,
-      thumbRadius: concentricRadius(
-        capsuleRadius(trackHeight),
-        trackPadding,
-        capsuleRadius(thumbSize),
-      ),
+      thumbRadius,
       thumbBackgroundColor: thumbColor,
       thumbTranslateX,
     };
@@ -1176,15 +1248,11 @@ export function resolveSwitchRecipe(
     trackWidth,
     trackHeight,
     trackPadding,
-    trackRadius: capsuleRadius(trackHeight),
+    trackRadius,
     trackBackgroundColor: trackBg,
     trackBorderColor: theme.highContrast ? c.line : undefined,
     thumbSize,
-    thumbRadius: concentricRadius(
-      capsuleRadius(trackHeight),
-      trackPadding,
-      capsuleRadius(thumbSize),
-    ),
+    thumbRadius,
     thumbBackgroundColor: thumbColor,
     thumbTranslateX,
   };
@@ -1583,7 +1651,10 @@ export function resolveFloatingSurfaceStyle(
     ...(options.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
     backgroundColor: theme.surfaces.floating.background,
     borderWidth: theme.geometry.lineWidth,
-    borderColor: theme.colors.lineSoft,
+    borderColor:
+      theme.highContrast || theme.geometry.lineWidth > 1
+        ? theme.surfaces.floating.border
+        : theme.colors.lineSoft,
     borderRadius: theme.terminal ? 0 : resolveThemeCornerRadius(theme, { kind: 'floating' }),
     ...(theme.terminal || !theme.surfaces.floating.boxShadow
       ? {}
@@ -1749,11 +1820,14 @@ export function resolveReadingTextStyle(
   readonly letterSpacing?: number;
 } {
   const base = theme.terminal
-    ? { fontSize: FONT_SIZES.body, lineHeight: 16 }
+    ? { fontSize: FONT_SIZES.body, lineHeight: proportionalLineHeight(FONT_SIZES.body, true) }
     : {
         fontSize: FONT_SIZES.body,
         fontWeight: FONT_WEIGHTS.regular,
-        lineHeight: options.chatLineSpacing === 'compact' ? 20 : 22.4,
+        lineHeight:
+          options.chatLineSpacing === 'compact'
+            ? proportionalLineHeight(FONT_SIZES.body, false)
+            : Math.round(FONT_SIZES.body * 1.6 * 10) / 10,
       };
   const spacing = options.includeLetterSpacing === false ? 0 : theme.typography.letterSpacing;
   return spacing ? { ...base, letterSpacing: spacing } : base;
@@ -1793,8 +1867,15 @@ export function resolveComposerFieldStyle(
   if (!theme.terminal) {
     if (standalone) {
       boxShadow =
-        resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false) ?? undefined;
-    } else if (theme.geometry.elevation === 'lifted') {
+        resolveElevationShadow(
+          1,
+          theme.look,
+          theme.colors,
+          theme.dark,
+          false,
+          theme.highContrast,
+        ) ?? undefined;
+    } else if (theme.geometry.elevation === 'lifted' && !theme.highContrast) {
       const highlight = darkBackground(theme.colors.background)
         ? withAlpha('#ffffff', 0.05)
         : theme.colors.highlight;
@@ -1882,7 +1963,7 @@ export function resolveSidebarSelectedRowStyle(theme: ResolvedTheme): {
   const lifted = theme.geometry.elevation === 'lifted';
   const level1Shadow =
     lifted && !high
-      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false, theme.highContrast)
       : undefined;
   let boxShadow: string;
   if (lifted && sheetDark && !high) {
@@ -1958,7 +2039,9 @@ export function resolveHeaderControlStyle(
  * Canonical floating menu section label style with WCAG-verified foreground on `surfaces.floating`.
  */
 export function resolveMenuLabelStyle(
-  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'>,
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'> & {
+    readonly terminal?: boolean;
+  },
 ): {
   readonly fontSize: number;
   readonly lineHeight: number;
@@ -1970,7 +2053,7 @@ export function resolveMenuLabelStyle(
 } {
   return {
     fontSize: FONT_SIZES.small,
-    lineHeight: 20,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, Boolean(theme.terminal)),
     fontWeight: FONT_WEIGHTS.medium,
     color: resolveReadableToneForeground(
       theme.surfaces.floating.foregrounds.muted,
@@ -1987,7 +2070,9 @@ export function resolveMenuLabelStyle(
  * Canonical section header text style solved for readability against its host surface.
  */
 export function resolveSectionHeaderStyle(
-  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'>,
+  theme: Pick<ResolvedTheme, 'surfaces' | 'dark' | 'highContrast'> & {
+    readonly terminal?: boolean;
+  },
   surface: SurfaceLevel = 'panel',
 ): {
   readonly fontSize: number;
@@ -1998,7 +2083,7 @@ export function resolveSectionHeaderStyle(
   const bg = theme.surfaces[surface].background;
   return {
     fontSize: FONT_SIZES.small,
-    lineHeight: 20,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, Boolean(theme.terminal)),
     fontWeight: FONT_WEIGHTS.medium,
     color: resolveReadableToneForeground(theme.surfaces[surface].foregrounds.muted, bg, {
       dark: darkBackground(bg),
@@ -2016,7 +2101,7 @@ export function resolveMenuDetailTextStyle(theme: Pick<ResolvedTheme, 'terminal'
 } {
   return {
     fontSize: FONT_SIZES.small,
-    lineHeight: theme.terminal ? 16 : 18,
+    lineHeight: proportionalLineHeight(FONT_SIZES.small, theme.terminal),
   };
 }
 
@@ -2062,11 +2147,14 @@ export function resolveSidebarLabelStyle(theme: Pick<ResolvedTheme, 'terminal'>)
   transform?: Array<{ translateY: number }>;
 } {
   if (theme.terminal) {
-    return { fontSize: FONT_SIZES.secondary, lineHeight: 16 };
+    return {
+      fontSize: FONT_SIZES.secondary,
+      lineHeight: proportionalLineHeight(FONT_SIZES.secondary, true),
+    };
   }
   return {
     fontSize: FONT_SIZES.secondary,
-    lineHeight: 18,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, false),
     transform: [{ translateY: -0.5 }],
   };
 }
@@ -2089,7 +2177,7 @@ export function resolveTitleTextStyle(theme: Pick<ResolvedTheme, 'terminal'>): {
 } {
   return {
     fontSize: FONT_SIZES.title,
-    lineHeight: theme.terminal ? 18 : 24,
+    lineHeight: proportionalLineHeight(FONT_SIZES.title, theme.terminal),
     letterSpacing: -0.2,
     fontWeight: FONT_WEIGHTS.semibold,
   };
@@ -2104,7 +2192,7 @@ export function resolveSecondaryTextStyle(theme: Pick<ResolvedTheme, 'terminal'>
 } {
   return {
     fontSize: FONT_SIZES.secondary,
-    lineHeight: theme.terminal ? 16 : 20,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, theme.terminal),
   };
 }
 
@@ -2168,7 +2256,14 @@ export function resolveComposerTrayStyle(
 } {
   if (theme.terminal || !hasShelf) return {};
   const lineW = theme.geometry.lineWidth;
-  const shadow = resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false);
+  const shadow = resolveElevationShadow(
+    1,
+    theme.look,
+    theme.colors,
+    theme.dark,
+    false,
+    theme.highContrast,
+  );
   const trayBg =
     darkBackground(theme.surfaces.canvas.background) !== theme.dark
       ? theme.surfaces.group.background
@@ -2177,7 +2272,10 @@ export function resolveComposerTrayStyle(
     backgroundColor: trayBg,
     borderWidth: lineW,
     borderColor: theme.highContrast ? theme.colors.line : theme.colors.lineSoft,
-    borderRadius: resolveThemeNominalRadius(theme, corner) + COMPOSER_TRAY_INSET,
+    borderRadius: outerConcentricRadius(
+      resolveThemeNominalRadius(theme, corner),
+      COMPOSER_TRAY_INSET,
+    ),
     padding: Math.max(0, COMPOSER_TRAY_INSET - lineW),
     ...(shadow ? { boxShadow: shadow } : {}),
   };
@@ -2204,7 +2302,7 @@ export function resolveRaisedControlStyle(theme: ResolvedTheme): {
   const lifted = theme.geometry.elevation === 'lifted';
   const level1 =
     lifted && !high
-      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false)
+      ? resolveElevationShadow(1, theme.look, theme.colors, theme.dark, false, theme.highContrast)
       : undefined;
   let boxShadow: string;
   if (ownShadow) {
@@ -2246,11 +2344,14 @@ export function resolveDisplayTextStyle(theme: Pick<ResolvedTheme, 'terminal'>):
   readonly letterSpacing?: number;
 } {
   if (theme.terminal) {
-    return { fontSize: FONT_SIZES.body, lineHeight: 16 };
+    return {
+      fontSize: FONT_SIZES.body,
+      lineHeight: 16,
+    };
   }
   return {
     fontSize: FONT_SIZES.display,
-    lineHeight: 28,
+    lineHeight: proportionalLineHeight(FONT_SIZES.display, false),
     fontWeight: FONT_WEIGHTS.semibold,
     letterSpacing: -0.2,
   };
@@ -2413,7 +2514,7 @@ export function resolveHoverRevealClass(
   if (theme.terminal || options.touch) return undefined;
   const transition = theme.reducedMotion
     ? ''
-    : ' transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]';
+    : ` transition-opacity duration-200 ${MOTION_TW.easeOut}`;
   if (options.keepVisible) return `opacity-100${transition}`;
   return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
 }
@@ -2431,7 +2532,7 @@ export function resolveInspectorPanelMotion(
 } {
   if (theme.terminal || theme.reducedMotion) return {};
   const m = theme.motion;
-  const easeTw = 'ease-[cubic-bezier(0.2,0,0,1)]';
+  const easeTw = MOTION_TW.easeStandard;
   if (variant === 'floating') {
     return {
       class: `transition-[opacity,transform] duration-${m.overlayEnter} ${easeTw}`,
@@ -2714,8 +2815,14 @@ export function resolveInteractiveSurfaceTextColors(
 /**
  * Inset panel shadow framing the primary content panel inside the desktop chrome.
  */
-export function resolveInsetPanelShadow(theme: Pick<ResolvedTheme, 'dark'>): string {
-  return theme.dark ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
+export function resolveInsetPanelShadow(
+  theme: Pick<ResolvedTheme, 'dark'> & Partial<Pick<ResolvedTheme, 'highContrast' | 'geometry'>>,
+): string {
+  if (!theme.dark) return '0 1px 2px #0c121c0e';
+  const suppressTop =
+    Boolean(theme.highContrast) ||
+    (theme.geometry !== undefined && theme.geometry.elevation !== 'lifted');
+  return suppressTop ? '0 2px 8px #00000038' : 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038';
 }
 
 /**
@@ -2727,7 +2834,7 @@ export function resolveReadingMotion(theme: Pick<ResolvedTheme, 'terminal' | 'mo
   readonly endingClass?: string;
 } {
   if (theme.terminal) return {};
-  const ease = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
+  const ease = `${MOTION_TW.ease} ${MOTION_TW.reduce}`;
   return {
     class: `transition-[opacity,transform] duration-${theme.motion.overlayEnter} ${ease}`,
     startingClass: 'opacity-0 -translate-y-[4px]',
@@ -2790,7 +2897,7 @@ export function resolveDisclosureTitleStyle(theme: Pick<ResolvedTheme, 'terminal
 } {
   return {
     fontSize: FONT_SIZES.secondary,
-    lineHeight: theme.terminal ? 16 : 20,
+    lineHeight: proportionalLineHeight(FONT_SIZES.secondary, theme.terminal),
     flex: 1,
     minWidth: 0,
   };
@@ -2861,6 +2968,47 @@ export function resolveViewSegmentRecipe(
       ? theme.colors.muted
       : resolveReadableToneAcross(host.foregrounds.muted, [trackBg], trackCtx),
   };
+}
+
+/**
+ * Resolves tooltip open delay from theme motion tokens with warm-group support.
+ * Returns 0ms under reduced motion or during an active warm-group hover sweep; otherwise
+ * returns the explicit override or `theme.motion.tooltipDelay` (350ms default).
+ */
+export function resolveTooltipDelay(
+  theme: Pick<ResolvedTheme, 'reducedMotion' | 'motion'>,
+  options: { readonly delay?: number; readonly warm?: boolean } = {},
+): number {
+  if (typeof options.delay === 'number') return options.delay;
+  if (theme.reducedMotion || options.warm) return 0;
+  return theme.motion.tooltipDelay;
+}
+
+export type ScrollFadeAxis = 'horizontal' | 'vertical';
+export type ScrollFadeEdges = 'auto' | 'both' | 'start' | 'end' | 'none';
+export type ScrollFadeEdgeLength = number | { readonly start?: number; readonly end?: number };
+
+export type ResolveScrollFadeOptions = {
+  readonly fadeSize?: number;
+  readonly edges?: ScrollFadeEdges;
+};
+
+/**
+ * Resolves NSH native `<Scroll fadingEdgeLength>` from theme and edge options.
+ * Returns `undefined` in terminal mode, when `edges === 'none'`, or when `fadeSize <= 0`.
+ */
+export function resolveScrollFadeEdgeLength(
+  theme: Pick<ResolvedTheme, 'terminal'>,
+  options: ResolveScrollFadeOptions = {},
+): ScrollFadeEdgeLength | undefined {
+  if (theme.terminal) return undefined;
+  const edges = options.edges ?? 'auto';
+  if (edges === 'none') return undefined;
+  const fadeSize = options.fadeSize ?? 24;
+  if (fadeSize <= 0) return undefined;
+  if (edges === 'start') return { start: fadeSize };
+  if (edges === 'end') return { end: fadeSize };
+  return fadeSize;
 }
 
 export { STATUS_DOT_RADIUS, STATUS_DOT_SIZE, alphaHex };

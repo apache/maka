@@ -408,6 +408,7 @@ function CatalogSearchBridge(props: { search: Signal<string>; onChange: (value: 
       initialQuery={initialQuery()}
       placeholder={tr('Search notes')}
       onQuery={({ value }) => {
+        if (value === props.search()) return;
         if (value) initialQuery.set(undefined);
         props.onChange(value);
       }}
@@ -591,6 +592,7 @@ function NotesList(props: {
   const showEmpty = () => hasLoaded() && items().length === 0;
   const footerHeight = () =>
     Math.max(footerBaseHeight, type.footnote.lineHeight * fontScale() + 20);
+  const listBottomPadding = () => footerHeight() + insets().bottom + 12;
 
   return (
     <View style={{ flex: 1 }}>
@@ -656,26 +658,28 @@ function NotesList(props: {
         </View>
       </If>
 
-      <If when={showColdSkeleton()}>
-        <View style={{ paddingTop: 12 }}>
-          <ListSkeleton />
-        </View>
-      </If>
-
-      <If when={showColdError()}>
-        <View style={{ flex: 1, paddingTop: 24 }}>
-          <EmptyState
-            icon="file"
-            title={tr('Could not load notes.')}
-            actionTitle={tr('Retry')}
-            onAction={props.onReload}
-          />
-        </View>
-      </If>
-
-      <If when={showEmpty()}>
-        <View style={{ flex: 1, paddingTop: 24 }}>
-          <If when={activeQuery()}>
+      <If when={items().length === 0}>
+        <Scroll
+          style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+          contentStyle={{
+            paddingTop: showColdSkeleton() ? 12 : 24,
+            paddingBottom: hasLoaded() ? listBottomPadding() : 0,
+          }}
+        >
+          <If when={showColdSkeleton()}>
+            <ListSkeleton />
+          </If>
+          <If when={showColdError()}>
+            <EmptyState
+              icon="file"
+              title={tr('Could not load notes.')}
+              actionTitle={tr('Retry')}
+              onAction={props.onReload}
+            />
+          </If>
+          <If when={showEmpty() && activeQuery()}>
             <EmptyState
               icon="search"
               title={tr('No notes matching “{query}”', { query: activeQuery() })}
@@ -683,7 +687,7 @@ function NotesList(props: {
               onAction={() => props.onChangeSearch('')}
             />
           </If>
-          <If when={!activeQuery() && folder()}>
+          <If when={showEmpty() && !activeQuery() && folder()}>
             <EmptyState
               icon="folder"
               title={tr('No notes in this folder')}
@@ -691,7 +695,7 @@ function NotesList(props: {
               onAction={() => folder.set(null)}
             />
           </If>
-          <If when={!activeQuery() && !folder()}>
+          <If when={showEmpty() && !activeQuery() && !folder()}>
             <EmptyState
               icon="file"
               title={tr('No notes')}
@@ -702,7 +706,7 @@ function NotesList(props: {
               onAction={props.onNewNote}
             />
           </If>
-        </View>
+        </Scroll>
       </If>
 
       <If when={hasLoaded() && items().length > 0}>
@@ -714,7 +718,7 @@ function NotesList(props: {
           keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 8,
-            paddingBottom: footerHeight() + insets().bottom + 12,
+            paddingBottom: listBottomPadding(),
           }}
           onScroll={({ offset, size, contentSize }) => {
             if (contentSize.height - (offset.y + size.height) < 200) {

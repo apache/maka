@@ -94,6 +94,12 @@ export function installation(
     'ProcessInput',
     'Send stdin text, keystrokes, mouse events, or terminal resize to a background Shell process using its ref.',
   );
+  add(
+    'processes',
+    'handover',
+    'ProcessHandover',
+    'Request human input directly in an active background PTY (for sudo passwords, SSH passphrases, 2FA, or interactive prompts) with automatic recovery and soft timeout.',
+  );
   add('processes', 'stop', 'ProcessStop', 'Stop a background Shell process.');
   add('web', 'fetch', 'WebFetch', 'Read a web page. Network destinations require permission.');
   add(

@@ -393,6 +393,11 @@ export function executor(
       await verify('contracts');
     } else if (id === 'typecheck-ts') {
       await node(['scripts/ui-button-imports.mjs']);
+      await node(['scripts/ui-design-guards.mjs']);
+      await node([
+        '--test',
+        ...globSync('packages/maka-ui/tests/*.test.mjs', { cwd: root }).sort(),
+      ]);
       await node([
         'node_modules/typescript/bin/tsc',
         '-p',

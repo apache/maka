@@ -827,7 +827,7 @@ fn fold_simple_unicode_case(input: &str) -> String {
             match lower {
                 'ς' => out.push('σ'),
                 'ſ' => out.push('s'),
-                'K' => out.push('k'),
+                'µ' => out.push('μ'),
                 other => out.push(other),
             }
         }
@@ -3280,6 +3280,22 @@ mod tests {
                 whole_word: false,
             }),
         ));
+        let timing = "µs [@Design Doc](maka://session/sess_42)";
+        for case_sensitive in [false, true] {
+            assert_eq!(
+                row_body_matches_visible_chat_query(
+                    &empty_wire_chunk,
+                    timing,
+                    true,
+                    Some(SearchQueryFilter {
+                        query: "μs",
+                        case_sensitive,
+                        whole_word: false,
+                    }),
+                ),
+                !case_sensitive
+            );
+        }
         let multiline_text = format!("Line 1\nCheck [@Design Doc](maka://session/sess_99)");
         assert!(!row_body_matches_visible_chat_query(
             &empty_wire_chunk,

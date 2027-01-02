@@ -47,6 +47,14 @@ pub enum Playback {
     Interrupted,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FcTurnState {
+    Speaking,
+    TurnEnded,
+    Listening,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
 /// Complete confirms continuous playback of the identified unit or stopped transcript.
 /// OpenAI uses session-relative milliseconds. FC and Gemini use local playback offsets.

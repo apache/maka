@@ -98,6 +98,20 @@ test('findTermRanges and findQueryRanges handle multi-term recall queries', () =
     ['foobar', 'foo'],
   );
 
+  // The first "00" loses to "10"; the next "00" is still available.
+  for (const [text, query, expected] of [
+    ['1000', '10 00', ['10', '00']],
+    ['ABABAB', 'BAB ABA', ['ABA', 'BAB']],
+    ['小哈哈哈', '小哈 哈哈', ['小哈', '哈哈']],
+    ['İ1000', '10 00', ['10', '00']],
+  ]) {
+    const ranges = findQueryRanges(text, query, 'terms');
+    assert.deepEqual(
+      ranges.map(({ start, end }) => text.slice(start, end)),
+      expected,
+    );
+  }
+
   // In terms mode, prefer literal phrase when present; fall back to individual terms otherwise.
   const phraseText = 'hello world and hello';
   assert.deepEqual(
@@ -455,6 +469,23 @@ test('findLiteralRanges aligns Unicode simple case folding (final sigma, long s,
   assert.deepEqual(findLiteralRanges('ος', 'Σ'), [{ start: 1, end: 2 }]);
   assert.deepEqual(findLiteralRanges('ſimple', 'S'), [{ start: 0, end: 1 }]);
   assert.deepEqual(findLiteralRanges('Kelvin', 'k'), [{ start: 0, end: 1 }]);
+});
+
+test('micro sign and Greek mu keep the same source ranges when history loads', () => {
+  for (const query of ['µs', 'μs', 'Μs']) {
+    const text = '🧪 µs μs Μs ms';
+    const ranges = findQueryRanges(text, query);
+    assert.deepEqual(ranges, [
+      { start: 3, end: 5 },
+      { start: 6, end: 8 },
+      { start: 9, end: 11 },
+    ]);
+    assert.deepEqual(findQueryRanges('İ' + text, query), [
+      { start: 4, end: 6 },
+      { start: 7, end: 9 },
+      { start: 10, end: 12 },
+    ]);
+  }
 });
 
 test('resolveActiveFindIndex leaves remote-only results unrevealed so first Next visits index 0', () => {

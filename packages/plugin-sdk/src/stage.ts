@@ -71,10 +71,31 @@ export interface StagePromptFile {
   readonly data: Uint8Array;
 }
 
+export interface StageFileSourceRef {
+  readonly path: string;
+  readonly line?: number;
+  readonly endLine?: number;
+  readonly column?: number;
+  readonly title?: string;
+  readonly sessionId?: string;
+}
+
+export interface StageDiffSourceRef {
+  readonly path: string;
+  readonly line?: number;
+  readonly endLine?: number;
+  readonly side?: 'old' | 'new';
+  readonly title?: string;
+  readonly sessionId?: string;
+}
+
 export interface StageHandle<Element = unknown> {
   setTabMeta(meta: StageTabMeta): void;
   open(target: StageRoute | string): boolean;
   openRawFile?(fileTarget: unknown): boolean;
+  openFile?(target: StageFileSourceRef): boolean;
+  openDiff?(target: StageDiffSourceRef): boolean;
+  openBesideSession?(sessionId: string): boolean;
   close(): void;
   prompt(input: {
     text?: string;

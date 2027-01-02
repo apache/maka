@@ -24,6 +24,7 @@ import {
   Path2D,
   reduceMotion,
   signal,
+  untracked,
   type InputRef,
   Text,
   View,
@@ -487,7 +488,7 @@ export function compactTranscriptSize() {
       return Math.min(height, 400);
     },
     measure(key: string, height: number) {
-      const current = measured();
+      const current = untracked(measured);
       if (current.get(key) === height) return;
       const next = new Map(current);
       next.delete(key);

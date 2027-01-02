@@ -54,6 +54,13 @@ import {
 } from 'nsh';
 import { errorMessage } from '../text-value';
 import type { SpecSession } from './session.ts';
+import {
+  canOpenSpecSourceRef,
+  dispatchSpecSourceRef,
+  parseSpecSourceRef,
+  type SpecSourceActions,
+  type SpecSourceRef,
+} from './sourceRefCore.ts';
 
 export type SpecElementRenderContext = {
   elementKey: string;
@@ -61,6 +68,9 @@ export type SpecElementRenderContext = {
   props: () => Record<string, unknown>;
   bindings: () => Record<string, string> | undefined;
   emit: (event: string) => void;
+  sourceRef: () => SpecSourceRef | null;
+  canOpenSourceRef: (ref?: SpecSourceRef | null) => boolean;
+  openSourceRef: (ref?: SpecSourceRef | null) => Promise<boolean>;
   children: () => JSX.Element;
   renderChild: (key: () => string) => JSX.Element;
   renderSlot: (name: string) => JSX.Element;
@@ -193,6 +203,9 @@ export type SpecRuntime = {
   set: (path: string, value: unknown) => void;
   update: (updates: Record<string, unknown>) => void;
   openLink?: (target: string, restoreFocus: () => boolean) => Promise<void>;
+  sourceActions?: SpecSourceActions<JSX.Element>;
+  canOpenSourceRef: (ref: SpecSourceRef | null) => boolean;
+  openSourceRef: (ref: SpecSourceRef | null) => Promise<boolean>;
   registerField: (path: string, config: () => ValidationConfig) => void;
   unregisterField: (path: string) => void;
   validateField: (path: string, configOverride?: ValidationConfig) => string[];
@@ -303,6 +316,11 @@ export function SpecRenderer(props: {
   presentation: SpecPresentation;
   sessionId?: string;
   openLink?: (target: string, restoreFocus: () => boolean) => Promise<void>;
+  sourceActions?: SpecSourceActions<JSX.Element>;
+  renderToolOverlay?: (
+    refData: Extract<SpecSourceRef, { kind: 'tool' }>,
+    close: () => void,
+  ) => JSX.Element;
 }) {
   let inWatchAction = 0;
   let watchCascadeCount = 0;
@@ -510,6 +528,26 @@ export function SpecRenderer(props: {
       props.session.userUpdate(updates);
     },
     openLink: props.openLink,
+    sourceActions: props.sourceActions,
+    canOpenSourceRef: (ref) =>
+      canOpenSpecSourceRef(ref, {
+        ...props.sourceActions,
+        openLink: props.openLink ?? props.sourceActions?.openLink,
+      }),
+    openSourceRef: (ref) => {
+      if (!ref) return Promise.resolve(false);
+      return dispatchSpecSourceRef(
+        ref,
+        {
+          ...props.sourceActions,
+          openLink: props.openLink ?? props.sourceActions?.openLink,
+        },
+        {
+          sessionId: props.sessionId,
+          renderToolOverlay: props.renderToolOverlay,
+        },
+      );
+    },
     registerField: (path, config) => {
       fields.set(path, { config });
     },
@@ -760,6 +798,16 @@ function ElementInstance(props: {
     return (el.slots?.[slotName]?.length ?? 0) > 0;
   };
 
+  const sourceRef = (): SpecSourceRef | null => {
+    const resolved = resolvedProps();
+    const fromProps = parseSpecSourceRef(resolved.sourceRef);
+    if (fromProps) return fromProps;
+    const rawEl = props.element() as unknown as Record<string, unknown> | undefined;
+    if (!rawEl || !('sourceRef' in rawEl)) return null;
+    const resolvedElRef = resolveElementProps({ sourceRef: rawEl.sourceRef }, propCtx());
+    return parseSpecSourceRef(resolvedElRef.sourceRef);
+  };
+
   return (
     <If when={isVisible()}>
       {Component({
@@ -768,6 +816,9 @@ function ElementInstance(props: {
         props: resolvedProps,
         bindings,
         emit,
+        sourceRef,
+        canOpenSourceRef: (ref) => runtime.canOpenSourceRef(ref !== undefined ? ref : sourceRef()),
+        openSourceRef: (ref) => runtime.openSourceRef(ref !== undefined ? ref : sourceRef()),
         children,
         renderChild,
         renderSlot,

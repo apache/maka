@@ -52,6 +52,15 @@ export const TEXT_FORMAT = 'public.utf8-plain-text';
 export const PDF_FORMAT = 'com.adobe.pdf';
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 
+export function textEntryTitle(text: string): string {
+  const limit = 200;
+  // Whitespace can collapse across a slice boundary, so grow until the title is full.
+  for (let end = limit; ; end *= 2) {
+    const title = text.slice(0, end).replace(/\s+/g, ' ').trim();
+    if (title.length >= limit || end >= text.length) return title.slice(0, limit);
+  }
+}
+
 const BINARY_MIME_FORMATS: Readonly<
   Record<string, { readonly name: string; readonly mime: string }>
 > = {

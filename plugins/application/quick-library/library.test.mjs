@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { afterKeyword } from '../../shared/quick-search.ts';
 import {
   availableSearchPresets,
   compactLinkPreview,
@@ -250,6 +251,23 @@ test('search engine presets deduplicate by normalized URL and immediately become
     availableSearchPresets(afterDelete).map((preset) => preset.name),
     ['Wikipedia'],
   );
+});
+
+test('Quick Links preserves the full term when a multi-word name expands in lowercase', () => {
+  const item = { kind: 'link', name: 'İstanbul Arama', value: 'https://example.com/?q={query}' };
+  const keywords = linkDirectKeywords(item);
+  for (const prefix of ['İstanbul Arama', 'i\u0307stanbul arama']) {
+    for (const term of ['rust async', '中文', '猫', '📚']) {
+      const query = prefix + ' ' + term;
+      assert.equal(afterKeyword(query, keywords), term);
+      assert.deepEqual(
+        linkFallbacks([item], query, () => {}),
+        [],
+      );
+    }
+  }
+  assert.equal(afterKeyword(item.name, keywords), '');
+  assert.equal(afterKeyword(item.name + 'x rust', keywords), null);
 });
 
 test('linkDirectKeywords and linkFallbacks respect explicit aliases without hijacking item names', () => {

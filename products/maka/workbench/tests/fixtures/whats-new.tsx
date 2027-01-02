@@ -22,7 +22,7 @@ import { createAppUpdater } from '../../app/appUpdater';
 import type { UpdaterSnapshot } from '../../app/appUpdaterCore';
 import { Toaster } from '../../app/Feedback';
 import { createToastStore } from '../../app/toastStore';
-import { Button, C } from '../../app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
 import { WhatsNewOverlay, WhatsNewSidebarCard } from '../../app/WhatsNew';
 import { createWhatsNewController } from '../../app/whatsNewState';
 import { DEFAULT_SIDEBAR_WIDTH, isBrowserDocked, isCompactViewport } from '../../app/Workbench';
@@ -110,7 +110,7 @@ function Fixture() {
           flexDirection: 'column',
           padding: 12,
           gap: 8,
-          backgroundColor: C.chrome,
+          backgroundColor: useResolvedTheme().colors.sidebar,
           display: sidebarDocked() ? 'flex' : 'none',
         }}
       >
@@ -241,7 +241,7 @@ function Fixture() {
             top: 0,
             bottom: 0,
             width: 320,
-            backgroundColor: C.chrome,
+            backgroundColor: useResolvedTheme().colors.sidebar,
             padding: 12,
             gap: 8,
           }}

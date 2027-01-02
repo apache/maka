@@ -1250,6 +1250,8 @@ struct CapsuleManifest {
     connection_slug: String,
     primary_session_id: String,
     #[serde(default)]
+    starred_reply_position: Option<Value>,
+    #[serde(default)]
     session_system_prompt: Option<String>,
     #[serde(default)]
     keyed_message_id: Option<String>,
@@ -4438,6 +4440,13 @@ async fn produce_capsule(
         let row = source_history["chunks"].as_array().unwrap().iter()
             .find(|row| row["role"] == "assistant" && row["text"] == body)
             .expect("pre-upgrade assistant reply");
+        let starred_reply_position = row["position"].clone();
+        let starred = call(
+            &client, "agent", "setReplyStarred",
+            json!({"sessionId":primary_session_id,"position":starred_reply_position,"starred":true}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(starred, true);
         let forwarded_transcript = json!({
             "id": Uuid::new_v4(),
             "source": {"sessionId": primary_session_id, "sessionName": "Compatibility",
@@ -4838,6 +4847,7 @@ async fn produce_capsule(
             forked_session_id,
             side_session_id: Some(side_session_id),
             forwarded_imported_image: Some(forwarded_image),
+            starred_reply_position: Some(starred_reply_position),
             annotated_quote_note: Some(annotated_quote_note),
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
@@ -6412,6 +6422,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "post-upgrade Code Mode cell did not observe pre-upgrade SessionData"
         );
         let pre_continuation_through = observed["through"].as_u64().unwrap();
+        let stars = call(
+            &client, "agent", "starredReplies",
+            json!({"sessionId":manifest.primary_session_id}), Attachments::new(),
+        ).await;
+        let positions: Vec<_> = stars["replies"].as_array().unwrap().iter()
+            .map(|reply| &reply["position"]).collect();
+        assert_eq!(positions, manifest.starred_reply_position.iter().collect::<Vec<_>>());
         let continuation_history = call(
             &client,
             "agent",
@@ -10487,4 +10504,829 @@ async fn upgrade_draft_reply_auto_mention_schema_and_older_writer_compat() {
     app.close().await.unwrap();
     host.quit(&mut client).await.expect("Host quit");
     host.cleanup().await.expect("Host cleanup");
+}
+
+#[tokio::test]
+async fn upgrade_cold_archive_v1_through_0115_0129_0131_pins_zero_thaw_and_refreeze() {
+    use maka_agent_facts::{
+        durable::{
+            BackendSpec, Budget, Fact, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION,
+            Terminal, Trigger, UnixMillis,
+        },
+        execution::{CollaborationMode, ModelBinding},
+        input::{DeliveredMessage, MessageInput, RunInput},
+        language::Language,
+        message::{MessageDisposition, Placement, RootSourceMessage},
+    };
+    use maka_agent_state::{
+        Admission, Change, ContentBlob, DriverDomain, Store,
+        cold_archive::{FreezeOutcome, ensure_thawed, freeze_session, is_archived_sync},
+        session_history::decode_prefix_digest,
+    };
+    use maka_event_log::{RootStore, connection::Query, content};
+    use sha2::Digest;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root_dir = temp.path().join("root");
+    let ns_dirs = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner: RunOwner = serde_json::from_value(json!({
+        "deployment": Uuid::new_v4(),
+        "namespace": [Uuid::new_v4()]
+    }))
+    .unwrap();
+    let owner_json = serde_json::to_string(&owner).unwrap();
+    let session = "v1-upgrade-e2e".to_owned();
+    let t0 = 1_700_000_000_000i64;
+
+    let admit_completed =
+        |store: Store, owner: RunOwner, session: String, text: String, at: i64| async move {
+            let empty = ContentBlob::json(&json!({})).unwrap();
+            let input_text = MessageInput::from(text.as_str());
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-{}", Uuid::new_v4()),
+                    submitted_content_digest: input_text.content_digest().unwrap(),
+                    content: input_text.clone(),
+                    origin: None,
+                },
+                unprepared_content: input_text,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let blob = empty.reference().clone();
+            let run = RunId::new();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session,
+                owner,
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("m-{}", Uuid::new_v4()),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "conn-1".into(),
+                        connection_slug: "fixture".into(),
+                        model: "fixture".into(),
+                    },
+                    descriptor: blob.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                work_facts_delta: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: blob.clone(),
+                tool_selection: blob,
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 1,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let head = store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(at),
+                    vec![input, empty],
+                ))
+                .await
+                .unwrap()
+                .head;
+            let claim = store.claim(run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    head,
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at + 10),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+            run
+        };
+
+    // 1. Seed a pre-0131 (v130) database with a session, an incompressible large CAS media blob,
+    //    and two half-deleted/retired v1 archive remnants.
+    let v130_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .filter(|m| m.version <= 130)
+        .copied()
+        .collect();
+    let run1 = {
+        let root_owner = RootOwner::create(&root_dir, &ns_dirs).unwrap();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &v130_migrations)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+        let run1 = admit_completed(
+            store,
+            owner.clone(),
+            session.clone(),
+            "hello legacy bot archive".into(),
+            t0,
+        )
+        .await;
+        root.shutdown().await.unwrap();
+        run1
+    };
+
+    // Attach an incompressible >64 KiB media blob to run1, then pack the session into a genuine
+    // MKSA v1 payload directly at schema v114 (before 0115 -> 0129 -> 0131).
+    let media_bytes: Vec<u8> = (0u32..4096)
+        .flat_map(|n| sha2::Sha256::digest(n.to_le_bytes()))
+        .collect();
+    let media_blob = ContentBlob::new(media_bytes.clone());
+    let media_sha = media_blob.reference().digest.clone();
+    let db_path = root_dir.join("runtime-rust.sqlite");
+    {
+        let c = Connection::open(&db_path).unwrap();
+        content::register_sql_functions(&c).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let media_cid = content::put(&c, &media_sha, &media_bytes).unwrap();
+        c.execute(
+            "INSERT INTO agent_content_pins(run,content_id) VALUES(?1,?2)",
+            params![run1.to_string(), media_cid],
+        )
+        .unwrap();
+
+        let ns_id: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![&owner_json, &session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut cid_to_local: HashMap<i64, u32> = HashMap::new();
+        let mut blob_cids: Vec<i64> = Vec::new();
+        let mut intern = |cid: i64| -> u32 {
+            if let Some(&idx) = cid_to_local.get(&cid) {
+                idx
+            } else {
+                let idx = blob_cids.len() as u32;
+                blob_cids.push(cid);
+                cid_to_local.insert(cid, idx);
+                idx
+            }
+        };
+
+        let facts: Vec<Value> = c
+            .prepare(
+                "SELECT sequence,id,run,revision,schema_version,at,body_content_id
+                 FROM agent_facts WHERE run=?1 ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([run1.to_string()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| {
+                let (sequence, id, run, revision, schema_version, at, cid) = row.unwrap();
+                json!({
+                    "sequence": sequence,
+                    "id": id,
+                    "run": run,
+                    "revision": revision,
+                    "schema_version": schema_version,
+                    "at": at,
+                    "body_blob": intern(cid),
+                })
+            })
+            .collect();
+
+        let history_rows: Vec<(i64, String, Value)> = c
+            .prepare(
+                "SELECT sequence,run,admission_sequence,step,attempt,kind,prefix_digest,
+                        tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical
+                 FROM agent_session_history WHERE namespace_id=?1 ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([ns_id], |r| {
+                let seq: i64 = r.get(0)?;
+                let digest = decode_prefix_digest(r.get_ref(6)?).unwrap();
+                Ok((
+                    seq,
+                    digest.clone(),
+                    json!({
+                        "sequence": seq,
+                        "run": r.get::<_, String>(1)?,
+                        "admission_sequence": r.get::<_, i64>(2)?,
+                        "step": r.get::<_, Option<String>>(3)?,
+                        "attempt": r.get::<_, Option<String>>(4)?,
+                        "kind": r.get::<_, String>(5)?,
+                        "prefix_digest": digest,
+                        "tool_use_id": r.get::<_, Option<String>>(7)?,
+                        "tool_start": r.get::<_, i64>(8)?,
+                        "opening_message": r.get::<_, i64>(9)?,
+                        "fact_id": r.get::<_, String>(10)?,
+                        "result_source": r.get::<_, i64>(11)?,
+                        "tool_name": r.get::<_, Option<String>>(12)?,
+                        "historical": r.get::<_, i64>(13)?,
+                    }),
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let (tail_seq, tail_digest, _) = history_rows.last().unwrap().clone();
+        let history: Vec<Value> = history_rows.into_iter().map(|(_, _, v)| v).collect();
+
+        let content_pins: Vec<Value> = c
+            .prepare(
+                "SELECT run,content_id FROM agent_content_pins WHERE run=?1 ORDER BY content_id",
+            )
+            .unwrap()
+            .query_map([run1.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .map(|r| {
+                let (run, cid) = r.unwrap();
+                json!({ "run": run, "blob": intern(cid) })
+            })
+            .collect();
+        let history_content_refs: Vec<Value> = c
+            .prepare("SELECT run,content_id,first_sequence FROM agent_history_content_refs WHERE run=?1 ORDER BY first_sequence,content_id")
+            .unwrap()
+            .query_map([run1.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .unwrap()
+            .map(|r| {
+                let (run, cid, first_sequence) = r.unwrap();
+                json!({ "run": run, "blob": intern(cid), "first_sequence": first_sequence })
+            })
+            .collect();
+
+        let meta_json = serde_json::to_vec(&json!({
+            "owner": owner_json,
+            "session": session,
+            "runs": [run1.to_string()],
+            "facts": facts,
+            "history": history,
+            "history_content_refs": history_content_refs,
+            "content_pins": content_pins,
+            "request_specs": [],
+            "model_items": [],
+            "answer_parts": [],
+            "cells": [],
+            "steps": [],
+            "attempts": [],
+            "attempt_ids": [],
+            "tools": [],
+            "approvals": [],
+            "blockers": [],
+            "waits": [],
+            "operation_pins": [],
+            "external_effects": [],
+            "external_publications": [],
+            "external_publication_items": [],
+            "external_steering": [],
+            "continuation_successors": [],
+            "diagnostics": [],
+            "diagnostic_coverage": [],
+            "artifact_run_bindings": [],
+            "snapshot_adoptions": [],
+        }))
+        .unwrap();
+
+        let mut raw = (meta_json.len() as u32).to_le_bytes().to_vec();
+        raw.extend_from_slice(&meta_json);
+        raw.extend_from_slice(&(blob_cids.len() as u32).to_le_bytes());
+        for cid in &blob_cids {
+            let digest: String = c
+                .query_row(
+                    "SELECT content_sha256 FROM contents WHERE id=?1",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let bytes = content::read(&c, &digest).unwrap().unwrap();
+            raw.extend_from_slice(&(digest.len() as u16).to_le_bytes());
+            raw.extend_from_slice(digest.as_bytes());
+            raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&bytes);
+        }
+        let mut v1_payload = vec![b'M', b'K', b'S', b'A', 1, 0, 0, 0, 1];
+        v1_payload.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        v1_payload.extend_from_slice(&zstd::bulk::compress(&raw, 9).unwrap());
+
+        // Drop hot rows and release unreferenced contents (including media_bytes, which now lives
+        // solely inside the MKSA v1 payload until 0131 restores and pins it into CAS).
+        c.execute(
+            "INSERT OR IGNORE INTO pending_content_releases(content_id)
+             SELECT content_id FROM agent_content_pins WHERE run=?1
+             UNION SELECT body_content_id FROM agent_facts WHERE run=?1
+             UNION SELECT content_id FROM agent_history_content_refs WHERE run=?1",
+            [run1.to_string()],
+        )
+        .unwrap();
+        for sql in [
+            "DELETE FROM agent_history_content_refs WHERE run=?1",
+            "DELETE FROM agent_session_history WHERE run=?1",
+            "DELETE FROM agent_content_pins WHERE run=?1",
+            "DELETE FROM agent_facts WHERE run=?1",
+        ] {
+            c.execute(sql, [run1.to_string()]).unwrap();
+        }
+        c.execute("DELETE FROM pending_content_releases", [])
+            .unwrap();
+        assert!(content::read(&c, &media_sha).unwrap().is_none());
+
+        let tail_digest_bytes = hex::decode(tail_digest.strip_prefix("sha256:").unwrap()).unwrap();
+        c.execute(
+            "INSERT INTO agent_session_archives(
+                namespace_id,owner,session,format_version,archived_at_ms,last_activity_ms,
+                fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload
+             ) VALUES(?1,?2,?3,1,1,1,?4,?5,?6,?7,?8,?9)",
+            params![
+                ns_id,
+                &owner_json,
+                &session,
+                facts.len() as i64,
+                raw.len() as i64,
+                v1_payload.len() as i64,
+                tail_seq,
+                &tail_digest_bytes[..],
+                &v1_payload,
+            ],
+        )
+        .unwrap();
+
+        // Also verify full sequential historical upgrade v114 -> 0115 -> ... -> 0129 -> 0131(v1->v2)
+        // on a clean pre-0115 database carrying the exact same MKSA v1 payload.
+        {
+            let v114_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+                .iter()
+                .chain(maka_agent_state::MIGRATIONS)
+                .filter(|m| m.version <= 114)
+                .copied()
+                .collect();
+            let seq_db = Connection::open_in_memory().unwrap();
+            maka_event_log::migration::run(&seq_db, &v114_migrations).unwrap();
+            content::register_sql_functions(&seq_db).unwrap();
+            seq_db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+            let (spec_sha, spec_bytes, spec_schema): (String, Vec<u8>, i64) = c
+                .query_row(
+                    "SELECT b.content_sha256, maka_content_bytes(b.payload, b.encoding), s.schema_version
+                     FROM agent_run_specs s JOIN contents b ON b.id=s.spec_content_id
+                     WHERE s.run=?1",
+                    [run1.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let seq_spec_cid = content::put(&seq_db, &spec_sha, &spec_bytes).unwrap();
+            seq_db
+                .execute(
+                    "INSERT INTO agent_namespaces(owner,session) VALUES(?1,?2)",
+                    params![&owner_json, &session],
+                )
+                .unwrap();
+            let seq_ns: i64 = seq_db
+                .query_row(
+                    "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                    params![&owner_json, &session],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            seq_db
+                .execute(
+                    "INSERT INTO agent_run_specs(run,owner,session,schema_version,spec_content_id)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![
+                        run1.to_string(),
+                        &owner_json,
+                        &session,
+                        spec_schema,
+                        seq_spec_cid
+                    ],
+                )
+                .unwrap();
+            struct LegacyRunHeader {
+                schema_version: i64,
+                admission_sequence: i64,
+                local: i64,
+                revision: i64,
+                control_version: i64,
+                stopped: i64,
+                terminal: Option<String>,
+                tokens: i64,
+                retries: i64,
+                cancelled_by_risk: i64,
+                replans: String,
+            }
+            let hdr: LegacyRunHeader = c
+                .query_row(
+                    "SELECT schema_version,admission_sequence,local,revision,control_version,
+                            stopped,terminal,tokens,retries,cancelled_by_risk,replans
+                     FROM agent_runs WHERE run=?1",
+                    [run1.to_string()],
+                    |r| {
+                        Ok(LegacyRunHeader {
+                            schema_version: r.get(0)?,
+                            admission_sequence: r.get(1)?,
+                            local: r.get(2)?,
+                            revision: r.get(3)?,
+                            control_version: r.get(4)?,
+                            stopped: r.get(5)?,
+                            terminal: r.get(6)?,
+                            tokens: r.get(7)?,
+                            retries: r.get(8)?,
+                            cancelled_by_risk: r.get(9)?,
+                            replans: r.get(10)?,
+                        })
+                    },
+                )
+                .unwrap();
+            seq_db
+                .execute(
+                    "INSERT INTO agent_runs(
+                         run,schema_version,owner,session,admission_sequence,local,revision,
+                         control_version,stopped,terminal,tokens,retries,cancelled_by_risk,replans
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                    params![
+                        run1.to_string(),
+                        hdr.schema_version,
+                        &owner_json,
+                        &session,
+                        hdr.admission_sequence,
+                        hdr.local,
+                        hdr.revision,
+                        hdr.control_version,
+                        hdr.stopped,
+                        hdr.terminal,
+                        hdr.tokens,
+                        hdr.retries,
+                        hdr.cancelled_by_risk,
+                        hdr.replans,
+                    ],
+                )
+                .unwrap();
+            seq_db
+                .execute(
+                    "INSERT INTO agent_session_archives(
+                         namespace_id,owner,session,format_version,archived_at_ms,last_activity_ms,
+                         fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload
+                     ) VALUES(?1,?2,?3,1,1,1,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        seq_ns,
+                        &owner_json,
+                        &session,
+                        facts.len() as i64,
+                        raw.len() as i64,
+                        v1_payload.len() as i64,
+                        tail_seq,
+                        &tail_digest_bytes[..],
+                        &v1_payload,
+                    ],
+                )
+                .unwrap();
+
+            let full_seq_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+                .iter()
+                .chain(maka_agent_state::MIGRATIONS)
+                .copied()
+                .collect();
+            maka_event_log::migration::run(&seq_db, &full_seq_migrations).unwrap();
+            let (fmt_ver, archive_gen): (u32, i64) = seq_db
+                .query_row(
+                    "SELECT format_version, archive_generation FROM agent_session_archives WHERE namespace_id=?1",
+                    [seq_ns],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((fmt_ver, archive_gen), (2, 1));
+            let seq_pins: usize = seq_db
+                .query_row(
+                    "SELECT count(*) FROM agent_archive_content_pins WHERE namespace_id=?1",
+                    [seq_ns],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(seq_pins, 1);
+            assert_eq!(
+                content::read(&seq_db, &media_sha).unwrap().unwrap(),
+                media_bytes
+            );
+        }
+
+        // Verify on an isolated in-memory pre-0131 DB that a non-retired v1 archive
+        // referencing missing agent_run_specs fails closed instead of silently deleting history.
+        {
+            let fail_db = Connection::open_in_memory().unwrap();
+            fail_db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            let pre_131: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+                .iter()
+                .chain(maka_agent_state::MIGRATIONS)
+                .filter(|m| m.version <= 130)
+                .copied()
+                .collect();
+            maka_event_log::migration::run(&fail_db, &pre_131).unwrap();
+            fail_db
+                .execute(
+                    "INSERT INTO agent_namespaces(owner,session) VALUES(?1,?2)",
+                    params![&owner_json, &session],
+                )
+                .unwrap();
+            let f_ns: i64 = fail_db
+                .query_row(
+                    "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                    params![&owner_json, &session],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            fail_db
+                .execute(
+                    "INSERT INTO agent_session_archives(
+                        namespace_id,owner,session,format_version,archived_at_ms,last_activity_ms,
+                        fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload
+                     ) VALUES(?1,?2,?3,1,1,1,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        f_ns,
+                        &owner_json,
+                        &session,
+                        facts.len() as i64,
+                        raw.len() as i64,
+                        v1_payload.len() as i64,
+                        tail_seq,
+                        &tail_digest_bytes[..],
+                        &v1_payload,
+                    ],
+                )
+                .unwrap();
+            let full_fail_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+                .iter()
+                .chain(maka_agent_state::MIGRATIONS)
+                .copied()
+                .collect();
+            let err = maka_event_log::migration::run(&fail_db, &full_fail_migrations).unwrap_err();
+            assert!(
+                err.to_string().contains("missing agent_run_specs"),
+                "expected missing agent_run_specs fail-closed error, got: {err}"
+            );
+            let surviving: i64 = fail_db
+                .query_row(
+                    "SELECT count(*) FROM agent_session_archives WHERE namespace_id=?1 AND format_version=1",
+                    [f_ns],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                surviving, 1,
+                "rollback must leave non-retired archive intact"
+            );
+        }
+
+        // Add a genuinely retired crash remnant carrying durable deletion proof
+        // (session_retirements.remove_session = 1), which 0131 must clean up safely.
+        {
+            let remnant_sess = "v1-retired-remnant";
+            c.execute(
+                "INSERT INTO agent_namespaces(owner,session) VALUES(?1,?2)",
+                params![&owner_json, remnant_sess],
+            )
+            .unwrap();
+            let r_ns: i64 = c
+                .query_row(
+                    "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                    params![&owner_json, remnant_sess],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            c.execute(
+                "INSERT INTO agent_session_archives(
+                    namespace_id,owner,session,format_version,archived_at_ms,last_activity_ms,
+                    fact_count,uncompressed_bytes,compressed_bytes,tail_sequence,tail_prefix_digest,payload
+                 ) VALUES(?1,?2,?3,1,1,1,?4,?5,?6,?7,?8,?9)",
+                params![
+                    r_ns,
+                    &owner_json,
+                    remnant_sess,
+                    facts.len() as i64,
+                    raw.len() as i64,
+                    v1_payload.len() as i64,
+                    tail_seq,
+                    &tail_digest_bytes[..],
+                    &v1_payload,
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?1,1,0)",
+                [remnant_sess],
+            )
+            .unwrap();
+        }
+    }
+
+    // 2. Open with full migrations (v114 -> 0115 -> ... -> 0129 -> 0130 -> 0131(v1->v2)).
+    let full_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let run2 = {
+        let root_owner = RootOwner::open(&root_dir, &ns_dirs).unwrap();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &full_migrations)
+                .await
+                .unwrap(),
+        );
+        root.compact_storage().await.unwrap();
+        let data = root.data_writer().unwrap();
+
+        struct InspectArchives;
+        impl Query for InspectArchives {
+            type Output = (Vec<(String, u32, i64)>, usize);
+            fn execute(self, c: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+                let rows: Vec<(String, u32, i64)> = c
+                    .prepare(
+                        "SELECT session, format_version, archive_generation
+                         FROM agent_session_archives ORDER BY session",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                let pins: usize =
+                    c.query_row("SELECT count(*) FROM agent_archive_content_pins", [], |r| {
+                        r.get(0)
+                    })?;
+                Ok((rows, pins))
+            }
+        }
+        let (archives, pins) = data.query(InspectArchives).await.unwrap();
+        assert_eq!(archives, vec![(session.clone(), 2, 1)]);
+        assert_eq!(pins, 1, "external large media blob must be pinned in CAS");
+
+        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let history = store.session_history(owner.clone(), session.clone());
+
+        // Zero-thaw reads across upgraded MKSA v2 archive.
+        let cut = history.capture().await.unwrap();
+        assert!(cut.through_sequence >= 2);
+        assert_eq!(history.latest(&cut).await.unwrap().unwrap().run, run1);
+        let obs = history.live_observation().await.unwrap();
+        assert_eq!(obs.latest.as_ref().unwrap().source.run, run1);
+        assert_eq!(
+            obs.latest.as_ref().unwrap().view.terminal,
+            Some(Terminal::Completed)
+        );
+        assert!(
+            obs.remembered_backend
+                .as_ref()
+                .unwrap()
+                .descriptor
+                .is_some()
+        );
+        let p_fwd = history.page(&cut, 0, 20).await.unwrap();
+        let p_bwd = history.previous_page(&cut, None, 20).await.unwrap();
+        assert_eq!(p_fwd.items.len(), p_bwd.items.len());
+        assert_eq!(
+            history.content(run1, media_blob.reference()).await.unwrap(),
+            media_bytes
+        );
+
+        struct CheckArchived(String, String);
+        impl Query for CheckArchived {
+            type Output = bool;
+            fn execute(self, c: &Connection) -> Result<bool, maka_event_log::StoreError> {
+                is_archived_sync(c, &self.0, &self.1)
+            }
+        }
+        assert!(
+            data.query(CheckArchived(owner_json.clone(), session.clone()))
+                .await
+                .unwrap(),
+            "zero-thaw reads must leave upgraded session archived"
+        );
+
+        // 3. Explicit thaw -> append new run -> re-freeze (generation increments to 2).
+        assert!(ensure_thawed(&data, &owner, &session).await.unwrap());
+        assert!(
+            !data
+                .query(CheckArchived(owner_json.clone(), session.clone()))
+                .await
+                .unwrap()
+        );
+        let run2 = admit_completed(
+            store,
+            owner.clone(),
+            session.clone(),
+            "post-thaw second turn".into(),
+            t0 + 1000,
+        )
+        .await;
+        let refrozen = freeze_session(
+            &data,
+            owner_json.clone(),
+            session.clone(),
+            (t0 + 5000) as u64,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(refrozen, FreezeOutcome::Frozen { .. }),
+            "{refrozen:?}"
+        );
+        let (archives_after, pins_after) = data.query(InspectArchives).await.unwrap();
+        assert_eq!(archives_after, vec![(session.clone(), 2, 2)]);
+        assert_eq!(pins_after, 1);
+
+        root.shutdown().await.unwrap();
+        run2
+    };
+
+    // 4. Simulate full restart: reopen RootStore and verify zero-thaw reads over generation 2.
+    {
+        let root_owner = RootOwner::open(&root_dir, &ns_dirs).unwrap();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &full_migrations)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let history = store.session_history(owner.clone(), session.clone());
+        let cut = history.capture().await.unwrap();
+        assert_eq!(history.latest(&cut).await.unwrap().unwrap().run, run2);
+        let all_items = history.page(&cut, 0, 50).await.unwrap().items;
+        assert!(all_items.iter().any(|i| i.recorded.run == run1));
+        assert!(all_items.iter().any(|i| i.recorded.run == run2));
+        assert_eq!(
+            history.content(run1, media_blob.reference()).await.unwrap(),
+            media_bytes
+        );
+
+        struct CheckArchived(String, String);
+        impl Query for CheckArchived {
+            type Output = bool;
+            fn execute(self, c: &Connection) -> Result<bool, maka_event_log::StoreError> {
+                is_archived_sync(c, &self.0, &self.1)
+            }
+        }
+        assert!(
+            data.query(CheckArchived(owner_json, session))
+                .await
+                .unwrap(),
+            "post-restart zero-thaw reads must keep generation 2 archive frozen"
+        );
+        root.shutdown().await.unwrap();
+    }
 }

@@ -26,7 +26,7 @@ import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/w
 import { createQuickTools, QuickToolsSettings, type QuickTools } from '../../app/QuickTools';
 import { Launcher } from '../../app/QuickLauncher';
 import { FALLBACK_PREFS_STORAGE_KEY } from '../../app/quick-fallbacks';
-import { Button } from '../../app/ui';
+import { Button } from '@maka-agent/ui';
 
 function makeTool(
   key: string,

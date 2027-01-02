@@ -18,7 +18,6 @@
  */
 
 use super::{CodeInput, WaitInput};
-use crate::availability::Availability;
 use crate::{CodeExecutor, PreparedEffect, ToolCatalog, ToolDefinition};
 use futures_util::FutureExt;
 use maka_agent_facts::{
@@ -332,13 +331,6 @@ impl CodeCells {
             admission: tokio::sync::Mutex::new(()),
         }))
     }
-    pub fn fixed_schema_tokens(language: maka_agent_facts::execution::CodeLanguage) -> u64 {
-        maka_agent_facts::context::measure::json_tokens(&[
-            super::definition(language),
-            super::wait_definition(),
-        ])
-    }
-
     pub fn render_tool_declaration(
         tool: &ToolDefinition,
         language: maka_agent_facts::execution::CodeLanguage,
@@ -353,27 +345,34 @@ impl CodeCells {
         }
     }
 
-    pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
-        Self::cell_definitions_for(availability, self.0.executor.language())
+    pub fn language(&self) -> maka_agent_facts::execution::CodeLanguage {
+        self.0.executor.language()
     }
+
+    pub fn initial_definitions(
+        catalog: &ToolCatalog,
+        language: Option<maka_agent_facts::execution::CodeLanguage>,
+    ) -> Vec<ToolDefinition> {
+        let Some(language) = language else {
+            return catalog.initial_definitions();
+        };
+        let mut definitions = Self::cell_definitions_for(catalog, language);
+        definitions.extend(catalog.direct_only().initial_definitions());
+        definitions
+    }
+
     pub fn cell_definitions_for(
-        availability: &Availability,
+        catalog: &ToolCatalog,
         language: maka_agent_facts::execution::CodeLanguage,
     ) -> Vec<ToolDefinition> {
-        // Code Mode discovers deferred tools through ALL_TOOLS. Promoting
-        // them into exec's description after a call invalidates the prefix.
-        let visible_nested = availability.select(&BTreeSet::new()).nested();
-        let all_nested = availability.all().nested();
-        let visible_names: BTreeSet<_> = visible_nested
+        let all_nested = catalog.nested();
+        let visible_nested = all_nested
             .definitions()
-            .map(|d| d.name.as_str())
-            .collect();
-        // Keep dynamic MCP server tool names out of exec's static description so
-        // installing or removing MCP servers preserves the prompt prefix cache;
-        // connected MCP tools remain callable via tools.mcp__* and inspectable in ALL_TOOLS.
+            .filter(|d| !catalog.deferred(&d.name));
+        // MCP tools remain callable through ALL_TOOLS without invalidating the prefix.
         let deferred_nested: Vec<_> = all_nested
             .definitions()
-            .filter(|d| !visible_names.contains(d.name.as_str()) && !d.name.starts_with("mcp__"))
+            .filter(|d| catalog.deferred(&d.name) && !d.name.starts_with("mcp__"))
             .map(|d| d.name.as_str())
             .collect();
         let mut exec = super::definition(language);
@@ -381,7 +380,7 @@ impl CodeCells {
             exec.description.push('\n');
         }
         exec.description
-            .push_str(&super::declarations(visible_nested.definitions(), language));
+            .push_str(&super::declarations(visible_nested, language));
         let prefix = match language {
             maka_agent_facts::execution::CodeLanguage::JavaScript => "//",
             maka_agent_facts::execution::CodeLanguage::Python => "#",

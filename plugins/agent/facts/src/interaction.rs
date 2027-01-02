@@ -109,6 +109,14 @@ pub enum HostPermissionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum HumanHandoverPromptKind {
+    SecretPrompt,
+    SuspectedPrompt,
+    ExplicitHandover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum ClosureReason {
     Steered,
     RunStopped,
@@ -191,6 +199,16 @@ pub enum InteractionRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         application_location: Option<SystemPermissionApplicationLocation>,
     },
+    /// Interactive PTY waiting for out-of-band human input. Secrets travel only
+    /// over the terminal control channel, never via InteractionAnswer or InteractionOutcome.
+    HumanHandover {
+        tool_use_id: String,
+        #[schemars(length(min = 1))]
+        process_ref: String,
+        #[schemars(length(min = 1))]
+        reason: String,
+        prompt_kind: HumanHandoverPromptKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -223,6 +241,8 @@ pub enum InteractionAnswer {
         decision: Decision,
     },
     SystemPermissionCancel {},
+    HumanHandoverConfirm {},
+    HumanHandoverCancel {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
@@ -266,6 +286,10 @@ pub enum InteractionOutcome {
     SystemPermissionGranted {
         committed_at: u64,
     },
+    /// Committed once PTY input completes (`!ECHO -> ECHO` or process exit) or human confirms.
+    HumanHandoverCompleted {
+        committed_at: u64,
+    },
     Closure {
         reason: ClosureReason,
         committed_at: u64,
@@ -301,6 +325,7 @@ impl InteractionOutcome {
             | Self::ClientCapabilityDecision { committed_at, .. }
             | Self::HistoricalDecision { committed_at, .. }
             | Self::SystemPermissionGranted { committed_at }
+            | Self::HumanHandoverCompleted { committed_at }
             | Self::Closure { committed_at, .. } => *committed_at,
         }
     }
@@ -330,6 +355,13 @@ impl InteractionAnswer {
                 committed_at,
             },
             Self::SystemPermissionCancel {} => InteractionOutcome::Closure {
+                reason: ClosureReason::ProducerCancelled,
+                committed_at,
+            },
+            Self::HumanHandoverConfirm {} => {
+                InteractionOutcome::HumanHandoverCompleted { committed_at }
+            }
+            Self::HumanHandoverCancel {} => InteractionOutcome::Closure {
                 reason: ClosureReason::ProducerCancelled,
                 committed_at,
             },
@@ -371,12 +403,15 @@ impl InteractionAnswer {
                 },
             ) => left == right,
             (
-                Self::SystemPermissionCancel {},
+                Self::SystemPermissionCancel {} | Self::HumanHandoverCancel {},
                 InteractionOutcome::Closure {
                     reason: ClosureReason::ProducerCancelled,
                     ..
                 },
             ) => true,
+            (Self::HumanHandoverConfirm {}, InteractionOutcome::HumanHandoverCompleted { .. }) => {
+                true
+            }
             (Self::Form { result: left }, InteractionOutcome::FormAnswer { result: right, .. }) => {
                 left == right
             }
@@ -508,5 +543,60 @@ impl PermissionRequest {
             .validate()
             .map_err(|_| "Invalid additional permissions")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod human_handover_tests {
+    use super::*;
+
+    #[test]
+    fn human_handover_roundtrips_and_validates_outcomes_and_answers() {
+        let request = InteractionRequest::HumanHandover {
+            tool_use_id: "tu_handover_1".into(),
+            process_ref: "maka://runtime/background-tasks/pty_1".into(),
+            reason: "Enter sudo password".into(),
+            prompt_kind: HumanHandoverPromptKind::SecretPrompt,
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        let decoded: InteractionRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, request);
+
+        let confirm = InteractionAnswer::HumanHandoverConfirm {};
+        assert!(confirm.validate_for_request(&request).is_ok());
+        let confirm_json = serde_json::to_string(&confirm).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InteractionAnswer>(&confirm_json).unwrap(),
+            confirm
+        );
+        let completed = confirm.clone().into_outcome(42);
+        assert!(confirm.matches_outcome(&completed));
+        assert!(!completed.is_approval_refusal());
+        assert!(completed.validate_for_request(&request).is_ok());
+        let completed_json = serde_json::to_string(&completed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InteractionOutcome>(&completed_json).unwrap(),
+            completed
+        );
+
+        let cancel = InteractionAnswer::HumanHandoverCancel {};
+        assert!(cancel.validate_for_request(&request).is_ok());
+        let cancelled = cancel.clone().into_outcome(43);
+        assert!(cancel.matches_outcome(&cancelled));
+        assert!(cancelled.is_approval_refusal());
+
+        let timed_out = InteractionOutcome::Closure {
+            reason: ClosureReason::TimedOut,
+            committed_at: 44,
+        };
+        assert!(timed_out.validate_for_request(&request).is_ok());
+
+        let invalid = InteractionRequest::HumanHandover {
+            tool_use_id: "tu_handover_1".into(),
+            process_ref: "maka://runtime/background-tasks/pty_1".into(),
+            reason: "bad\nreason".into(),
+            prompt_kind: HumanHandoverPromptKind::ExplicitHandover,
+        };
+        assert!(invalid.validate().is_err());
     }
 }

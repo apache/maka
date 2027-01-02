@@ -22,6 +22,7 @@ import {
   concentricRadius,
   contrast,
   darkBackground,
+  isSharpCornerLook,
   STATUS_DOT_RADIUS,
   STATUS_DOT_SIZE,
   withAlpha,
@@ -219,6 +220,8 @@ export type ChoiceOptionRecipe = {
   readonly indicatorBackgroundColor: string;
   readonly indicatorBorderColor: string;
   readonly indicatorMarkColor: string;
+  readonly indicatorRadius: number;
+  readonly indicatorDotRadius: number;
   readonly focusRingColor: string;
 };
 
@@ -233,6 +236,7 @@ export function resolveChoiceOptionRecipe(
     readonly surface?: PatternSurface;
     readonly selected?: boolean;
     readonly disabled?: boolean;
+    readonly selectionMode?: 'single' | 'multiple';
   } = {},
 ): ChoiceOptionRecipe {
   const containerSurface = resolveChoiceContainerSurface(options.surface ?? 'panel');
@@ -299,6 +303,11 @@ export function resolveChoiceOptionRecipe(
         concentricRadius(containerRadius, containerPadding, minOptionRadius),
       );
 
+  const sharp = theme.terminal || isSharpCornerLook(theme.look);
+  const isSingle = (options.selectionMode ?? 'single') === 'single';
+  const indicatorRadius = sharp ? 0 : isSingle ? 8 : Math.min(4, Math.max(0, optionRadius));
+  const indicatorDotRadius = sharp ? 0 : 3;
+
   return {
     backgroundColor,
     hoverBackgroundColor,
@@ -311,6 +320,8 @@ export function resolveChoiceOptionRecipe(
     indicatorBackgroundColor,
     indicatorBorderColor,
     indicatorMarkColor,
+    indicatorRadius,
+    indicatorDotRadius,
     focusRingColor: theme.states.focusRing,
   };
 }
@@ -336,7 +347,8 @@ export function resolveAsyncProgressRecipe(
   const palette = resolvePatternSurfacePalette(theme, surface);
   const backdrop = palette.backgroundColor;
   const trackHeight = theme.terminal ? 2 : 6;
-  const trackRadius = theme.terminal ? 0 : capsuleRadius(trackHeight);
+  const trackRadius =
+    theme.terminal || isSharpCornerLook(theme.look) ? 0 : capsuleRadius(trackHeight);
 
   const trackColor = resolveOpaqueLayer(
     withAlpha(palette.textColor, palette.dark ? 0.16 : 0.12),

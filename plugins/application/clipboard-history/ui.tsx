@@ -41,6 +41,7 @@ import {
   makeEntryId,
   PDF_FORMAT,
   TEXT_FORMAT,
+  textEntryTitle,
   type HistoryEntry,
   type Limit,
 } from './history';
@@ -138,7 +139,7 @@ function entryTitle(entry: HistoryEntry): string {
         ),
       )
       .join(' · ');
-  if (entry.format === TEXT_FORMAT) return entry.data.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (entry.format === TEXT_FORMAT) return textEntryTitle(entry.data);
   const type =
     entry.format === PDF_FORMAT
       ? 'PDF'

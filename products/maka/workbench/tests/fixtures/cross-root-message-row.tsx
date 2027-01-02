@@ -23,7 +23,7 @@ import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
 import type { MessageSenders } from '../../app/messageSenders';
-import { C } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 const SESSION_ID = 'session-cross-root-ui';
 const SHARED_PREFIX = 'ma_8b708bb06d73d5d83a9265c0464928803a7478a2a9083b6c3647cfc8c7c0f102';
@@ -123,7 +123,7 @@ mount(() => {
 
   return (
     <HostProvider host={host}>
-      <Scroll style={{ flex: 1, backgroundColor: C.panel }}>
+      <Scroll style={{ flex: 1, backgroundColor: useResolvedTheme().colors.background }}>
         <View style={{ padding: 20, gap: 14, width: 720 }}>
           {rows.map((item) => (
             <MessageRow

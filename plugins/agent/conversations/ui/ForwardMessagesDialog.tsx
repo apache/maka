@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
-import { Input, Select } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type {
   AgentSession,
   AgentSessionListScope,
@@ -61,6 +61,7 @@ import {
   resolveReadableToneAcross,
   resolveSurfaceStatusForeground,
   resolveThemeNominalRadius,
+  Select,
   Tooltip,
   useResolvedTheme,
 } from '@maka-agent/ui';
@@ -507,7 +508,7 @@ function ForwardSessionPicker(props: {
         <Select
           accessibilityLabel={tr('Project')}
           value={project()}
-          items={choices()}
+          options={choices().map((choice) => ({ value: choice.value, label: choice.title }))}
           open={projectMenu()}
           onOpenChange={({ open }) => projectMenu.set(open)}
           disabled={!!props.saving()}
@@ -515,7 +516,7 @@ function ForwardSessionPicker(props: {
           offset={4}
           {...dropdownMotionConfig(theme(), 'bottom', 'start')}
           popupStyle={{ ...floatingSurfaceStyle(theme()), width: 284, maxHeight: 300, padding: 4 }}
-          onChange={({ value }) => {
+          onChange={(value) => {
             if (value) project.set(value);
           }}
           trigger={

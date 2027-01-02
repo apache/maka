@@ -772,7 +772,7 @@ pub enum RealtimeUpdate {
     StopAudio,
     FcDecision {
         unit: u64,
-        listen: bool,
+        state: maka_agent_facts::duplex::FcTurnState,
     },
     AwaitPlayout {
         id: String,

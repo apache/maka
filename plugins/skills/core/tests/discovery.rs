@@ -325,6 +325,7 @@ async fn bundled_generative_ui_skill_is_discoverable_and_loadable() {
         ("references/layout-and-data.md", "**Card**"),
         ("references/charts-and-overlays.md", "**LineChart**"),
         ("references/forms-and-actions.md", "**Button**"),
+        ("references/engineering-primitives.md", "FlowDiagram"),
     ] {
         assert!(loaded.instructions.contains(path));
         let (_, page) = loaded
