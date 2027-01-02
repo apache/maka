@@ -18,29 +18,41 @@
  */
 
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { build } from 'esbuild';
 
-export const platform = { idiom: 'desktop' };
-export const context = (value) => () => value;
-export const signal = (value) =>
-  Object.assign(() => value, {
-    set(next) {
-      value = next;
-    },
-  });
-export const Storage = {};
+const bundle = await build({
+  entryPoints: [fileURLToPath(new URL('../app/composerToolbar.ts', import.meta.url))],
+  format: 'cjs',
+  tsconfigRaw: {},
+  write: false,
+});
 
-test('toolbar edits preserve unread preferences across failures and recovery', async (t) => {
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      return specifier === 'nsh'
-        ? { url: import.meta.url, shortCircuit: true }
-        : next(specifier, context);
-    },
+function openToolbar(Storage) {
+  const module = { exports: {} };
+  const signal = (value) =>
+    Object.assign(() => value, {
+      set(next) {
+        value = next;
+      },
+    });
+  runInNewContext(bundle.outputFiles[0].text, {
+    module,
+    require: () => ({
+      Storage,
+      signal,
+      context: (value) => () => value,
+      platform: { idiom: 'desktop' },
+    }),
   });
-  t.after(() => hooks.deregister());
-  const { composerToolbar: toolbar } = await import('../app/composerToolbar.ts');
+  return module.exports.composerToolbar;
+}
+
+test('toolbar edits preserve unread preferences across failures and recovery', async () => {
+  const Storage = {};
+  const toolbar = openToolbar(Storage);
   const previous = {
     layout: ['model', 'workspace', 'permissions', 'spacer', 'usage', 'context', 'role'],
     contextUsage: 'high',
@@ -63,7 +75,34 @@ test('toolbar edits preserve unread preferences across failures and recovery', a
   assert.deepEqual(JSON.parse(saved), previous);
 
   readable = true;
-  toolbar.setUsageLimits(true);
+  await toolbar.initialize();
   await toolbar.whenIdle();
-  assert.deepEqual(JSON.parse(saved), { ...previous, rolePicker: false, usageLimits: true });
+  assert.deepEqual(JSON.parse(saved), { ...previous, rolePicker: false });
+});
+
+test('a malformed toolbar record is backed up before an explicit edit repairs it', async () => {
+  const key = 'composer-toolbar';
+  const data = new Map([[key, '{bad']]);
+  let backupAllowed = false;
+  const toolbar = openToolbar({
+    async getItem(key) {
+      return data.get(key) ?? null;
+    },
+    async setItem(k, value) {
+      if (k !== key && !backupAllowed) throw new Error('backup unavailable');
+      data.set(k, value);
+    },
+  });
+  await toolbar.initialize();
+  assert.equal(data.size, 1);
+  toolbar.setRolePicker(false);
+  await toolbar.whenIdle();
+  assert.equal(data.get(key), '{bad');
+
+  backupAllowed = true;
+  toolbar.setUsageLimits(false);
+  await toolbar.whenIdle();
+  assert.equal(data.get('composer-toolbar.invalid'), '{bad');
+  assert.equal(JSON.parse(data.get(key)).rolePicker, false);
+  assert.equal(JSON.parse(data.get(key)).usageLimits, false);
 });

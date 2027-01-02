@@ -121,6 +121,7 @@ function createComposerToolbarOwner() {
   const dirty = new Set<Field>();
   let loading: Promise<void> | null = null;
   let initialized = false;
+  let malformed: string | null = null;
   let saving: Promise<void> | null = null;
   let queued = false;
 
@@ -141,9 +142,13 @@ function createComposerToolbarOwner() {
             bakaWorkerPills: bakaWorkerPills(),
           });
           try {
+            if (malformed !== null) {
+              await Storage.setItem(`${STORAGE_KEY}.invalid`, malformed);
+              malformed = null;
+            }
             await Storage.setItem(STORAGE_KEY, payload);
-          } catch {
-            continue;
+          } catch (reason) {
+            console.error('Saving composer toolbar preferences', reason);
           }
         }
       } finally {
@@ -204,9 +209,18 @@ function createComposerToolbarOwner() {
       if (initialized) return Promise.resolve();
       loading = Storage.getItem(STORAGE_KEY)
         .then((raw) => {
-          const parsed = raw === null ? {} : JSON.parse(raw);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error('Invalid composer toolbar preferences');
+          let parsed: Record<string, unknown> = {};
+          if (raw !== null) {
+            try {
+              parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Invalid composer toolbar preferences');
+              }
+            } catch (reason) {
+              console.error('Parsing composer toolbar preferences', reason);
+              malformed = raw;
+              parsed = {};
+            }
           }
           if (!dirty.has('layout') && 'layout' in parsed) {
             layout.set(normalizeComposerToolbarLayout(parsed.layout));
@@ -228,6 +242,7 @@ function createComposerToolbarOwner() {
             bakaWorkerPills.set(normalizeBakaWorkerPillsMode(parsed.bakaWorkerPills));
           }
           initialized = true;
+          if (queued) persist();
         })
         .catch((reason) => console.error('Loading composer toolbar preferences', reason))
         .finally(() => {
