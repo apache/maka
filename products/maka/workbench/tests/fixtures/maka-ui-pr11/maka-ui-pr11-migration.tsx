@@ -434,7 +434,18 @@ function Pr11Wave7Workbench() {
 
   const sidebarSection = createSidebarWorkSection(mockWork, () => true);
 
+  let started = 0;
+  let closed = 0;
   const mockHost = {
+    subscribe: async (_plugin: string, method: string) => {
+      if (method !== 'fileCandidates') throw new Error(method);
+      started++;
+      launchpadOpened.set(`streams-${started}-${closed}`);
+      return {
+        next: () => new Promise(() => {}),
+        close: async () => launchpadOpened.set(`streams-${started}-${++closed}`),
+      };
+    },
     rootId: 'local',
     pathLabel: (p: { display?: string; path?: string }) => p.display ?? p.path ?? 'file.ts',
     query: async (plugin: string, method: string) => {
