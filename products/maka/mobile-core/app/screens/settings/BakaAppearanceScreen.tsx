@@ -29,12 +29,13 @@ import {
   View,
   windowSize,
 } from 'nsh';
+import type { BakaAvatar as Avatar } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import {
-  defaultBakaAppearance,
-  type BakaAvatar as Avatar,
-} from '../../../../workbench/app/bakaAppearance';
-import { avatarPalettes } from '../../../../workbench/app/BakaAvatarArt';
-import { maxBakaAvatarBytes, readBakaAvatarImage } from '../../../../workbench/app/bakaAvatarImage';
+  avatarPalettes,
+  defaultBakaAvatar,
+  maxBakaAvatarBytes,
+  readBakaAvatarImage,
+} from '../../../../../../plugins/shared/bakaAvatar';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';
 import {
@@ -288,7 +289,7 @@ export function BakaAppearanceScreen(props: SettingsPageProps) {
           leading={<Icon name="refresh" color={token('primary')} size={21} />}
           title={tr('Restore default avatar')}
           disabled={work.busy()}
-          onPress={() => choose(defaultBakaAppearance.avatar)}
+          onPress={() => choose(defaultBakaAvatar)}
         />
       </InsetGroup>
     </SettingsForm>
