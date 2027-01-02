@@ -26,7 +26,14 @@ use nsh_testing::Headless;
 use serde_json::json;
 use std::path::Path;
 
-fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtime) -> Headless {
+fn start_form_with_env(
+    path: &str,
+    channel: HostChannel,
+    runtime: &tokio::runtime::Runtime,
+    os: nsh_core::platform::Os,
+    language: &str,
+    reduce_motion: bool,
+) -> Headless {
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
         Path::new(path),
@@ -52,9 +59,22 @@ fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtim
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
     config.app = bundle.into();
     config.viewport = Size::new(Points(402.0), Points(874.0));
-    config.environment.os = nsh_core::platform::Os::Ios;
-    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    config.environment.os = os;
+    config.environment.reduce_motion = reduce_motion;
+    config.environment.rtl = language == "ar";
+    config.pinned.languages = nsh_core::platform::Languages::parse([language]);
     Headless::start(config).unwrap()
+}
+
+fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtime) -> Headless {
+    start_form_with_env(
+        path,
+        channel,
+        runtime,
+        nsh_core::platform::Os::Ios,
+        "en",
+        false,
+    )
 }
 
 #[test]
@@ -317,4 +337,118 @@ async fn non_ios_pairing_and_enrollment_do_not_queue_diagnostics() {
         .unwrap();
     assert_eq!(result, json!(["rejected", "rejected"]));
     bridge.close().await.unwrap();
+}
+
+#[test]
+fn spec_select_preserves_disabled_options() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = start_form("tests/mobileUiControls.tsx", HostChannel::new(), &runtime);
+    app.wait_for("text:alpha").unwrap();
+    app.press("text:Alpha").unwrap();
+    app.wait_for("text:Blocked Option").unwrap();
+
+    // Disabled option must stay disabled in accessibility and must not update bound state on press.
+    assert!(
+        !app.screen().enabled("text:Blocked Option").unwrap(),
+        "disabled Select option must remain non-interactive"
+    );
+    let _ = app.press("text:Blocked Option");
+    assert!(app.screen().shows("alpha"));
+    assert!(!app.screen().shows("blocked"));
+
+    // Selecting an enabled option updates bound state cleanly.
+    app.press("text:Beta").unwrap();
+    app.wait_for("text:beta").unwrap();
+}
+
+#[test]
+fn android_switch_respects_rtl_translation_touch_target_and_single_disabled_opacity() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let read_thumb_x = |app: &mut Headless| -> i32 {
+        app.press("id:android-thumb-marker").unwrap();
+        app.screen()
+            .match_texts("id:android-thumb-x")
+            .unwrap()
+            .into_iter()
+            .next()
+            .and_then(|s| s.strip_prefix("thumbX:").and_then(|n| n.parse().ok()))
+            .expect("thumb pageX should be recorded")
+    };
+
+    // RTL (Arabic) on Android: Switch thumb must translate -18pt (left) inside the track.
+    let mut rtl_app = start_form_with_env(
+        "tests/mobileUiControls.tsx",
+        HostChannel::new(),
+        &runtime,
+        nsh_core::platform::Os::Android,
+        "ar",
+        true,
+    );
+    rtl_app.wait_for("text:Switch: off").unwrap();
+
+    // Touch target size >= 44x44 and disabled switch does not double-stack 0.45 opacity.
+    let notif_bounds = rtl_app
+        .screen()
+        .layout("role:switch[Notifications]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        notif_bounds.size.width.0 >= 44.0 && notif_bounds.size.height.0 >= 44.0,
+        "expected >= 44x44 touch target for mobile Switch, got {:?}",
+        notif_bounds.size
+    );
+    // Real SettingSwitch -> GroupRow must not apply row opacity onto its trailing Switch
+    // (otherwise Switch track's 0.45 stacks to 0.2025).
+    let disabled_row_switch = rtl_app
+        .screen()
+        .view_style("role:switch[Disabled setting]")
+        .unwrap()
+        .unwrap();
+    assert!(
+        (disabled_row_switch.effective_opacity - 1.0).abs() < 0.01,
+        "SettingSwitch -> GroupRow must not dim trailing Switch container (got effective_opacity={})",
+        disabled_row_switch.effective_opacity
+    );
+    let disabled_thumb = rtl_app
+        .screen()
+        .view_style("id:disabled-thumb-marker")
+        .unwrap()
+        .unwrap();
+    assert!(
+        (disabled_thumb.effective_opacity - 0.45).abs() < 0.02,
+        "disabled Switch effective opacity should be single 0.45, not 0.2025 (got {})",
+        disabled_thumb.effective_opacity
+    );
+
+    let rtl_before = read_thumb_x(&mut rtl_app);
+    rtl_app.press("role:switch[Measured switch]").unwrap();
+    rtl_app.wait_for("text:Measured: on").unwrap();
+    let rtl_after = read_thumb_x(&mut rtl_app);
+    assert_eq!(
+        rtl_after - rtl_before,
+        -18,
+        "expected Android RTL Switch thumb to translate -18pt on check (before={rtl_before}, after={rtl_after})"
+    );
+    drop(rtl_app);
+
+    // LTR (English) on Android: Switch thumb translates +18pt (right).
+    let mut ltr_app = start_form_with_env(
+        "tests/mobileUiControls.tsx",
+        HostChannel::new(),
+        &runtime,
+        nsh_core::platform::Os::Android,
+        "en",
+        true,
+    );
+    ltr_app.wait_for("text:Switch: off").unwrap();
+    let ltr_before = read_thumb_x(&mut ltr_app);
+    ltr_app.press("role:switch[Measured switch]").unwrap();
+    ltr_app.wait_for("text:Measured: on").unwrap();
+    let ltr_after = read_thumb_x(&mut ltr_app);
+    assert_eq!(
+        ltr_after - ltr_before,
+        18,
+        "expected Android LTR Switch thumb to translate +18pt on check (before={ltr_before}, after={ltr_after})"
+    );
 }

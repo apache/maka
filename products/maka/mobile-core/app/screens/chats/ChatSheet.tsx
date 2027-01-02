@@ -21,7 +21,6 @@ import {
   fontScale,
   keyboardFrame,
   platform,
-  reduceMotion,
   safeArea,
   Scroll,
   Text,
@@ -30,7 +29,8 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, NavPage, NavStack, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { SheetHeader } from '../../ui/SheetHeader';
@@ -123,12 +123,11 @@ export function ConversationSheet(props: {
       },
     ];
     return (
-      <Dialog
+      <SheetDialog
         open={props.open ?? true}
         presentation="pageSheet"
         detents={props.largeOnly ? ['large'] : ['medium', 'large']}
         grabber
-        animation={reduceMotion() ? 'none' : 'slide'}
         accessibilityLabel={props.title}
         closeOnSwipe={dismissible()}
         closeOnEscape={dismissible()}
@@ -159,14 +158,13 @@ export function ConversationSheet(props: {
             </NavPage>
           )}
         </NavStack>
-      </Dialog>
+      </SheetDialog>
     );
   }
   return (
-    <Dialog
+    <SheetDialog
       open={props.open ?? true}
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
       detents={props.formAction || props.largeOnly ? ['large'] : ['medium', 'large']}
       grabber
@@ -255,6 +253,6 @@ export function ConversationSheet(props: {
         </View>
       </If>
       {props.children}
-    </Dialog>
+    </SheetDialog>
   );
 }

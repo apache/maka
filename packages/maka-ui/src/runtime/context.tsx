@@ -20,6 +20,8 @@
 import {
   colorScheme,
   context,
+  locale,
+  localeSettings,
   platform,
   reduceMotion,
   signal,
@@ -33,6 +35,7 @@ import {
   createRuntimeRegistry,
   createStandaloneThemeReader,
   createUiThemeAdapter,
+  resolveStandaloneIsRtl,
   MAKA_UI_FALLBACK_RUNTIMES_KEY,
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   resolveSharedContextSlot,
@@ -148,8 +151,8 @@ function createStandaloneFallbackRuntime(): UiRuntimeContract<JSX.Element> {
       holdHoverSidebar: () => () => {},
     },
     shared: {
-      locale: () => 'en',
-      isRtl: () => false,
+      locale: () => locale() || 'en',
+      isRtl: () => resolveStandaloneIsRtl(locale(), localeSettings().languages),
       highContrast: () => resolved().highContrast,
       reducedMotion: () => reduceMotion(),
       uiScale: () => resolved().uiScale,
@@ -273,8 +276,10 @@ export function useUiShared(): Required<UiRuntimeSharedContext> {
   const runtime = useUiRuntime();
   const shared = runtime.shared;
   return {
-    locale: () => shared?.locale?.() ?? 'en',
-    isRtl: () => shared?.isRtl?.() ?? false,
+    locale: () => shared?.locale?.() ?? (locale() || 'en'),
+    isRtl: () =>
+      shared?.isRtl?.() ??
+      resolveStandaloneIsRtl(shared?.locale?.() ?? locale(), localeSettings().languages),
     highContrast: () => shared?.highContrast?.() ?? resolveThemeForRuntime(runtime).highContrast,
     reducedMotion: () => shared?.reducedMotion?.() ?? reduceMotion(),
     uiScale: () => shared?.uiScale?.() ?? resolveThemeForRuntime(runtime).uiScale,

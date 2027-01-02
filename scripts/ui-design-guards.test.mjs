@@ -168,13 +168,14 @@ test('countRawCubicBezier catches curves in strings and ignores comments', () =>
   );
 });
 
-test('runDesignGuards hard-blocks regressions in packages/maka-ui, plugins, and web-nsh', () => {
+test('runDesignGuards hard-blocks regressions in packages/maka-ui, plugins, web-nsh, and mobile-core', () => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ui-design-guards-'));
   try {
     mkdirSync(join(dir, 'packages/maka-ui/src/tokens'), { recursive: true });
     mkdirSync(join(dir, 'packages/maka-ui/src/components'), { recursive: true });
     mkdirSync(join(dir, 'plugins/demo/ui'), { recursive: true });
     mkdirSync(join(dir, 'products/maka/web-nsh'), { recursive: true });
+    mkdirSync(join(dir, 'products/maka/mobile-core/app'), { recursive: true });
 
     // Allowed canonical wrapper and motion token file
     writeFileSync(
@@ -206,6 +207,13 @@ test('runDesignGuards hard-blocks regressions in packages/maka-ui, plugins, and 
       join(dir, 'products/maka/web-nsh/BadWeb.tsx'),
       "import { Dialog } from 'nsh/base'; export const D = Dialog;\n",
     );
+    writeFileSync(
+      join(dir, 'products/maka/mobile-core/app/BadMobile.tsx'),
+      [
+        "import { Dialog } from 'nsh/base';",
+        "export const bad = { Dialog, fontSize: 11, ease: 'cubic-bezier(0.22, 1, 0.36, 1)' };",
+      ].join('\n'),
+    );
     // Test directories and *.test.* files must be skipped by walk().
     mkdirSync(join(dir, 'plugins/demo/tests'), { recursive: true });
     writeFileSync(
@@ -222,14 +230,17 @@ test('runDesignGuards hard-blocks regressions in packages/maka-ui, plugins, and 
     assert.deepEqual(violations.nshBaseControls.sort(), [
       'packages/maka-ui/src/components/BadComponent.tsx: Popover',
       'plugins/demo/ui/BadPlugin.tsx: Select',
+      'products/maka/mobile-core/app/BadMobile.tsx: Dialog',
       'products/maka/web-nsh/BadWeb.tsx: Dialog',
     ]);
-    assert.deepEqual(violations.smallFontSizes, [
+    assert.deepEqual(violations.smallFontSizes.sort(), [
       'packages/maka-ui/src/components/BadComponent.tsx (1 > baseline 0)',
+      'products/maka/mobile-core/app/BadMobile.tsx (1 > baseline 0)',
     ]);
     assert.deepEqual(violations.flatTextAlpha, ['plugins/demo/ui/BadPlugin.tsx (1 > baseline 0)']);
-    assert.deepEqual(violations.rawCubicBezier, [
+    assert.deepEqual(violations.rawCubicBezier.sort(), [
       'packages/maka-ui/src/components/BadComponent.tsx (1 > baseline 0)',
+      'products/maka/mobile-core/app/BadMobile.tsx (1 > baseline 0)',
     ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -17,27 +17,9 @@
  * under the License.
  */
 
-import {
-  keyboardFrame,
-  computed,
-  effect,
-  platform,
-  reduceMotion,
-  Scroll,
-  signal,
-  Text,
-  View,
-  token,
-} from 'nsh';
-import {
-  createNavStack,
-  Dialog,
-  Input,
-  NavPage,
-  NavStack,
-  Sheet,
-  type SheetDetent,
-} from 'nsh/base';
+import { keyboardFrame, computed, effect, platform, Scroll, signal, Text, View, token } from 'nsh';
+import { createNavStack, Input, NavPage, NavStack, Sheet, type SheetDetent } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
 import type { ServerInvite } from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
 import { classifyConnectLink } from '../../state/connectLink';
@@ -167,13 +149,12 @@ export function AdvancedConnectSheet(props: {
   if (platform.os === 'ios') {
     const nav = createNavStack(['connect']);
     return (
-      <Dialog
+      <SheetDialog
         open={open()}
         accessibilityLabel={tr('Connect with Link')}
         presentation="pageSheet"
         detents={['large']}
         grabber
-        animation={reduceMotion() ? 'none' : 'slide'}
         closeOnSwipe={canDismiss()}
         closeOnEscape={canDismiss()}
         closeOnBackdropPress={canDismiss()}
@@ -205,7 +186,7 @@ export function AdvancedConnectSheet(props: {
             </NavPage>
           )}
         </NavStack>
-      </Dialog>
+      </SheetDialog>
     );
   }
   return (

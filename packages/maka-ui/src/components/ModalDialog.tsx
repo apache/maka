@@ -23,17 +23,28 @@ import {
   keyboardFrame,
   safeArea,
   signal,
+  split,
   Text,
   untracked,
   View,
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Dialog as BaseDialog, Presence, type DialogChangeReason } from 'nsh/base';
+import {
+  Dialog as BaseDialog,
+  Presence,
+  type DialogChangeReason,
+  type DialogProps as BaseDialogProps,
+} from 'nsh/base';
 import { FONT_WEIGHTS, proportionalLineHeight } from '../tokens/index.ts';
 import { useResolvedTheme, useUiOverlays } from '../runtime/context.tsx';
 import { IconButton } from './Button.tsx';
-import { MODAL_WIDTHS, resolveSurfaceStyle, type ModalSize } from './recipes.ts';
+import {
+  MODAL_WIDTHS,
+  resolveSheetDialogMotion,
+  resolveSurfaceStyle,
+  type ModalSize,
+} from './recipes.ts';
 
 export type ModalHeaderProps = {
   title: string;
@@ -320,5 +331,45 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
         </Presence>
       </BaseDialog>
     </If>
+  );
+}
+
+export type SheetDialogProps = BaseDialogProps;
+
+/**
+ * Layer 3 native presentation dialog primitive over `nsh/base` `Dialog` for mobile
+ * `pageSheet`, `formSheet`, and `fullScreen` presentations. Enforces reduced-motion
+ * accessibility (disabling slide/fade animations and iOS zoom transitions) and tracks
+ * open modal surfaces with `UiContext.ui.overlays.trackModalSurface()`.
+ */
+export function SheetDialog(props: SheetDialogProps): JSX.Element {
+  const [own, rest] = split(props, ['open', 'presentation', 'animation', 'ios', 'children']);
+  const theme = () => useResolvedTheme();
+  const overlays = useUiOverlays();
+  const isOpen = () => own.open !== false;
+  const motion = () =>
+    resolveSheetDialogMotion({
+      presentation: own.presentation,
+      animation: own.animation,
+      ios: own.ios,
+      reducedMotion: theme().reducedMotion || theme().terminal,
+    });
+
+  effect(() => {
+    if (!isOpen()) return;
+    const release = overlays.trackModalSurface();
+    cleanup(release);
+  });
+
+  return (
+    <BaseDialog
+      {...rest}
+      open={own.open}
+      presentation={own.presentation}
+      animation={motion().animation}
+      ios={motion().ios}
+    >
+      {own.children}
+    </BaseDialog>
   );
 }

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { MOTION_TW } from '@maka-agent/ui/tokens';
 import {
   announce,
   batch,
@@ -6723,7 +6724,7 @@ export function ChatScreen(
                 </If>
                 <Presence
                   when={latestControl() !== 'absent'}
-                  class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+                  class={`transition-[opacity,transform] duration-${motion.overlayEnter} ${MOTION_TW.ease} ${MOTION_TW.reduce}`}
                   startingClass="opacity-0 translate-y-[8px] scale-[0.94]"
                   endingClass={`opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`}
                   style={{ pointerEvents: latestControl() !== 'absent' ? 'auto' : 'none' }}

@@ -22,7 +22,6 @@ import {
   computed,
   effect,
   platform,
-  reduceMotion,
   Scroll,
   type Signal,
   signal,
@@ -31,7 +30,8 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { createNavStack, Dialog, NavPage, NavStack, Sheet } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { createNavStack, NavPage, NavStack, Sheet } from 'nsh/base';
 import type {
   AgentModelChoice,
   AgentWorkspace,
@@ -1085,11 +1085,10 @@ function RoleSkillsSheet(props: {
   if (platform.os === 'ios') {
     const nav = createNavStack(['skills']);
     return (
-      <Dialog
+      <SheetDialog
         open
         presentation="pageSheet"
         detents={['large']}
-        animation={reduceMotion() ? 'none' : 'slide'}
         accessibilityLabel={tr('Skills')}
         onOpenChange={({ open }) => {
           if (!open) props.onClose();
@@ -1121,7 +1120,7 @@ function RoleSkillsSheet(props: {
             </NavPage>
           )}
         </NavStack>
-      </Dialog>
+      </SheetDialog>
     );
   }
   const sheet = sheetInsets();

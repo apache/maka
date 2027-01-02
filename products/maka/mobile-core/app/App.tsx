@@ -38,7 +38,6 @@ import {
   nativeComponent,
   Overlay,
   platform,
-  reduceMotion,
   safeAreaInsets,
   signal,
   Text,
@@ -46,15 +45,8 @@ import {
   token,
   untracked,
 } from 'nsh';
-import {
-  AlertDialog,
-  createNavStack,
-  Dialog,
-  NavPage,
-  NavStack,
-  Toast,
-  ToastStack,
-} from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { AlertDialog, createNavStack, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
 import { bakaTabSvg, bakaSelectedSvg } from './ui/Icon';
 import {
   isAvailable,
@@ -1972,10 +1964,10 @@ export function App() {
                 <CodeBlockModal />
               </If>
             </View>
-            <Dialog
+            <SheetDialog
               open={isPairingModalOpen()}
               presentation="fullScreen"
-              animation={reduceMotion() ? 'none' : 'slide'}
+              animation="slide"
               accessibilityLabel={tr('Add Computer')}
               closeOnEscape={!isPairingBusy()}
               onOpen={() => pairingModalPresented.set(true)}
@@ -1989,7 +1981,7 @@ export function App() {
               <If when={isPairingModalOpen()}>
                 <ToastOverlay />
               </If>
-            </Dialog>
+            </SheetDialog>
           </If>
         </View>
       </If>

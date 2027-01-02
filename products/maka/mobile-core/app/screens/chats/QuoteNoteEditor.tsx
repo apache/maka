@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { keyboardFrame, reduceMotion, signal, Text, token, View } from 'nsh';
-import { Dialog, Input, MenuButton } from 'nsh/base';
+import { keyboardFrame, signal, Text, token, View } from 'nsh';
+import { SheetDialog } from '@maka-agent/ui';
+import { Input, MenuButton } from 'nsh/base';
 import type { QuoteRef } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
 import { tr } from '../../locale';
@@ -39,10 +40,9 @@ export function QuoteNoteEditor(props: {
     if (!dirty() || (await confirmDiscard())) props.onCancel();
   };
   return (
-    <Dialog
+    <SheetDialog
       open
       presentation="pageSheet"
-      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Comment')}
       detents={['medium', 'large']}
       grabber
@@ -153,6 +153,6 @@ export function QuoteNoteEditor(props: {
           paddingVertical: 10,
         }}
       />
-    </Dialog>
+    </SheetDialog>
   );
 }

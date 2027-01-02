@@ -37,7 +37,8 @@ import {
   token,
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import { Dialog, Toolbar } from 'nsh/base';
+import { SheetDialog } from '@maka-agent/ui';
+import { Toolbar } from 'nsh/base';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo, memoryIssue } from '../../state/attachments';
@@ -125,11 +126,10 @@ function PreviewDialog(props: ViewerProps) {
   const opened = (event?: { iosZoomTransition?: boolean }) =>
     nativeZoom.set(event?.iosZoomTransition === true);
   return (
-    <Dialog
+    <SheetDialog
       presentation="fullScreen"
       ios={{ zoomTransition: zoomSource(props.preview) }}
       closeOnSwipe={!zoomed()}
-      animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={tr('Attachment preview')}
       statusBar={{ foreground: 'light' }}
       onOpen={opened}
@@ -139,7 +139,7 @@ function PreviewDialog(props: ViewerProps) {
       style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
     >
       <PreviewBody {...props} zoomed={zoomed} nativeZoom={nativeZoom} />
-    </Dialog>
+    </SheetDialog>
   );
 }
 

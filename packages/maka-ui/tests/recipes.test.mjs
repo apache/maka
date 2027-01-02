@@ -32,6 +32,7 @@ import {
   STATUS_DOT_SIZE,
   SURFACE_LEVELS,
   capsuleRadius,
+  compositeOver,
   concentricRadius,
   contrast,
   isSharpCornerLook,
@@ -105,7 +106,9 @@ import {
   resolveScrollFadeEdgeLength,
   resolveSegmentedRecipe,
   resolveSurfaceStyle,
+  resolveSheetDialogMotion,
   resolveSwitchRecipe,
+  resolveTabStripRecipe,
   resolveTextFieldRecipe,
   resolveToolbarControlStyle,
   resolveTooltipDelay,
@@ -1207,4 +1210,117 @@ test('delayed loading controller suppresses 200ms short loads and holds 320ms lo
   assert.equal(visible, false);
   assert.equal(Date.now() - start, 800);
   ctrl.dispose();
+});
+
+test('resolveSwitchRecipe touch sizing respects mobile geometry, sharp looks, and RTL travel', () => {
+  const light = resolveTheme({ environment: { systemColorScheme: 'light' } });
+  const touchOff = resolveSwitchRecipe(light, { checked: false, touch: true });
+  const touchOnLtr = resolveSwitchRecipe(light, { checked: true, touch: true, rtl: false });
+  const touchOnRtl = resolveSwitchRecipe(light, { checked: true, touch: true, rtl: true });
+  assert.equal(touchOff.trackWidth, 44);
+  assert.equal(touchOff.trackHeight, 26);
+  assert.equal(touchOff.trackPadding, 2);
+  assert.equal(touchOff.thumbSize, 22);
+  assert.equal(touchOnLtr.thumbTranslateX, 18);
+  assert.equal(touchOnRtl.thumbTranslateX, -18);
+
+  const bauhaus = resolveTheme({
+    look: presetLooks.bauhaus,
+    environment: { systemColorScheme: 'dark' },
+  });
+  const sharpTouch = resolveSwitchRecipe(bauhaus, { checked: true, touch: true });
+  assert.equal(sharpTouch.trackRadius, 0);
+  assert.equal(sharpTouch.thumbRadius, 0);
+
+  // Across all 36 built-in themes x 2 host surfaces (72 pairs per state), both checked and
+  // unchecked Switch track boundaries must achieve >= 3.0:1 (highContrast >= 4.5:1), plus
+  // mobile Android light/dark settings surfaces (#FFFFFF / #1C1C1E).
+  for (const [name, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme },
+          accessibility: { highContrast },
+        });
+        const minBoundary = highContrast ? 4.5 : 3.0;
+        const surfaces = [
+          theme.surfaces.panel.background,
+          theme.surfaces.group.background,
+          ...(name === 'default' ? [scheme === 'dark' ? '#1c1c1e' : '#ffffff'] : []),
+        ];
+        for (const checked of [false, true]) {
+          const sw = resolveSwitchRecipe(theme, { checked, touch: true });
+          for (const bg of surfaces) {
+            const opaqueFill = compositeOver(sw.trackBackgroundColor, bg);
+            const fillRatio = contrast(opaqueFill, bg);
+            const borderRatio = sw.trackBorderColor
+              ? contrast(compositeOver(sw.trackBorderColor, bg), bg)
+              : 0;
+            assert.ok(
+              Math.max(fillRatio, borderRatio) >= minBoundary,
+              `${name}/${scheme}/hc=${highContrast} Switch(checked=${checked}) track boundary on ${bg} below ${minBoundary} (fill=${fillRatio.toFixed(2)}, border=${borderRatio.toFixed(2)})`,
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test('resolveTabStripRecipe meets >= 3.0:1 contrast across all 36 built-in themes and 0px corners in bauhaus', () => {
+  for (const [name, look] of Object.entries(presetLooks)) {
+    for (const scheme of ['light', 'dark']) {
+      for (const highContrast of [false, true]) {
+        const theme = resolveTheme({
+          look,
+          environment: { systemColorScheme: scheme },
+          accessibility: { highContrast },
+        });
+        const recipe = resolveTabStripRecipe(theme);
+        for (const bg of [theme.surfaces.panel.background, theme.surfaces.group.background]) {
+          const ratio = contrast(recipe.indicatorColor, bg);
+          assert.ok(
+            ratio >= 3.0,
+            `${name}/${scheme}/hc=${highContrast} TabStrip indicator below 3.0: ${ratio.toFixed(2)}`,
+          );
+        }
+        if (name === 'bauhaus') {
+          assert.equal(recipe.indicatorRadius, 0, 'bauhaus TabStrip indicator must stay 0px');
+        }
+      }
+    }
+  }
+});
+
+test('resolveSheetDialogMotion enforces reducedMotion for animations and iOS zoom transitions', () => {
+  const sheetDefault = resolveSheetDialogMotion({
+    presentation: 'pageSheet',
+    ios: { zoomTransition: 'pill' },
+    reducedMotion: false,
+  });
+  assert.equal(sheetDefault.animation, 'slide');
+  assert.equal(sheetDefault.ios?.zoomTransition, 'pill');
+
+  const fullDefault = resolveSheetDialogMotion({
+    presentation: 'fullScreen',
+    reducedMotion: false,
+  });
+  assert.equal(fullDefault.animation, 'fade');
+
+  const explicitNone = resolveSheetDialogMotion({
+    presentation: 'pageSheet',
+    animation: 'none',
+    reducedMotion: false,
+  });
+  assert.equal(explicitNone.animation, 'none');
+
+  const reduced = resolveSheetDialogMotion({
+    presentation: 'fullScreen',
+    animation: 'fade',
+    ios: { zoomTransition: 'photo-1' },
+    reducedMotion: true,
+  });
+  assert.equal(reduced.animation, 'none');
+  assert.equal(reduced.ios?.zoomTransition, undefined);
 });
