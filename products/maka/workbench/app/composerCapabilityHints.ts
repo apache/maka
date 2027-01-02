@@ -114,8 +114,13 @@ function stableHash(input: string): number {
 
 function parseRetiredIds(raw: string | null): { ids: string[]; migrated: boolean } {
   if (raw === null) return { ids: [], migrated: false };
-  const parsed = JSON.parse(raw) as { dismissed?: unknown };
-  if (!Array.isArray(parsed?.dismissed)) throw new Error('Invalid dismissed capability hints');
+  let parsed: { dismissed?: unknown } | null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ids: [], migrated: false };
+  }
+  if (!Array.isArray(parsed?.dismissed)) return { ids: [], migrated: false };
   const seen = new Set<string>();
   let migrated = false;
   for (const entry of parsed.dismissed) {

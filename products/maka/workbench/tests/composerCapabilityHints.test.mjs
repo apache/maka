@@ -432,10 +432,14 @@ test('unread capability hints stay untouched until a later dismissal can read th
   const storage = makeMemoryStorage();
   const store = createCapabilityHintStore(storage);
   await store.ready();
-  storage.data.set(COMPOSER_HINTS_STORAGE_KEY, '{');
+  const read = storage.getItem;
+  storage.getItem = async () => {
+    throw new Error('unavailable');
+  };
   store.retire('composer-hint:workspace.overview');
   await flush();
-  assert.equal(storage.data.get(COMPOSER_HINTS_STORAGE_KEY), '{');
+  assert.equal(storage.data.has(COMPOSER_HINTS_STORAGE_KEY), false);
+  storage.getItem = read;
   storage.data.set(
     COMPOSER_HINTS_STORAGE_KEY,
     JSON.stringify({ dismissed: ['workspace.changes'] }),
@@ -447,4 +451,18 @@ test('unread capability hints stay untouched until a later dismissal can read th
     'workspace.nextSteps',
     'workspace.overview',
   ]);
+});
+
+test('a readable invalid hint record is repaired only by an explicit retirement', async () => {
+  for (const raw of ['', '{', 'null', '{"dismissed":{}}']) {
+    const storage = makeMemoryStorage({ [COMPOSER_HINTS_STORAGE_KEY]: raw });
+    const store = createCapabilityHintStore(storage);
+    await store.ready();
+    assert.equal(storage.data.get(COMPOSER_HINTS_STORAGE_KEY), raw);
+    store.retire('composer-hint:workspace.overview');
+    await flush();
+    assert.deepEqual(JSON.parse(storage.data.get(COMPOSER_HINTS_STORAGE_KEY)), {
+      dismissed: ['workspace.overview'],
+    });
+  }
 });
