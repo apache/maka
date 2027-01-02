@@ -396,6 +396,7 @@ export function ServerEnrollmentForm(props: {
           style={{
             ...props.theme().type.secondary,
             color: props.theme().colors.danger,
+            userSelect: 'text',
           }}
         >
           {failure()}
