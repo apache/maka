@@ -28,12 +28,10 @@ export function ComputerSettingsScreen(props: {
   rootId: string;
   onBack: () => void;
   onOpenNotes: (rootId: string) => void;
-  onOpenAutomations?: (rootId: string) => void;
+  onOpenAutomations: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
-  const groups = computed(() =>
-    hostSettingGroups(activeHostInfo(props.rootId)?.endpoints ?? [], !!props.onOpenAutomations),
-  );
+  const groups = computed(() => hostSettingGroups(activeHostInfo(props.rootId)?.endpoints ?? []));
 
   return (
     <DeviceDetailScreen
@@ -61,7 +59,7 @@ export function ComputerSettingsScreen(props: {
                     onPress={() => {
                       const { domain } = row();
                       if (domain === 'notes') props.onOpenNotes(props.rootId);
-                      else if (domain === 'automations') props.onOpenAutomations?.(props.rootId);
+                      else if (domain === 'automations') props.onOpenAutomations(props.rootId);
                       else props.onOpen(domain, props.rootId);
                     }}
                   />

@@ -134,15 +134,11 @@ export type HostSettingDomain = Exclude<
   'notes' | 'automations'
 >;
 
-export function hostSettingGroups(endpoints: readonly string[], showAutomations: boolean) {
+export function hostSettingGroups(endpoints: readonly string[]) {
   return groups
     .map(({ header, rows }) => ({
       header,
-      rows: rows.filter(
-        (row) =>
-          (row.domain !== 'automations' || showAutomations) &&
-          row.requires.every((endpoint) => endpoints.includes(endpoint)),
-      ),
+      rows: rows.filter((row) => row.requires.every((endpoint) => endpoints.includes(endpoint))),
     }))
     .filter((group) => group.rows.length);
 }

@@ -1410,10 +1410,8 @@ function MainTabShell() {
         <ComputerSettingsScreen
           rootId={route.rootId}
           onOpenNotes={openNotes}
-          onOpenAutomations={
-            nativeTabs
-              ? undefined
-              : (rootId) => settingsNav.push({ name: 'automations', scope: { rootId } })
+          onOpenAutomations={(rootId) =>
+            settingsNav.push({ name: 'automations', scope: { rootId } })
           }
           onBack={() => settingsNav.remove(route)}
           onOpen={(domain, rootId) =>
