@@ -138,16 +138,15 @@ struct ExpandedPortrait: View {
     var body: some View {
         if fresh, redaction.isEmpty, let group = state.hostGroup {
             ViewThatFits(in: .horizontal) {
-                if group.count > 3 {
-                    row(group, faces: 3, gap: 3)
-                    row(group, faces: 3, gap: 2)
-                }
                 if group.count == 2 {
-                    row(group, faces: 2, size: 30, gap: 4)
+                    row(group, faces: 2, size: 30)
                 } else {
-                    row(group, faces: group.count == 3 ? 3 : 2, gap: 3)
+                    row(group, faces: 3)
+                    if group.count > 3 {
+                        row(group, faces: 2)
+                    }
+                    row(group, faces: 1)
                 }
-                row(group, faces: 1, gap: 3)
                 face(group, 0, size: 28).padding(.leading, 4)
                 Color.clear.frame(width: 0)
             }
@@ -159,10 +158,13 @@ struct ExpandedPortrait: View {
         }
     }
 
-    private func row(_ group: MakaActivity.HostGroup, faces: Int, size: CGFloat = 28, gap: CGFloat) -> some View {
-        HStack(spacing: gap) {
-            ForEach(0..<faces, id: \.self) { index in
-                face(group, index, size: size)
+    private func row(_ group: MakaActivity.HostGroup, faces: Int, size: CGFloat = 28) -> some View {
+        HStack(spacing: 3) {
+            HStack(spacing: -7) {
+                ForEach(0..<faces, id: \.self) { index in
+                    face(group, index, size: size)
+                        .zIndex(-Double(index))
+                }
             }
             if group.count > faces {
                 Text(verbatim: "+\(group.count - faces)")
