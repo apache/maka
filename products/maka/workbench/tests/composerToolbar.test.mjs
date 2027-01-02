@@ -24,6 +24,8 @@ import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 
 const bundle = await build({
+  bundle: true,
+  external: ['nsh'],
   entryPoints: [fileURLToPath(new URL('../app/composerToolbar.ts', import.meta.url))],
   format: 'cjs',
   tsconfigRaw: {},
@@ -80,29 +82,42 @@ test('toolbar edits preserve unread preferences across failures and recovery', a
   assert.deepEqual(JSON.parse(saved), { ...previous, rolePicker: false });
 });
 
-test('a malformed toolbar record is backed up before an explicit edit repairs it', async () => {
+test('an explicit edit repairs malformed preferences without requiring a second storage key', async () => {
   const key = 'composer-toolbar';
-  const data = new Map([[key, '{bad']]);
-  let backupAllowed = false;
+  for (const raw of ['{bad', '[]']) {
+    let saved = raw;
+    const toolbar = openToolbar({
+      async getItem() {
+        return saved;
+      },
+      async setItem(k, value) {
+        if (k !== key) throw new Error('storage full');
+        saved = value;
+      },
+    });
+    await toolbar.initialize();
+    assert.equal(saved, raw);
+    toolbar.setRolePicker(false);
+    await toolbar.whenIdle();
+    assert.equal(JSON.parse(saved).rolePicker, false);
+  }
+});
+
+test('an edit during initialization keeps untouched valid fields from a partial record', async () => {
+  let saved = JSON.stringify({ usageLimits: false, rolePicker: true, contextUsage: 123 });
   const toolbar = openToolbar({
-    async getItem(key) {
-      return data.get(key) ?? null;
+    async getItem() {
+      return saved;
     },
-    async setItem(k, value) {
-      if (k !== key && !backupAllowed) throw new Error('backup unavailable');
-      data.set(k, value);
+    async setItem(_, value) {
+      saved = value;
     },
   });
-  await toolbar.initialize();
-  assert.equal(data.size, 1);
+  const loading = toolbar.initialize();
   toolbar.setRolePicker(false);
+  await loading;
   await toolbar.whenIdle();
-  assert.equal(data.get(key), '{bad');
-
-  backupAllowed = true;
-  toolbar.setUsageLimits(false);
-  await toolbar.whenIdle();
-  assert.equal(data.get('composer-toolbar.invalid'), '{bad');
-  assert.equal(JSON.parse(data.get(key)).rolePicker, false);
-  assert.equal(JSON.parse(data.get(key)).usageLimits, false);
+  assert.equal(JSON.parse(saved).rolePicker, false);
+  assert.equal(JSON.parse(saved).usageLimits, false);
+  assert.equal(JSON.parse(saved).contextUsage, 'always');
 });

@@ -121,7 +121,6 @@ function createComposerToolbarOwner() {
   const dirty = new Set<Field>();
   let loading: Promise<void> | null = null;
   let initialized = false;
-  let malformed: string | null = null;
   let saving: Promise<void> | null = null;
   let queued = false;
 
@@ -142,13 +141,9 @@ function createComposerToolbarOwner() {
             bakaWorkerPills: bakaWorkerPills(),
           });
           try {
-            if (malformed !== null) {
-              await Storage.setItem(`${STORAGE_KEY}.invalid`, malformed);
-              malformed = null;
-            }
             await Storage.setItem(STORAGE_KEY, payload);
-          } catch (reason) {
-            console.error('Saving composer toolbar preferences', reason);
+          } catch {
+            console.error('Saving composer toolbar preferences failed');
           }
         }
       } finally {
@@ -216,9 +211,9 @@ function createComposerToolbarOwner() {
               if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
                 throw new Error('Invalid composer toolbar preferences');
               }
-            } catch (reason) {
-              console.error('Parsing composer toolbar preferences', reason);
-              malformed = raw;
+            } catch {
+              // A readable invalid preference can be replaced on edit, unlike a failed read.
+              console.error('Invalid composer toolbar preferences');
               parsed = {};
             }
           }
@@ -244,7 +239,7 @@ function createComposerToolbarOwner() {
           initialized = true;
           if (queued) persist();
         })
-        .catch((reason) => console.error('Loading composer toolbar preferences', reason))
+        .catch(() => console.error('Loading composer toolbar preferences failed'))
         .finally(() => {
           loading = null;
         });
