@@ -669,10 +669,7 @@ export function renderLineChart(ctx: SpecElementRenderContext, theme: ChartTheme
           onHoverChange={({ index }) => hoveredIdx.set(index)}
           style={{ width: '100%', height: height() }}
         >
-          <PlotGrid
-            ticks={4}
-            style={{ stroke: withAlpha(C.text, resolved().dark ? 0.08 : 0.065) }}
-          />
+          <PlotGrid ticks={4} style={{ stroke: resolved().colors.lineSoft }} />
           <PlotAxis
             placement="left"
             ticks={4}
@@ -799,10 +796,7 @@ export function renderAreaChart(ctx: SpecElementRenderContext, theme: ChartTheme
           onHoverChange={({ index }) => hoveredIdx.set(index)}
           style={{ width: '100%', height: height() }}
         >
-          <PlotGrid
-            ticks={4}
-            style={{ stroke: withAlpha(C.text, resolved().dark ? 0.08 : 0.065) }}
-          />
+          <PlotGrid ticks={4} style={{ stroke: resolved().colors.lineSoft }} />
           <PlotAxis
             placement="left"
             ticks={4}
@@ -928,17 +922,14 @@ export function renderBarChart(ctx: SpecElementRenderContext, theme: ChartTheme)
           motion={resolvePlotMotion()}
           appearGeneration={ctx.elementKey}
           accessibilityLabel={title() || tr('Bar chart')}
-          crossLineStyle={{ backgroundColor: withAlpha(C.text, resolved().dark ? 0.055 : 0.035) }}
+          crossLineStyle={{ backgroundColor: resolved().states.quiet }}
           tooltipContent={tooltip()}
           tooltipPlacement="pointer"
           tooltipOffset={12}
           onHoverChange={({ index }) => hoveredIdx.set(index)}
           style={{ width: '100%', height: height() }}
         >
-          <PlotGrid
-            ticks={4}
-            style={{ stroke: withAlpha(C.text, resolved().dark ? 0.08 : 0.065) }}
-          />
+          <PlotGrid ticks={4} style={{ stroke: resolved().colors.lineSoft }} />
           <PlotAxis
             placement="left"
             ticks={4}
@@ -1099,9 +1090,7 @@ export function renderPieChart(ctx: SpecElementRenderContext, theme: ChartTheme)
                     paddingHorizontal: 8,
                     paddingVertical: 4,
                     ...continuousCorner(resolved(), 8),
-                    backgroundColor: isActive()
-                      ? withAlpha(C.text, resolved().dark ? 0.08 : 0.05)
-                      : 'transparent',
+                    backgroundColor: isActive() ? resolved().states.hover : 'transparent',
                   }}
                 >
                   <View
@@ -1202,10 +1191,7 @@ export function renderScatterChart(ctx: SpecElementRenderContext, theme: ChartTh
           accessibilityLabel={title() || tr('Scatter chart')}
           style={{ width: '100%', height: height() }}
         >
-          <PlotGrid
-            ticks={4}
-            style={{ stroke: withAlpha(C.text, resolved().dark ? 0.08 : 0.065) }}
-          />
+          <PlotGrid ticks={4} style={{ stroke: resolved().colors.lineSoft }} />
           <PlotAxis
             placement="left"
             ticks={4}
