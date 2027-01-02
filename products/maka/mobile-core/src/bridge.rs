@@ -105,9 +105,12 @@ enum LiveActivity {
         avatar_preset: Option<u8>,
         avatar_png: Option<Vec<u8>>,
         host_group: Option<crate::platform::ActivityHostGroup>,
+        tasks: Option<Vec<crate::platform::IslandTask>>,
     },
     Reconcile,
     HidePortrait,
+    AllowDetails,
+    HideDetails,
     Clear,
 }
 
@@ -1064,6 +1067,7 @@ impl Bridge {
                         avatar_preset,
                         avatar_png,
                         host_group,
+                        tasks,
                     } if running >= 0
                         && waiting >= 0
                         && observed_at.is_finite()
@@ -1105,13 +1109,21 @@ impl Bridge {
                             (None, None, None, None) => None,
                             _ => return Err("invalid Live Activity portrait".into()),
                         };
+                        if tasks.as_ref().is_some_and(|rows| {
+                            partial
+                                || offline_waiting
+                                || !(1..=2).contains(&rows.len())
+                                || rows.iter().any(|row| !row.valid(running, waiting))
+                        }) {
+                            return Err("invalid island task summary".into());
+                        }
                         platform.live_activity_update(
                             running,
                             waiting,
                             observed_at,
                             partial,
                             offline_waiting,
-                            portrait,
+                            crate::platform::ActivityPresentation { portrait, tasks },
                         )?;
                     }
                     LiveActivity::Update { .. } => {
@@ -1119,6 +1131,12 @@ impl Bridge {
                     }
                     LiveActivity::Reconcile => {
                         platform.live_activity_control(ActivityControl::Reconcile)?
+                    }
+                    LiveActivity::AllowDetails => {
+                        platform.live_activity_control(ActivityControl::AllowDetails)?
+                    }
+                    LiveActivity::HideDetails => {
+                        platform.live_activity_control(ActivityControl::HideDetails)?
                     }
                     LiveActivity::HidePortrait => {
                         platform.live_activity_control(ActivityControl::HidePortrait)?

@@ -22,6 +22,12 @@ import Foundation
 
 @available(iOS 16.1, *)
 struct MakaActivity: ActivityAttributes {
+    struct IslandTask: Codable, Hashable {
+        let title: String
+        let computer: String
+        let waiting: Bool
+    }
+
     struct HostGroup: Codable, Hashable {
         let count: Int
         let waiting: Int
@@ -51,7 +57,17 @@ struct MakaActivity: ActivityAttributes {
         }
         var avatarPNG: Data?
         var hostGroup: HostGroup?
+        var tasks: [IslandTask]?
         var expiresAt: Date { observedAt.addingTimeInterval(MakaActivity.freshness) }
+
+        mutating func fitBudget(attributes: MakaActivity) throws {
+            let encoder = JSONEncoder()
+            let available = 4096 - (try encoder.encode(attributes).count)
+            if try encoder.encode(self).count >= available {
+                avatarPNG = nil
+                if try encoder.encode(self).count >= available { tasks = nil }
+            }
+        }
 
         func isVisible(at now: Date, stale: Bool) -> Bool {
             finished || (!stale && now < expiresAt)

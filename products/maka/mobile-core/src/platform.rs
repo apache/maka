@@ -38,6 +38,8 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 pub enum ActivityControl {
     Reconcile,
     HidePortrait,
+    AllowDetails,
+    HideDetails,
     Clear,
 }
 
@@ -54,6 +56,32 @@ pub struct ActivityHostGroup {
     pub count: i32,
     pub waiting: u8,
     pub presets: Vec<u8>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandTask {
+    pub title: String,
+    pub computer: String,
+    pub waiting: bool,
+}
+
+impl IslandTask {
+    pub(crate) fn valid(&self, running: i32, waiting: i32) -> bool {
+        (running > 0 || self.waiting && waiting > 0)
+            && (1..=48).contains(&self.title.len())
+            && (1..=28).contains(&self.computer.len())
+            && !self
+                .title
+                .chars()
+                .chain(self.computer.chars())
+                .any(|c| c.is_control() || r#"/\"`|$;<>"#.contains(c))
+    }
+}
+
+pub struct ActivityPresentation<'a> {
+    pub portrait: Option<ActivityPortrait<'a>>,
+    pub tasks: Option<Vec<IslandTask>>,
 }
 
 pub enum ActivityPortrait<'a> {
@@ -93,7 +121,7 @@ pub trait MobilePlatform: Send + Sync + 'static {
         _observed_at: f64,
         _partial: bool,
         _offline_waiting: bool,
-        _portrait: Option<ActivityPortrait<'_>>,
+        _presentation: ActivityPresentation<'_>,
     ) -> Result<(), String> {
         Ok(())
     }

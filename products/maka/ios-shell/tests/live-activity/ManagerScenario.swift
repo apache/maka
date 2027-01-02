@@ -88,6 +88,18 @@ struct ManagerScenario: App {
         let bytes = try JSONEncoder().encode(maximum).count + JSONEncoder().encode(MakaActivity()).count
         print("Encoded activity with 2304 avatar bytes: \(bytes)")
         guard bytes < 4096 else { throw Failure.message }
+        let task = MakaActivity.IslandTask(title: String(repeating: "🚀", count: 12),
+                                          computer: String(repeating: "机", count: 9), waiting: true)
+        maximum.tasks = [task, task]
+        let attributes = MakaActivity()
+        try maximum.fitBudget(attributes: attributes)
+        guard maximum.tasks?.count == 2, maximum.avatarPNG?.count == 2304,
+              try JSONEncoder().encode(maximum).count + JSONEncoder().encode(attributes).count < 4096
+        else { throw Failure.message }
+        maximum.avatarPNG = Data(repeating: 255, count: 2304)
+        try maximum.fitBudget(attributes: attributes)
+        guard try JSONEncoder().encode(maximum).count + JSONEncoder().encode(attributes).count < 4096
+        else { throw Failure.message }
         let manager = ActivityManager.shared
         await manager.end().value
         let old = MakaActivity.ContentState(running: 1, waiting: 1, observedAt: Date().addingTimeInterval(-301), finished: false)
@@ -102,11 +114,25 @@ struct ManagerScenario: App {
         try await eventually(.waitingNotEnded) { staleWaiting.activityState == .ended || staleWaiting.activityState == .dismissed }
         var restored = mixed
         restored.avatarPNG = Data([1, 2, 3])
+        restored.tasks = [task]
         let waiting = try request(restored)
         await manager.reconcile().value
         try await eventually(.notUpdated) {
             waiting.contentState.avatarPNG == nil && waiting.contentState.observedAt == mixed.observedAt
         }
+        guard waiting.contentState.tasks == nil else { throw Failure.message }
+        await manager.setDetailsAllowed(true).value
+        await manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, avatarPreset: 29, tasks: [task]).value
+        try await eventually(.notUpdated) { waiting.contentState.tasks == [task] }
+        let queued = manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, avatarPreset: 29, tasks: [task])
+        await manager.setDetailsAllowed(false).value
+        await queued.value
+        try await eventually(.notUpdated) {
+            waiting.contentState.tasks == nil && waiting.contentState.avatarPreset == 29 &&
+            waiting.contentState.observedAt == mixed.observedAt
+        }
+        await manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, tasks: [task]).value
+        try await eventually(.notUpdated) { waiting.contentState.avatarPreset == nil && waiting.contentState.tasks == nil }
         await manager.update(running: 7, waiting: 2, observedAt: mixed.observedAt, hostGroup: group).value
         try await eventually(.notUpdated) { waiting.contentState.hostGroup == group }
         await manager.reconcile(hidePortrait: true).value

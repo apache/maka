@@ -777,3 +777,158 @@ test('automatic groups count active hosts once and send only waiting-first built
     kind: 'hidePortrait',
   });
 });
+
+test('expanded tasks require consent and complete public workers; counts and observation are independent', () => {
+  const model = liveActivityModel();
+  const devices = [
+    { ...a, hostName: 'Studio' },
+    { ...b, hostName: '笔记本' },
+  ];
+  const { start } = model.reconcile(environment(devices, devices))!;
+  const worker = (rootId: string, sessionId: string, waiting = false) => ({
+    rootId,
+    sessionId,
+    waiting,
+    working: !waiting,
+    adopted: false,
+    archived: false,
+    failed: false,
+    title: 'session secret',
+    preview: 'preview secret',
+    updatedAt: 1,
+  });
+  const shared = [worker('a', 'first'), worker('b', 'second', true)];
+  const other = [worker('b', 'first')];
+  const lookup = (rootId: string, id: string) => {
+    const members = rootId === 'b' && id === 'first' ? other : shared;
+    const member = members.find((m) => m.sessionId === id && m.rootId === rootId);
+    if (!member) return;
+    return {
+      managerRootId: members === shared ? 'a' : 'b',
+      member,
+      item: {
+        id: 'same',
+        title: members === shared ? 'Release' : '检查🚀'.repeat(20),
+        mode: 'delegated' as const,
+        bucket: 'in_progress' as const,
+        members,
+        mutedNeedsYou: false,
+        openChoices: [],
+        updatedAt: members === shared ? 1 : 2,
+      },
+      availability: { hasActiveMember: true, canHandOff: true },
+    };
+  };
+  const publish = (enabled = true, hosts = devices) =>
+    model.publish(
+      hosts,
+      undefined,
+      101,
+      { kind: 'device', thumbnail: () => 3 },
+      undefined,
+      undefined,
+      enabled ? lookup : undefined,
+    );
+  const complete = (index: number, rows: AgentSession[]) =>
+    model.complete(model.receive(start[index].host)!, catalogHead(page('1', rows)), 100);
+  complete(0, [
+    row('first', 'working', { incognito: false }),
+    row('baka', 'working', { incognito: false }),
+  ]);
+  complete(1, [
+    row('first', 'working', { incognito: false }),
+    row('second', 'waiting', { incognito: false }),
+  ]);
+  const off = publish(false);
+  assert.equal(off?.kind, 'update');
+  assert.equal('tasks' in off, false);
+  const on = publish();
+  assert.equal(on?.kind, 'update');
+  assert.deepEqual(on.tasks?.[0], { title: 'Release', computer: '笔记本', waiting: true });
+  assert.equal(on.tasks?.length, 2);
+  assert.ok(Buffer.byteLength(on.tasks![1].title) <= 48);
+  assert.equal(on.tasks![1].waiting, false);
+  assert.deepEqual({ ...off, tasks: on.tasks }, on);
+  assert.doesNotMatch(JSON.stringify(on), /secret/);
+  assert.deepEqual(publish(false), off);
+  assert.deepEqual(publish(), on);
+  assert.deepEqual(publish(true, [{ ...devices[0], pendingReady: false }, devices[1]]), off);
+  assert.deepEqual(publish(), on);
+  const late = model.receive(start[0].host)!;
+  complete(0, [row('first', 'working', { incognito: true })]);
+  const filtered = publish();
+  assert.equal(filtered?.kind, 'update');
+  assert.equal(filtered.tasks?.length, 1);
+  assert.equal(filtered.tasks?.[0].waiting, false);
+  assert.equal(
+    model.complete(
+      late,
+      catalogHead(page('2', [row('first', 'working', { incognito: false })])),
+      101,
+    ),
+    false,
+  );
+  assert.equal(publish(), undefined);
+  const reconnect = devices.map((h) => ({ ...h, generation: 2 }));
+  model.reconcile(environment(devices, reconnect));
+  assert.deepEqual(publish(true, reconnect), { kind: 'hidePortrait' });
+});
+
+test('a single computer drops expanded names on missing mappings, ambiguous privacy and unsafe titles', () => {
+  const model = liveActivityModel();
+  const device = { ...a, hostName: 'Desk' };
+  const { host } = model.reconcile(environment([device], [device]))!.start[0];
+  const complete = (extra = {}) =>
+    model.complete(model.receive(host)!, catalogHead(page('1', [row('w', 'working', extra)])), 100);
+  const member = {
+    sessionId: 'w',
+    rootId: 'a',
+    title: 'chat secret',
+    working: true,
+    waiting: false,
+    archived: false,
+    adopted: false,
+    failed: false,
+    updatedAt: 10,
+  };
+  const publish = (title?: string) =>
+    model.publish([device], undefined, 101, undefined, undefined, undefined, () =>
+      title
+        ? {
+            managerRootId: 'a',
+            member,
+            item: {
+              id: 'item',
+              mode: 'delegated',
+              bucket: 'in_progress',
+              title,
+              members: [member],
+              openChoices: [],
+              mutedNeedsYou: false,
+              updatedAt: 10,
+            },
+            availability: { hasActiveMember: true, canHandOff: true },
+          }
+        : undefined,
+    );
+  complete();
+  const safe = publish('Build');
+  assert.equal(safe?.kind, 'update');
+  assert.equal('tasks' in safe, false);
+  complete({ incognito: false });
+  for (const unsafe of [
+    undefined,
+    '',
+    '/Users/secret',
+    'git status',
+    'make --token',
+    'C:\\secret',
+    'multi\nline',
+  ]) {
+    assert.deepEqual(publish('Build'), {
+      ...safe,
+      tasks: [{ title: 'Build', computer: 'Desk', waiting: false }],
+    });
+    assert.deepEqual(publish(unsafe), safe);
+  }
+});

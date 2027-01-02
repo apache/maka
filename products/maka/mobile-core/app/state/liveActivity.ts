@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { effect, network, untracked, OffscreenCanvas, Image } from 'nsh';
+import { effect, signal, Storage, network, untracked, OffscreenCanvas, Image } from 'nsh';
 import { defaultBakaAppearance, type BakaAvatar } from '../../../workbench/app/bakaAppearance';
 import { customAvatarImage } from '../../../workbench/app/bakaAvatarState';
 import { drawAvatarStill } from '../../../workbench/app/BakaAvatarArt';
 import { presetID } from './avatarPresets';
 import { activityPortrait } from './activityPortrait';
-import { selectActivityHosts, activityAppearances } from './sessions';
+import { tr } from '../locale';
+import { islandWorkLookup, selectActivityHosts, activityAppearances } from './sessions';
 import {
   hasAgentEndpoint,
   hostSnapshot,
@@ -35,7 +36,13 @@ import {
   type HostWatch,
   type LiveActivityInput,
 } from '../bridge';
-import { connectedHosts, hostConnectionState, isBootstrapped, savedHosts } from './hostPool';
+import {
+  showToast,
+  connectedHosts,
+  hostConnectionState,
+  isBootstrapped,
+  savedHosts,
+} from './hostPool';
 import { pendingForHost } from './inbox';
 import { readCatalog } from './sessionCatalog';
 import { liveActivityModel, type ActivityHost, type ActivityAvatar } from './liveActivityModel';
@@ -47,9 +54,43 @@ let started = false;
 let watchId = 0;
 let send = Promise.resolve();
 
+const detailsKey = 'maka.ios.expandedIslandDetails';
+const details = signal<boolean>();
+export const savingIslandDetails = signal(false);
+export const islandDetailsEnabled = () => details() === true;
+let revision = 0;
+
+function reportPreferenceError(cause: unknown) {
+  console.warn('Could not read or update island preference', cause);
+  showToast(tr('Could not read or update settings.'));
+}
+
+export async function setIslandDetails(value: boolean) {
+  if (savingIslandDetails()) return;
+  savingIslandDetails.set(true);
+  if (!value) details.set(false);
+  try {
+    await Storage.setItem(detailsKey, String(value));
+    details.set(value);
+  } catch (cause) {
+    reportPreferenceError(cause);
+  } finally {
+    savingIslandDetails.set(false);
+  }
+}
+
 function submit(input: LiveActivityInput) {
+  const ticket = ++revision;
   send = send
-    .then(() => liveActivity(input))
+    .then(() => {
+      if (
+        input.kind === 'update' &&
+        input.tasks &&
+        (ticket !== revision || !islandDetailsEnabled())
+      )
+        delete input.tasks;
+      return liveActivity(input);
+    })
     .catch((cause) => {
       console.warn('Could not update Live Activity', cause);
     });
@@ -61,6 +102,7 @@ function connected() {
     .filter(({ connection }) => hasAgentEndpoint(connection))
     .map(({ host, connection }) => ({
       rootId: host.rootId,
+      hostName: islandDetailsEnabled() ? host.hostName : undefined,
       generation: connection.generation,
       pendingReady: pendingForHost(host.rootId).kind === 'ready',
     }));
@@ -145,6 +187,9 @@ function publish(hosts = connected()) {
     avatar,
     (state) => portrait(defaultBakaAppearance.avatar, state),
     fixed === null ? groupPreset : undefined,
+    islandDetailsEnabled() && liveActivityAvailable() && isBootstrapped()
+      ? islandWorkLookup()
+      : undefined,
   );
   selectActivityHosts(fixed === null ? model.selected() : []);
   if (!requested) rendering = undefined;
@@ -214,12 +259,21 @@ function subscribe(host: ActivityHost, input: Record<string, unknown>) {
 export function startLiveActivityStore() {
   if (started) return;
   started = true;
+  void Storage.getItem(detailsKey).then((stored) => {
+    if (details() === undefined && !savingIslandDetails()) details.set(stored === 'true');
+  }, reportPreferenceError);
   onWatchAvailability((active) => {
     available = active;
     for (const watch of watches.values()) watch.setAvailable(available);
   });
+  let allowed: boolean | undefined;
   effect(() => {
     const enabled = liveActivityAvailable() && isBootstrapped();
+    const next = enabled && islandDetailsEnabled();
+    if ((liveActivityAvailable() || allowed) && allowed !== next) {
+      allowed = next;
+      submit({ kind: next ? 'allowDetails' : 'hideDetails' });
+    }
     const all = enabled ? savedHosts() : undefined;
     const active = enabled ? connected() : undefined;
     const directory = enabled ? hostSnapshot()?.server : undefined;
