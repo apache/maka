@@ -213,6 +213,7 @@ struct ExpandedDetails: View {
                     Spacer(minLength: 0)
                     if let group = state.hostGroup {
                         source(Text(String(format: NSLocalizedString("%lld computers", comment: ""), Int64(group.count))))
+                            .minimumScaleFactor(0.9)
                     } else if let first = tasks.first, tasks.allSatisfy({ $0.computer == first.computer }) {
                         source(Text(verbatim: first.computer)).frame(maxWidth: 132, alignment: .trailing)
                     }
