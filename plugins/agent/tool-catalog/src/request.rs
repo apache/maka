@@ -20,13 +20,14 @@
 //! Per-request projection of explicitly registered tools. A projection can
 //! narrow availability or replace its own handler/descriptor, never add a name.
 
-use crate::{CatalogError, ToolCatalog};
+use crate::{CatalogError, ToolCatalog, catalog::RegisteredTool};
 use maka_agent_facts::tools::ProviderTool;
 use maka_agent_facts::tools::ToolError;
 use maka_agent_facts::tools::ToolHandler;
 use maka_agent_facts::tools::ToolNesting;
 use maka_agent_facts::tools::ToolPreparer;
 use maka_agent_facts::tools::ToolSemantics;
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -35,14 +36,46 @@ use std::{future::Future, pin::Pin};
 pub enum BoundTool {
     Unavailable,
     Prepared(Arc<dyn ToolPreparer>),
-    /// A request-scoped model input projection; execution retains its registered binding.
     Input {
         handler: Arc<dyn ToolPreparer>,
-        schema: serde_json::Value,
+        schema: Value,
         description: Option<String>,
+    },
+    InputWithModelProjection {
+        handler: Arc<dyn ToolPreparer>,
+        validation_schema: Value,
+        project_model: fn(&mut Value),
     },
     Provider(ProviderTool),
 }
+
+impl RegisteredTool {
+    fn bind_input_schema(
+        &mut self,
+        schema: Value,
+        project_model: Option<fn(&mut Value)>,
+    ) -> Result<(), ToolError> {
+        let mut schema = crate::input::inline_refs(schema);
+        let changed = schema != self.definition.input_schema;
+        if changed {
+            self.validator = Arc::new(
+                jsonschema::options()
+                    .offline()
+                    .should_validate_formats(false)
+                    .build(&schema)
+                    .map_err(|e| ToolError::Failed(e.to_string()))?,
+            );
+        }
+        if let Some(project_model) = project_model {
+            project_model(&mut schema);
+        }
+        if changed || project_model.is_some() {
+            Arc::make_mut(&mut self.definition).input_schema = schema;
+        }
+        Ok(())
+    }
+}
+
 pub type BindingFuture =
     Pin<Box<dyn Future<Output = Result<BTreeMap<String, BoundTool>, ToolError>> + Send>>;
 pub trait RequestBinding: Send + Sync {
@@ -106,22 +139,20 @@ impl ToolCatalog {
                         schema,
                         description,
                     } => {
-                        let schema = crate::input::inline_refs(schema);
-                        if schema != projected.definition.input_schema {
-                            projected.validator = Arc::new(
-                                jsonschema::options()
-                                    .offline()
-                                    .should_validate_formats(false)
-                                    .build(&schema)
-                                    .map_err(|e| ToolError::Failed(e.to_string()))?,
-                            );
-                            Arc::make_mut(&mut projected.definition).input_schema = schema;
-                        }
+                        projected.bind_input_schema(schema, None)?;
                         if let Some(description) = description
                             && description != projected.definition.description
                         {
                             Arc::make_mut(&mut projected.definition).description = description;
                         }
+                        Some(handler)
+                    }
+                    BoundTool::InputWithModelProjection {
+                        handler,
+                        validation_schema,
+                        project_model,
+                    } => {
+                        projected.bind_input_schema(validation_schema, Some(project_model))?;
                         Some(handler)
                     }
                     BoundTool::Prepared(handler) => Some(handler),
