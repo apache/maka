@@ -18,7 +18,7 @@
  */
 
 import { Canvas, Image, Path2D, resource, type CanvasRenderingContext2D } from 'nsh';
-import { avatarPalettes } from '../../../../plugins/shared/bakaAvatar';
+import { avatarPalettes } from '../../../../packages/maka-ui/src/bakaAvatar';
 import type { BakaAvatar } from './bakaAppearance';
 import type { BakaAvatarPose } from './bakaAvatarMotion';
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { defaultBakaAvatar } from '../../../../plugins/shared/bakaAvatar.ts';
+import { defaultBakaAvatar } from '../../../../packages/maka-ui/src/bakaAvatar.ts';
 import type { Output } from './host';
 
 export type BakaAppearance = Output<'settings', 'assistantPreferences'>['bakaAppearance'];
