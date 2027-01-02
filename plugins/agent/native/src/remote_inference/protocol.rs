@@ -87,6 +87,8 @@ pub(crate) enum ModelClientFrame {
         service_tier: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         session_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_openai_compatible_responses: bool,
     },
     StreamStart {
         connection_id: String,
