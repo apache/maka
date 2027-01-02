@@ -135,9 +135,10 @@ function liftedShadow(
   level: 1 | 2 | 3,
   tokens: Pick<LookTokens, 'background' | 'text' | 'highlight'>,
   elevation: Elevation,
+  highContrast = false,
 ): string {
   const darkInk = darkBackground(tokens.background);
-  const lit = elevation === 'lifted';
+  const lit = elevation === 'lifted' && !highContrast;
   const shade = (alpha: number) =>
     darkInk ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : withAlpha(tokens.text, alpha);
   const [big, small]: [[number, number, number], [number, number, number]] =
@@ -165,16 +166,17 @@ export function resolveElevationShadow(
   tokens: Pick<LookTokens, 'background' | 'text' | 'highlight'>,
   dark: boolean,
   terminal = false,
+  highContrast = false,
 ): string | null {
   if (terminal || level === 0) return null;
   const elevation = lookElevation(look);
   if (level === 1) {
     const own = look ? lookShadow(look, dark, 1) : null;
     if (own) return own;
-    return elevation === 'lifted' ? liftedShadow(1, tokens, elevation) : null;
+    return elevation === 'lifted' ? liftedShadow(1, tokens, elevation, highContrast) : null;
   }
   const own = look ? lookShadow(look, dark, 2) : null;
-  return own ?? liftedShadow(level, tokens, elevation);
+  return own ?? liftedShadow(level, tokens, elevation, highContrast);
 }
 
 /**
@@ -255,8 +257,15 @@ export function resolveSurfaceRecipe(
   const borderWidth = terminal ? 1 : options.look ? shapeValue(options.look, 'border-width') : 1;
   const elevation: ElevationLevel =
     level === 'sheet' && options.liftedSheet ? 1 : SURFACE_ELEVATION_LEVEL[level];
-  const boxShadow = resolveElevationShadow(elevation, options.look, tokens, options.dark, terminal);
-  const lit = !terminal && lookElevation(options.look) === 'lifted';
+  const boxShadow = resolveElevationShadow(
+    elevation,
+    options.look,
+    tokens,
+    options.dark,
+    terminal,
+    options.highContrast,
+  );
+  const lit = !terminal && !options.highContrast && lookElevation(options.look) === 'lifted';
   const topHighlight = lit && elevation >= 1 ? `inset 0 1px 0 ${tokens.highlight}` : null;
 
   const isCanvas = level === 'canvas';

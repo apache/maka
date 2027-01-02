@@ -25,7 +25,7 @@ import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
-import { C } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 const sessionId = 'baka-session';
 
@@ -152,7 +152,7 @@ function Fixture() {
         style={{
           width: '100%',
           height: '100%',
-          backgroundColor: C.panel,
+          backgroundColor: useResolvedTheme().colors.background,
         }}
       >
         <BakaPanel

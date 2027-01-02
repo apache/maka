@@ -445,7 +445,13 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
         }}
         style={{ position: 'relative' }}
       >
-        <Scroll horizontal scrollbar={false} focusable={false} style={{ flexShrink: 0 }}>
+        <Scroll
+          horizontal
+          scrollbar={false}
+          focusable={false}
+          fadingEdgeLength={12}
+          style={{ flexShrink: 0 }}
+        >
           <Tabs
             orientation="horizontal"
             accessibilityLabel={props.accessibilityLabel}

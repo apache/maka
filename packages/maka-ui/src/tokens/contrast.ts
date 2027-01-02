@@ -157,8 +157,7 @@ export function auditThemeContrast(
     auxiliary.push(checkAux(`${role}/raised(rest)`, colors[role], colors.raised, minimum));
   }
 
-  // Audit production OKLab filled-button hover/press (Feedback.tsx / ui.tsx filledHoverStyle & filledActiveStyle)
-  // across both surface (C.card light) and raised (C.raised / C.card dark).
+  // Audit production OKLab filled-button hover/press across both surface (light) and raised (dark).
   for (const [fillName, fillHex] of [
     ['surface', colors.surface],
     ['raised', colors.raised],

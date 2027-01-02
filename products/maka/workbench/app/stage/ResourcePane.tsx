@@ -526,6 +526,7 @@ export function ResourcePane(props: {
         <Scroll
           horizontal
           focusable={false}
+          fadingEdgeLength={12}
           onScroll={() => {
             sectionReorder.invalidate();
             tabReorder.invalidate();

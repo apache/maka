@@ -46,18 +46,19 @@ import { StreamText } from './StreamText';
 import {
   FONT_SIZES,
   MOTION_TOKENS,
+  proportionalLineHeight,
   resolveThemeNominalRadius,
   useDelayedLoading,
   useResolvedTheme,
   type ResolvedTheme,
 } from '@maka-agent/ui';
 const theme = () => useResolvedTheme();
+const easeCurve = () => untracked(() => theme().motion.easeCurve);
 const DISCLOSURE_LEADING_SLOT = 16;
 const DISCLOSURE_GAP = 8;
-const LOADING_EASE_OUT = [0.16, 1, 0.3, 1] as const;
 const captionStyleOf = (t: ResolvedTheme) => ({
   fontSize: FONT_SIZES.secondary,
-  lineHeight: t.terminal ? 16 : 20,
+  lineHeight: proportionalLineHeight(FONT_SIZES.secondary, t.terminal),
 });
 import { Icon } from './Icon';
 
@@ -562,10 +563,10 @@ export function FadingText(props: {
     leaving.set(current);
     // What follows the title glides to where the new one ends. Only that: an
     // animation of the whole turn would also delay the list following its end.
-    root?.animateLayout({ type: 'bezier', bezier: [...LOADING_EASE_OUT], duration: 200 });
+    root?.animateLayout({ type: 'bezier', bezier: [...easeCurve()], duration: 200 });
     const mine = ++change;
     mix.set(0);
-    void mix.timing(1, { duration: 200, easing: Easing.bezier(...LOADING_EASE_OUT) }).then(() => {
+    void mix.timing(1, { duration: 200, easing: Easing.bezier(...easeCurve()) }).then(() => {
       if (mine === change) leaving.set(null);
     });
   });
@@ -657,7 +658,7 @@ export function createRiseMotion(options: {
     }
     opacity.set(0);
     translateY.set(options.distance);
-    const timing = { duration, easing: Easing.bezier(...LOADING_EASE_OUT) };
+    const timing = { duration, easing: Easing.bezier(...easeCurve()) };
     void opacity.timing(1, timing);
     void translateY.timing(0, timing);
   };
@@ -748,7 +749,7 @@ function WaitIndicatorBody(props: {
   if (!still) {
     const timing = {
       duration: STREAM_TOKENS.wait.enterMs,
-      easing: Easing.bezier(...LOADING_EASE_OUT),
+      easing: Easing.bezier(...untracked(() => theme().motion.easeCurve)),
     };
     void opacity.timing(1, timing);
     void scale.timing(1, timing);
@@ -763,7 +764,7 @@ function WaitIndicatorBody(props: {
       } else {
         const timing = {
           duration: STREAM_TOKENS.wait.enterMs,
-          easing: Easing.bezier(...LOADING_EASE_OUT),
+          easing: Easing.bezier(...untracked(() => theme().motion.easeCurve)),
         };
         void opacity.timing(1, timing);
         void scale.timing(1, timing);
@@ -777,7 +778,7 @@ function WaitIndicatorBody(props: {
     void opacity
       .timing(0, {
         duration: STREAM_TOKENS.wait.exitMs,
-        easing: Easing.bezier(...LOADING_EASE_OUT),
+        easing: Easing.bezier(...untracked(() => theme().motion.easeCurve)),
       })
       .then(() => {
         if (untracked(props.exiting)) props.onExited();
@@ -951,7 +952,7 @@ function thoughtTail(thought: string) {
 export function ThinkingPeek(props: { text(): string; inset?: number; active?: () => boolean }) {
   const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
   if (!reduceMotion())
-    void shown.timing(1, { duration: 200, easing: Easing.bezier(...LOADING_EASE_OUT) });
+    void shown.timing(1, { duration: 200, easing: Easing.bezier(...easeCurve()) });
   // New lines push the text up; it slides there instead of jumping.
   const pushed = createAnimatedValue(0);
   let height = 0;
@@ -1004,7 +1005,7 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
             if (!reduceMotion())
               frame?.animateLayout({
                 type: 'bezier',
-                bezier: [...LOADING_EASE_OUT],
+                bezier: [...easeCurve()],
                 duration: 200,
               });
             reached.set(reach);
@@ -1018,7 +1019,7 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
           const moved = over - before;
           if (moved <= 0 || moved > window || reduceMotion()) return;
           pushed.set(moved);
-          void pushed.timing(0, { duration: 300, easing: Easing.bezier(...LOADING_EASE_OUT) });
+          void pushed.timing(0, { duration: 300, easing: Easing.bezier(...easeCurve()) });
         }}
       >
         <StreamText
