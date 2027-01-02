@@ -23,11 +23,14 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
-  lstatSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -1989,7 +1992,7 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
   }
   assert.match(workflow, /runs-on: ubuntu-latest/);
-  assert.match(workflow, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(workflow, /node scripts\/ci\/setup\.mjs apt-install clang libclang-dev llvm-dev/);
   assert.match(workflow, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
   assert.match(
     workflow,
@@ -2024,7 +2027,10 @@ test('Nightly keeps Android unsigned and release isolates Android signing with u
     ?.split('\n  compat-gate:')[0];
   assert.ok(androidBuildJob, 'build-release-artifacts.yml should define build-android');
   assert.match(androidBuildJob, /runs-on: ubuntu-latest/);
-  assert.match(androidBuildJob, /apt-get install -y clang libclang-dev llvm-dev/);
+  assert.match(
+    androidBuildJob,
+    /node scripts\/ci\/setup\.mjs apt-install clang libclang-dev llvm-dev/,
+  );
   assert.match(androidBuildJob, /LIBCLANG_PATH=\$\(\/usr\/bin\/llvm-config --libdir\)/);
   assert.match(androidBuildJob, /--profile release/);
   assert.match(androidBuildJob, /--unsigned/);
@@ -2236,5 +2242,188 @@ test('release and nightly workflows wire Linux ARM64, Darwin ARM64, and Windows 
     'THIRD_PARTY_NOTICES-win32-x64.txt',
   ]) {
     assert.ok(release.includes(artifact), `release.yml missing check for ${artifact}`);
+  }
+});
+
+test('installUbuntuPackages isolates Ubuntu DEB822 official sources, grants _apt access, and cleans up', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { installUbuntuPackages } = await import('./ci/setup.mjs');
+  const scratch = mkdtempSync(join(tmpdir(), 'maka-apt-deb822-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const aptDir = join(scratch, 'etc-apt');
+  const sourcesDir = join(aptDir, 'sources.list.d');
+  const tempRoot = join(scratch, 'tmp');
+  mkdirSync(sourcesDir, { recursive: true });
+  mkdirSync(tempRoot, { recursive: true });
+
+  const officialSources = join(sourcesDir, 'ubuntu.sources');
+  writeFileSync(officialSources, 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\n');
+  writeFileSync(join(aptDir, 'sources.list'), '# Ubuntu sources have moved to ubuntu.sources\n');
+  writeFileSync(
+    join(sourcesDir, 'third-party.sources'),
+    'Types: deb\nURIs: https://example.invalid/\n',
+  );
+  writeFileSync(join(sourcesDir, 'third-party.list'), 'deb https://example.invalid/ stable main\n');
+
+  const calls = [];
+  let observedSourcePartsDir = null;
+  await installUbuntuPackages(['clang', 'lld'], {
+    aptDir,
+    tempRoot,
+    run: async (exe, args) => {
+      calls.push({ exe, args });
+      const sourcePartsFlag = args.find((arg) => arg.startsWith('Dir::Etc::sourceparts='));
+      assert.ok(sourcePartsFlag, 'expected Dir::Etc::sourceparts option');
+      const dir = sourcePartsFlag.slice('Dir::Etc::sourceparts='.length);
+      observedSourcePartsDir = dir;
+      assert.equal(statSync(dir).mode & 0o777, 0o755);
+      const entries = readdirSync(dir);
+      assert.deepEqual(entries, ['ubuntu.sources']);
+      const linkPath = join(dir, 'ubuntu.sources');
+      assert.ok(lstatSync(linkPath).isSymbolicLink());
+      assert.equal(readlinkSync(linkPath), officialSources);
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.ok(observedSourcePartsDir);
+  assert.equal(existsSync(observedSourcePartsDir), false);
+
+  const [updateCall, installCall] = calls;
+  assert.equal(updateCall.exe, 'sudo');
+  assert.deepEqual(updateCall.args, [
+    'apt-get',
+    '-o',
+    'Dir::Etc::sourcelist=/dev/null',
+    '-o',
+    `Dir::Etc::sourceparts=${observedSourcePartsDir}`,
+    '-o',
+    'Acquire::Retries=3',
+    '-o',
+    'APT::Update::Error-Mode=any',
+    'update',
+  ]);
+  assert.equal(installCall.exe, 'sudo');
+  assert.deepEqual(installCall.args, [
+    'apt-get',
+    '-o',
+    'Dir::Etc::sourcelist=/dev/null',
+    '-o',
+    `Dir::Etc::sourceparts=${observedSourcePartsDir}`,
+    '-o',
+    'Acquire::Retries=3',
+    'install',
+    '-y',
+    'clang',
+    'lld',
+  ]);
+
+  let failedDir = null;
+  await assert.rejects(
+    installUbuntuPackages(['clang'], {
+      aptDir,
+      tempRoot,
+      run: async (_exe, args) => {
+        const flag = args.find((arg) => arg.startsWith('Dir::Etc::sourceparts='));
+        failedDir = flag.slice('Dir::Etc::sourceparts='.length);
+        throw new Error('simulated apt failure');
+      },
+    }),
+    /simulated apt failure/,
+  );
+  assert.ok(failedDir);
+  assert.equal(existsSync(failedDir), false);
+});
+
+test('installUbuntuPackages isolates legacy Ubuntu sources.list and rejects missing sources or empty packages', async (t) => {
+  const { installUbuntuPackages } = await import('./ci/setup.mjs');
+  const scratch = mkdtempSync(join(tmpdir(), 'maka-apt-legacy-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const aptDir = join(scratch, 'etc-apt');
+  const sourcesDir = join(aptDir, 'sources.list.d');
+  const tempRoot = join(scratch, 'tmp');
+  mkdirSync(sourcesDir, { recursive: true });
+  mkdirSync(tempRoot, { recursive: true });
+
+  const legacyList = join(aptDir, 'sources.list');
+  writeFileSync(legacyList, 'deb http://archive.ubuntu.com/ubuntu/ jammy main\n');
+  writeFileSync(join(sourcesDir, 'third-party.list'), 'deb https://example.invalid/ jammy main\n');
+
+  const calls = [];
+  await installUbuntuPackages(['pkg-config', 'clang'], {
+    aptDir,
+    tempRoot,
+    run: async (exe, args) => {
+      calls.push({ exe, args });
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(readdirSync(tempRoot), []);
+  assert.deepEqual(calls[0], {
+    exe: 'sudo',
+    args: [
+      'apt-get',
+      '-o',
+      `Dir::Etc::sourcelist=${legacyList}`,
+      '-o',
+      'Dir::Etc::sourceparts=-',
+      '-o',
+      'Acquire::Retries=3',
+      '-o',
+      'APT::Update::Error-Mode=any',
+      'update',
+    ],
+  });
+  assert.deepEqual(calls[1], {
+    exe: 'sudo',
+    args: [
+      'apt-get',
+      '-o',
+      `Dir::Etc::sourcelist=${legacyList}`,
+      '-o',
+      'Dir::Etc::sourceparts=-',
+      '-o',
+      'Acquire::Retries=3',
+      'install',
+      '-y',
+      'pkg-config',
+      'clang',
+    ],
+  });
+
+  const emptyAptDir = join(scratch, 'empty-apt');
+  mkdirSync(emptyAptDir, { recursive: true });
+  await assert.rejects(
+    installUbuntuPackages(['clang'], { aptDir: emptyAptDir, tempRoot, run: async () => {} }),
+    /No official Ubuntu APT source file found/,
+  );
+  await assert.rejects(
+    installUbuntuPackages([], { aptDir, tempRoot, run: async () => {} }),
+    /At least one Ubuntu package name is required/,
+  );
+});
+
+test('GitHub workflows and actions route Ubuntu apt installs through official-source setup helper', () => {
+  const dirs = [join(root, '.github/workflows'), join(root, '.github/actions')];
+  const yamlFiles = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.yml') || entry.name.endsWith('.yaml')) yamlFiles.push(full);
+    }
+  };
+  for (const dir of dirs) walk(dir);
+  for (const file of yamlFiles) {
+    const content = readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      content,
+      /\bapt(?:-get)?\s+(?:update|install)\b/,
+      `${file} should use node scripts/ci/setup.mjs apt-install instead of raw apt-get update/install`,
+    );
   }
 });

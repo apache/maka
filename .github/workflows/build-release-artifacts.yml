@@ -99,8 +99,7 @@ jobs:
 
       - name: Install V8 bindgen dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config clang libclang-dev llvm-dev
+          node scripts/ci/setup.mjs apt-install pkg-config clang libclang-dev llvm-dev
           echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
       - name: Restore Linux ARM64 V8 cache
@@ -241,8 +240,7 @@ jobs:
 
       - name: Install Linux host build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config clang libclang-dev llvm-dev libssl-dev
+          node scripts/ci/setup.mjs apt-install pkg-config clang libclang-dev llvm-dev libssl-dev
           echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/install-cargo-portable
@@ -546,8 +544,7 @@ jobs:
       - name: Install Linux host and Windows cross-compile dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y pkg-config clang libclang-dev llvm-dev llvm nasm libssl-dev
+          node scripts/ci/setup.mjs apt-install pkg-config clang libclang-dev llvm-dev llvm nasm libssl-dev
           echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
           if ! command -v llvm-rc >/dev/null 2>&1; then
             rc_bin="$(command -v llvm-rc-21 || command -v llvm-rc-20 || command -v llvm-rc-19 || true)"
@@ -864,8 +861,7 @@ jobs:
 
       - name: Install bindgen libclang dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev llvm-dev
+          node scripts/ci/setup.mjs apt-install clang libclang-dev llvm-dev
           echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
       - name: Verify Android SDK, NDK 27, and JDK 17

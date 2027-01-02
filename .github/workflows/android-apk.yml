@@ -289,8 +289,7 @@ jobs:
 
       - name: Install bindgen libclang dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev llvm-dev
+          node scripts/ci/setup.mjs apt-install clang libclang-dev llvm-dev
           echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
       - name: Verify Android SDK, NDK 27, and JDK 17

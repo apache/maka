@@ -31,6 +31,7 @@ import {
   renameSync,
   lstatSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -416,7 +417,65 @@ async function cleanPackages(manifest, packages) {
   if (cargoTarget) await command('cargo', [...base, '--target', cargoTarget]);
 }
 
-async function main(action) {
+export function prepareOfficialUbuntuAptOptions({
+  aptDir = '/etc/apt',
+  tempRoot = process.platform === 'linux' && existsSync('/tmp') ? '/tmp' : tmpdir(),
+} = {}) {
+  const deb822 = resolve(aptDir, 'sources.list.d', 'ubuntu.sources');
+  if (existsSync(deb822)) {
+    const sourcePartsDir = mkdtempSync(join(tempRoot, 'maka-apt-sources-'));
+    try {
+      chmodSync(sourcePartsDir, 0o755);
+      symlinkSync(deb822, join(sourcePartsDir, 'ubuntu.sources'));
+    } catch (error) {
+      rmSync(sourcePartsDir, { recursive: true, force: true });
+      throw error;
+    }
+    return {
+      baseArgs: [
+        '-o',
+        'Dir::Etc::sourcelist=/dev/null',
+        '-o',
+        `Dir::Etc::sourceparts=${sourcePartsDir}`,
+        '-o',
+        'Acquire::Retries=3',
+      ],
+      cleanup: () => rmSync(sourcePartsDir, { recursive: true, force: true }),
+    };
+  }
+
+  const legacyList = resolve(aptDir, 'sources.list');
+  if (existsSync(legacyList)) {
+    return {
+      baseArgs: [
+        '-o',
+        `Dir::Etc::sourcelist=${legacyList}`,
+        '-o',
+        'Dir::Etc::sourceparts=-',
+        '-o',
+        'Acquire::Retries=3',
+      ],
+      cleanup: () => {},
+    };
+  }
+
+  throw new Error(`No official Ubuntu APT source file found at ${deb822} or ${legacyList}`);
+}
+
+export async function installUbuntuPackages(packages, { aptDir, tempRoot, run = command } = {}) {
+  if (!Array.isArray(packages) || packages.length === 0 || packages.some((pkg) => !pkg)) {
+    throw new Error('At least one Ubuntu package name is required');
+  }
+  const { baseArgs, cleanup } = prepareOfficialUbuntuAptOptions({ aptDir, tempRoot });
+  try {
+    await run('sudo', ['apt-get', ...baseArgs, '-o', 'APT::Update::Error-Mode=any', 'update']);
+    await run('sudo', ['apt-get', ...baseArgs, 'install', '-y', ...packages]);
+  } finally {
+    cleanup();
+  }
+}
+
+async function main(action, args = []) {
   if (action === 'forge') {
     await installForge();
   } else if (action === 'forge-gc') {
@@ -625,17 +684,18 @@ async function main(action) {
               'libwayland-dev',
             ]
           : [...shared, ...headless];
-    await command('sudo', ['apt-get', '-o', 'APT::Update::Error-Mode=any', 'update']);
-    await command('sudo', ['apt-get', 'install', '-y', ...packages]);
+    await installUbuntuPackages(packages);
     if (dependencies !== 'computer-use')
       await command('sudo', ['sysctl', '-w', 'kernel.apparmor_restrict_unprivileged_userns=0']);
+  } else if (action === 'apt-install') {
+    await installUbuntuPackages(args);
   } else {
     throw new Error(`Unknown CI setup action: ${action}`);
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv[2]).catch((error) => {
+  main(process.argv[2], process.argv.slice(3)).catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });
