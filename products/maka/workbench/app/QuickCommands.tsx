@@ -124,27 +124,40 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
   const choices = signal<CommandChoices>({});
   const shortcutProblems = signal<ReadonlyMap<string, ShortcutProblem>>(new Map());
   const launcher = signal(DEFAULT_LAUNCHER_SHORTCUT);
-  let externallyApplied = false;
-  let choicesDamaged = false;
+  const readFailure = signal<unknown>(null);
+  const damaged = new Map<string, unknown>();
+  let loaded = false;
+  let loading: Promise<void> | undefined;
   let launcherChosen = false;
   let saving: Promise<void> = Promise.resolve();
-  let loading: Promise<void> | undefined = Storage.getItem(KEY)
-    .then((stored) => {
-      const { value, migrated } = migrateChoices(parseChoices(stored));
-      if (externallyApplied) return;
-      choices.set(value);
-      if (migrated) {
-        const serialized = JSON.stringify(value);
-        saving = saving.then(() => Storage.setItem(KEY, serialized)).catch(report);
-      }
-    })
-    .catch((reason) => {
-      choicesDamaged = true;
-      report(reason);
-    })
-    .finally(() => {
-      loading = undefined;
-    });
+  const serialize = (value: CommandChoices) =>
+    JSON.stringify(damaged.size ? { ...Object.fromEntries(damaged), ...value } : value);
+  const load = () => {
+    loading = Storage.getItem(KEY)
+      .then((stored) => {
+        if (loaded) return;
+        const parsed = parseChoices(stored, damaged);
+        // A legacy key could otherwise migrate over an unreadable destination.
+        const { value, migrated } = damaged.size
+          ? { value: parsed, migrated: false }
+          : migrateChoices(parsed);
+        loaded = true;
+        readFailure.set(damaged.size ? new Error('The quick tool shortcuts are damaged.') : null);
+        choices.set(value);
+        if (migrated) {
+          const serialized = serialize(value);
+          saving = saving.then(() => Storage.setItem(KEY, serialized)).catch(report);
+        }
+      })
+      .catch((reason) => {
+        if (!loaded) readFailure.set(reason);
+      })
+      .finally(() => {
+        loading = undefined;
+      });
+    return loading;
+  };
+  void load();
   Storage.getItem(LAUNCHER_KEY)
     .then((stored) => {
       if (launcherChosen || stored === null) return;
@@ -153,9 +166,13 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       launcher.set(stored);
     })
     .catch(report);
-  const stopExternal = subscribeQuickToolsExternalApply((next) => {
-    externallyApplied = true;
+  const stopExternal = subscribeQuickToolsExternalApply((next, changed) => {
     launcherChosen = true;
+    launcher.set(next.launcherShortcut);
+    if (changed && ![...changed].some((field) => field.startsWith('commands.'))) return;
+    loaded = true;
+    damaged.clear();
+    readFailure.set(null);
     const normalized: Record<string, CommandChoice> = {};
     for (const [key, value] of Object.entries(next.commands ?? {})) {
       if (!value) continue;
@@ -165,11 +182,10 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       if (entry.shortcut || entry.alias) normalized[key] = entry;
     }
     choices.set(normalized);
-    launcher.set(next.launcherShortcut);
   });
   cleanup(stopExternal);
   return {
-    failure,
+    failure: () => failure() ?? readFailure(),
     reserved: (field, value) =>
       Object.entries(choices()).some(
         ([key, choice]) =>
@@ -189,14 +205,16 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
     choice: (key) => choices()[key],
     choose: function edit(key, patch) {
       // Apply early edits on top of the saved choices, never a failed read.
-      if (loading) {
-        void loading.then(() => edit(key, patch));
+      if (!loaded) {
+        void (loading ?? load()).then(() => {
+          if (loaded) edit(key, patch);
+        });
         return;
       }
-      if (choicesDamaged) return;
+      if (damaged.delete(key) && !damaged.size) readFailure.set(null);
       const next = choose(choices(), key, patch);
       choices.set(next);
-      const value = JSON.stringify(next);
+      const value = serialize(next);
       saving = saving
         .then(async () => {
           await Storage.setItem(KEY, value);
