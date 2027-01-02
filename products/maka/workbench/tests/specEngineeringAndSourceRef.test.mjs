@@ -43,9 +43,11 @@ import {
   syncExternalFlowSelection,
 } from '../app/spec/engineeringCore.ts';
 import {
+  compositeOver,
   contrast,
   presetLooks,
   resolveTheme,
+  resolveWellSurfaceLevel,
 } from '../../../../packages/maka-ui/src/tokens/index.ts';
 import { SPEC_COMPONENT_NAMES } from '../app/spec/names.ts';
 import {
@@ -286,8 +288,8 @@ test('tokenizeCodeLine classifies keywords, types, strings, numbers, properties,
   assert.equal(jsonTokens.find((t) => t.text === '"ok"')?.kind, 'string');
 });
 
-test('resolveCodePalette meets WCAG AA (4.5:1) and highContrast AAA (7.0:1) across looks', () => {
-  for (const lookId of ['default', 'morandi', 'brutalist']) {
+test('resolveCodePalette meets WCAG AA (4.5:1) and highContrast AAA (7.0:1) across looks and states.quiet highlight rows', () => {
+  for (const lookId of Object.keys(presetLooks)) {
     for (const scheme of ['light', 'dark']) {
       for (const highContrast of [false, true]) {
         const theme = resolveTheme({
@@ -295,16 +297,22 @@ test('resolveCodePalette meets WCAG AA (4.5:1) and highContrast AAA (7.0:1) acro
           environment: { systemColorScheme: scheme, colorSchemePreference: scheme },
           accessibility: { highContrast, reducedMotion: false, uiScale: 1 },
         });
-        const bg = theme.surfaces.group.background;
+        const wellBg = theme.surfaces[resolveWellSurfaceLevel(theme)].background;
+        const highlightedBg = compositeOver(theme.states.quiet, wellBg);
         const minRatio = highContrast ? 7.0 : 4.5;
-        for (const dimmed of [false, true]) {
-          const palette = resolveCodePalette(theme, bg, dimmed);
-          for (const [role, fg] of Object.entries(palette)) {
-            const ratio = contrast(fg, bg);
-            assert.ok(
-              ratio >= minRatio - 0.05,
-              `${lookId}/${scheme}/hc=${highContrast}/dim=${dimmed} ${role} contrast ${ratio.toFixed(2)} < ${minRatio}`,
-            );
+        for (const [surfaceName, bg] of [
+          ['well', wellBg],
+          ['highlightRow', highlightedBg],
+        ]) {
+          for (const dimmed of [false, true]) {
+            const palette = resolveCodePalette(theme, bg, dimmed);
+            for (const [role, fg] of Object.entries(palette)) {
+              const ratio = contrast(fg, bg);
+              assert.ok(
+                ratio >= minRatio - 0.05,
+                `${lookId}/${scheme}/hc=${highContrast}/${surfaceName}/dim=${dimmed} ${role} contrast ${ratio.toFixed(2)} < ${minRatio}`,
+              );
+            }
           }
         }
       }

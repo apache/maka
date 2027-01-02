@@ -37,6 +37,7 @@ import {
   StatusDot,
   UiIcon,
   capsuleRadius,
+  compositeOver,
   concentricRadius,
   proportionalLineHeight,
   readable,
@@ -1170,7 +1171,7 @@ export function renderSequenceTrace(ctx: SpecElementRenderContext): JSX.Element 
                     const isHov = hov === sIdx;
 
                     if (isHov) {
-                      cx.fillStyle = withAlpha(current.colors.text, current.dark ? 0.05 : 0.035);
+                      cx.fillStyle = current.states.quiet;
                       cx.beginPath();
                       cx.roundRect(4, rowTop + 2, cw - 8, rowH - 4, sharp() ? 0 : 8);
                       cx.fill();
@@ -1830,10 +1831,10 @@ export function renderWaterfallSpans(ctx: SpecElementRenderContext): JSX.Element
                       ...specTransition(t(), 'background-color', t().motion.hoverIn),
                     })}
                     hoverStyle={() => ({
-                      backgroundColor: withAlpha(t().colors.text, t().dark ? 0.055 : 0.038),
+                      backgroundColor: t().states.hover,
                     })}
                     activeStyle={() => ({
-                      backgroundColor: withAlpha(t().colors.text, t().dark ? 0.095 : 0.065),
+                      backgroundColor: t().states.press,
                     })}
                   >
                     {/* Label */}
@@ -2151,7 +2152,9 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
 
   const well = () => resolveSpecSurface(t(), surface, 'well', { inset: 4 });
   const footerTile = () => resolveSpecSurface(t(), surface, 'tile', { inset: 4 });
+  const highlightedBg = () => compositeOver(t().states.quiet, well().backgroundHex);
   const focusedPalette = computed(() => resolveCodePalette(t(), well().backgroundHex, false));
+  const highlightedPalette = computed(() => resolveCodePalette(t(), highlightedBg(), false));
   const dimmedPalette = computed(() => resolveCodePalette(t(), well().backgroundHex, true));
   const activeTone = () =>
     resolveSpecTone(currentStep()?.status ?? 'doing', t(), well().backgroundHex);
@@ -2238,9 +2241,7 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                         paddingHorizontal: 12,
                         paddingVertical: 4,
                         ...continuousCorner(t(), pillRadius()),
-                        backgroundColor: isActive()
-                          ? tone().fill
-                          : withAlpha(t().colors.text, t().dark ? 0.04 : 0.03),
+                        backgroundColor: isActive() ? tone().fill : t().states.quiet,
                         borderWidth: 1,
                         borderColor: isActive() ? tone().border : 'transparent',
                         ...specTransition(
@@ -2253,7 +2254,7 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                         isActive()
                           ? undefined
                           : {
-                              backgroundColor: withAlpha(t().colors.text, t().dark ? 0.08 : 0.06),
+                              backgroundColor: t().states.hover,
                             }
                       }
                       activeStyle={{
@@ -2338,9 +2339,7 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                         height: CODE_LINE_HEIGHT,
                         paddingHorizontal: 12,
                         gap: 12,
-                        backgroundColor: isHighlighted()
-                          ? withAlpha(t().colors.text, t().dark ? 0.04 : 0.025)
-                          : 'transparent',
+                        backgroundColor: isHighlighted() ? t().states.quiet : 'transparent',
                       }}
                     >
                       <Text
@@ -2348,7 +2347,11 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                           fontFamily: 'monospace',
                           fontSize: codeSize(),
                           lineHeight: codeLH(),
-                          color: isCurrent() ? activeTone().ink : t().colors.muted,
+                          color: isCurrent()
+                            ? activeTone().ink
+                            : isHighlighted()
+                              ? highlightedPalette().comment
+                              : t().colors.muted,
                           fontWeight: isCurrent() ? FONT_WEIGHTS.semibold : FONT_WEIGHTS.regular,
                           minWidth: 32,
                           textAlign: 'right',
@@ -2361,7 +2364,13 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                       <HighlightedCodeLine
                         text={line().text}
                         language={language()}
-                        palette={() => (useDimmed() ? dimmedPalette() : focusedPalette())}
+                        palette={() =>
+                          isHighlighted()
+                            ? highlightedPalette()
+                            : useDimmed()
+                              ? dimmedPalette()
+                              : focusedPalette()
+                        }
                         fontSize={codeSize}
                         lineHeight={codeLH}
                       />
@@ -2464,7 +2473,7 @@ export function renderExecutionSteps(ctx: SpecElementRenderContext): JSX.Element
                               paddingVertical: 4,
                               backgroundColor: v().changed
                                 ? chipTone().fill
-                                : withAlpha(t().colors.text, t().dark ? 0.05 : 0.035),
+                                : t().surfaces.inline.background,
                               borderWidth: 1,
                               borderColor: v().changed
                                 ? chipTone().border

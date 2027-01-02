@@ -19,7 +19,8 @@
 
 use crate::{
     Error, Fingerprint,
-    jsonl::{self, Framing},
+    codex::Lineage,
+    jsonl::{Framing, Input, Lines},
 };
 use maka_capabilities::filesystem::{PinnedFile, PinnedReader};
 use serde_json::Value;
@@ -39,8 +40,17 @@ impl Rows {
     pub fn new(file: &PinnedFile) -> Self {
         Self::open(file, Framing::Plain)
     }
-    pub fn new_zstd(file: &PinnedFile) -> Self {
-        Self::open(file, Framing::AutoZstd)
+    pub fn lineage(lineage: Lineage) -> Self {
+        let (sender, receiver) = mpsc::channel(2);
+        let task = tokio::spawn(async move {
+            let (_, fingerprint) = lineage
+                .scan(sender, |sender, line, number, last| {
+                    emit(line, number, last, sender)
+                })
+                .await?;
+            Ok(fingerprint)
+        });
+        Self { receiver, task }
     }
     pub(crate) fn open(file: &PinnedFile, framing: Framing) -> Self {
         let (sender, receiver) = mpsc::channel(2);
@@ -66,33 +76,25 @@ fn scan(
     framing: Framing,
     sender: mpsc::Sender<Row>,
 ) -> Result<Fingerprint, Error> {
-    let mut pending = Vec::new();
-    let mut number = 0;
-    let (digest, torn) = jsonl::stream_chunks(jsonl::Input::Pinned(reader), framing, |bytes| {
-        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-            pending.extend_from_slice(segment);
-            if segment.last() == Some(&b'\n') {
-                number += 1;
-                emit(std::mem::take(&mut pending), number, false, &sender)?;
-            }
-        }
-        Ok(())
+    let mut lines = Lines::default();
+    let (digest, torn) = lines.read(Input::Pinned(reader), framing, None, |line, number| {
+        emit(line, number, false, &sender).map(drop)
     })?;
-    let incomplete_tail = if pending.is_empty() {
-        torn
-    } else if framing == Framing::Harness {
-        sender
-            .blocking_send(Row {
-                number: number + 1,
-                raw_record: pending,
-                value: None,
-            })
-            .map_err(|_| {
-                Error::Invalid("exact source consumer closed before the read completed")
-            })?;
-        true
-    } else {
-        emit(pending, number + 1, true, &sender)?
+    let incomplete_tail = match lines.unfinished() {
+        None => torn,
+        Some((raw_record, number)) if framing == Framing::Harness => {
+            sender
+                .blocking_send(Row {
+                    number,
+                    raw_record,
+                    value: None,
+                })
+                .map_err(|_| {
+                    Error::Invalid("exact source consumer closed before the read completed")
+                })?;
+            true
+        }
+        Some((line, number)) => emit(line, number, true, &sender)?,
     };
     Ok(Fingerprint {
         bytes: length,

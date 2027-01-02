@@ -276,7 +276,6 @@ export const SMALL_FONT_SIZE_RATCHET = {
 export const FLAT_TEXT_ALPHA_RATCHET = {
   'products/maka/workbench/app/BakaChoiceCard.tsx': 3,
   'products/maka/workbench/app/MarkdownBody.tsx': 1,
-  'products/maka/workbench/app/spec/components.tsx': 1,
   'products/maka/workbench/app/viewers/PreviewTable.tsx': 2,
 };
 
