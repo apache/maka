@@ -57,6 +57,7 @@ impl RemoteClientError {
                 ServerConnectFailure::TimedOut
             }
             Self::HostHandshakeFailed(_) => ServerConnectFailure::HandshakeFailed,
+            Self::NoNativeRoute => ServerConnectFailure::NoNativeRoute,
             _ => ServerConnectFailure::Unknown,
         }
     }
@@ -78,6 +79,7 @@ pub enum ServerConnectFailure {
     ServerNotAuthorized,
     TimedOut,
     HandshakeFailed,
+    NoNativeRoute,
     Unknown,
 }
 
@@ -90,6 +92,7 @@ impl ServerConnectFailure {
             Self::ServerNotAuthorized => "serverNotAuthorized",
             Self::TimedOut => "timedOut",
             Self::HandshakeFailed => "handshakeFailed",
+            Self::NoNativeRoute => "noNativeRoute",
             Self::Unknown => "unknown",
         }
     }

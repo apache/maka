@@ -1572,6 +1572,10 @@ async fn sync_directory(
     let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
     let mut transport_relay_only: Option<bool> = None;
+    let mut net_watcher = maka_remote_transport::NetworkChangeWatcher::start()
+        .await
+        .ok();
+    let mut missing_native_route_nudged = false;
     let ephemeral = membership.ephemeral;
     let builtin_public_relays = std::mem::take(&mut membership.builtin_public_relays);
     let builtin_local_relay_url = membership.builtin_local_relay_url.take();
@@ -1648,6 +1652,18 @@ async fn sync_directory(
             manual = start_public(wiring, next_effective, None, &membership.relay_urls);
         }
         request.relay_urls = host.native_relays();
+        if request.relay_urls.is_empty() && transport.is_some() && !membership.relay_urls.is_empty()
+        {
+            if !missing_native_route_nudged {
+                missing_native_route_nudged = true;
+                log::info!(
+                    "Host has no active native relay route while server transport is running; prompting route refresh"
+                );
+                router.network_change().await;
+            }
+        } else {
+            missing_native_route_nudged = false;
+        }
         let update = tokio::select! {
             biased;
             () = stop.cancelled() => break,
@@ -1979,6 +1995,18 @@ async fn sync_directory(
                 () = host.directory_refresh_requested() => {
                     request.since_revision = None;
                     break;
+                }
+                changed = async {
+                    match &mut net_watcher {
+                        Some(watcher) => watcher.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed {
+                        resumed = true;
+                        break;
+                    }
+                    net_watcher = None;
                 }
                 () = tokio::time::sleep(step) => {}
             }

@@ -108,6 +108,8 @@ function serverConnectionError(kind: string | null | undefined): string | undefi
       return tr('Connection timed out.');
     case 'handshakeFailed':
       return tr('Host session handshake failed.');
+    case 'noNativeRoute':
+      return tr('Online on Maka Server, waiting for a relay route.');
     case 'unknown':
       return tr('Could not connect.');
   }

@@ -3031,3 +3031,97 @@ async fn diagnostics_directory_reset_keeps_request_but_severs_old_dial_parent() 
         }
     }
 }
+
+#[tokio::test]
+async fn mobile_directory_keeps_healthy_connection_on_heartbeat_flap_skips_empty_relays_and_refreshes_server_on_network_change()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = "b".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let auth_id = Uuid::new_v4();
+    let mut initial_dir = roster(bridge, &root, &peer, false);
+    initial_dir["hosts"][0]["authorizationId"] = json!(auth_id);
+    let join = json!({
+        "serverUrl": format!("http://{}", listener.local_addr().unwrap()),
+        "inviteToken": "one-time",
+        "deviceName": "Phone"
+    });
+    let joined = directory_fixture(
+        bridge,
+        &listener,
+        "ios.enrollServer",
+        join,
+        200,
+        &initial_dir,
+    )
+    .await;
+    let generation = joined["server"]["generation"].as_u64().unwrap();
+    directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation": generation}),
+        200,
+        &initial_dir,
+    )
+    .await;
+
+    // Establish an active server-backed connection, then receive a directory snapshot where
+    // online flipped false (90s control-plane heartbeat jitter): connection must stay intact.
+    let (_conn_gen, _, anchor) = dictation_anchor(bridge, &root, Authority::Server).await;
+    let mut offline_dir = roster(bridge, &root, &peer, false);
+    offline_dir["hosts"][0]["authorizationId"] = json!(auth_id);
+    let after_flap = directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation": generation}),
+        200,
+        &offline_dir,
+    )
+    .await;
+    assert_eq!(
+        after_flap["connections"][&root]["status"], "connected",
+        "mobile bridge must not tear down a healthy connection on !host.online"
+    );
+
+    // Disconnect the host and resume via connectHost against a ControlOnly snapshot
+    // (online=true with empty relayUrls): bridge must surface noNativeRoute directly
+    // without starting a futile dial admission.
+    bridge
+        .dispatch("ios.disconnectHost", json!({"rootId": root}))
+        .await
+        .unwrap();
+    drop(anchor);
+    let mut control_only = roster(bridge, &root, &peer, true);
+    control_only["hosts"][0]["authorizationId"] = json!(auth_id);
+    control_only["hosts"][0]["relayUrls"] = json!([]);
+    let after_control_only = directory_fixture(
+        bridge,
+        &listener,
+        "ios.connectHost",
+        json!({"rootId": root}),
+        200,
+        &control_only,
+    )
+    .await;
+    assert_eq!(after_control_only["connections"][&root]["status"], "error");
+    assert_eq!(
+        after_control_only["connections"][&root]["serverConnectFailure"],
+        "noNativeRoute"
+    );
+
+    // With 0 connected hosts, ios.networkChange must still succeed and refresh server endpoints.
+    let net_reply = bridge
+        .dispatch("ios.networkChange", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(net_reply, Value::Null);
+
+    attached.close().await.unwrap();
+}

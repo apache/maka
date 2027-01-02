@@ -41,8 +41,9 @@ pub mod server;
 
 pub use iroh::{RelayUrl, endpoint::ConnectionStats};
 pub use peer::{
-    HOST_ALPN, LocalAccessBlocked, OPEN_BI_TIMEOUT, PathSummary, PeerAccessRevoked, PeerConnection,
-    PeerEndpoint, PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
+    HOST_ALPN, LocalAccessBlocked, NetworkChangeWatcher, OPEN_BI_TIMEOUT, PathSummary,
+    PeerAccessRevoked, PeerConnection, PeerEndpoint, PeerStream, QUIC_KEEP_ALIVE_INTERVAL,
+    QUIC_MAX_IDLE_TIMEOUT, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
     sleep_resume_detected, transport_diagnostic,
 };
 pub use room::{

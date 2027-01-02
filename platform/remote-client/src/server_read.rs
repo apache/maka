@@ -29,14 +29,7 @@ use maka_remote_transport::{
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    io,
-    net::IpAddr,
-    path::Path,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, net::IpAddr, path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -564,18 +557,47 @@ pub struct ServerDirectory {
     pub hosts: Vec<ServerHostEntry>,
     pub revoked: Vec<RootId>,
     devices: Vec<ServerPeerId>,
+    device_host_roots: BTreeMap<ServerPeerId, RootId>,
     revoked_devices: Vec<ServerPeerId>,
     relays: Vec<RelayEndpoint>,
     relay_token: Option<String>,
     relay_grants: BTreeMap<String, String>,
     control_endpoint: Option<Arc<PeerEndpoint>>,
+    endpoint_gate: Arc<Mutex<()>>,
     endpoints: Arc<Mutex<Vec<DirectoryEndpoint>>>,
 }
 
 struct DirectoryEndpoint {
     device: DevicePublicKey,
     routes: Vec<RelayEndpoint>,
-    peer: Weak<PeerEndpoint>,
+    peer: Arc<PeerEndpoint>,
+}
+
+async fn close_evicted_endpoints(peers: Vec<Arc<PeerEndpoint>>) {
+    let mut closed: Vec<Arc<PeerEndpoint>> = Vec::new();
+    for peer in peers {
+        if closed.iter().any(|seen| Arc::ptr_eq(seen, &peer)) {
+            continue;
+        }
+        if !peer.is_closed() {
+            peer.close().await;
+        }
+        closed.push(peer);
+    }
+}
+
+impl Drop for DirectoryEndpoint {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.peer) > 1 || self.peer.is_closed() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let peer = self.peer.clone();
+            handle.spawn(async move {
+                peer.close().await;
+            });
+        }
+    }
 }
 
 impl ServerConnection {
@@ -902,6 +924,9 @@ impl ServerConnection {
             Ok(())
         })
         .await??;
+        if let Some(old) = replacing {
+            old.close_endpoints().await;
+        }
         let initial_endpoints = initial_directory_endpoints(&client, server_profile.as_ref());
         Ok(Self {
             identity,
@@ -983,12 +1008,72 @@ impl ServerConnection {
             };
             (old, had_grants || guard.grants_dirty)
         };
-        if let Some(client) = old_relay {
-            client.close_relay().await;
+        {
+            let _gate = self.rebind_guard.lock().await;
+            let mut to_close = Vec::new();
+            if let Some(ep) = old_relay.and_then(|client| client.relay_endpoint()) {
+                to_close.push(ep);
+            }
+            {
+                let mut endpoints = self.endpoints.lock().await;
+                to_close.extend(
+                    std::mem::take(&mut *endpoints)
+                        .into_iter()
+                        .map(|e| e.peer.clone()),
+                );
+            }
+            close_evicted_endpoints(to_close).await;
         }
         if needs_persist && self.maybe_persist_current().await {
             self.state.write().unwrap().grants_dirty = false;
         }
+    }
+
+    /// Close all relay endpoints owned by this server connection (control + shared dial pool).
+    pub async fn close_endpoints(&self) {
+        let _gate = self.rebind_guard.lock().await;
+        let mut to_close = Vec::new();
+        if let Some(ep) = self.active_client().relay_endpoint() {
+            to_close.push(ep);
+        }
+        {
+            let mut endpoints = self.endpoints.lock().await;
+            to_close.extend(
+                std::mem::take(&mut *endpoints)
+                    .into_iter()
+                    .map(|e| e.peer.clone()),
+            );
+        }
+        close_evicted_endpoints(to_close).await;
+    }
+
+    /// Refresh routes on the control relay endpoint and all shared pooled PeerEndpoints
+    /// (including idle/pending endpoints when no remote host is currently connected),
+    /// then re-probe the fastest server endpoint.
+    pub async fn notify_network_change(&self) -> bool {
+        let mut to_refresh: Vec<Arc<PeerEndpoint>> = Vec::new();
+        if let Some(control) = self.active_client().relay_endpoint()
+            && !control.is_closed()
+        {
+            to_refresh.push(control);
+        }
+        {
+            let mut endpoints = self.endpoints.lock().await;
+            endpoints.retain(|entry| !entry.peer.is_closed());
+            for entry in endpoints.iter() {
+                if !to_refresh.iter().any(|ep| Arc::ptr_eq(ep, &entry.peer)) {
+                    to_refresh.push(entry.peer.clone());
+                }
+            }
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for peer in to_refresh {
+            tasks.spawn(async move {
+                peer.network_change().await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        self.reprobe_fastest().await
     }
 
     async fn update_server_urls_from_health(&self, reported: &[String]) {
@@ -1030,18 +1115,25 @@ impl ServerConnection {
     async fn register_endpoint(&self, peer: &Arc<PeerEndpoint>, routes: Vec<RelayEndpoint>) {
         let mut sorted = routes;
         sorted.sort_unstable_by(|a, b| a.url.cmp(&b.url));
-        let mut endpoints = self.endpoints.lock().await;
-        endpoints.retain(|entry| {
-            entry
-                .peer
-                .upgrade()
-                .is_some_and(|existing| !existing.is_closed() && !Arc::ptr_eq(&existing, peer))
-        });
-        endpoints.push(DirectoryEndpoint {
-            device: peer.local_key(),
-            routes: sorted,
-            peer: Arc::downgrade(peer),
-        });
+        let mut evicted = Vec::new();
+        {
+            let mut endpoints = self.endpoints.lock().await;
+            endpoints.retain(|entry| {
+                let keep = !entry.peer.is_closed()
+                    && !Arc::ptr_eq(&entry.peer, peer)
+                    && entry.device != peer.local_key();
+                if !keep && !Arc::ptr_eq(&entry.peer, peer) && !entry.peer.is_closed() {
+                    evicted.push(entry.peer.clone());
+                }
+                keep
+            });
+            endpoints.push(DirectoryEndpoint {
+                device: peer.local_key(),
+                routes: sorted,
+                peer: peer.clone(),
+            });
+        }
+        close_evicted_endpoints(evicted).await;
     }
 
     async fn find_reusable_control_endpoint(
@@ -1053,18 +1145,17 @@ impl ServerConnection {
         require_latest_grant: bool,
     ) -> Option<Arc<PeerEndpoint>> {
         let device = self.identity.as_ref()?.public_key();
-        let mut endpoints = self.endpoints.lock().await;
-        endpoints.retain(|entry| {
-            entry
-                .peer
-                .upgrade()
-                .is_some_and(|peer| !peer.is_closed() && !peer.has_relay_auth_denied())
-        });
+        // Read-only candidate selection: never silently drop live/auth-denied endpoints from
+        // the pool here so callers' explicit eviction paths always close them before rebinding.
+        let endpoints = self.endpoints.lock().await;
         endpoints.iter().find_map(|entry| {
-            if entry.device != device {
+            if entry.device != device
+                || entry.peer.is_closed()
+                || entry.peer.has_relay_auth_denied()
+            {
                 return None;
             }
-            let peer = entry.peer.upgrade()?;
+            let peer = entry.peer.clone();
             if exclude.is_some_and(|bad| Arc::ptr_eq(&peer, bad)) {
                 return None;
             }
@@ -1117,17 +1208,50 @@ impl ServerConnection {
                 true,
             )
             .await
-            && let Ok(shared) =
-                MakaServerReadClient::from_relay_endpoint(reusable, &profile.control_peer_id)
+            && let Ok(shared) = MakaServerReadClient::from_relay_endpoint(
+                reusable.clone(),
+                &profile.control_peer_id,
+            )
         {
-            let previous = {
+            let mut evicted = Vec::new();
+            if let Some(failed) = &failed_ep
+                && !Arc::ptr_eq(failed, &reusable)
+            {
+                let mut endpoints = self.endpoints.lock().await;
+                endpoints.retain(|entry| !Arc::ptr_eq(&entry.peer, failed));
+                evicted.push(failed.clone());
+            }
+            {
                 let mut guard = self.state.write().unwrap();
-                std::mem::replace(&mut guard.client, shared)
-            };
-            previous.close_relay_if_exclusive().await;
+                guard.client = shared;
+            }
+            close_evicted_endpoints(evicted).await;
             return Ok(true);
         }
-        current.close_relay().await;
+        let device = failed_ep
+            .as_ref()
+            .map(|ep| ep.local_key())
+            .or_else(|| self.identity.as_ref().map(|id| id.public_key()));
+        let mut evicted = Vec::new();
+        if let Some(failed) = &failed_ep {
+            evicted.push(failed.clone());
+        }
+        {
+            let mut endpoints = self.endpoints.lock().await;
+            endpoints.retain(|entry| {
+                let drop_entry = failed_ep
+                    .as_ref()
+                    .is_some_and(|failed| Arc::ptr_eq(&entry.peer, failed))
+                    || device.is_some_and(|dev| entry.device == dev);
+                if drop_entry {
+                    evicted.push(entry.peer.clone());
+                }
+                !drop_entry
+            });
+        }
+        // Always close evicted endpoints directly from the pool before binding a replacement
+        // with the same DeviceIdentity, never relying on ServerApiRelayTransport::owned_endpoint.
+        close_evicted_endpoints(evicted).await;
         let fresh =
             MakaServerReadClient::via_relay_with_identity(target, self.identity.as_ref()).await?;
         if let Some(ep) = fresh.relay_endpoint() {
@@ -1199,8 +1323,13 @@ impl ServerConnection {
                 }
                 prev
             };
-            if previous.is_relay_backed() {
-                previous.close_relay_if_exclusive().await;
+            if let Some(ep) = previous.relay_endpoint() {
+                drop(previous);
+                // Keep healthy shared endpoints open for the pool and live peer links;
+                // close only if this transport held the sole remaining reference.
+                if Arc::strong_count(&ep) == 1 {
+                    ep.close().await;
+                }
             }
             let _ = self.maybe_persist_current().await;
             return true;
@@ -1222,6 +1351,20 @@ impl ServerConnection {
             {
                 self.state.write().unwrap().client = shared;
                 return true;
+            }
+            if let Some(device) = self.identity.as_ref().map(|id| id.public_key()) {
+                let mut evicted = Vec::new();
+                {
+                    let mut endpoints = self.endpoints.lock().await;
+                    endpoints.retain(|entry| {
+                        let drop_entry = entry.device == device;
+                        if drop_entry {
+                            evicted.push(entry.peer.clone());
+                        }
+                        !drop_entry
+                    });
+                }
+                close_evicted_endpoints(evicted).await;
             }
             if let Ok(relay_client) =
                 MakaServerReadClient::via_relay_with_identity(target, self.identity.as_ref()).await
@@ -1313,6 +1456,9 @@ impl ServerConnection {
             Ok(())
         })
         .await??;
+        if let Some(old) = retiring {
+            old.close_endpoints().await;
+        }
         Ok(())
     }
 
@@ -1412,13 +1558,12 @@ impl ServerConnection {
             .await?;
         self.update_server_urls_from_health(&health.server_urls)
             .await;
-        self.refresh_relay_grants(&snapshot.relay_grants).await;
         let revoked = snapshot
             .revoked_hosts
             .into_iter()
             .map(|host| RootId::from(host.root_id))
             .collect::<Vec<_>>();
-        let hosts = snapshot
+        let hosts: Vec<ServerHostEntry> = snapshot
             .hosts
             .into_iter()
             .filter(|host| {
@@ -1428,28 +1573,88 @@ impl ServerConnection {
                         .any(|root| root.as_str() == host.root_id.as_str())
             })
             .collect();
+        self.prune_retired_relays(&health.relay_urls, &hosts).await;
+        self.refresh_relay_grants(&snapshot.relay_grants).await;
+        let mut devices = Vec::new();
+        let mut device_host_roots = BTreeMap::new();
+        for device in snapshot.devices {
+            if device.revoked_at_ms.is_none() {
+                if let Some(root_id) = device.host_root_id {
+                    device_host_roots.insert(device.peer_id.clone(), RootId::from(root_id));
+                }
+                devices.push(device.peer_id);
+            }
+        }
         Ok(ServerDirectory {
             hosts,
             revoked,
-            devices: snapshot
-                .devices
-                .into_iter()
-                .filter(|device| device.revoked_at_ms.is_none())
-                .map(|device| device.peer_id)
-                .collect(),
+            devices,
+            device_host_roots,
             revoked_devices: snapshot.revoked_peers,
             relays: health.relay_urls,
             relay_token: snapshot.relay_auth_token,
             relay_grants: snapshot.relay_grants,
             control_endpoint: self.active_client().relay_endpoint(),
+            endpoint_gate: self.rebind_guard.clone(),
             endpoints: self.endpoints.clone(),
         })
+    }
+
+    async fn prune_retired_relays(
+        &self,
+        server_relays: &[RelayEndpoint],
+        hosts: &[ServerHostEntry],
+    ) {
+        let mut keep: Vec<RelayEndpoint> = {
+            let guard = self.state.read().unwrap();
+            guard
+                .server_profile
+                .as_ref()
+                .map(|profile| profile.control_relays.clone())
+                .unwrap_or_default()
+        };
+        for route in server_relays
+            .iter()
+            .chain(hosts.iter().flat_map(|host| host.relay_urls.iter()))
+        {
+            if !keep.contains(route) {
+                keep.push(route.clone());
+            }
+        }
+        if keep.is_empty() {
+            return;
+        }
+        let control = self.active_client().relay_endpoint();
+        if let Some(ep) = &control
+            && !ep.is_closed()
+        {
+            let _ = ep.prune_relays(&keep).await;
+        }
+        let mut endpoints = self.endpoints.lock().await;
+        for entry in endpoints.iter_mut() {
+            if entry.peer.is_closed() {
+                continue;
+            }
+            if !control
+                .as_ref()
+                .is_some_and(|ctrl| Arc::ptr_eq(ctrl, &entry.peer))
+            {
+                let _ = entry.peer.prune_relays(&keep).await;
+            }
+            let mut updated = entry.peer.configured_routes();
+            updated.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+            entry.routes = updated;
+        }
     }
 
     async fn refresh_relay_grants(&self, grants: &BTreeMap<String, String>) {
         if grants.is_empty() {
             return;
         }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let (profile_to_persist, should_rotate_client) = {
             let mut guard = self.state.write().unwrap();
             match &guard.server_profile {
@@ -1460,14 +1665,34 @@ impl ServerConnection {
                         guard.server_profile = Some(next.clone());
                         guard.grants_dirty = true;
                     }
-                    let now_secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let rotate = next
-                        .target()
-                        .ok()
-                        .is_some_and(|t| guard.client.grant_needs_rotation(now_secs, &t.relays));
+                    // Evaluate rotation across ALL routes currently configured on the live
+                    // control_endpoint (control_relays + dynamically inserted Host relays) so
+                    // control_endpoint and the shared pool never diverge into dual registrations.
+                    let rotate = if let Some(control_ep) = guard.client.relay_endpoint() {
+                        if control_ep.is_closed() || control_ep.has_relay_auth_denied() {
+                            true
+                        } else {
+                            let mut all_routes = next.control_relays.clone();
+                            for route in control_ep.configured_routes() {
+                                if !all_routes.contains(&route) {
+                                    all_routes.push(route);
+                                }
+                            }
+                            let all_next_relays: Vec<Relay> = all_routes
+                                .iter()
+                                .filter_map(|route| {
+                                    let grant =
+                                        lookup_relay_grant(grants, &route.url).or_else(|| {
+                                            lookup_relay_grant(&next.relay_grants, &route.url)
+                                        })?;
+                                    Relay::new(route, None, Some(grant.to_owned())).ok()
+                                })
+                                .collect();
+                            control_ep.grant_needs_rotation(now_secs, &all_next_relays)
+                        }
+                    } else {
+                        false
+                    };
                     let persist = (changed || guard.grants_dirty).then_some(next.clone());
                     (persist, rotate.then_some(next))
                 }
@@ -1477,13 +1702,37 @@ impl ServerConnection {
         if profile_to_persist.is_some() && self.maybe_persist_current().await {
             self.state.write().unwrap().grants_dirty = false;
         }
+        let _gate = self.rebind_guard.lock().await;
         if let Some(profile) = should_rotate_client
             && let Ok(target) = profile.target()
         {
-            let _rebind = self.rebind_guard.lock().await;
-            // Close the expiring relay endpoint before binding the replacement with the same
-            // DeviceIdentity so the relay never observes two overlapping registrations.
-            self.active_client().close_relay().await;
+            let old_control = self.active_client().relay_endpoint();
+            let device = old_control
+                .as_ref()
+                .map(|ep| ep.local_key())
+                .or_else(|| self.identity.as_ref().map(|id| id.public_key()));
+            let mut evicted = Vec::new();
+            if let Some(old) = &old_control {
+                evicted.push(old.clone());
+            }
+            {
+                let mut endpoints = self.endpoints.lock().await;
+                endpoints.retain(|entry| {
+                    let drop_entry = old_control
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(&entry.peer, old))
+                        || device.is_some_and(|dev| entry.device == dev);
+                    if drop_entry {
+                        evicted.push(entry.peer.clone());
+                    }
+                    !drop_entry
+                });
+            }
+            // Unconditionally close the expiring/auth-denied endpoint directly from the pool
+            // before binding a replacement with the same DeviceIdentity, even when the control
+            // wrapper borrowed it via from_relay_endpoint (owned_endpoint == false) or live
+            // PeerLinks still hold strong Arc references.
+            close_evicted_endpoints(evicted).await;
             match MakaServerReadClient::via_relay_with_identity(target, self.identity.as_ref())
                 .await
             {
@@ -1499,30 +1748,44 @@ impl ServerConnection {
                 }
             }
         }
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut endpoints = self.endpoints.lock().await;
-        endpoints.retain(|entry| {
-            let Some(peer) = entry.peer.upgrade() else {
-                return false;
-            };
-            if peer.is_closed() || peer.has_relay_auth_denied() {
-                return false;
-            }
-            let next_relays: Vec<Relay> = entry
-                .routes
-                .iter()
-                .filter_map(|route| {
-                    let grant = lookup_relay_grant(grants, &route.url)?;
-                    Relay::new(route, None, Some(grant.to_owned())).ok()
-                })
-                .collect();
-            // Evict near-expiry or auth-denied cached endpoints so new dials bind a fresh
-            // ActiveRelayActor with the rotated grant; live RemoteHostConnections keep their Arc.
-            !peer.grant_needs_rotation(now_secs, &next_relays)
-        });
+        let active_control = self.active_client().relay_endpoint();
+        let mut evicted = Vec::new();
+        {
+            let mut endpoints = self.endpoints.lock().await;
+            endpoints.retain(|entry| {
+                if active_control
+                    .as_ref()
+                    .is_some_and(|ctrl| Arc::ptr_eq(ctrl, &entry.peer))
+                {
+                    let keep = !entry.peer.is_closed() && !entry.peer.has_relay_auth_denied();
+                    if !keep && !entry.peer.is_closed() {
+                        evicted.push(entry.peer.clone());
+                    }
+                    return keep;
+                }
+                let keep = if entry.peer.is_closed() || entry.peer.has_relay_auth_denied() {
+                    false
+                } else {
+                    let next_relays: Vec<Relay> = entry
+                        .routes
+                        .iter()
+                        .filter_map(|route| {
+                            let grant = lookup_relay_grant(grants, &route.url)?;
+                            Relay::new(route, None, Some(grant.to_owned())).ok()
+                        })
+                        .collect();
+                    // Evict near-expiry or auth-denied cached endpoints and close them directly so
+                    // the next dial can bind a fresh PeerEndpoint with the rotated grant without
+                    // overlapping registrations for the same DeviceIdentity at iroh-relay.
+                    !entry.peer.grant_needs_rotation(now_secs, &next_relays)
+                };
+                if !keep && !entry.peer.is_closed() {
+                    evicted.push(entry.peer.clone());
+                }
+                keep
+            });
+        }
+        close_evicted_endpoints(evicted).await;
     }
 
     /// Return a discriminated status across the native/JS boundary so clients
@@ -1562,6 +1825,10 @@ impl ServerDirectory {
         }
     }
 
+    pub fn device_host_roots(&self) -> &BTreeMap<ServerPeerId, RootId> {
+        &self.device_host_roots
+    }
+
     async fn endpoint(
         &self,
         identity: &DeviceIdentity,
@@ -1586,53 +1853,78 @@ impl ServerDirectory {
             })
             .collect::<Vec<_>>();
         routes.sort_unstable_by(|(a, _), (b, _)| a.url.cmp(&b.url));
-        let device = identity.public_key();
-        if let Some(control) = &self.control_endpoint
-            && control.local_key() == device
-            && !control.is_closed()
-            && !control.has_relay_auth_denied()
-            && routes.iter().any(|(route, _)| control.has_route(route))
-        {
-            return Ok(control.clone());
-        }
-        let route_keys: Vec<RelayEndpoint> =
-            routes.iter().map(|(route, _)| route.clone()).collect();
-        let mut endpoints = self.endpoints.lock().await;
-        endpoints.retain(|entry| {
-            entry
-                .peer
-                .upgrade()
-                .is_some_and(|peer| !peer.is_closed() && !peer.has_relay_auth_denied())
-        });
-        if let Some(peer) = endpoints.iter().find_map(|entry| {
-            if entry.device == device && entry.routes == route_keys {
-                entry.peer.upgrade()
-            } else {
-                None
-            }
-        }) {
-            return Ok(peer);
-        }
-        // Reuse any healthy endpoint for the same DeviceIdentity on an overlapping route identity
-        // (ignoring daily auth_token rotation) so we never self-preempt on iroh-relay.
-        if let Some(peer) = endpoints.iter().find_map(|entry| {
-            if entry.device != device {
-                return None;
-            }
-            let peer = entry.peer.upgrade()?;
-            if route_keys.iter().any(|route| peer.has_route(route)) {
-                Some(peer)
-            } else {
-                None
-            }
-        }) {
-            return Ok(peer);
-        }
         let relays = routes
             .iter()
             .map(|(route, token)| Relay::new(route, None, token.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(RemoteClientError::Transport)?;
+        let device = identity.public_key();
+        // Serialize endpoint lifecycle mutations with control-plane rotation/rebind so a
+        // concurrent dial never observes a transiently empty pool and double-binds.
+        let _gate = self.endpoint_gate.lock().await;
+        let mut endpoints = self.endpoints.lock().await;
+        let mut evicted = Vec::new();
+        endpoints.retain(|entry| {
+            let keep = !entry.peer.is_closed() && !entry.peer.has_relay_auth_denied();
+            if !keep && !entry.peer.is_closed() {
+                evicted.push(entry.peer.clone());
+            }
+            keep
+        });
+        // Reuse the live control_endpoint or the single shared long-lived PeerEndpoint for this
+        // DeviceIdentity and dynamically register any missing relay routes on it so we never
+        // self-preempt on iroh-relay and never cold-start a new endpoint inside DIAL_TIMEOUT.
+        if let Some(control) = &self.control_endpoint
+            && control.local_key() == device
+            && !control.is_closed()
+        {
+            if control.has_relay_auth_denied() {
+                // Never bind a second same-DeviceIdentity endpoint while an auth-denied
+                // control_endpoint is still open.
+                evicted.push(control.clone());
+            } else {
+                control
+                    .ensure_relays(&relays)
+                    .await
+                    .map_err(RemoteClientError::Transport)?;
+                let mut updated_routes = control.configured_routes();
+                updated_routes.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+                if let Some(entry) = endpoints.iter_mut().find(|e| Arc::ptr_eq(&e.peer, control)) {
+                    entry.routes = updated_routes;
+                } else {
+                    endpoints.retain(|e| {
+                        let keep = e.device != device;
+                        if !keep && !Arc::ptr_eq(&e.peer, control) && !e.peer.is_closed() {
+                            evicted.push(e.peer.clone());
+                        }
+                        keep
+                    });
+                    endpoints.push(DirectoryEndpoint {
+                        device,
+                        routes: updated_routes,
+                        peer: control.clone(),
+                    });
+                }
+                drop(endpoints);
+                close_evicted_endpoints(evicted).await;
+                return Ok(control.clone());
+            }
+        }
+        if let Some(entry) = endpoints.iter_mut().find(|entry| entry.device == device) {
+            let peer = entry.peer.clone();
+            peer.ensure_relays(&relays)
+                .await
+                .map_err(RemoteClientError::Transport)?;
+            let mut updated_routes = peer.configured_routes();
+            updated_routes.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+            entry.routes = updated_routes;
+            drop(endpoints);
+            close_evicted_endpoints(evicted).await;
+            return Ok(peer);
+        }
+        close_evicted_endpoints(evicted).await;
+        let route_keys: Vec<RelayEndpoint> =
+            routes.iter().map(|(route, _)| route.clone()).collect();
         // A second registration of the same endpoint ID at a relay deactivates the first.
         let peer = Arc::new(
             PeerEndpoint::bind(identity, &relays, false)
@@ -1642,7 +1934,7 @@ impl ServerDirectory {
         endpoints.push(DirectoryEndpoint {
             device,
             routes: route_keys,
-            peer: Arc::downgrade(&peer),
+            peer: peer.clone(),
         });
         Ok(peer)
     }
@@ -1807,7 +2099,7 @@ fn initial_directory_endpoints(
     vec![DirectoryEndpoint {
         device: peer.local_key(),
         routes,
-        peer: Arc::downgrade(&peer),
+        peer,
     }]
 }
 
@@ -2201,11 +2493,13 @@ mod r3_grant_recovery_tests {
                 hosts: Vec::new(),
                 revoked: Vec::new(),
                 devices: Vec::new(),
+                device_host_roots: BTreeMap::new(),
                 revoked_devices: Vec::new(),
                 relays: vec![route.clone()],
                 relay_token: None,
                 relay_grants: BTreeMap::from([(route.url.clone(), day0)]),
                 control_endpoint: None,
+                endpoint_gate: Arc::new(Mutex::new(())),
                 endpoints: pool.clone(),
             };
             let ep_day0 = dir_day0.endpoint(&device, std::slice::from_ref(&route)).await.unwrap();
@@ -2217,11 +2511,13 @@ mod r3_grant_recovery_tests {
                 hosts: Vec::new(),
                 revoked: Vec::new(),
                 devices: Vec::new(),
+                device_host_roots: BTreeMap::new(),
                 revoked_devices: Vec::new(),
                 relays: vec![route.clone()],
                 relay_token: None,
                 relay_grants: BTreeMap::from([(route.url.clone(), day1)]),
                 control_endpoint: None,
+                endpoint_gate: Arc::new(Mutex::new(())),
                 endpoints: pool.clone(),
             };
             let ep_day1 = dir_day1.endpoint(&device, std::slice::from_ref(&route)).await.unwrap();
@@ -2284,5 +2580,409 @@ mod r3_grant_recovery_tests {
         })
         .await
         .expect("R3-3 reuse and single HTTPS reprobe test timed out");
+    }
+
+    #[tokio::test]
+    async fn shared_endpoint_persists_across_idle_and_adds_missing_relays_dynamically() {
+        let device = DeviceIdentity::generate().unwrap();
+        let route_a = RelayEndpoint {
+            url: "https://relay-a.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("11".repeat(32)),
+        };
+        let route_b = RelayEndpoint {
+            url: "https://relay-b.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("22".repeat(32)),
+        };
+        let pool: Arc<Mutex<Vec<DirectoryEndpoint>>> = Default::default();
+        let dir = ServerDirectory {
+            hosts: Vec::new(),
+            revoked: Vec::new(),
+            devices: Vec::new(),
+            device_host_roots: BTreeMap::new(),
+            revoked_devices: Vec::new(),
+            relays: vec![route_a.clone(), route_b.clone()],
+            relay_token: None,
+            relay_grants: BTreeMap::new(),
+            control_endpoint: None,
+            endpoint_gate: Arc::new(Mutex::new(())),
+            endpoints: pool.clone(),
+        };
+
+        let ep1 = dir
+            .endpoint(&device, std::slice::from_ref(&route_a))
+            .await
+            .unwrap();
+        let ep1_ptr = Arc::as_ptr(&ep1);
+        assert!(ep1.has_route(&route_a));
+        assert!(!ep1.has_route(&route_b));
+        // Drop caller's Arc as happens after a failed/timed-out dial; pool must keep it warm.
+        drop(ep1);
+        assert_eq!(pool.lock().await.len(), 1);
+
+        // Dialing another host advertising [route_a, route_b] must reuse the exact same
+        // long-lived PeerEndpoint and dynamically insert route_b instead of partial-route reuse.
+        let ep2 = dir
+            .endpoint(&device, &[route_a.clone(), route_b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            Arc::as_ptr(&ep2),
+            ep1_ptr,
+            "shared long-lived PeerEndpoint must persist across idle dials"
+        );
+        assert!(ep2.has_route(&route_a));
+        assert!(ep2.has_route(&route_b));
+        ep2.close().await;
+    }
+
+    #[tokio::test]
+    async fn directory_endpoint_drop_closes_idle_peer_and_dynamic_host_grant_triggers_rotation() {
+        let device = DeviceIdentity::generate().unwrap();
+        let secret = RelaySecret::new("rotation-test-secret-0123456789abcdef").unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let control_route = RelayEndpoint {
+            url: "https://control.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("aa".repeat(32)),
+        };
+        let host_route = RelayEndpoint {
+            url: "https://host-only.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("bb".repeat(32)),
+        };
+        // Control relay grant has 25d remaining (does not need rotation); dynamic host relay
+        // grant is within FLEET_GRANT_ROTATE_LEAD_SECS so grant_needs_rotation must detect it.
+        let control_grant = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 25 * 24 * 3600,
+            )
+            .unwrap();
+        let host_expiring = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 300,
+            )
+            .unwrap();
+        let host_fresh = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 30 * 24 * 3600,
+            )
+            .unwrap();
+
+        let control_relay = Relay::new(&control_route, None, Some(control_grant.clone())).unwrap();
+        let host_relay_old = Relay::new(&host_route, None, Some(host_expiring.clone())).unwrap();
+        let host_relay_new = Relay::new(&host_route, None, Some(host_fresh.clone())).unwrap();
+        let ep = Arc::new(
+            PeerEndpoint::bind(&device, std::slice::from_ref(&control_relay), true)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            ep.ensure_relays(std::slice::from_ref(&host_relay_old))
+                .await
+                .unwrap()
+        );
+        assert!(
+            ep.grant_needs_rotation(now_secs, &[control_relay, host_relay_new]),
+            "expiring grant on dynamically inserted host relay must trigger rotation"
+        );
+
+        // 1. Borrowed control endpoint (from_relay_endpoint -> owned_endpoint == false) with an
+        //    extra strong Arc holder (simulating a live PeerLink): rotating grants must still
+        //    close the expiring endpoint so the replacement never double-registers on iroh-relay.
+        let control_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let mut initial_grants = BTreeMap::new();
+        initial_grants.insert(control_route.url.clone(), control_grant.clone());
+        initial_grants.insert(host_route.url.clone(), host_expiring.clone());
+        let mut rotated_grants = BTreeMap::new();
+        rotated_grants.insert(control_route.url.clone(), control_grant.clone());
+        rotated_grants.insert(host_route.url.clone(), host_fresh.clone());
+        let profile = ServerProfile {
+            control_peer_id: control_peer.clone(),
+            control_relays: vec![control_route.clone()],
+            relay_grants: initial_grants,
+        };
+        let borrowed_client =
+            MakaServerReadClient::from_relay_endpoint(ep.clone(), &control_peer).unwrap();
+        let pool = Arc::new(Mutex::new(vec![DirectoryEndpoint {
+            device: device.public_key(),
+            routes: vec![control_route.clone(), host_route.clone()],
+            peer: ep.clone(),
+        }]));
+        let conn = ServerConnection {
+            enrollment_id: Uuid::new_v4(),
+            identity: Some(device.clone()),
+            state: Arc::new(std::sync::RwLock::new(ActiveServerState {
+                server_profile: Some(profile.clone()),
+                client: borrowed_client,
+                candidate_urls: Vec::new(),
+                cert_sha256: None,
+                allow_insecure_http: false,
+                persist_path: None,
+                grants_dirty: false,
+            })),
+            persist_guard: Arc::new(Mutex::new(false)),
+            rebind_guard: Arc::new(Mutex::new(())),
+            token: Arc::from("test-token"),
+            endpoints: pool,
+        };
+        // Keep an external Arc holder so strong_count > 1 throughout rotation.
+        let live_link_holder = ep.clone();
+        conn.refresh_relay_grants(&rotated_grants).await;
+        assert!(
+            live_link_holder.is_closed(),
+            "rotating a borrowed control endpoint must close it even while external Arc holders exist"
+        );
+        conn.close_endpoints().await;
+        drop(live_link_holder);
+        drop(ep);
+
+        // 2. HTTPS control plane with an expiring pooled endpoint also held by an active link
+        //    (strong_count > 1): refresh_relay_grants must evict AND close the pooled endpoint.
+        let pooled_ep = Arc::new(
+            PeerEndpoint::bind(&device, std::slice::from_ref(&host_relay_old), true)
+                .await
+                .unwrap(),
+        );
+        let https_client =
+            MakaServerReadClient::new("https://server.example.test:443", TlsTrust::System).unwrap();
+        let https_pool = Arc::new(Mutex::new(vec![DirectoryEndpoint {
+            device: device.public_key(),
+            routes: vec![host_route.clone()],
+            peer: pooled_ep.clone(),
+        }]));
+        let https_conn = ServerConnection {
+            enrollment_id: Uuid::new_v4(),
+            identity: Some(device.clone()),
+            state: Arc::new(std::sync::RwLock::new(ActiveServerState {
+                server_profile: Some(profile),
+                client: https_client,
+                candidate_urls: vec!["https://server.example.test:443".into()],
+                cert_sha256: None,
+                allow_insecure_http: false,
+                persist_path: None,
+                grants_dirty: false,
+            })),
+            persist_guard: Arc::new(Mutex::new(false)),
+            rebind_guard: Arc::new(Mutex::new(())),
+            token: Arc::from("test-token"),
+            endpoints: https_pool.clone(),
+        };
+        let https_link_holder = pooled_ep.clone();
+        https_conn.refresh_relay_grants(&rotated_grants).await;
+        assert!(
+            https_link_holder.is_closed(),
+            "evicting an expiring data-pool endpoint under HTTPS control must close it even when strong_count > 1"
+        );
+        assert!(https_pool.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reprobe_fastest_closes_auth_denied_pooled_endpoint_with_external_holder() {
+        use maka_remote_transport::server::RelayServer;
+
+        let relay = RelayServer::bind(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            None,
+            None,
+            Some("real-relay-secret-0123456789abcdef"),
+        )
+        .await
+        .unwrap();
+        let route = RelayEndpoint {
+            url: format!("http://{}", relay.http_addr().unwrap()),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let device = DeviceIdentity::generate().unwrap();
+        let secret = RelaySecret::new("real-relay-secret-0123456789abcdef").unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let good_grant = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 30 * 24 * 3600,
+            )
+            .unwrap();
+        let bad_relay = Relay::new(&route, None, Some("wrong-bearer-token".into())).unwrap();
+        let denied_ep = Arc::new(
+            PeerEndpoint::bind(&device, std::slice::from_ref(&bad_relay), true)
+                .await
+                .unwrap(),
+        );
+        // Wait for the relay server to reject the bad token so has_relay_auth_denied() flips true.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !denied_ep.has_relay_auth_denied() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("relay with bad bearer must mark PeerEndpoint auth-denied");
+
+        let control_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let profile = ServerProfile {
+            control_peer_id: control_peer,
+            control_relays: vec![route.clone()],
+            relay_grants: BTreeMap::from([(route.url.clone(), good_grant)]),
+        };
+        let https_client =
+            MakaServerReadClient::new("https://server.example.test:443", TlsTrust::System).unwrap();
+        let pool = Arc::new(Mutex::new(vec![DirectoryEndpoint {
+            device: device.public_key(),
+            routes: vec![route.clone()],
+            peer: denied_ep.clone(),
+        }]));
+        let state_dir = tempfile::tempdir().unwrap();
+        let conn = ServerConnection {
+            enrollment_id: Uuid::new_v4(),
+            identity: Some(device.clone()),
+            state: Arc::new(std::sync::RwLock::new(ActiveServerState {
+                server_profile: Some(profile),
+                client: https_client,
+                candidate_urls: Vec::new(),
+                cert_sha256: None,
+                allow_insecure_http: false,
+                persist_path: Some(state_dir.path().join("maka-server.json")),
+                grants_dirty: false,
+            })),
+            persist_guard: Arc::new(Mutex::new(false)),
+            rebind_guard: Arc::new(Mutex::new(())),
+            token: Arc::from("test-token"),
+            endpoints: pool.clone(),
+        };
+
+        // Keep an external Arc holder (strong_count > 1) simulating a live PeerLink.
+        // find_reusable_control_endpoint() must NOT silently drop denied_ep; reprobe_fastest()
+        // must explicitly evict and close it before binding the replacement endpoint.
+        let external_holder = denied_ep.clone();
+        assert!(conn.reprobe_fastest().await);
+        assert!(
+            external_holder.is_closed(),
+            "reprobe_fastest must close an auth-denied pooled endpoint even when strong_count > 1"
+        );
+        let replacement = conn
+            .active_client()
+            .relay_endpoint()
+            .expect("replacement control endpoint bound");
+        assert!(!Arc::ptr_eq(&external_holder, &replacement));
+        assert!(!replacement.is_closed());
+
+        conn.close_endpoints().await;
+        relay.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_rotation_and_directory_endpoint_serialize_on_shared_gate() {
+        let device = DeviceIdentity::generate().unwrap();
+        let route = RelayEndpoint {
+            url: "https://gate-test.example.test:443".into(),
+            quic_port: None,
+            cert_sha256: Some("cc".repeat(32)),
+        };
+        let secret = RelaySecret::new("gate-test-secret-0123456789abcdef").unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let grant_old = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 300,
+            )
+            .unwrap();
+        let grant_fresh = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + 30 * 24 * 3600,
+            )
+            .unwrap();
+        let relay_old = Relay::new(&route, None, Some(grant_old.clone())).unwrap();
+        let relay_fresh = Relay::new(&route, None, Some(grant_fresh.clone())).unwrap();
+        let ep_old = Arc::new(
+            PeerEndpoint::bind(&device, std::slice::from_ref(&relay_old), true)
+                .await
+                .unwrap(),
+        );
+        let ep_new = Arc::new(
+            PeerEndpoint::bind(&device, std::slice::from_ref(&relay_fresh), true)
+                .await
+                .unwrap(),
+        );
+
+        let gate = Arc::new(Mutex::new(()));
+        let pool = Arc::new(Mutex::new(Vec::<DirectoryEndpoint>::new()));
+        let dir = ServerDirectory {
+            hosts: Vec::new(),
+            revoked: Vec::new(),
+            devices: Vec::new(),
+            device_host_roots: BTreeMap::new(),
+            revoked_devices: Vec::new(),
+            relays: vec![route.clone()],
+            relay_token: None,
+            relay_grants: BTreeMap::from([(route.url.clone(), grant_fresh.clone())]),
+            control_endpoint: Some(ep_old.clone()),
+            endpoint_gate: gate.clone(),
+            endpoints: pool.clone(),
+        };
+
+        // Hold the shared lifecycle gate while the pool is transiently empty (simulating mid-rotation
+        // between evicting ep_old and registering ep_new). Concurrent ServerDirectory::endpoint()
+        // must wait on the gate instead of binding a second same-DeviceIdentity PeerEndpoint.
+        let held_gate = gate.lock().await;
+        let dial_task = tokio::spawn({
+            let device = device.clone();
+            let route = route.clone();
+            async move { dir.endpoint(&device, std::slice::from_ref(&route)).await }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !dial_task.is_finished(),
+            "ServerDirectory::endpoint must wait while control rotation holds endpoint_gate"
+        );
+
+        // Complete the simulated rotation: close ep_old, publish ep_new into pool, release gate.
+        ep_old.close().await;
+        pool.lock().await.push(DirectoryEndpoint {
+            device: device.public_key(),
+            routes: vec![route.clone()],
+            peer: ep_new.clone(),
+        });
+        drop(held_gate);
+
+        let dialed_ep = tokio::time::timeout(Duration::from_secs(3), dial_task)
+            .await
+            .expect("dial must resume once rotation releases endpoint_gate")
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&dialed_ep, &ep_new),
+            "concurrent dial must reuse the rotated endpoint instead of double-binding"
+        );
+        assert_eq!(pool.lock().await.len(), 1);
+        ep_new.close().await;
+    }
+
+    #[test]
+    fn no_native_route_maps_to_explicit_server_connect_failure() {
+        let failure = RemoteClientError::NoNativeRoute.server_connect_failure();
+        assert_eq!(failure.code(), "noNativeRoute");
     }
 }
