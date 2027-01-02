@@ -1565,6 +1565,9 @@
   "Avatar image must be 1 MiB or smaller.": "L’image de l’avatar ne doit pas dépasser 1 Mio.",
   "Baka appearance": "Apparence de Baka",
   "Choose photo": "Choisir une photo",
+  "Choose still photo": "Choisir une photo fixe",
+  "Choose original (keeps animation)": "Choisir l’original avec animation",
+  "Avatar images must be at most 2048 × 2048 pixels.": "L’avatar ne doit pas dépasser 2048 × 2048 pixels.",
   "Restore default avatar": "Rétablir l’avatar par défaut",
   "Saving also updates Baka on {name}.": "L’enregistrement met aussi à jour Baka sur {name}."
 }

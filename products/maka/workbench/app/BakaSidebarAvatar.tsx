@@ -34,7 +34,7 @@ import {
 import { defaultBakaAppearance, type BakaAppearance, type BakaVisualState } from './bakaAppearance';
 import { createBakaAvatarDriver, sampleBakaAvatarPose } from './bakaAvatarMotion';
 import { customAvatarImage, visualState, type BakaAvatarState } from './bakaAvatarState';
-import { AvatarStillImage, face, oval } from './BakaAvatarArt';
+import { AvatarStillImage, drawBakaFace, oval } from './BakaAvatarArt';
 import { useResolvedTheme, type ResolvedTheme } from '@maka-agent/ui';
 import { Icon } from './Icon';
 import { subscribeStreamFrame } from './streamPacing';
@@ -249,23 +249,7 @@ export function BakaSidebarAvatar(props: {
             cx.scale(scale, scale);
             const t = theme();
             if (value.kind === 'preset') {
-              if (frame.rippleAlpha > 0.01) {
-                cx.save();
-                cx.globalAlpha = frame.rippleAlpha;
-                cx.strokeStyle = t.colors.warning;
-                cx.lineWidth = 1.25;
-                cx.beginPath();
-                cx.arc(12, 12, 9 + frame.rippleProgress * 7, 0, Math.PI * 2);
-                cx.stroke();
-                cx.restore();
-              }
-              cx.save();
-              cx.translate(12 + frame.dx, 12.6 + frame.dy);
-              cx.rotate(frame.tiltRad);
-              cx.scale(frame.scaleX, frame.scaleY);
-              cx.translate(-12, -12.6);
-              face(cx, value, frame);
-              cx.restore();
+              drawBakaFace(cx, value, frame, t.colors.warning);
             }
             const state = props.state();
             if (!props.hideBadge && (state !== 'thinking' || value.kind === 'custom')) {

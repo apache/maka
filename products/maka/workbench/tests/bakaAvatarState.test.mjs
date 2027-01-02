@@ -912,6 +912,31 @@ test('bakaAvatarMotion animates active states with distinct physics and stops cl
   driver.stop();
 });
 
+test('resuming from a snapshot only animates ongoing work, never old notifications', () => {
+  for (const state of ['failed', 'has-news', 'idle', 'thinking', 'waiting-for-you']) {
+    let subscriptions = 0;
+    const driver = createBakaAvatarDriver({
+      initialState: state,
+      isVisible: () => false,
+      isReducedMotion: () => false,
+      subscribeFrame: () => {
+        subscriptions++;
+        return () => subscriptions--;
+      },
+      onFrame: () => {},
+    });
+    driver.sync(state, false, true);
+    assert.equal(subscriptions, state === 'thinking' || state === 'waiting-for-you' ? 1 : 0, state);
+    driver.sync(state, false, false);
+    driver.sync('idle', false, true);
+    assert.equal(subscriptions, 0, 'no completion while away');
+    driver.sync('has-news', false, true);
+    assert.equal(subscriptions, 1, 'new notification while visible');
+    driver.stop();
+    assert.equal(subscriptions, 0);
+  }
+});
+
 test('bakaAvatarMotion driver pauses all rAF and timers when visible=false and resumes on visible=true', () => {
   let visible = true;
   let activeRaf = null;

@@ -1565,6 +1565,9 @@
   "Avatar image must be 1 MiB or smaller.": "アバター画像は 1 MiB 以下にしてください。",
   "Baka appearance": "Baka の外見",
   "Choose photo": "写真を選択",
+  "Choose still photo": "静止画を選択",
+  "Choose original (keeps animation)": "オリジナルを選択（アニメ保持）",
+  "Avatar images must be at most 2048 × 2048 pixels.": "アバターは 2048 × 2048 ピクセル以下にしてください。",
   "Restore default avatar": "デフォルトのアバターに戻す",
   "Saving also updates Baka on {name}.": "保存すると {name} の Baka にも反映されます。"
 }

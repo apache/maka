@@ -88,6 +88,31 @@ export function oval(cx: Context, x: number, y: number, rx: number, ry = rx) {
   cx.fill();
 }
 
+export function drawBakaFace(
+  cx: Context,
+  value: Preset,
+  frame: BakaAvatarPose,
+  rippleColor: string,
+) {
+  if (frame.rippleAlpha > 0.01) {
+    cx.save();
+    cx.globalAlpha = frame.rippleAlpha;
+    cx.strokeStyle = rippleColor;
+    cx.lineWidth = 1.25;
+    cx.beginPath();
+    cx.arc(12, 12, 9 + frame.rippleProgress * 7, 0, Math.PI * 2);
+    cx.stroke();
+    cx.restore();
+  }
+  cx.save();
+  cx.translate(12 + frame.dx, 12.6 + frame.dy);
+  cx.rotate(frame.tiltRad);
+  cx.scale(frame.scaleX, frame.scaleY);
+  cx.translate(-12, -12.6);
+  face(cx, value, frame);
+  cx.restore();
+}
+
 export function face(cx: Context, avatar: Preset, pose: BakaAvatarPose) {
   const { shape, color } = avatar;
   const { body, shine, eyeY } = shapes[shape];
