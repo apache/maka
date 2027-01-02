@@ -390,7 +390,7 @@ export function resolveSpecTone(
     case 'warning':
       return build(theme.colors.warning, 'warning', 0.15, 0.09);
     case 'dim': {
-      const fill = withAlpha(theme.colors.text, theme.dark ? 0.025 : 0.02);
+      const fill = theme.states.quiet;
       const compositedFill = compositeOver(fill, bg);
       const ink = readable(theme.colors.muted, compositedFill, minRatio);
       return {
@@ -405,7 +405,7 @@ export function resolveSpecTone(
       };
     }
     default: {
-      const fill = withAlpha(theme.colors.text, theme.dark ? 0.045 : 0.032);
+      const fill = theme.surfaces.inline.background;
       const compositedFill = compositeOver(fill, bg);
       const ink = readable(theme.colors.secondary, compositedFill, minRatio);
       return {
@@ -613,7 +613,7 @@ export function SourceRefChip(props: {
               gap: 4,
               paddingHorizontal: 8,
               paddingVertical: 2,
-              backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.05 : 0.04),
+              backgroundColor: theme().surfaces.inline.background,
               borderWidth: 1,
               borderColor: 'transparent',
               ...continuousCorner(theme(), chipRadius()),

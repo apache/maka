@@ -1325,16 +1325,14 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                 borderTopWidth: rIdx() > 0 ? 1 : 0,
                 borderTopColor: withAlpha(theme().colors.line, theme().dark ? 0.42 : 0.55),
                 backgroundColor:
-                  p().striped && rIdx() % 2 === 1
-                    ? withAlpha(theme().colors.text, theme().dark ? 0.025 : 0.02)
-                    : 'transparent',
+                  p().striped && rIdx() % 2 === 1 ? theme().states.quiet : 'transparent',
                 ...specTransition(theme(), 'background-color', theme().motion.hoverIn),
               }}
               hoverStyle={
                 theme().terminal
                   ? undefined
                   : {
-                      backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.045 : 0.03),
+                      backgroundColor: theme().states.hover,
                     }
               }
             >
@@ -1640,7 +1638,7 @@ function ProgressRow(props: {
                 width: '100%',
                 height: 8,
                 ...continuousCorner(theme(), barRadius()),
-                backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.1 : 0.08),
+                backgroundColor: theme().states.selected,
                 overflow: 'hidden',
               }}
             >
@@ -2450,7 +2448,7 @@ function renderSkeleton(ctx: SpecElementRenderContext): JSX.Element {
               width: lineWidth(i(), count()),
               height: h(),
               ...continuousCorner(theme(), sharp() ? 0 : capsuleRadius(h())),
-              backgroundColor: withAlpha(theme().colors.text, theme().dark ? 0.09 : 0.065),
+              backgroundColor: theme().states.selected,
               overflow: 'hidden',
               position: 'relative',
             }}
