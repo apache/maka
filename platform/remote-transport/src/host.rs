@@ -447,20 +447,49 @@ async fn serve_connection(
         }
     }
     let _ = admission;
-    if matches!(host.has_peer_access(peer_id).await, Ok(true)) {
-        host.notify_inbound_peer_connected(peer_id);
-    }
     let streams = serve_streams(&conn, peer_id, ingress);
     tokio::pin!(streams);
-    let granted = tokio::select! {
-        () = &mut streams => return,
-        granted = async {
+    // Keep advisory notification off SQLite-blocking admission, and drop both
+    // futures before long-lived `streams.await` so neither stays parked on
+    // `host.access_gate`.
+    let outcome = {
+        let notify = async {
+            if matches!(host.has_peer_access(peer_id).await, Ok(true)) {
+                host.notify_inbound_peer_connected(peer_id);
+                true
+            } else {
+                false
+            }
+        };
+        tokio::pin!(notify);
+        let mut notify_done = false;
+        let mut notified = false;
+        let deadline_check = async {
             sleep_until(deadline).await;
             host.has_peer_access(peer_id).await
-        } => granted,
+        };
+        tokio::pin!(deadline_check);
+        loop {
+            tokio::select! {
+                () = &mut streams => break None,
+                did_notify = &mut notify, if !notify_done => {
+                    notified = did_notify;
+                    notify_done = true;
+                }
+                granted = &mut deadline_check => break Some((granted, notified)),
+            }
+        }
+    };
+    let Some((granted, notified)) = outcome else {
+        return;
     };
     match granted {
-        Ok(true) => streams.await,
+        Ok(true) => {
+            if !notified {
+                host.notify_inbound_peer_connected(peer_id);
+            }
+            streams.await
+        }
         Ok(false) => conn.close(0u32.into(), b"peer pairing window expired"),
         Err(error) => {
             tracing::warn!(%error, "could not check peer access at the pairing deadline");

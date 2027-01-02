@@ -474,17 +474,14 @@ function renderGrid(ctx: SpecElementRenderContext): JSX.Element {
     const raw = typeof p().columns === 'number' ? Math.round(p().columns as number) : 2;
     const requested = Math.max(1, Math.min(6, raw));
     const width = measuredWidth() > 0 ? measuredWidth() : windowSize().width;
-    if (theme().terminal) {
-      if (width < 680) return 1;
-      if (width < 960) return Math.min(requested, 2);
-      return requested;
-    }
     const minColWidth =
       typeof p().minColumnWidth === 'number' && Number.isFinite(p().minColumnWidth)
         ? Math.max(110, Math.round(p().minColumnWidth as number))
-        : platform.idiom === 'phone'
-          ? 148
-          : 176;
+        : theme().terminal
+          ? 240
+          : platform.idiom === 'phone'
+            ? 148
+            : 176;
     const fitting = Math.max(1, Math.floor((width + gap()) / (minColWidth + gap())));
     return Math.max(1, Math.min(requested, fitting));
   };
