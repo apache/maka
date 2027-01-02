@@ -122,12 +122,59 @@ interface SavedLauncherSource {
 }
 
 export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
-  const mainWindowCell = options.createCell<string | null>(null);
-  const quickLauncherCell = options.createCell<string | null>(null);
+  const preference = (key: string, notify?: () => void) => {
+    const cell = options.createCell<string | null>(null);
+    let committed: string | null = null;
+    let dirty = false;
+    let pending = 0;
+    let externalRevision = 0;
+    let writes = Promise.resolve();
+
+    return {
+      get: () => cell.get(),
+      initialize(raw: string | null) {
+        if (dirty) return;
+        committed = normalizeInputSourceId(raw);
+        if (!pending) cell.set(committed);
+      },
+      sync(raw: string | null) {
+        if (!options.supported) return;
+        externalRevision += 1;
+        dirty = true;
+        committed = normalizeInputSourceId(raw);
+        cell.set(committed);
+      },
+      set(raw: string | null): Promise<void> {
+        if (!options.supported) return Promise.resolve();
+        const next = normalizeInputSourceId(raw);
+        const revision = externalRevision;
+        pending += 1;
+        cell.set(next);
+        const result = writes.then(async () => {
+          try {
+            if (revision !== externalRevision) return;
+            await options.storage.setItem(key, next ?? KEEP_INPUT_SOURCE_VALUE);
+            if (revision !== externalRevision) return;
+            dirty = true;
+            committed = next;
+            notify?.();
+          } finally {
+            pending -= 1;
+            if (!pending) cell.set(committed);
+          }
+        });
+        writes = result.catch((reason) => console.error('Saving input source', reason));
+        return result;
+      },
+    };
+  };
+  const mainWindowCell = preference(INPUT_SOURCE_STORAGE_KEYS.mainWindow);
+  const quickLauncherCell = preference(
+    INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
+    options.onQuickLauncherLocalChange,
+  );
   const sourcesCell = options.createCell<readonly InputSourceInfo[]>([]);
 
-  let mainWindowDirty = false;
-  let quickLauncherDirty = false;
   let initPromise: Promise<void> | null = null;
 
   let mainWindowFocused = false;
@@ -176,8 +223,6 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
 
   const initialize = (): Promise<void> => {
     if (!options.supported) {
-      mainWindowCell.set(null);
-      quickLauncherCell.set(null);
       sourcesCell.set([]);
       return Promise.resolve();
     }
@@ -187,43 +232,10 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
       options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.quickLauncher).catch(() => null),
       refreshSources(),
     ]).then(([storedMain, storedQuick]) => {
-      if (!mainWindowDirty) {
-        mainWindowCell.set(normalizeInputSourceId(storedMain));
-      }
-      if (!quickLauncherDirty) {
-        quickLauncherCell.set(normalizeInputSourceId(storedQuick));
-      }
+      mainWindowCell.initialize(storedMain);
+      quickLauncherCell.initialize(storedQuick);
     });
     return initPromise;
-  };
-
-  const setMainWindow = async (next: string | null): Promise<void> => {
-    if (!options.supported) return;
-    const normalized = normalizeInputSourceId(next);
-    mainWindowDirty = true;
-    mainWindowCell.set(normalized);
-    await options.storage.setItem(
-      INPUT_SOURCE_STORAGE_KEYS.mainWindow,
-      normalized ?? KEEP_INPUT_SOURCE_VALUE,
-    );
-  };
-
-  const setQuickLauncher = async (next: string | null): Promise<void> => {
-    if (!options.supported) return;
-    const normalized = normalizeInputSourceId(next);
-    quickLauncherDirty = true;
-    quickLauncherCell.set(normalized);
-    await options.storage.setItem(
-      INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
-      normalized ?? KEEP_INPUT_SOURCE_VALUE,
-    );
-    options.onQuickLauncherLocalChange?.();
-  };
-
-  const syncQuickLauncherFromExternal = (next: string | null): void => {
-    if (!options.supported) return;
-    quickLauncherDirty = true;
-    quickLauncherCell.set(normalizeInputSourceId(next));
   };
 
   const onMainWindowFocus = (): void => {
@@ -312,9 +324,9 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
     sources: () => sourcesCell.get(),
     initialize,
     refreshSources,
-    setMainWindow,
-    setQuickLauncher,
-    syncQuickLauncherFromExternal,
+    setMainWindow: mainWindowCell.set,
+    setQuickLauncher: quickLauncherCell.set,
+    syncQuickLauncherFromExternal: quickLauncherCell.sync,
     onMainWindowFocus,
     onMainWindowBlur,
     onApplicationDeactivate,

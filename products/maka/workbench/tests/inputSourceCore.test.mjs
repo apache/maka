@@ -466,3 +466,60 @@ test('non-macOS store is a complete no-op', async () => {
   await store.flush();
   assert.deepEqual(host.selectCalls, []);
 });
+
+test('input source writes preserve selection order and recover after a failed save', async () => {
+  for (const field of ['mainWindow', 'quickLauncher']) {
+    const storage = memoryStorage();
+    const first = Promise.withResolvers();
+    let notifications = 0;
+    storage.setItem = async (key, value) => {
+      if (value === 'A') await first.promise;
+      if (value === 'C') throw new Error('save failed');
+      storage.map.set(key, value);
+    };
+    const store = createInputSourceStore({
+      storage,
+      supported: true,
+      createCell: cell,
+      host: fakeHost(),
+      onQuickLauncherLocalChange: () => {
+        notifications += 1;
+      },
+    });
+    await store.initialize();
+    const select = field === 'mainWindow' ? store.setMainWindow : store.setQuickLauncher;
+    await assert.rejects(select('C'), /save failed/);
+    assert.equal(store[field](), null);
+    const a = select('A');
+    const b = select('B');
+    await Promise.resolve();
+    first.resolve();
+    await Promise.all([a, b]);
+    assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS[field]), 'B');
+    await assert.rejects(select('C'), /save failed/);
+    assert.equal(store[field](), 'B');
+    assert.equal(notifications, field === 'quickLauncher' ? 2 : 0);
+    await select(null);
+    assert.equal(store[field](), null);
+    assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS[field]), '');
+  }
+});
+
+test('a failed launcher save does not replace an externally applied choice', async () => {
+  const storage = memoryStorage();
+  const gate = Promise.withResolvers();
+  storage.setItem = () => gate.promise;
+  const store = createInputSourceStore({
+    storage,
+    supported: true,
+    createCell: cell,
+    host: fakeHost(),
+  });
+  await store.initialize();
+  const edit = store.setQuickLauncher('local');
+  await Promise.resolve();
+  store.syncQuickLauncherFromExternal('external');
+  gate.reject(new Error('save failed'));
+  await assert.rejects(edit, /save failed/);
+  assert.equal(store.quickLauncher(), 'external');
+});
