@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { defaultBakaAvatar } from '../../../../plugins/shared/bakaAvatar.ts';
 import type { Output } from './host';
 
 export type BakaAppearance = Output<'settings', 'assistantPreferences'>['bakaAppearance'];
@@ -26,5 +27,5 @@ export type BakaVisualState = 'idle' | 'working' | 'waiting' | 'error';
 export const defaultBakaAppearance: BakaAppearance = {
   displayName: null,
   showCapsuleAvatar: true,
-  avatar: { kind: 'preset', shape: 'classic', color: 'sky' },
+  avatar: defaultBakaAvatar,
 };

@@ -17,7 +17,10 @@
  * under the License.
  */
 
-import type { BakaAppearance, BakaAvatar } from '../../../../workbench/app/bakaAppearance';
+import type {
+  BakaAppearance,
+  BakaAvatar,
+} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { SettingsRpc } from './rpc';
 
 export type AppearanceBasis = { revision: number; bakaAppearance: BakaAppearance };

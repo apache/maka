@@ -162,6 +162,7 @@ export const suites = {
           'plugins/application/notes/ui/noteLinks.ts',
           'plugins/shared/MirrorBrowser.tsx',
           'plugins/shared/ServerEnrollmentForm.tsx',
+          'plugins/shared/bakaAvatar.ts',
           'plugins/shared/makaServer.ts',
           'plugins/shared/userMessagePreview.ts',
           'products/maka/workbench/app/agentLoader.ts',
