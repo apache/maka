@@ -878,10 +878,10 @@ test('multiline snippet content passes validation, saves verbatim, and previews 
   assert.equal(compactSnippetPreview(saved[0].value), 'Line 1: check invariants Line 2: run tests');
 });
 
-async function libraryStore(code) {
+async function libraryStore(code, links) {
   const original = { id: 'a', kind: 'snippet', name: 'A', value: 'old' };
   const note = { id: 'n', kind: 'note', name: 'N', value: 'keep' };
-  let stored = JSON.stringify([original, note]);
+  let stored = JSON.stringify([...(links ?? [original]), note]);
   const error = Object.assign(new Error('write failed'), { code });
   let first = true;
   const Storage = {
@@ -910,6 +910,8 @@ async function libraryStore(code) {
       Storage,
       signal,
       quickToolView: {},
+      draftProblem,
+      tr: (key, values) => key.replace('{title}', values.title),
       parseLibrary,
       createPendingEditQueue,
       runQuickLibraryStorageOp,
@@ -966,4 +968,25 @@ test('a queued delete does not retry a refused addition or discard a newer edit'
   assert.deepEqual(read(), [newer, note]);
   assert.deepEqual([...library.items()], [newer]);
   assert.deepEqual(reports, [false]);
+});
+
+test('a refused alias change cannot release the alias for a queued link edit', async () => {
+  const a = { id: 'a', kind: 'link', name: 'A', alias: 'aa', value: 'https://a.test/?q={query}' };
+  const b = { ...a, id: 'b', name: 'B', alias: 'bb' };
+  const { library, note, idle, read } = await libraryStore('ERR_NSH_QUOTA_EXCEEDED', [a, b]);
+  const reports = [];
+  library.save(upsertLibraryItem(library.items(), { ...a, alias: 'zz', name: 'N'.repeat(150) }));
+  const edit = { ...b, alias: 'aa' };
+  assert.equal(draftProblem(edit, library.items()), null);
+  library.save(upsertLibraryItem(library.items(), edit), (error, rolledBack) =>
+    reports.push([error.message, rolledBack]),
+  );
+  await idle();
+  assert.deepEqual(read(), [a, b, note]);
+  assert.deepEqual([...library.items()], [a, b]);
+  assert.deepEqual(reports, [['Used by A', true]]);
+  library.save(upsertLibraryItem(library.items(), { ...b, alias: 'cc' }));
+  await idle();
+  assert.deepEqual(read(), [a, { ...b, alias: 'cc' }, note]);
+  assert.equal(library.failure(), null);
 });

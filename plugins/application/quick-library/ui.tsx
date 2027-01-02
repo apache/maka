@@ -36,6 +36,7 @@ import {
   compactLinkPreview,
   compactSnippetPreview,
   createPendingEditQueue,
+  draftProblem,
   expandSafeLink,
   expandSnippet,
   hasSnippetPlaceholders,
@@ -112,6 +113,15 @@ function createLibrary(): Library {
           nextItems = owned.flatMap((item) =>
             unchanged.has(item) ? (saved.get(item.id) ?? []) : item,
           );
+          // A refused edit may have temporarily freed an alias in the optimistic list.
+          for (const item of owned) {
+            if (unchanged.has(item) || !item.alias) continue;
+            const problem = draftProblem(item, nextItems);
+            if (problem?.key !== 'Used by {title}') continue;
+            refused = items() === owned;
+            if (refused) items.set(settled);
+            throw new Error(tr(problem.key, problem.values));
+          }
         }
         try {
           await Storage.setItem(KEY, JSON.stringify([...nextItems, ...unmigratedNotes]));
