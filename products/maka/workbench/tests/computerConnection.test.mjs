@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { defaultConnectionMethod, prepareComputerConnection } from '../app/computerConnection.ts';
 
@@ -63,4 +64,112 @@ test('direct WebSocket connection requires a Root ID, endpoint, and token', () =
       name: 'Build box',
     },
   });
+});
+
+test('watchRoots and notifyNetworkChange preserve the ApplicationHost receiver', async () => {
+  const registered = [];
+  let networkChanges = 0;
+
+  class StrictApplicationHost {
+    watchRoots(cb) {
+      if (!(this instanceof StrictApplicationHost) || this !== strictHost) {
+        throw new TypeError('Illegal invocation');
+      }
+      registered.push(cb);
+    }
+
+    notifyNetworkChange() {
+      if (!(this instanceof StrictApplicationHost) || this !== strictHost) {
+        throw new TypeError('Illegal invocation');
+      }
+      networkChanges += 1;
+      return Promise.resolve();
+    }
+
+    refreshDirectory() {
+      if (!(this instanceof StrictApplicationHost) || this !== strictHost) {
+        throw new TypeError('Illegal invocation');
+      }
+      return Promise.resolve();
+    }
+  }
+
+  const strictHost = new StrictApplicationHost();
+  const legacyHost = {
+    refreshDirectory() {
+      return Promise.resolve();
+    },
+  };
+
+  let currentHost = strictHost;
+  globalThis.__makaRootClientReceiverTest = {
+    get host() {
+      return currentHost;
+    },
+  };
+
+  try {
+    const strictHooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'maka/host') {
+          return { url: 'maka-test:///maka-host-strict-receiver', shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        if (url === 'maka-test:///maka-host-strict-receiver') {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: 'export const host = globalThis.__makaRootClientReceiverTest.host;',
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    try {
+      const mod = await import('../app/rootClient.ts?receiver=strict');
+      let fired = 0;
+      mod.watchRoots(() => {
+        fired += 1;
+      });
+      assert.equal(registered.length, 1);
+      registered[0](1);
+      assert.equal(fired, 1);
+
+      await mod.notifyNetworkChange();
+      assert.equal(networkChanges, 1);
+    } finally {
+      strictHooks.deregister();
+    }
+
+    currentHost = legacyHost;
+    const legacyHooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'maka/host') {
+          return { url: 'maka-test:///maka-host-legacy-receiver', shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        if (url === 'maka-test:///maka-host-legacy-receiver') {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: 'export const host = globalThis.__makaRootClientReceiverTest.host;',
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    try {
+      const legacyMod = await import('../app/rootClient.ts?receiver=legacy');
+      assert.doesNotThrow(() => legacyMod.watchRoots(() => {}));
+      await legacyMod.notifyNetworkChange();
+    } finally {
+      legacyHooks.deregister();
+    }
+  } finally {
+    delete globalThis.__makaRootClientReceiverTest;
+  }
 });

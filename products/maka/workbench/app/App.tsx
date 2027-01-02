@@ -206,6 +206,7 @@ import {
   notifyNetworkChange,
   pendingRootWrites,
   refreshDirectory,
+  watchRoots,
   refreshWslEnvironments,
   rootClient,
   rootRecentModel,
@@ -1204,9 +1205,13 @@ function App(
     const timer = setInterval(checkConnections, directoryPollMs());
     cleanup(() => clearInterval(timer));
   });
+  watchRoots(() => {
+    if (!alive) return;
+    void refreshRoots().catch(reportRoots);
+  });
   effect(() => {
     if (!hasReconnectingRemote()) return;
-    // Pure in-memory listRoots poll during the 4s grace window so recovery or expiry updates UI promptly.
+    // Pure in-memory listRoots poll while a Reconnecting grace deadline is active so expiry updates UI promptly.
     const timer = setInterval(() => void refreshRoots().catch(reportRoots), 500);
     cleanup(() => clearInterval(timer));
   });

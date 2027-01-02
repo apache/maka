@@ -403,6 +403,7 @@ async fn serve_connection(
         use maka_host_runtime::application::host::DirectoryPeerAccess;
         match host.directory_peer_access(peer_id).await {
             Ok(DirectoryPeerAccess::Granted) => {
+                host.notify_inbound_peer_connected(peer_id);
                 serve_streams(&conn, peer_id, ingress).await;
                 return;
             }
@@ -446,6 +447,9 @@ async fn serve_connection(
         }
     }
     let _ = admission;
+    if matches!(host.has_peer_access(peer_id).await, Ok(true)) {
+        host.notify_inbound_peer_connected(peer_id);
+    }
     let streams = serve_streams(&conn, peer_id, ingress);
     tokio::pin!(streams);
     let granted = tokio::select! {
