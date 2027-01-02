@@ -48,7 +48,7 @@ struct ManagerScenario: App {
                 try await Task.sleep(for: .milliseconds(50))
             }
         }
-        let mixed = MakaActivity.ContentState(running: 7, waiting: 2, observedAt: Date(), finished: false)
+        let mixed = MakaActivity.ContentState(running: 7, waiting: 2, observedAt: Date().addingTimeInterval(-290), finished: false)
         let runningOnly = MakaActivity.ContentState(running: 3, waiting: 0, observedAt: Date(), finished: false)
         let waitingOnly = MakaActivity.ContentState(running: 0, waiting: 1, observedAt: Date(), finished: false)
         let ended = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
@@ -85,11 +85,19 @@ struct ManagerScenario: App {
         try await eventually(.waitingNotEnded) { staleWaiting.activityState == .ended || staleWaiting.activityState == .dismissed }
         let waiting = try request(mixed)
         await manager.reconcile().value
-        await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
+        let freshWork = Date()
+        await manager.update(running: 1, waiting: 0, observedAt: freshWork, partial: true).value
         try await eventually(.lostWaiting) {
             let state = waiting.contentState
-            return state.running == 1 && state.waiting == 0 &&
-                activityMessages(state: state, historicalWaiting: false) == [.staleWaiting, .running(1)]
+            return state.running == 1 && !state.hasWaiting && state.observedAt == freshWork &&
+                state.expiresAt == freshWork.addingTimeInterval(MakaActivity.freshness) &&
+                activityMessages(state: state, historicalWaiting: false) == [.running(1)]
+        }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true).value
+        try await eventually(.lostWaiting) {
+            let state = waiting.contentState
+            return state.historicalOnly && state.expiresAt == mixed.expiresAt &&
+                activityMessages(state: state, historicalWaiting: false) == [.staleWaiting]
         }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }
         await manager.update(running: 0, waiting: 0, observedAt: Date()).value
@@ -107,6 +115,12 @@ struct ManagerScenario: App {
         try await eventually(.waitingNotEnded) {
             (online.activityState == .ended || online.activityState == .dismissed) && !online.contentState.finished
         }
+        let obsolete = try request(old)
+        await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
+        try await eventually(.waitingNotEnded) {
+            obsolete.activityState == .ended || obsolete.activityState == .dismissed
+        }
+        await manager.end().value
         let expired = MakaActivity.ContentState(running: 1, waiting: 0, observedAt: Date().addingTimeInterval(-301), finished: false)
         let running: Activity<MakaActivity>
         if #available(iOS 16.2, *) {
@@ -123,6 +137,7 @@ struct ManagerScenario: App {
         await manager.end().value
         await manager.update(running: 0, waiting: 1, observedAt: Date().addingTimeInterval(-298)).value
         guard let expiring = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.waiting == 1 }) else { throw Failure.noActivity }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true, offlineWaiting: true).value
         try await eventually(.waitingNotEnded) { expiring.activityState == .ended || expiring.activityState == .dismissed }
         await manager.update(running: 3, waiting: 0, observedAt: Date().addingTimeInterval(-298)).value
         guard let renewed = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active && $0.contentState.running == 3 }) else { throw Failure.noActivity }

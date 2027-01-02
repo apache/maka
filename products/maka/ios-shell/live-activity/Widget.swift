@@ -30,13 +30,7 @@ struct MakaLiveWidget: Widget {
                     ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
                                  historicalWaiting: historicalWaiting(context))
                 } else {
-                    HStack(spacing: 12) {
-                        MakaSignature(phase: ActivityPhase(context.state))
-                        Text("Status expired").font(.subheadline)
-                    }
-                    .foregroundStyle(.white.opacity(0.72))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+                    RestingMark(size: 28).frame(maxWidth: .infinity).padding()
                 }
             }
             .activityBackgroundTint(ActivityPhase.surface)
@@ -59,12 +53,16 @@ struct MakaLiveWidget: Widget {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 10)
                             .padding(.bottom, 6)
+                    } else {
+                        RestingMark(size: 24)
                     }
                 }
             } compactLeading: {
                 if visible {
                     MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
                         .frame(width: 17, height: 17).privacySensitive()
+                } else {
+                    RestingMark(size: 17)
                 }
             } compactTrailing: {
                 if visible {
@@ -76,10 +74,29 @@ struct MakaLiveWidget: Widget {
                 if visible {
                     MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
                         .frame(width: 18, height: 18).privacySensitive()
+                } else {
+                    RestingMark(size: 18)
                 }
             }
             .widgetURL(URL(string: "maka://activity"))
         }
+    }
+}
+
+private struct RestingMark: View {
+    let size: CGFloat
+
+    var body: some View {
+        ZStack {
+            ForEach(0..<5) { index in
+                MakaMarkStroke(index: index)
+                    .stroke(style: StrokeStyle(lineWidth: size / 10, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .frame(width: size, height: size)
+        .foregroundStyle(.white.opacity(0.55))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Open Maka"))
     }
 }
 
