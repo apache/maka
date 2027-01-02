@@ -124,20 +124,30 @@ function Fixture() {
     request.set(id ? { id, finish: () => request.set(null) } : null);
   shell.on('fixture-anchor', (value: unknown) => highlight(String(value)));
 
+  const sessions: string[] = [];
   const host = createHost({
     rootId: 'local',
-    async query(endpoint: string, method: string) {
+    async query(endpoint: string, method: string, input: { offset: number; limit: number }) {
       if (endpoint === 'settings' && method === 'storageOverview') return OVERVIEW;
       if (endpoint === 'settings' && method === 'assistantPreferences')
         return { revision: 1, storageLifecycle: {} };
-      if (endpoint === 'settings' && method === 'storageSessions')
+      if (endpoint === 'settings' && method === 'storageSessions') {
+        const end = input.offset + Math.min(input.limit, 100);
         return {
-          items: [],
-          hasMore: false,
+          items: sessions.slice(input.offset, end).map((sessionId) => ({
+            sessionId,
+            title: sessionId,
+            updatedAtMs: 0,
+            reclaimableBytes: 0,
+            referencedBytes: 0,
+          })),
+          hasMore: end < sessions.length,
           archivedCount: 0,
           archivedReclaimableBytes: 0,
-          total: 0,
+          totalCount: sessions.length,
+          filteredCount: sessions.length,
         };
+      }
       if (endpoint === 'settings' && method === 'storageWorktrees')
         return { items: [], hasMore: false };
       if (endpoint === 'settings' && method === 'storageCheckpoints')
@@ -163,6 +173,14 @@ function Fixture() {
   const operations = createSettingsOperations(host);
   const owner = createStorageSettings(host, operations, () => true);
   owner.activate();
+  shell.on('open-sessions', () => {
+    sessions.push(...Array.from({ length: 51 }, (_, i) => `session-${i}`));
+    owner.openCategory('conversations');
+  });
+  shell.on('move-last-and-append', () => {
+    sessions.unshift(sessions.pop()!);
+    owner.loadMoreSessions();
+  });
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
@@ -173,6 +191,9 @@ function Fixture() {
             .join(',')}
       </Text>
       <Text>{'pending:' + (request()?.id ?? 'none')}</Text>
+      <If when={owner.sessionsPage()}>
+        <Text>{`rows:${owner.sessionsPage()?.items.length}:${owner.sessionsPage()?.hasMore}`}</Text>
+      </If>
       <SettingsAnchorProvider value={() => request()}>
         <SettingsAnchorHighlightProvider value={(id) => (id ? highlight(id) : request.set(null))}>
           <StorageSettings owner={owner} />
