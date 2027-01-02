@@ -281,54 +281,66 @@ pub(crate) async fn unlink_media_files_async(dir: PathBuf, ids: Vec<Uuid>) {
     .await;
 }
 
-fn is_media_referenced(tx: &Connection, account_id: &str, media_id: &str) -> Result<bool> {
-    let in_inbox: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM channel_inbox i, json_each(i.attachments_json) j
-             WHERE i.account_id = ?
-               AND i.status IN ('queued', 'dispatched')
-               AND json_extract(j.value, '$.mediaId') = ?
-         )",
-        params![account_id, media_id],
-        |r| r.get(0),
-    )?;
-    if in_inbox {
-        return Ok(true);
-    }
-    let in_outbox: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM channel_outbox o, json_each(o.attachments_json) j
-             WHERE o.account_id = ?
-               AND o.status = 'pending'
-               AND json_extract(j.value, '$.mediaId') = ?
-         )",
-        params![account_id, media_id],
-        |r| r.get(0),
-    )?;
-    Ok(in_outbox)
-}
-
 pub(crate) fn delete_unreferenced_media(
     tx: &Connection,
     account_id: &str,
     candidates: &[Uuid],
 ) -> Result<Vec<Uuid>> {
     let mut seen = std::collections::HashSet::with_capacity(candidates.len());
-    let mut deleted = Vec::new();
-    for id in candidates {
-        if !seen.insert(*id) {
-            continue;
+    let candidates: Vec<(Uuid, String)> = candidates
+        .iter()
+        .filter(|id| seen.insert(**id))
+        .map(|id| (*id, id.to_string()))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidates_json = serde_json::to_string(
+        &candidates
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>(),
+    )?;
+    let mut referenced = std::collections::HashSet::with_capacity(candidates.len());
+    for sql in [
+        "SELECT c.value
+         FROM channel_inbox i
+         CROSS JOIN json_each(i.attachments_json) j
+         CROSS JOIN json_each(?2) c
+         WHERE i.account_id = ?1
+           AND i.status IN ('queued', 'dispatched')
+           AND c.value = json_extract(j.value, '$.mediaId')",
+        "SELECT c.value
+         FROM channel_outbox o
+         CROSS JOIN json_each(o.attachments_json) j
+         CROSS JOIN json_each(?2) c
+         WHERE o.account_id = ?1
+           AND o.status = 'pending'
+           AND c.value = json_extract(j.value, '$.mediaId')",
+    ] {
+        let mut stmt = tx.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![account_id, candidates_json])?;
+        while let Some(row) = rows.next()? {
+            referenced.insert(row.get::<_, String>(0)?);
+            if referenced.len() == candidates.len() {
+                break;
+            }
         }
-        let id_str = id.to_string();
-        if !is_media_referenced(tx, account_id, &id_str)? {
+        if referenced.len() == candidates.len() {
+            break;
+        }
+    }
+
+    let mut deleted = Vec::new();
+    for (uuid, id) in candidates {
+        if !referenced.contains(&id) {
             let changed = tx.execute(
                 "DELETE FROM channel_media WHERE id = ? AND account_id = ?",
-                params![&id_str, account_id],
+                params![&id, account_id],
             )?;
             if changed > 0 {
-                deleted.push(*id);
+                deleted.push(uuid);
             }
         }
     }

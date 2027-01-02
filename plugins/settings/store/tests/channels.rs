@@ -3744,6 +3744,106 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
 }
 
 #[tokio::test]
+async fn channel_media_batch_cleanup_preserves_active_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let ch = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+    assert_eq!(
+        store
+            .save_channel(
+                dep,
+                Save {
+                    channel_kind: "telegram".into(),
+                    ..save_req(ch, inst, 0, CredentialAction::Keep)
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 1,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        store
+            .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 2,
+            generation: 1
+        }
+    );
+
+    let referenced = match store
+        .channel_media_put(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            "referenced.png".into(),
+            "image/png".into(),
+            b"referenced".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        ChannelMediaPutResult::Stored { attachment } => attachment,
+        other => panic!("expected stored, got {other:?}"),
+    };
+    let orphaned = match store
+        .channel_media_put(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            "orphaned.png".into(),
+            "image/png".into(),
+            b"orphaned".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        ChannelMediaPutResult::Stored { attachment } => attachment,
+        other => panic!("expected stored, got {other:?}"),
+    };
+    let mut incoming = msg("ext-batch-media", "");
+    incoming.attachments = vec![referenced.clone()];
+    let sequence = match store
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, incoming)
+        .await
+        .unwrap()
+    {
+        Admission::Accepted { sequence, .. } => sequence,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+
+    let media_dir = dir.path().join("root/channel-media");
+    store
+        .channel_media_cleanup(
+            ch,
+            vec![orphaned.media_id, referenced.media_id, orphaned.media_id],
+        )
+        .await
+        .unwrap();
+    assert!(!media_dir.join(orphaned.media_id.to_string()).exists());
+    assert!(media_dir.join(referenced.media_id.to_string()).exists());
+
+    assert!(
+        store
+            .channel_inbox_submitted(dep, ch, 1, sequence, "baka-1".into(), "msg-1".into(), 0)
+            .await
+            .unwrap()
+    );
+    assert!(!media_dir.join(referenced.media_id.to_string()).exists());
+}
+
+#[tokio::test]
 async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
