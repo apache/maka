@@ -68,7 +68,7 @@ Baka 独享的记忆接口（[`api/src/contract/memory.rs`](api/src/contract/mem
 
 发现计划也可以使用调度器的有状态 Script 计划作为事件触发器。每次检查沿用计划持久化的游标、去重键、退避与重启恢复，使用已批准的发现工具授权运行，并把触发摘要和数据传入调查输入。只读计划的检查保持只读，新建的脚本计划仍需等待用户批准。
 
-参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 测试](native/src/owner/driver/tests/model_recovery/discovery.rs)。
+参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 实现](native/src/owner/discovery.rs)。
 
 ## Agent 角色（Agent Roles）
 

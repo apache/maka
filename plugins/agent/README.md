@@ -66,7 +66,7 @@ One investigation occupies the shared slot through cleanup and report handoff. T
 
 A discovery plan can also use the scheduler's stateful Script schedule as an event trigger. Each check keeps the plan's persisted cursor, dedupe key, backoff and restart recovery, runs with the plan's approved discovery tool grant, and passes its trigger summary and data into the investigation input. Read-only plans keep their checks read-only, and a new script plan still waits for user approval.
 
-See the [product guide](../../products/maka/README.md#proactive-discovery), [schedule contract](api/src/contract/scheduler.rs), and [Host tests](native/src/owner/driver/tests/model_recovery/discovery.rs).
+See the [product guide](../../products/maka/README.md#proactive-discovery), [schedule contract](api/src/contract/scheduler.rs), and [Host implementation](native/src/owner/discovery.rs).
 
 ## Agent Roles
 
