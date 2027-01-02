@@ -1765,7 +1765,7 @@ export class SessionAssetIndex {
     return true;
   }
 
-  #flushDirtyAssets(dirtyKeys: Iterable<string>): boolean {
+  #flushDirtyAssets(dirtyKeys: readonly string[]): boolean {
     let mayAffectVisible = false;
     for (const assetKey of dirtyKeys) {
       const record = this.#assets.get(assetKey);
@@ -1780,6 +1780,17 @@ export class SessionAssetIndex {
       }
       const recordChanged = this.#materializeRecord(record);
       if (!recordChanged) continue;
+      if (
+        dirtyKeys.length === 1 &&
+        this.#maxAssets === Number.POSITIVE_INFINITY &&
+        !this.#visibleKeys.has(assetKey) &&
+        this.#publishedList.length > 0 &&
+        compareAssetsDesc(record.asset!, this.#publishedList[0]!) < 0
+      ) {
+        this.#publishedList = [record.asset!].concat(this.#publishedList);
+        this.#visibleKeys.add(assetKey);
+        return true;
+      }
       if (
         this.#publishedList.length < this.#maxAssets ||
         this.#visibleKeys.has(assetKey) ||

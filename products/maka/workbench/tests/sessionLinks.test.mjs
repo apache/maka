@@ -1917,6 +1917,43 @@ test('floating jump resolution succeeds when fallback is captured before synchro
   assert.deepEqual(resolvedAfterClose, { kind: 'unavailable' });
 });
 
+test('SessionAssetIndex publishes one new leading asset without re-ranking older anchors', () => {
+  const index = new SessionAssetIndex();
+  let reads = 0;
+  const add = (i, at = i) => {
+    const sourceKey = `row:${i}`;
+    const anchor = {
+      ...makeAnchor({ sourceKey }),
+      get at() {
+        reads++;
+        return at;
+      },
+    };
+    index.upsertSource(sourceKey, {}, () =>
+      extractDocumentAssetMentions([{ target: `docs/${i}.pdf`, kind: 'File', label: 'Doc' }], {
+        actor: 'assistant',
+        anchor,
+        resolveTargetSessionId: () => 's1',
+      }),
+    );
+  };
+  index.batch(() => {
+    for (let i = 0; i < 100; i++) add(i);
+  });
+  const previous = index.list();
+  reads = 0;
+  index.batch(() => add(100));
+  assert.ok(reads < 20, `expected bounded anchor reads for one new head, got ${reads}`);
+  assert.equal(previous.length, 100);
+  assert.equal(index.list()[0].latestAnchor.at, 100);
+  assert.deepEqual(index.list().slice(1), previous);
+  add(100, 101);
+  assert.equal(index.list()[0].latestAnchor.at, 101);
+  assert.equal(index.list().length, 101);
+  assert.equal(index.removeSource('row:100'), true);
+  assert.deepEqual(index.list(), previous);
+});
+
 test('SessionAssetIndex incrementally merges repeated asset across 500 8-row batches in O(N) matching full rebuild', () => {
   const index = new SessionAssetIndex();
   const allMentions = [];
