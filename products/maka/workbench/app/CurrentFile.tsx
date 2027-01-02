@@ -1909,10 +1909,10 @@ function SourceEditorView(props: {
   const editorValue = (text: string) => text.replace(/\r\n?/g, '\n');
   const originalValue = computed(() => editorValue(originalText()));
   const fullText = () => model.buffer()?.text ?? originalText();
-  const activeSelection = computed(() => {
-    if (preview()) return null;
-    return extractEditorSelection(fullText(), selections().at(-1));
-  });
+  const selectionCache = {};
+  const activeSelection = computed(() =>
+    extractEditorSelection(fullText, preview() ? undefined : selections().at(-1), selectionCache),
+  );
 
   const primaryPosition = (): EditorPosition => {
     const primary = selections().at(-1);
