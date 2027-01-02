@@ -199,6 +199,33 @@ test('Quick Tools rollback preserves a newer value and reports incomplete recove
   assert.equal(storage.map.get(toolsEnabled), 'false');
 });
 
+test('a damaged command blocks replacement without blocking unrelated preferences', async () => {
+  const { commands, clipboardHistoryLimit } = QUICK_TOOLS_STORAGE_KEYS;
+  const stored = JSON.stringify({
+    'clipboard-history-ui/tool/clipboard': { alias: 'cb' },
+    damaged: { alias: 123 },
+  });
+  const storage = memoryStorage({ [commands]: stored });
+  const next = {
+    ...DEFAULT_QUICK_TOOLS_PREFERENCES,
+    commands: { 'quick-notes-ui/tool/notes': { alias: 'cc' } },
+    clipboardHistoryLimit: 100,
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      next,
+      new Set(['commands.quick-notes-ui/tool/notes.alias', 'clipboardHistoryLimit']),
+    ),
+    /damaged/,
+  );
+  assert.equal(storage.map.get(commands), stored);
+  assert.equal(storage.map.has(clipboardHistoryLimit), false);
+  await writeQuickToolsPreferences(storage, next, new Set(['clipboardHistoryLimit']));
+  assert.equal(storage.map.get(clipboardHistoryLimit), '100');
+  assert.equal(storage.map.get(commands), stored);
+});
+
 test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {
   const storage = memoryStorage({
     [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',

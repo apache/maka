@@ -326,11 +326,11 @@ export async function writeQuickToolsPreferences(
     writes.set(keys.quickQaSyncQuestions, String(next.quickQaSyncQuestions));
   }
   const batch = await Promise.all(
-    Array.from(writes, async ([key, value]) => ({
-      key,
-      value,
-      before: await storage.getItem(key),
-    })),
+    Array.from(writes, async ([key, value]) => {
+      const before = await storage.getItem(key);
+      if (key === keys.commands) parseChoices(before);
+      return { key, value, before };
+    }),
   );
   if ([...changedFields].some((field) => field.startsWith('screenshot.'))) {
     const key = keys.screenshot;

@@ -124,21 +124,27 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
   const choices = signal<CommandChoices>({});
   const shortcutProblems = signal<ReadonlyMap<string, ShortcutProblem>>(new Map());
   const launcher = signal(DEFAULT_LAUNCHER_SHORTCUT);
-  // A choice made before the stored ones arrive wins over them.
-  let chosen = false;
+  let externallyApplied = false;
+  let choicesDamaged = false;
   let launcherChosen = false;
   let saving: Promise<void> = Promise.resolve();
-  Storage.getItem(KEY)
+  let loading: Promise<void> | undefined = Storage.getItem(KEY)
     .then((stored) => {
-      if (chosen) return;
       const { value, migrated } = migrateChoices(parseChoices(stored));
+      if (externallyApplied) return;
       choices.set(value);
       if (migrated) {
         const serialized = JSON.stringify(value);
         saving = saving.then(() => Storage.setItem(KEY, serialized)).catch(report);
       }
     })
-    .catch(report);
+    .catch((reason) => {
+      choicesDamaged = true;
+      report(reason);
+    })
+    .finally(() => {
+      loading = undefined;
+    });
   Storage.getItem(LAUNCHER_KEY)
     .then((stored) => {
       if (launcherChosen || stored === null) return;
@@ -148,7 +154,7 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
     })
     .catch(report);
   const stopExternal = subscribeQuickToolsExternalApply((next) => {
-    chosen = true;
+    externallyApplied = true;
     launcherChosen = true;
     const normalized: Record<string, CommandChoice> = {};
     for (const [key, value] of Object.entries(next.commands ?? {})) {
@@ -181,8 +187,13 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
         )
         .sort((a, b) => a.key.localeCompare(b.key)),
     choice: (key) => choices()[key],
-    choose(key, patch) {
-      chosen = true;
+    choose: function edit(key, patch) {
+      // Apply early edits on top of the saved choices, never a failed read.
+      if (loading) {
+        void loading.then(() => edit(key, patch));
+        return;
+      }
+      if (choicesDamaged) return;
       const next = choose(choices(), key, patch);
       choices.set(next);
       const value = JSON.stringify(next);
