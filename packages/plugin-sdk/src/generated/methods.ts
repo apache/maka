@@ -2193,6 +2193,7 @@ export type AgentRealtimeCallOutput_Output =
   | {
       Stream: string;
     };
+export type AgentRealtimeCallOutput_FcTurnState = 'speaking' | 'turn_ended' | 'listening';
 export type AgentRealtimePushInput_RealtimeCommand =
   | {
       kind: 'media';
@@ -7708,7 +7709,7 @@ export interface ServiceMethods {
         | {
             kind: 'fcDecision';
             unit: number;
-            listen: boolean;
+            state: AgentRealtimeCallOutput_FcTurnState;
           }
         | {
             kind: 'awaitPlayout';

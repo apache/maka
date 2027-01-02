@@ -49620,12 +49620,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
-                  listen: {
-                    type: 'boolean',
+                  state: {
+                    $ref: '#/$defs/FcTurnState',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'unit', 'listen'],
+                required: ['kind', 'unit', 'state'],
               },
               {
                 type: 'object',
@@ -49710,6 +49710,10 @@ export const contracts: {
                     additionalProperties: false,
                   },
                 ],
+              },
+              FcTurnState: {
+                type: 'string',
+                enum: ['speaking', 'turn_ended', 'listening'],
               },
             },
           },

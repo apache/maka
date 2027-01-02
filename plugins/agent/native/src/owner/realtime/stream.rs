@@ -483,8 +483,8 @@ pub(crate) async fn call(
                         RealtimeUpdate::SpeakClause { id, output, text }
                     }
                     Event::StopAudio => RealtimeUpdate::StopAudio,
-                    Event::ActivityHint(ActivityHint::FcDecision { unit, listen }) => {
-                        RealtimeUpdate::FcDecision { unit, listen }
+                    Event::ActivityHint(ActivityHint::FcDecision { unit, state }) => {
+                        RealtimeUpdate::FcDecision { unit, state }
                     }
                     Event::ActivityHint(ActivityHint::AwaitPlayout { id, output }) => {
                         RealtimeUpdate::AwaitPlayout { id, output }
