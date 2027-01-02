@@ -18,6 +18,7 @@
  */
 
 import {
+  enqueueLauncherPreference,
   INPUT_SOURCE_STORAGE_KEYS,
   KEEP_INPUT_SOURCE_VALUE,
   normalizeInputSourceId,
@@ -680,6 +681,15 @@ export interface LocalQuickToolsApplyParams {
 }
 
 export async function applyQuickToolsSettingsLocally(
+  params: LocalQuickToolsApplyParams,
+): Promise<QuickToolsSettingsAnswer> {
+  if (params.changes.some((change) => change.field === 'defaultInputSource')) {
+    return enqueueLauncherPreference(() => applyLocalChanges(params));
+  }
+  return applyLocalChanges(params);
+}
+
+async function applyLocalChanges(
   params: LocalQuickToolsApplyParams,
 ): Promise<QuickToolsSettingsAnswer> {
   const currentRevision = params.getRevision();

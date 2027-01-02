@@ -20,6 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyQuickToolsSettingsLocally,
+  readQuickToolsPreferences,
+} from '../app/quickToolsSettingsCore.ts';
+import {
   buildInputSourceChoices,
   createInputSourceStore,
   INPUT_SOURCE_STORAGE_KEYS,
@@ -34,6 +38,9 @@ function memoryStorage(initial = {}) {
     map,
     async getItem(key) {
       return map.has(key) ? map.get(key) : null;
+    },
+    async removeItem(key) {
+      map.delete(key);
     },
     async setItem(key, value) {
       map.set(key, value);
@@ -407,7 +414,7 @@ test('store does not overwrite user edits made before initialize resolves and no
   let resolveGet;
   const storage = {
     async getItem(key) {
-      if (key === INPUT_SOURCE_STORAGE_KEYS.quickLauncher) {
+      if (key === INPUT_SOURCE_STORAGE_KEYS.quickLauncher && !resolveGet) {
         return new Promise((resolve) => {
           resolveGet = resolve;
         });
@@ -522,4 +529,73 @@ test('a failed launcher save does not replace an externally applied choice', asy
   gate.reject(new Error('save failed'));
   await assert.rejects(edit, /save failed/);
   assert.equal(store.quickLauncher(), 'external');
+});
+
+test('a launcher selection made during Quick Tools apply wins in both storage and the cell', async () => {
+  const storage = memoryStorage();
+  // Model a store retained across a workbench bundle reload.
+  const earlier = await import('../app/inputSourceCore.ts?earlier');
+  const store = earlier.createInputSourceStore({
+    storage,
+    supported: true,
+    createCell: cell,
+    host: fakeHost(),
+  });
+  await store.initialize();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  storage.setItem = async (key, value) => {
+    storage.map.set(key, value);
+    if (value === 'external') {
+      started.resolve();
+      await release.promise;
+    }
+  };
+  const apply = applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => 1,
+    advanceRevision: () => 2,
+    expectedRevision: 1,
+    expectedBefore: await readQuickToolsPreferences(storage, 'macos'),
+    changes: [{ field: 'defaultInputSource', before: null, after: 'external' }],
+    onApplied: (settings) => store.syncQuickLauncherFromExternal(settings.defaultInputSource),
+  });
+  await started.promise;
+  const local = store.setQuickLauncher('local');
+  release.resolve();
+  assert.equal((await apply).status, 'applied');
+  await local;
+  assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS.quickLauncher), 'local');
+  assert.equal(store.quickLauncher(), 'local');
+});
+
+test('a rejected flush restores the exact previous input source or removes a new key', async () => {
+  for (const field of ['mainWindow', 'quickLauncher']) {
+    for (const before of [undefined, '', ' saved ']) {
+      const key = INPUT_SOURCE_STORAGE_KEYS[field];
+      const storage = memoryStorage(before === undefined ? {} : { [key]: before });
+      storage.setItem = async (k, v) => {
+        storage.map.set(k, v);
+        if (v === 'failed') throw new Error('flush failed');
+      };
+      const store = createInputSourceStore({
+        storage,
+        supported: true,
+        createCell: cell,
+        host: fakeHost(),
+      });
+      await store.initialize();
+      const select = field === 'mainWindow' ? store.setMainWindow : store.setQuickLauncher;
+      await assert.rejects(select('failed'), /flush failed/);
+      assert.equal(storage.map.get(key), before);
+      assert.equal(store[field](), normalizeInputSourceId(before));
+      const rejected = select('failed');
+      const later = select('later');
+      await assert.rejects(rejected, /flush failed/);
+      await later;
+      assert.equal(storage.map.get(key), 'later');
+      assert.equal(store[field](), 'later');
+    }
+  }
 });
