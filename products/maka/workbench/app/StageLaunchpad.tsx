@@ -246,8 +246,13 @@ export function StageLaunchpad(props: {
     if (!sid || !allowWorkspace) {
       return;
     }
+    let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
+    const close = () => {
+      void sub?.close().catch(() => undefined);
+      sub = null;
+    };
+    cleanup(close);
     void (async () => {
-      let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
       try {
         sub = await host.subscribe('agent', 'fileCandidates', {
           target: { kind: 'session', sessionId: sid },
@@ -260,7 +265,7 @@ export function StageLaunchpad(props: {
       } catch {
         if (alive && seq === searchSeq) fileResults.set({ query: q, items: [] });
       } finally {
-        void sub?.close().catch(() => undefined);
+        close();
       }
     })();
   });

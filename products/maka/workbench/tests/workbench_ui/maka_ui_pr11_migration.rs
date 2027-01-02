@@ -218,6 +218,17 @@ fn pr11_wave7_paper_light_dark_sidebar_polarity_isolation() {
 }
 
 #[test]
+fn launchpad_replaces_pending_file_search_without_waiting_for_a_batch() {
+    let mut app = start_pr11_migration_fixture(Idiom::Desktop);
+    let search = "label:Search files, PR #number, or branch…";
+    app.wait_for(search).unwrap();
+    app.type_text(search, "w").unwrap();
+    app.wait_for("text:/lp:streams-1-0/").unwrap();
+    app.type_text(search, "o").unwrap();
+    app.wait_for("text:/lp:streams-2-1/").unwrap();
+}
+
+#[test]
 fn pr11_wave7_launchpad_and_session_tree_vertical_button_layouts_stack_without_overflow() {
     let mut app = start_pr11_migration_fixture(Idiom::Desktop);
     app.wait_for("id:pr11-migration-root").unwrap();
