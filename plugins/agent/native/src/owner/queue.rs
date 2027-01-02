@@ -1561,7 +1561,8 @@ impl Owner {
             && !taken_over
             && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
             && !self.stop.is_cancelled();
-        let cancelled = cancellation.is_cancelled();
+        let cancelled = cancellation.is_cancelled() || claim.retirement().is_cancelled();
+        let mut retry_without_pin = false;
         let result = match result {
             Err(error) if settle_error && cancelled && transient_driver_error(&error) => {
                 Ok(maka_agent_engine::DriverExit::Retired { run })
@@ -1570,16 +1571,26 @@ impl Owner {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
                 let cleanup_store =
                     super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
-                match Engine::new(cleanup_store.store())
-                    .fail_after_driver_error(&claim, diagnostic, UnixMillis(now() as i64))
-                    .await
-                {
-                    Ok(exit) => {
+                match record_driver_failure(&session, &claim, &cleanup_store, &diagnostic).await {
+                    FailureRecord::Recorded(exit) => {
                         cleanup_store.finish();
                         tracing::error!(%run, %error, "Agent Run failed after a driver error");
                         Ok(exit)
                     }
-                    Err(failure) => {
+                    FailureRecord::Interrupted { error: failure } => {
+                        cleanup_store.finish();
+                        tracing::warn!(
+                            %run,
+                            %error,
+                            %failure,
+                            "Agent Run failure recording was interrupted; the scheduler will retry"
+                        );
+                        Ok(maka_agent_engine::DriverExit::Retired { run })
+                    }
+                    FailureRecord::Failed {
+                        error: failure,
+                        transient,
+                    } => {
                         if let RunError::PublicationUncertain { publication, .. } = &failure {
                             self.retain_pending_cleanup(
                                 &session,
@@ -1591,7 +1602,24 @@ impl Owner {
                         } else {
                             cleanup_store.finish();
                         }
-                        tracing::error!(%run, %error, %failure, "Agent Run failure could not be recorded");
+                        if transient && transient_driver_error(&error) {
+                            tracing::warn!(
+                                %run,
+                                %error,
+                                %failure,
+                                "Agent Run failure could not be recorded; the scheduler will retry"
+                            );
+                            retry_without_pin = true;
+                        } else if transient {
+                            tracing::error!(
+                                %run,
+                                %error,
+                                %failure,
+                                "Agent Run failure could not be recorded after a non-transient driver error"
+                            );
+                        } else {
+                            tracing::error!(%run, %error, %failure, "Agent Run failure could not be recorded");
+                        }
                         Err(error)
                     }
                 }
@@ -1682,7 +1710,8 @@ impl Owner {
                 run,
                 &session,
                 authority_unavailable,
-                (result.is_err() && !authority_unavailable).then_some(revision),
+                (result.is_err() && !authority_unavailable && !retry_without_pin)
+                    .then_some(revision),
                 &sources,
             )
             .await;
@@ -1722,77 +1751,57 @@ impl Owner {
             pin = true;
         } else {
             let diagnostic = format!("Maka could not continue this turn: {error}");
-            let mut recorded = false;
-            let mut failure = None;
-            let mut attempts = 0;
             let cleanup = super::cleanup_driver::CleanupStore::acquire(self, session).await;
-            loop {
-                match Engine::new(cleanup.store())
-                    .fail_after_driver_error(claim, diagnostic.clone(), UnixMillis(now() as i64))
-                    .await
-                {
-                    Ok(_) => {
-                        recorded = true;
-                        break;
-                    }
-                    Err(current)
-                        if transient_driver_error(&current)
-                            && attempts < DRIVER_RETRY_DELAYS.len() =>
-                    {
-                        let retirement = claim.retirement();
-                        let interrupted = tokio::select! {
-                            biased;
-                            _ = retirement.cancelled() => true,
-                            _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[attempts]) => false,
-                        };
-                        if interrupted {
-                            break;
-                        }
-                        attempts += 1;
-                    }
-                    Err(current) => {
-                        let transient = transient_driver_error(&current);
-                        failure = Some((current, transient));
-                        break;
-                    }
-                }
-            }
-            if recorded {
-                cleanup.finish();
-                tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
-            } else if let Some((failure, transient)) = failure {
-                if let RunError::PublicationUncertain { publication, .. } = &failure {
-                    self.retain_pending_cleanup(session, cleanup, (**publication).clone())
-                        .await;
-                    unconfirmed = true;
-                } else {
+            match record_driver_failure(session, claim, &cleanup, &diagnostic).await {
+                FailureRecord::Recorded(_) => {
                     cleanup.finish();
+                    tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
                 }
-                if transient && transient_driver_error(&error) {
+                FailureRecord::Interrupted { error: failure } => {
+                    cleanup.finish();
                     tracing::warn!(
                         %run,
                         %error,
                         %failure,
                         stage,
-                        "Agent Run failure could not be recorded; the scheduler will retry"
+                        "Agent Run failure recording was interrupted; the scheduler will retry"
                     );
                     probe_authority = true;
-                } else if transient {
-                    tracing::error!(
-                        %run,
-                        %error,
-                        %failure,
-                        stage,
-                        "Agent Run failure could not be recorded after a non-transient probe error"
-                    );
-                    pin = true;
-                } else {
-                    tracing::error!(%run, %error, %failure, stage, "Agent Run failure could not be recorded");
-                    pin = true;
                 }
-            } else {
-                cleanup.finish();
-                probe_authority = true;
+                FailureRecord::Failed {
+                    error: failure,
+                    transient,
+                } => {
+                    if let RunError::PublicationUncertain { publication, .. } = &failure {
+                        self.retain_pending_cleanup(session, cleanup, (**publication).clone())
+                            .await;
+                        unconfirmed = true;
+                    } else {
+                        cleanup.finish();
+                    }
+                    if transient && transient_driver_error(&error) {
+                        tracing::warn!(
+                            %run,
+                            %error,
+                            %failure,
+                            stage,
+                            "Agent Run failure could not be recorded; the scheduler will retry"
+                        );
+                        probe_authority = true;
+                    } else if transient {
+                        tracing::error!(
+                            %run,
+                            %error,
+                            %failure,
+                            stage,
+                            "Agent Run failure could not be recorded after a non-transient probe error"
+                        );
+                        pin = true;
+                    } else {
+                        tracing::error!(%run, %error, %failure, stage, "Agent Run failure could not be recorded");
+                        pin = true;
+                    }
+                }
             }
         }
         drop(activity);
@@ -1857,6 +1866,53 @@ impl Owner {
             .has_changed()
             .expect("live probing Root retains its source sender");
         !authority_unavailable || changed
+    }
+}
+
+enum FailureRecord {
+    Recorded(maka_agent_engine::DriverExit),
+    Interrupted { error: RunError },
+    Failed { error: RunError, transient: bool },
+}
+
+async fn record_driver_failure(
+    session: &str,
+    claim: &maka_agent_state::DriverClaim,
+    cleanup: &super::cleanup_driver::CleanupStore,
+    diagnostic: &str,
+) -> FailureRecord {
+    #[cfg(not(test))]
+    let _ = session;
+    let mut attempts = 0;
+    loop {
+        let settle = async {
+            Engine::new(cleanup.store())
+                .fail_after_driver_error(claim, diagnostic.to_owned(), UnixMillis(now() as i64))
+                .await
+        };
+        #[cfg(test)]
+        let settle = e2e_tests::BusyRead::Terminalize.read(session, settle, RunError::from);
+        match settle.await {
+            Ok(exit) => return FailureRecord::Recorded(exit),
+            Err(error)
+                if transient_driver_error(&error) && attempts < DRIVER_RETRY_DELAYS.len() =>
+            {
+                let retirement = claim.retirement();
+                let interrupted = tokio::select! {
+                    biased;
+                    _ = retirement.cancelled() => true,
+                    _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[attempts]) => false,
+                };
+                if interrupted {
+                    return FailureRecord::Interrupted { error };
+                }
+                attempts += 1;
+            }
+            Err(error) => {
+                let transient = transient_driver_error(&error);
+                return FailureRecord::Failed { error, transient };
+            }
+        }
     }
 }
 
