@@ -76,16 +76,21 @@ function comparePos(a: StageTextPosition, b: StageTextPosition): number {
 }
 
 export function extractEditorSelection(
-  fullText: string,
+  fullText: string | (() => string),
   selection: StageTextSelection | undefined,
+  cache?: { current?: { text: string; lines: string[] } },
 ): ExtractedFileSelection | null {
-  if (!selection) return null;
-  const order = comparePos(selection.anchor, selection.head);
-  if (order === 0) return null;
+  const order = selection ? comparePos(selection.anchor, selection.head) : 0;
+  if (!selection || order === 0) {
+    if (cache) delete cache.current;
+    return null;
+  }
   const start = order < 0 ? selection.anchor : selection.head;
   const end = order < 0 ? selection.head : selection.anchor;
 
-  const lines = fullText.split(/\r\n|\r|\n/);
+  const text = typeof fullText === 'string' ? fullText : fullText();
+  const lines = cache?.current?.text === text ? cache.current.lines : text.split(/\r\n|\r|\n/);
+  if (cache && cache.current?.lines !== lines) cache.current = { text, lines };
   if (lines.length === 0) return null;
 
   const startLine = Math.max(0, Math.min(start.line, lines.length - 1));

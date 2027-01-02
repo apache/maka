@@ -72,6 +72,25 @@ test('extractEditorSelection handles single-line, multi-line, backward, CRLF, an
   });
 });
 
+test('moving and reversing a selection follows current source text across line endings', () => {
+  const forward = { anchor: { line: 1, column: 0 }, head: { line: 2, column: 0 } };
+  const backward = { anchor: forward.head, head: forward.anchor };
+  const cache = {};
+  for (const separator of ['\r', '\r\n', '\n']) {
+    for (const word of ['first', 'other']) {
+      const source = ['top', '  ' + word, 'end'].join(separator);
+      for (const selection of [forward, backward]) {
+        assert.deepEqual(extractEditorSelection(source, selection, cache), {
+          text: word,
+          startLine: 1,
+          endLine: 1,
+        });
+      }
+    }
+  }
+  assert.equal(extractEditorSelection('', undefined, cache), null);
+});
+
 test('extractEditorSelection bounds UTF-8 byte length strictly within 4000 bytes', () => {
   const exactAscii = 'a'.repeat(4000);
   const exact = extractEditorSelection(exactAscii, {
