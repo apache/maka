@@ -72,6 +72,7 @@ export type ServerHostInput = {
   peerId: string;
   displayName: string;
   online: boolean;
+  relayUrls?: readonly unknown[];
   version: string | null;
   contractMismatch: boolean;
   updateSupported: boolean;
@@ -143,6 +144,7 @@ export type UnifiedDevice = {
   name: string;
   channel: UnifiedDeviceChannel;
   online: boolean | null;
+  hasNativeRoute?: boolean;
   createdAt: string | null;
   lastActiveAt: string | null;
   version: string | null;
@@ -425,6 +427,7 @@ export function buildUnifiedDevices(input: {
         name: displayName,
         channel: scope === 'builtin' ? 'lan' : 'server',
         online: host.online,
+        hasNativeRoute: host.relayUrls ? host.relayUrls.length > 0 : true,
         createdAt: null,
         lastActiveAt: null,
         version: host.version,

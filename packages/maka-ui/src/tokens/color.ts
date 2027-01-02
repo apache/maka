@@ -292,7 +292,7 @@ export const compositeSurfaceState = (
     ? surfaceHex
     : compositeOver(stateOverlayColor(inkColor, state, dark, highContrast), surfaceHex);
 
-/** OKLab state-layer blend for controls that own a solid fill (`ui.tsx` `layered()`). */
+/** OKLab state-layer blend for controls that own a solid fill. */
 export const layeredColor = (
   fill: string,
   inkColor: string,

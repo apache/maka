@@ -1046,7 +1046,7 @@ export function startHostPool() {
           console.warn('Could not reconcile Live Activity', cause),
         );
       }
-      if (active && (resumed || routeChanged) && connectedHosts().length > 0) {
+      if (active && (resumed || routeChanged)) {
         void networkChange().catch((cause) =>
           console.warn('Could not refresh network paths', cause),
         );

@@ -187,8 +187,6 @@ export function BakaTitle(props: {
   const avatarOpacity = () => (busyConnection() ? (reduceMotion() ? 0.65 : 0.6) : 1);
   const subtitle = () => ({
     ...type.caption,
-    fontSize: 10.5,
-    lineHeight: 14,
     letterSpacing: -0.25,
     color: token('glass-muted'),
     numberOfLines: 1,

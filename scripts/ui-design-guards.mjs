@@ -245,7 +245,6 @@ export const NSH_BASE_CONTROL_RATCHET = {
   'products/maka/workbench/app/trajectory/RequestContextView.tsx': ['Menu'],
   'products/maka/workbench/app/TrajectoryLedger.tsx': ['Tabs'],
   'products/maka/workbench/app/TurnNavigation.tsx': ['Popover'],
-  'products/maka/workbench/app/ui.tsx': ['Tooltip'],
   'products/maka/workbench/app/ViewSegment.tsx': ['Tabs'],
   'products/maka/workbench/app/Workbench.tsx': ['Menu', 'Popover'],
   'products/maka/workbench/app/WorkspaceBrowser.tsx': ['Select'],
@@ -261,8 +260,6 @@ export const SMALL_FONT_SIZE_RATCHET = {
   'plugins/application/notes/ui/NotesStageView.tsx': 1,
   'plugins/application/notes/ui/NotesTasksView.tsx': 10,
   'plugins/application/stage-browser/ui/BrowserStageView.tsx': 1,
-  'products/maka/mobile-core/app/screens/chats/BakaHome.tsx': 1,
-  'products/maka/mobile-core/app/screens/chats/ChatListScreen.tsx': 1,
   'products/maka/workbench/app/BakaPanel.tsx': 1,
   'products/maka/workbench/app/RoomComposer.tsx': 3,
   'products/maka/workbench/app/RoomWorkspace.tsx': 1,
@@ -276,7 +273,6 @@ export const SMALL_FONT_SIZE_RATCHET = {
 export const FLAT_TEXT_ALPHA_RATCHET = {
   'products/maka/workbench/app/BakaChoiceCard.tsx': 3,
   'products/maka/workbench/app/MarkdownBody.tsx': 1,
-  'products/maka/workbench/app/spec/components.tsx': 1,
   'products/maka/workbench/app/viewers/PreviewTable.tsx': 2,
 };
 

@@ -183,7 +183,7 @@ function CodeText(props: {
           <If when={width() > 0}>{pieces()}</If>
         </View>
       ) : (
-        <Scroll horizontal onScrollIntent={props.userScroll}>
+        <Scroll horizontal fadingEdgeLength={12} onScrollIntent={props.userScroll}>
           <View style={{ minWidth: 0 }}>{pieces()}</View>
         </Scroll>
       )}

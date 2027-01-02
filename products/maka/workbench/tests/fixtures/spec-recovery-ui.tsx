@@ -21,7 +21,7 @@ import { mount, signal, Text, View } from 'nsh';
 import { SpecView, specPresentation } from '../../app/SpecView';
 import { SpecRenderer } from '../../app/spec/runtime';
 import { SpecSession } from '../../app/spec/session';
-import { ActionButton, C } from '../../app/ui';
+import { Button, useResolvedTheme } from '@maka-agent/ui';
 
 const brokenSpec = JSON.stringify({
   root: 'x',
@@ -42,16 +42,20 @@ function App() {
   let flakyAttempts = 0;
 
   return (
-    <View style={{ padding: 12, gap: 12, backgroundColor: C.background }}>
+    <View style={{ padding: 12, gap: 12, backgroundColor: useResolvedTheme().colors.background }}>
       <View style={{ flexDirection: 'row', gap: 8 }}>
-        <ActionButton label="Toggle writable" onPress={() => canSend.set(!canSend())} />
-        <ActionButton
-          label="Finish send"
+        <Button emphasis="default" onPress={() => canSend.set(!canSend())}>
+          Toggle writable
+        </Button>
+        <Button
+          emphasis="default"
           onPress={() => {
             pending?.resolve(true);
             pending = null;
           }}
-        />
+        >
+          Finish send
+        </Button>
       </View>
       <Text>{() => `sent:${sent().length}:${sent().at(-1) ?? ''}`}</Text>
 

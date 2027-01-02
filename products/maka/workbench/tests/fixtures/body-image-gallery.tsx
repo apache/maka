@@ -39,7 +39,7 @@ import { MarkdownBody } from '../../app/MarkdownBody';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { bindStageShortcuts, ResourcePane } from '../../app/stage/ResourcePane';
 import { createResources } from '../../app/stage/resources';
-import { C, lineWidth } from '../../app/ui';
+import { useResolvedTheme } from '@maka-agent/ui';
 
 const SESSION_ID = 'sess-gallery';
 const ROOM_ID = 'room-gallery';
@@ -503,12 +503,19 @@ function Harness() {
 
   return (
     <HostProvider value={host}>
-      <View style={{ flex: 1, width: '100%', height: '100%', backgroundColor: C.panel }}>
+      <View
+        style={{
+          flex: 1,
+          width: '100%',
+          height: '100%',
+          backgroundColor: useResolvedTheme().colors.background,
+        }}
+      >
         <View style={{ flexDirection: 'row', gap: 12, paddingHorizontal: 8, height: 18 }}>
-          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+          <Text style={{ fontSize: 10, color: useResolvedTheme().colors.muted }}>
             {() => `collects:${collectReadout()}`}
           </Text>
-          <Text style={{ fontSize: 10, color: C.inkMuted }}>
+          <Text style={{ fontSize: 10, color: useResolvedTheme().colors.muted }}>
             {() => `term-toggles:${terminalToggles()}`}
           </Text>
         </View>
@@ -554,8 +561,8 @@ function Harness() {
                   style={{
                     width: 420,
                     minHeight: 0,
-                    borderLeftWidth: lineWidth(),
-                    borderLeftColor: C.lineSoft,
+                    borderLeftWidth: useResolvedTheme().geometry.lineWidth,
+                    borderLeftColor: useResolvedTheme().colors.lineSoft,
                   }}
                 >
                   <ResourcePane

@@ -5225,19 +5225,17 @@ export function RoomTimeline(props: {
               onClose={() => schedulesDialog.set(false)}
             />
 
-            <If when={props.visible() && Boolean(scheduleEditor())}>
-              <RoomScheduleEditorModal
-                open={() => Boolean(props.visible() && scheduleEditor())}
-                host={props.host}
-                sessionId={props.sessionId}
-                roomTitle={() => props.title?.() ?? ''}
-                members={members}
-                name={name}
-                taskId={() => scheduleEditor()?.taskId ?? null}
-                onClose={() => scheduleEditor.set(null)}
-                onSaved={() => scheduleEditor.set(null)}
-              />
-            </If>
+            <RoomScheduleEditorModal
+              open={() => Boolean(props.visible() && scheduleEditor())}
+              host={props.host}
+              sessionId={props.sessionId}
+              roomTitle={() => props.title?.() ?? ''}
+              members={members}
+              name={name}
+              taskId={() => scheduleEditor()?.taskId ?? null}
+              onClose={() => scheduleEditor.set(null)}
+              onSaved={() => scheduleEditor.set(null)}
+            />
 
             <If when={props.visible() && membersOpen()}>
               <RoomMembersModal
