@@ -84,23 +84,35 @@ const MAX_RECENT = 16;
 const recentEmojis = signal<string[]>([]);
 const defaultReactionSignal = signal<string>('👍');
 let storageLoaded = false;
+let recentLoading: Promise<boolean> | undefined;
+let recentSaving = Promise.resolve();
+
+function loadRecentReactions(): Promise<boolean> {
+  recentLoading ??= Storage.getItem(RECENT_KEY)
+    .then((raw) => {
+      if (raw === null) return true;
+      const saved: unknown = JSON.parse(raw);
+      if (!Array.isArray(saved)) throw new Error('Invalid recent reactions');
+      const merged = new Set(recentEmojis());
+      for (const emoji of saved) {
+        if (merged.size >= MAX_RECENT) break;
+        if (typeof emoji === 'string' && emoji.length > 0) merged.add(emoji);
+      }
+      recentEmojis.set([...merged]);
+      return true;
+    })
+    .catch((reason) => {
+      recentLoading = undefined;
+      console.error('Loading recent reactions', reason);
+      return false;
+    });
+  return recentLoading;
+}
 
 function ensureReactionPrefsLoaded() {
   if (storageLoaded) return;
   storageLoaded = true;
-  void Storage.getItem(RECENT_KEY)
-    .then((raw) => {
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        recentEmojis.set(
-          parsed
-            .filter((v): v is string => typeof v === 'string' && v.length > 0)
-            .slice(0, MAX_RECENT),
-        );
-      }
-    })
-    .catch(() => {});
+  void loadRecentReactions();
   void Storage.getItem(DEFAULT_REACT_KEY)
     .then((raw) => {
       if (raw && raw.trim().length > 0) defaultReactionSignal.set(raw.trim());
@@ -125,7 +137,12 @@ export function recordRecentReaction(emoji: string) {
   if (!clean) return;
   const next = [clean, ...recentEmojis().filter((e) => e !== clean)].slice(0, MAX_RECENT);
   recentEmojis.set(next);
-  void Storage.setItem(RECENT_KEY, JSON.stringify(next)).catch(() => {});
+  const ready = loadRecentReactions();
+  recentSaving = recentSaving
+    .then(async () => {
+      if (await ready) await Storage.setItem(RECENT_KEY, JSON.stringify(recentEmojis()));
+    })
+    .catch((reason) => console.error('Saving recent reactions', reason));
 }
 
 /** Curated 6-slot quick bar: promotes the most recent non-curated emoji into slot 6 when present. */
