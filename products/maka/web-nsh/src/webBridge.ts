@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { host as nshHost } from 'nsh';
+import { host as nshHost, UrlScheme } from 'nsh';
 
 export interface PickedBrowserFile {
   name: string;
@@ -102,9 +102,24 @@ export async function setBrowserHash(hash: string): Promise<void> {
   await nshHost.call('hashSet', { hash });
 }
 
-export async function replaceBrowserHash(hash: string): Promise<void> {
+export async function replaceBrowserHash(
+  hash: string,
+  options?: { history?: 'push' },
+): Promise<void> {
   if (!canCall()) return;
-  await nshHost.call('hashReplace', { hash });
+  // UrlScheme commits history on a later task, so an awaited replace must use the host call.
+  if (!options?.history) {
+    await nshHost.call('hashReplace', { hash });
+    return;
+  }
+  const current = UrlScheme.url();
+  if (!current) {
+    await nshHost.call('hashReplace', { hash });
+    return;
+  }
+  const url = new URL(current);
+  url.hash = hash;
+  UrlScheme.setUrl(url.href, { history: options.history });
 }
 
 export function onBrowserEvent(event: string, listener: (payload: unknown) => void): () => void {
