@@ -35,7 +35,7 @@ import {
   defaultBakaAvatar,
   maxBakaAvatarBytes,
   readBakaAvatarImage,
-} from '../../../../../../plugins/shared/bakaAvatar';
+} from '../../../../../../packages/maka-ui/src/bakaAvatar';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById, savedHosts } from '../../state/hostPool';
 import {

@@ -19,7 +19,7 @@
 
 import { Buffer } from 'buffer';
 import type { PickedFile } from 'nsh';
-import type { BakaAvatarColor, BakaAvatar } from '../../packages/plugin-sdk/src/generated/runtime';
+import type { BakaAvatarColor, BakaAvatar } from '../../plugin-sdk/src/generated/runtime';
 
 export const defaultBakaAvatar = {
   kind: 'preset',

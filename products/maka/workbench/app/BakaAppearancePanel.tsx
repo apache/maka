@@ -41,7 +41,7 @@ import {
   avatarPalettes,
   maxBakaAvatarBytes,
   readBakaAvatarImage,
-} from '../../../../plugins/shared/bakaAvatar';
+} from '../../../../packages/maka-ui/src/bakaAvatar';
 import { AvatarStillImage } from './BakaAvatarArt';
 import { BakaAvatarView } from './BakaSidebarAvatar';
 import type { BakaWorkbench } from './bakaWorkbench';
