@@ -929,8 +929,8 @@ export function startQuickToolsSyncEngine(params: QuickToolsSyncEngineParams): (
     expectedBefore: QuickToolsPreferences,
     changes: readonly QuickToolsPreferenceChange[],
   ): Promise<QuickToolsSettingsAnswer> =>
-    serialize(async () =>
-      applyQuickToolsSettingsLocally({
+    serialize(async () => {
+      const result = await applyQuickToolsSettingsLocally({
         storage,
         platform: desktopPlatform,
         getRevision: () => revision,
@@ -942,15 +942,14 @@ export function startQuickToolsSyncEngine(params: QuickToolsSyncEngineParams): (
         expectedBefore,
         changes,
         reconcileShortcuts: getQuickToolsShortcutReconciler() ?? undefined,
-        onApplied: async (next, nextRevision, changedFields) => {
-          publishQuickToolsExternalApply(next, changedFields);
-          await pushSnapshot(next, nextRevision);
-        },
-        onConflict: async (current, currentRevision) => {
-          await pushSnapshot(current, currentRevision);
-        },
-      }),
-    );
+        onApplied: (next, _revision, changedFields) =>
+          publishQuickToolsExternalApply(next, changedFields),
+      });
+      // Order remote snapshots on the sync queue without blocking local launcher writes.
+      if (result.status === 'applied') await pushSnapshot(result.settings, result.revision);
+      if (result.status === 'conflict') await pushSnapshot(result.settings, result.actualRevision);
+      return result;
+    });
 
   const stopBridge = registerQuickToolsAgentBridge(currentBridge());
 

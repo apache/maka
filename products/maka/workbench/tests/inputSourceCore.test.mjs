@@ -19,9 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate as drain } from 'node:timers/promises';
 import {
   applyQuickToolsSettingsLocally,
   readQuickToolsPreferences,
+  startQuickToolsSyncEngine,
 } from '../app/quickToolsSettingsCore.ts';
 import {
   buildInputSourceChoices,
@@ -599,3 +601,62 @@ test('a rejected flush restores the exact previous input source or removes a new
     }
   }
 });
+
+for (const status of ['applied', 'conflict']) {
+  test(`launcher selection persists while the ${status} snapshot is still syncing`, async () => {
+    const storage = memoryStorage();
+    const store = createInputSourceStore({
+      storage,
+      supported: true,
+      createCell: cell,
+      host: fakeHost(),
+    });
+    await store.initialize();
+    const sync = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const stop = startQuickToolsSyncEngine({
+      storage,
+      platform: 'macos',
+      clientId: 'test',
+      getCommands: () => [],
+      subscribeCommands: () => () => {},
+      resolveCommandTitle: () => undefined,
+      host: {
+        async subscribe(_, method, input) {
+          const events = [
+            {
+              kind: 'apply',
+              requestId: 'test',
+              expectedRevision: status === 'applied' ? 1 : 0,
+              expectedBefore: input.settings,
+              changes: [{ field: 'defaultInputSource', before: null, after: 'external' }],
+            },
+          ];
+          return {
+            next: async () => events.shift() ?? new Promise(() => {}),
+            async close() {},
+          };
+        },
+        async query(_, method, input) {
+          if (method === 'quickToolsSync') {
+            sync.resolve(input.settings.defaultInputSource);
+            await release.promise;
+          } else reply.resolve(input.result.status);
+        },
+      },
+    });
+    try {
+      assert.equal(await sync.promise, status === 'applied' ? 'external' : undefined);
+      const save = store.setQuickLauncher('local');
+      await drain();
+      assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS.quickLauncher), 'local');
+      release.resolve();
+      await save;
+      assert.equal(await reply.promise, status);
+    } finally {
+      release.resolve();
+      stop();
+    }
+  });
+}
