@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { parseScreenshotObject } from '../../../../plugins/shared/screenshotPreferences.ts';
 import {
   INPUT_SOURCE_STORAGE_KEYS,
   KEEP_INPUT_SOURCE_VALUE,
@@ -52,6 +51,11 @@ import {
   parseChoices,
   recordable,
 } from './quick-commands.ts';
+import {
+  parseScreenshotObject,
+  editableScreenshotObject,
+  restorePreference,
+} from '../../../../plugins/shared/screenshotPreferences.ts';
 
 export const QUICK_TOOLS_STORAGE_KEYS = {
   toolsEnabled: 'maka.quick-launcher.tools-enabled',
@@ -329,7 +333,7 @@ export async function writeQuickToolsPreferences(
     const key = keys.screenshot;
     const before = await storage.getItem(key);
     const value = JSON.stringify({
-      ...parseScreenshotObject(before),
+      ...editableScreenshotObject(before),
       color: next.screenshot.color,
       size: next.screenshot.size,
       pictureBoxes: next.screenshot.pictureBoxes,
@@ -343,13 +347,8 @@ export async function writeQuickToolsPreferences(
   const failure = results.find((entry) => entry.status === 'rejected');
   if (!failure) return;
 
-  // NSH can expose an in-memory change even when its disk write rejected.
   const restored = await Promise.allSettled(
-    batch.map(async ({ key, value, before }) => {
-      if (before === value || (await storage.getItem(key)) !== value) return;
-      if (before === null) await storage.removeItem(key);
-      else await storage.setItem(key, before);
-    }),
+    batch.map(({ key, value, before }) => restorePreference(storage, key, value, before)),
   );
   const errors = restored.filter((entry) => entry.status === 'rejected');
   if (errors.length) {

@@ -25,3 +25,28 @@ export function parseScreenshotObject(raw: string | null): Record<string, unknow
   }
   return parsed as Record<string, unknown>;
 }
+
+/** Only an explicit edit may replace a readable but malformed preference. */
+export function editableScreenshotObject(raw: string | null): Record<string, unknown> {
+  try {
+    return parseScreenshotObject(raw);
+  } catch {
+    return {};
+  }
+}
+
+export async function restorePreference(
+  storage: {
+    getItem(key: string): Promise<string | null>;
+    setItem(key: string, value: string): Promise<void>;
+    removeItem(key: string): Promise<void>;
+  },
+  key: string,
+  value: string,
+  before: string | null,
+) {
+  // NSH may expose an in-memory change even if the flush rejected.
+  if (before === value || (await storage.getItem(key)) !== value) return;
+  if (before === null) await storage.removeItem(key);
+  else await storage.setItem(key, before);
+}

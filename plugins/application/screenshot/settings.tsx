@@ -17,7 +17,11 @@
  * under the License.
  */
 
-import { parseScreenshotObject } from '../../shared/screenshotPreferences';
+import {
+  parseScreenshotObject,
+  editableScreenshotObject,
+  restorePreference,
+} from '../../shared/screenshotPreferences';
 import { SettingsAnchor } from '../../shared/ui/SettingsAnchor';
 import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
 import {
@@ -117,9 +121,23 @@ export function createSettings(): ScreenshotSettings {
       refresh();
       saving = saving.then(async () => {
         try {
-          const stored = parseScreenshotObject(await Storage.getItem(KEY));
+          const before = await Storage.getItem(KEY);
+          const stored = editableScreenshotObject(before);
           committed = parse(stored);
-          await Storage.setItem(KEY, JSON.stringify({ ...stored, ...patch }));
+          const value = JSON.stringify({ ...stored, ...patch });
+          try {
+            await Storage.setItem(KEY, value);
+          } catch (reason) {
+            try {
+              await restorePreference(Storage, KEY, value, before);
+            } catch (rollback) {
+              throw new AggregateError(
+                [reason, rollback],
+                'Screenshot preference write and rollback failed',
+              );
+            }
+            throw reason;
+          }
           committed = { ...committed, ...patch };
           failure.set(null);
           if (

@@ -199,21 +199,6 @@ test('Quick Tools rollback preserves a newer value and reports incomplete recove
   assert.equal(storage.map.get(toolsEnabled), 'false');
 });
 
-test('a screenshot edit never replaces an unreadable object or commits a sibling write', async () => {
-  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
-  for (const raw of ['{corrupt-json', 'null', '[]', 'false']) {
-    const storage = memoryStorage({ [screenshot]: raw });
-    await assert.rejects(
-      writeQuickToolsPreferences(
-        storage,
-        DEFAULT_QUICK_TOOLS_PREFERENCES,
-        new Set(['toolsEnabled', 'screenshot.size']),
-      ),
-    );
-    assert.deepEqual([...storage.map], [[screenshot, raw]]);
-  }
-});
-
 test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {
   const storage = memoryStorage({
     [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
@@ -1019,4 +1004,39 @@ test('active shortcut recording intercepts registered call, launcher, and comman
   assert.equal(callToggles, 1);
   assert.equal(launcherOpens, 1);
   assert.equal(commandRuns, 1);
+});
+
+test('an explicit screenshot edit repairs readable malformed and empty values', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  for (const raw of ['', '{corrupt-json', 'null', '[]', 'false']) {
+    const storage = memoryStorage({ [screenshot]: raw });
+    await writeQuickToolsPreferences(
+      storage,
+      DEFAULT_QUICK_TOOLS_PREFERENCES,
+      new Set(['screenshot.size']),
+    );
+    assert.deepEqual([...storage.map.keys()], [screenshot]);
+    assert.deepEqual(
+      JSON.parse(storage.map.get(screenshot)),
+      DEFAULT_QUICK_TOOLS_PREFERENCES.screenshot,
+    );
+  }
+});
+
+test('a failed screenshot read never replaces preferences or commits sibling writes', async () => {
+  const { screenshot } = QUICK_TOOLS_STORAGE_KEYS;
+  const storage = memoryStorage({ [screenshot]: 'invalid' });
+  storage.getItem = async (key) => {
+    if (key === screenshot) throw new Error('read failed');
+    return null;
+  };
+  await assert.rejects(
+    writeQuickToolsPreferences(
+      storage,
+      DEFAULT_QUICK_TOOLS_PREFERENCES,
+      new Set(['toolsEnabled', 'screenshot.size']),
+    ),
+    /read failed/,
+  );
+  assert.deepEqual([...storage.map], [[screenshot, 'invalid']]);
 });
