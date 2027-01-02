@@ -63,9 +63,12 @@ struct MakaActivity: ActivityAttributes {
         mutating func fitBudget(attributes: MakaActivity) throws {
             let encoder = JSONEncoder()
             let available = 4096 - (try encoder.encode(attributes).count)
-            if try encoder.encode(self).count >= available {
-                avatarPNG = nil
-                if try encoder.encode(self).count >= available { tasks = nil }
+            while try encoder.encode(self).count >= available {
+                guard let rows = tasks else {
+                    avatarPNG = nil
+                    return
+                }
+                tasks = rows.count > 1 ? Array(rows.dropLast()) : nil
             }
         }
 

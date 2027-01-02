@@ -96,6 +96,21 @@ struct ManagerScenario: App {
         guard maximum.tasks?.count == 2, maximum.avatarPNG?.count == 2304,
               try JSONEncoder().encode(maximum).count + JSONEncoder().encode(attributes).count < 4096
         else { throw Failure.message }
+        let runningTask = MakaActivity.IslandTask(title: String(repeating: "运", count: 16),
+                                                 computer: task.computer, waiting: false)
+        for (escaped, expected) in [(510, [task]), (590, nil)] {
+            let photo = Data(repeating: 255, count: escaped) + Data(repeating: 0, count: 2304 - escaped)
+            var limited = mixed
+            limited.avatarPNG = photo
+            limited.tasks = [task, runningTask]
+            try limited.fitBudget(attributes: attributes)
+            var retained = mixed
+            retained.avatarPNG = photo
+            retained.tasks = expected
+            guard limited == retained,
+                  try JSONEncoder().encode(limited).count + JSONEncoder().encode(attributes).count < 4096
+            else { throw Failure.message }
+        }
         maximum.avatarPNG = Data(repeating: 255, count: 2304)
         try maximum.fitBudget(attributes: attributes)
         guard try JSONEncoder().encode(maximum).count + JSONEncoder().encode(attributes).count < 4096

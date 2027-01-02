@@ -108,7 +108,6 @@ final class ActivityManager {
                     try state.fitBudget(attributes: activity?.attributes ?? MakaActivity())
                 } catch {
                     state.tasks = nil
-                    state.avatarPNG = nil
                     NSLog("Could not encode Live Activity content")
                 }
             }
