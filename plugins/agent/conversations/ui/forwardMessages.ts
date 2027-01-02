@@ -33,8 +33,8 @@ import {
   isReplyWithActions,
   messageBytes,
   type Row,
-} from '../../../../products/maka/workbench/app/history.ts';
-import type { MessageKey } from '../../../../products/maka/workbench/app/locale';
+} from '../../../shared/ui/history.ts';
+import type { MessageKey } from '../../../shared/ui/locale';
 import { DRAFT_QUOTE_LIMIT, FORWARD_BYTES } from './sendReceipt.ts';
 
 export interface ForwardTarget {

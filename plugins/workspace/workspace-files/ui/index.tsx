@@ -31,7 +31,7 @@ import {
   type WorkspaceViewHandle,
   type WorkspaceViewInput,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
+import { createHost, HostProvider } from '../../../shared/ui/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { SearchCapture } from './SearchCapture';
 import {
@@ -40,7 +40,7 @@ import {
   StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 import { canShowWorkspaceChangesCommand } from '../../../../products/maka/workbench/app/stage/launchpadCore';
-import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { sidebarPreferences } from '../../../shared/ui/sidebarPreferences';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {

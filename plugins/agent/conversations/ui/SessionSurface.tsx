@@ -17,14 +17,14 @@
  * under the License.
  */
 
-import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
+import { roomRootLabel } from '../../../shared/ui/roomMessage';
 import {
   clearSessionReadingPosition,
   loadConversationReadingPosition,
   peekConversationReadingPosition,
   whenSessionScrollIdle,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
-import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
+import { createPendingRecovery } from '../../../shared/ui/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
   handleTextViewLinkContextMenuSelect,
@@ -85,7 +85,7 @@ import {
   type ComposerSessionCandidate,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { BakaPanel } from '../../../../products/maka/workbench/app/BakaPanel';
-import { SpecSourceActionsProvider } from '@maka-agent/ui';
+import { SpecSourceActionsProvider, UiIcon, useUiOverlays } from '@maka-agent/ui';
 import { DiscoveryWorkspace } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
@@ -101,7 +101,7 @@ import {
   sameRoute,
   selectionForChoice,
   unsupportedThinkingLevel,
-} from '../../../../products/maka/workbench/app/modelSelection';
+} from '../../../shared/ui/modelSelection';
 import type { UiContext, UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { StagedFile } from 'maka/host';
 import type { ComposerIntake } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -139,9 +139,8 @@ import {
   type ComposerShelfStatus,
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { InlineCallout } from '../../../shared/ui/FeedbackKit';
 import { draftWriteQueue } from '../../../../products/maka/workbench/app/draftWriteQueue';
-import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
 import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
@@ -153,19 +152,19 @@ import {
   errorMessage,
   message as uiMessage,
   renderText,
-} from '../../../../products/maka/workbench/app/text';
-import { displayText, tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
+} from '../../../shared/ui/text';
+import { displayText, tr, type MessageKey } from '../../../shared/ui/locale';
 import {
   loadDraft,
   searchSessions,
   type Host,
   type Output,
   type RecentModel,
-} from '../../../../products/maka/workbench/app/host';
+} from '../../../shared/ui/host';
 import type { FloatingSessionInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { FloatingOutbox } from '../../../../products/maka/workbench/app/floating/FloatingOutbox';
 import { watchFloating } from '../../../../products/maka/workbench/app/floating/watchFloating';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   FONT_SIZES,
   FONT_WEIGHTS,
@@ -234,21 +233,17 @@ import {
   type RecallTarget,
 } from '../../../../products/maka/workbench/app/RecallSearch';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { Palette } from '../../../../products/maka/workbench/app/Palette';
-import type {
-  CommandEntry,
-  ComposerCommand,
-} from '../../../../products/maka/workbench/app/composerCommands';
-import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
-import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
-import { qualifiedSessionFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import type { CommandEntry, ComposerCommand } from '../../../shared/composerCommands';
+import { matchComposerCommand } from '../../../shared/composerCommands';
+import { promptTemplates } from '../../../shared/ui/promptTemplates';
+import { qualifiedSessionFromLink } from '../../../shared/ui/skillTokenText';
 import {
   dispatchPinnedPromptTemplate,
   insertPromptTemplateDraft,
   pinnedPromptTemplates,
   type PromptTemplate,
-} from '../../../../products/maka/workbench/app/promptTemplatesCore';
+} from '../../../shared/ui/promptTemplatesCore';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
 import {
   ProjectRemoveDialog,
@@ -273,13 +268,10 @@ import {
   rememberUsedRole,
   stageRoleNavigation,
   type RoleSummary,
-} from '../../../../products/maka/workbench/app/roleSettingsState';
+} from '../../../shared/ui/roleSettingsState';
 import { GoalDialog } from '../../../../products/maka/workbench/app/GoalDialog';
 import { CompactDialog } from '../../../../products/maka/workbench/app/CompactDialog';
-import type {
-  ModelBackend,
-  ModelDetails,
-} from '../../../../products/maka/workbench/app/modelSelection';
+import type { ModelBackend, ModelDetails } from '../../../shared/ui/modelSelection';
 import {
   InteractionComposer,
   interactionOutcomeSummary,
@@ -287,16 +279,12 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
-import {
-  createBrowsing,
-  type Browsing,
-  type BrowserWorkspace,
-} from '../../../../products/maka/workbench/app/browsing';
+import { createBrowsing, type Browsing, type BrowserWorkspace } from '../../../shared/ui/browsing';
 import {
   type AuthoritativeSessionOptions,
   findKnownSession,
   type OptimisticMarkRead,
-} from '../../../../products/maka/workbench/app/catalogStatus';
+} from '../../../shared/catalogStatus';
 import {
   browserOrder,
   desktopSidebarGroups,
@@ -304,8 +292,8 @@ import {
   mergeUnreadSessions,
   selectBubbledChildren,
 } from '../../../../products/maka/workbench/app/conversationGroups';
-import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
-import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { workspaceSessions } from '../../../shared/sessionNesting';
+import { sidebarPreferences } from '../../../shared/ui/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import {
   BakaCapsule,
@@ -331,7 +319,7 @@ import {
   historyTurnKey,
   roomOnlyTurns,
   type Row,
-} from '../../../../products/maka/workbench/app/history';
+} from '../../../shared/ui/history';
 import {
   orderProcessRows,
   projectProcessGroups,
@@ -341,14 +329,14 @@ import {
   activeWorkers,
   bakaChatHidesRow,
   isVisibleBakaMessage,
-} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+} from '../../../shared/ui/bakaTranscriptCore';
 import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   deriveBakaWorkerPills,
   shouldShowBakaWorkerPillsForMode,
   type BakaWorkerPillItem,
 } from '../../../../products/maka/workbench/app/bakaWorkerPillsCore';
-import { composerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
+import { composerToolbar } from '../../../shared/ui/composerToolbar';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
@@ -368,7 +356,7 @@ import {
   sessionActionTarget,
   showArchiveUndo,
   type SessionAction,
-} from '../../../../products/maka/workbench/app/sessionLifecycle';
+} from '../../../shared/ui/sessionLifecycle';
 import {
   createTerminalInterrupt,
   TerminalInterrupt,
@@ -532,6 +520,7 @@ export function createConversationUi(
   window: ConversationWindow,
   side?: { browsing: Browsing; bakaSession?: ReturnType<typeof signal<string | null | undefined>> },
 ) {
+  const overlays = useUiOverlays();
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
   const navigationShell = signal<ConversationShell | null>(null);
@@ -2507,8 +2496,11 @@ export function createConversationUi(
     }
     if (result.kind === 'updated') {
       if (action.kind === 'archive')
-        showArchiveUndo([sessionActionTarget(result.session)], (restore) =>
-          changeBrowsedSession(restore, selected()),
+        showArchiveUndo(
+          [sessionActionTarget(result.session)],
+          (restore) => changeBrowsedSession(restore, selected()),
+          [],
+          overlays,
         );
       if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
       else if (alive && handle()?.sessionId === result.session.id) await handle()!.refresh();
@@ -2737,7 +2729,7 @@ export function createConversationUi(
       onInsert: insertPinnedPrompt,
       onSendBlocked: () => {
         const message = pinnedSendBlockMessage() ?? tr('Could not send the message.');
-        toast.show({ id: 'pinned-prompt.refused', tone: 'warning', message });
+        overlays.toast({ id: 'pinned-prompt.refused', tone: 'warning', message });
       },
     });
   };
@@ -3528,7 +3520,7 @@ export function createConversationUi(
             reply.receipt.outcome?.kind === 'unknown'
           ) {
             await host.dismissControl(original.id);
-            toast.show({
+            overlays.toast({
               id: 'workbench.add-project-error',
               tone: 'danger',
               message: tr('The original result is unconfirmed. Check its receipt.'),
@@ -3999,7 +3991,7 @@ export function createConversationUi(
         location,
       })),
     notifyError: (message) =>
-      toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
+      overlays.toast({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
   });
   projectActionBusy = () =>
@@ -4038,7 +4030,7 @@ export function createConversationUi(
         await browsing.refresh();
       } catch (reason) {
         if (alive)
-          toast.show({
+          overlays.toast({
             id: 'workbench.project-action-error',
             tone: 'danger',
             message: renderText(errorText(reason, 'Could not remove the project.')),
@@ -4103,7 +4095,7 @@ export function createConversationUi(
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {
-        toast.show({
+        overlays.toast({
           id: 'workbench.mark-read-error',
           tone: 'danger',
           message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
@@ -5067,7 +5059,7 @@ export function createConversationUi(
         }
         if (message === lastStatus) return;
         lastStatus = message;
-        toast.show({ id: statusToastId, tone: 'info', message });
+        overlays.toast({ id: statusToastId, tone: 'info', message });
       });
 
       let shownForkId: string | null = null;
@@ -5077,13 +5069,13 @@ export function createConversationUi(
         if (!currentFork || currentFork.id !== currentId || connectionLost()) {
           if (shownForkId !== null) {
             shownForkId = null;
-            toast.dismiss(forkToastId);
+            overlays.dismissToast(forkToastId);
           }
           return;
         }
         if (shownForkId === currentFork.id) return;
         shownForkId = currentFork.id;
-        toast.show({
+        overlays.toast({
           id: forkToastId,
           tone: 'info',
           message: tr('This is a fork of {title}. The original conversation is unchanged.', {
@@ -5112,13 +5104,13 @@ export function createConversationUi(
         if (!recovered) {
           if (shownRecoveredId !== null) {
             shownRecoveredId = null;
-            toast.dismiss(recoveredToastId);
+            overlays.dismissToast(recoveredToastId);
           }
           return;
         }
         if (shownRecoveredId === recovered.id) return;
         shownRecoveredId = recovered.id;
-        toast.show({
+        overlays.toast({
           id: recoveredToastId,
           tone: 'info',
           persistent: true,
@@ -5142,9 +5134,9 @@ export function createConversationUi(
       });
 
       cleanup(() => {
-        if (lastStatus) toast.dismiss(statusToastId);
-        if (shownForkId !== null) toast.dismiss(forkToastId);
-        if (shownRecoveredId !== null) toast.dismiss(recoveredToastId);
+        if (lastStatus) overlays.dismissToast(statusToastId);
+        if (shownForkId !== null) overlays.dismissToast(forkToastId);
+        if (shownRecoveredId !== null) overlays.dismissToast(recoveredToastId);
       });
 
       const shelfStatus = (): ComposerShelfStatus | null => {

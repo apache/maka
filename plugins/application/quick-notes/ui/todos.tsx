@@ -25,15 +25,14 @@ import type {
   QuickPreview,
   QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import type { Host, Output } from '../../../../products/maka/workbench/app/host';
+import type { Host, Output } from '../../../shared/ui/host';
 import {
   currentDaySnapshot,
   messageTime,
   useLocalDayClock,
-} from '../../../../products/maka/workbench/app/localDayClock';
-import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import { getToastStore } from '../../../../products/maka/workbench/app/toastStore';
+} from '../../../shared/ui/localDayClock';
+import { localizedKeywords, tr } from '../../../shared/ui/locale';
+import { settingsValue } from '../../../shared/ui/settingsOperations';
 import {
   appendDailyTask,
   DailyNoteError,
@@ -72,6 +71,7 @@ import {
   todoTaskNoteDetail,
   toTaskSourceNote,
 } from '../todos';
+import { useUiOverlays } from '@maka-agent/ui';
 
 type NoteSummary = Output<'notes', 'list'>['notes'][number];
 type NoteDocument = NonNullable<Output<'notes', 'read'>['note']>;
@@ -110,6 +110,7 @@ function formatDailyError(reason: unknown): string {
 }
 
 export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
+  const overlays = useUiOverlays();
   const { input, host } = props;
   const summaries = signal<readonly NoteSummary[]>([]);
   const indexVersion = signal(0);
@@ -274,7 +275,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       const updated = await appendDailyTask(dailyClient, text, untracked(todayDate));
       if (!alive) return;
       upsertLocalDoc(updated);
-      getToastStore().show({
+      overlays.toast({
         tone: 'info',
         message: tr("Added to today's tasks"),
       });
@@ -285,7 +286,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       }
     } catch (reason) {
       if (alive) {
-        getToastStore().show({ tone: 'danger', message: formatDailyError(reason) });
+        overlays.toast({ tone: 'danger', message: formatDailyError(reason) });
       }
     } finally {
       addingTask = false;
@@ -310,10 +311,10 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       if (!alive) return;
       if (res.ok) {
         upsertLocalDoc(res.note);
-        getToastStore().show({ tone: 'info', message: tr('Marked task as done') });
+        overlays.toast({ tone: 'info', message: tr('Marked task as done') });
       } else {
         if (res.current) upsertLocalDoc(res.current);
-        getToastStore().show({
+        overlays.toast({
           tone: 'warning',
           message:
             res.reason === 'conflict'
@@ -343,13 +344,13 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       if (!alive) return;
       if (res.ok) {
         upsertLocalDoc(res.note, nextStatus);
-        getToastStore().show({
+        overlays.toast({
           tone: 'info',
           message: nextStatus === 'done' ? tr('Marked note as done') : tr('Reopened note as To Do'),
         });
       } else {
         if (res.current) upsertLocalDoc(res.current);
-        getToastStore().show({
+        overlays.toast({
           tone: 'warning',
           message:
             res.reason === 'status_changed'
@@ -377,7 +378,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       const resolved = await resolveFullTaskText(dailyClient, task);
       if (!alive) return null;
       if (!resolved.ok) {
-        getToastStore().show({
+        overlays.toast({
           tone: 'warning',
           message:
             resolved.reason === 'conflict'

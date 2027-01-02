@@ -18,7 +18,7 @@
  */
 
 import type { ScrollEvent, Size } from 'nsh';
-import { historyEndZone } from '../../../../products/maka/workbench/app/turnNavigationCore.ts';
+import { historyEndZone } from '../../../shared/ui/turnNavigationCore.ts';
 
 export const historyEndTolerance = 1;
 const reboundTolerance = 0.5;

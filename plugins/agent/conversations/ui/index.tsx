@@ -45,26 +45,22 @@ import { StageComposerOutlet } from '../../../../products/maka/workbench/app/Sta
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { RoomView } from './RoomView';
-import {
-  createHost,
-  HostProvider,
-  type Output,
-} from '../../../../products/maka/workbench/app/host';
-import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
-import { initializeSidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { createHost, HostProvider, type Output } from '../../../shared/ui/host';
+import { initializeComposerToolbar } from '../../../shared/ui/composerToolbar';
+import { initializeSidebarPreferences } from '../../../shared/ui/sidebarPreferences';
 import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   createRoomPeople,
   RoomTimeline,
 } from '../../../../products/maka/workbench/app/RoomWorkspace';
-import { qualifiedRoomSession } from '../../../../products/maka/workbench/app/roomMessage';
+import { qualifiedRoomSession } from '../../../shared/ui/roomMessage';
 import type { RoomComposerHandle } from '../../../../products/maka/workbench/app/RoomComposer';
-import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
-import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { ConversationSkeleton } from '../../../shared/ui/Loading';
+import { RegionEmptyError } from '../../../shared/ui/FeedbackKit';
+import { tr } from '../../../shared/ui/locale';
 import { IconButton } from '@maka-agent/ui';
 import { Header } from '../../../../products/maka/workbench/app/WorkbenchHeader';
-import { createText, errorText, UiError } from '../../../../products/maka/workbench/app/text';
+import { createText, errorText, UiError } from '../../../shared/ui/text';
 
 type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
 type SessionMetadataItem = Output<'agent', 'sessionMetadata'>['sessions'][number];

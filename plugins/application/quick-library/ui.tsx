@@ -30,7 +30,7 @@ import {
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { localizedKeywords, tr } from '../../shared/ui/locale';
 import { afterKeyword, search } from '../../shared/quick-search';
 import {
   compactLinkPreview,
@@ -55,7 +55,7 @@ import {
   type LibraryItem,
   type LibraryKind,
 } from './library';
-import { runQuickLibraryStorageOp } from '../../../products/maka/workbench/app/quick-notes-migration';
+import { runQuickLibraryStorageOp } from '../../shared/quick-notes-migration';
 import { LibrarySettings, type Library } from './settings';
 
 const KEY = 'maka.quick-library.items';

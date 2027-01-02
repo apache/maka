@@ -19,17 +19,14 @@
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { IconButton, Menu, MenuItem, useResolvedTheme } from '@maka-agent/ui';
-import { BakaWorking } from '../../../../products/maka/workbench/app/BakaWorking';
-import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
-import type { Row } from '../../../../products/maka/workbench/app/history';
+import { BakaWorking } from '../../../shared/ui/BakaWorking';
+import { InlineCallout } from '../../../shared/ui/FeedbackKit';
+import type { Row } from '../../../shared/ui/history';
 
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { tr } from '../../../shared/ui/locale';
 import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
-import { previewQuickQaQuote } from '../../../../products/maka/workbench/app/quickQaSelection';
-import {
-  CompactInputBar,
-  compactTranscriptSize,
-} from '../../../../products/maka/workbench/app/QuickBar';
+import { previewQuickQaQuote } from '../../../shared/quickQaSelection';
+import { CompactInputBar, compactTranscriptSize } from '../../../shared/ui/QuickBar';
 
 import type { createQuickQuestion } from './store';
 
